@@ -47,10 +47,44 @@ private:
 struct OverlayInfo {
     const char* backend = "";
     const char* device = "";
-    std::uint32_t width = 0;  // render target pixels
+    std::uint32_t width = 0;  // output (swapchain) pixels
     std::uint32_t height = 0;
+    std::uint32_t render_width = 0;  // internal (HDR) resolution
+    std::uint32_t render_height = 0;
     std::uint32_t triangles = 0;
+    std::uint32_t draws = 0;         // main-view draws after culling, last frame
+    std::uint32_t shadow_draws = 0;  // all cascades, last frame
     const char* model = "";
+    const char* environment = "";
+    const char* texture_format = "";  // GPU format KTX2/Basis textures are transcoded to
+    double gpu_memory_mb = 0.0;       // Device::allocated_memory_bytes()
+    double texture_memory_mb = 0.0;   // material textures
+    // GPU time per pass group of the last completed frame (ms, < 0 = unknown).
+    static constexpr std::size_t kMaxPassGroups = 8;
+    std::array<const char*, kMaxPassGroups> pass_names{};
+    std::array<float, kMaxPassGroups> pass_ms{};
+    std::size_t pass_count = 0;
+};
+
+// Renderer settings the overlay edits. Plain data: no ImGui or RHI types.
+struct RenderSettings {
+    float exposure_ev = 0.0f;       // exposure offset in stops
+    bool punchy_look = true;        // AgX "punchy" look
+    float ibl_intensity = 1.0f;
+    float sun_intensity = 1.0f;     // scale on the environment's sun
+    float sun_elevation_offset = 0.0f;  // degrees, for testing shadows
+    float sun_azimuth_offset = 0.0f;    // degrees
+    bool shadows = true;
+    bool show_cascades = false;
+    float shadow_distance = 40.0f;  // view distance covered by the cascades
+    float split_lambda = 0.75f;
+    float normal_offset = 1.5f;     // shadow lookup offset along the normal, in texels
+    float depth_bias = -1.0f;       // raster constant bias (reverse Z: negative)
+    float slope_bias = -2.0f;       // raster slope-scaled bias
+    float cascade_blend = 0.1f;     // fraction of a cascade blended into the next
+    int debug_view = 0;             // 0 lit, 1 base color, 2 normals, 3 rough/metal, 4 AO, 5 shadow
+    bool nan_check = false;         // tone mapper paints NaN/Inf pixels magenta
+    bool frustum_culling = true;
 };
 
 class DebugOverlay {
@@ -61,6 +95,7 @@ public:
     DebugOverlay& operator=(const DebugOverlay&) = delete;
 
     // `content_scale` = pixels per point; fonts are rasterized at that density.
+    // `depth_format` may be Undefined when the overlay's pass has no depth attachment.
     bool init(rhi::Device& device, rhi::Format color_format, rhi::Format depth_format, float content_scale);
     void shutdown();
 
@@ -71,6 +106,8 @@ public:
     bool wants_mouse() const;
 
     void build_stats_window(const FrameHistory& history, const OverlayInfo& info);
+    // Collapsible "Rendering" window with exposure, lighting, shadow and debug controls.
+    void build_settings_window(RenderSettings& settings);
 
     // Finishes the ImGui frame and copies vertices/indices into this frame's region.
     // Call after Device::begin_frame() and before recording.

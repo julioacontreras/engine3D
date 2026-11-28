@@ -201,8 +201,13 @@ void DebugOverlay::build_stats_window(const FrameHistory& history, const Overlay
     if (ImGui::Begin("Frame stats", nullptr, flags)) {
         const float cpu_avg = history.cpu_average();
         ImGui::Text("%s | %s", info.backend, info.device);
-        ImGui::Text("%u x %u px | %u triangles", info.width, info.height, info.triangles);
+        ImGui::Text("Output %u x %u px | render %u x %u px", info.width, info.height, info.render_width,
+                    info.render_height);
+        ImGui::Text("%u triangles | %u draws | %u shadow draws", info.triangles, info.draws, info.shadow_draws);
         if (info.model[0] != '\0') ImGui::Text("%s", info.model);
+        if (info.environment[0] != '\0') ImGui::Text("Environment: %s", info.environment);
+        ImGui::Text("GPU memory %.0f MB (material textures %.0f MB, %s)", info.gpu_memory_mb,
+                    info.texture_memory_mb, info.texture_format);
         ImGui::Separator();
         ImGui::Text("FPS %.1f", cpu_avg > 0.0f ? 1000.0f / cpu_avg : 0.0f);
         ImGui::Text("Frame  avg %6.2f ms  worst %6.2f ms", cpu_avg, history.cpu_worst());
@@ -211,6 +216,12 @@ void DebugOverlay::build_stats_window(const FrameHistory& history, const Overlay
             ImGui::Text("GPU    avg %6.2f ms  worst %6.2f ms", gpu_avg, history.gpu_worst());
         } else {
             ImGui::TextUnformatted("GPU    (measuring)");
+        }
+        if (info.pass_count > 0) {
+            for (std::size_t i = 0; i < info.pass_count; ++i) {
+                if (i > 0) ImGui::SameLine();
+                ImGui::TextDisabled("%s %.2f", info.pass_names[i], info.pass_ms[i]);
+            }
         }
 
         // Frame-time graph, 0..33.3 ms, with a line at the 16.6 ms target.
@@ -225,6 +236,45 @@ void DebugOverlay::build_stats_window(const FrameHistory& history, const Overlay
         const float y = max.y - (max.y - min.y) * (16.6f / kMaxMs);
         ImGui::GetWindowDrawList()->AddLine(ImVec2(min.x, y), ImVec2(max.x, y), IM_COL32(255, 80, 80, 160));
         ImGui::TextDisabled("red line: 16.6 ms   drag: orbit   wheel: zoom   F: frame");
+    }
+    ImGui::End();
+}
+
+void DebugOverlay::build_settings_window(RenderSettings& s) {
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - 10.0f, 10.0f), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+    ImGui::SetNextWindowBgAlpha(0.7f);
+    ImGui::SetNextWindowCollapsed(true, ImGuiCond_FirstUseEver);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
+                                   ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoMove;
+    if (ImGui::Begin("Rendering", nullptr, flags)) {
+        ImGui::PushItemWidth(180.0f);
+        ImGui::SeparatorText("Camera");
+        ImGui::SliderFloat("Exposure (EV)", &s.exposure_ev, -6.0f, 6.0f, "%+.2f");
+        ImGui::Checkbox("AgX punchy look", &s.punchy_look);
+        ImGui::SeparatorText("Lighting");
+        ImGui::SliderFloat("IBL intensity", &s.ibl_intensity, 0.0f, 4.0f, "%.2f");
+        ImGui::SliderFloat("Sun intensity", &s.sun_intensity, 0.0f, 4.0f, "%.2f");
+        ImGui::SliderFloat("Sun elevation offset", &s.sun_elevation_offset, -60.0f, 60.0f, "%.0f deg");
+        ImGui::SliderFloat("Sun azimuth offset", &s.sun_azimuth_offset, -180.0f, 180.0f, "%.0f deg");
+        ImGui::SeparatorText("Shadows");
+        ImGui::Checkbox("Shadows", &s.shadows);
+        ImGui::SameLine();
+        ImGui::Checkbox("Show cascades", &s.show_cascades);
+        ImGui::SliderFloat("Distance", &s.shadow_distance, 1.0f, 200.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("Split lambda", &s.split_lambda, 0.0f, 1.0f, "%.2f");
+        ImGui::SliderFloat("Cascade blend", &s.cascade_blend, 0.0f, 0.5f, "%.2f");
+        ImGui::SliderFloat("Normal offset", &s.normal_offset, 0.0f, 5.0f, "%.2f texels");
+        ImGui::SliderFloat("Depth bias", &s.depth_bias, -20.0f, 0.0f, "%.1f");
+        ImGui::SliderFloat("Slope bias", &s.slope_bias, -10.0f, 0.0f, "%.2f");
+        ImGui::SeparatorText("Debug");
+        static const char* kViews[] = {"Lit", "Base color", "Normals", "Roughness / metallic", "Occlusion",
+                                       "Sun shadow"};
+        ImGui::Combo("View", &s.debug_view, kViews, IM_ARRAYSIZE(kViews));
+        ImGui::Checkbox("Frustum culling", &s.frustum_culling);
+        ImGui::SameLine();
+        ImGui::Checkbox("NaN check", &s.nan_check);
+        ImGui::PopItemWidth();
     }
     ImGui::End();
 }

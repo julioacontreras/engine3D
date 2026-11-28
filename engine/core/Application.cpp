@@ -80,6 +80,17 @@ bool Application::init_renderer() {
             desc.preview_model = game_folder_ / game_config_.preview_model;
         }
     }
+    // Temporary Phase 3 keys (see GameConfig.h): environment map and initial camera.
+    if (!game_config_.environment.empty() && !game_folder_.empty()) {
+        desc.environment = game_folder_ / game_config_.environment;
+    }
+    desc.environment_rotation_degrees = game_config_.environment_rotation_degrees;
+    if (game_config_.camera) {
+        const auto& c = *game_config_.camera;
+        desc.camera = RendererDesc::Camera{glm::vec3(c.position[0], c.position[1], c.position[2]),
+                                           glm::vec3(c.target[0], c.target[1], c.target[2])};
+    }
+    desc.exposure_ev = game_config_.exposure_ev.value_or(0.0f);
     desc.vsync = true;
     desc.allow_screenshots = !config_.screenshot_path.empty();
     renderer_ = std::make_unique<Renderer>();

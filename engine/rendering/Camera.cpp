@@ -31,6 +31,17 @@ void OrbitCamera::frame_bounds(const glm::vec3& min, const glm::vec3& max) {
     pitch = glm::radians(10.0f);
 }
 
+void OrbitCamera::look_at(const glm::vec3& eye, const glm::vec3& center) {
+    const glm::vec3 offset = eye - center;
+    const float d = glm::length(offset);
+    if (d <= 0.0f) return;
+    target = center;
+    distance = d;
+    pitch = std::asin(std::clamp(offset.y / d, -1.0f, 1.0f));
+    yaw = std::atan2(offset.x, offset.z);
+    near_ = std::clamp(d * 0.01f, 1e-3f, 0.05f);
+}
+
 void OrbitCamera::update(const Input& input, float dt, bool mouse_captured) {
     const Vec2f delta = input.mouse_delta();
     if (!mouse_captured) {

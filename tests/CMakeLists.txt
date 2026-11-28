@@ -8,9 +8,19 @@ add_executable(engine_tests
     core/TimeTests.cpp
     platform/InputTests.cpp
     rendering/CameraTests.cpp
+    rendering/EnvironmentTests.cpp
+    rendering/FormatTests.cpp
     rendering/ImageTests.cpp
+    rendering/Ktx2TranscodeTests.cpp
+    rendering/ShadowCascadesTests.cpp
+    rendering/TangentTests.cpp
 )
 target_link_libraries(engine_tests PRIVATE engine::engine Catch2::Catch2WithMain)
 engine_set_warnings(engine_tests)
+# The KTX2 transcode test encodes a small KTX2 file with libktx (Apache-2.0).
+find_package(Ktx REQUIRED CONFIG)
+target_link_libraries(engine_tests PRIVATE KTX::ktx)
+# Lets tests load sample assets that live in the repository (examples/hello).
+target_compile_definitions(engine_tests PRIVATE ENGINE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
 catch_discover_tests(engine_tests)

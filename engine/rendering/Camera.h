@@ -32,6 +32,8 @@ class OrbitCamera {
 public:
     // Places the camera so that a sphere around the box is fully visible.
     void frame_bounds(const glm::vec3& min, const glm::vec3& max);
+    // Places the camera at `eye`, orbiting around `center`. F still frames the bounds.
+    void look_at(const glm::vec3& eye, const glm::vec3& center);
 
     // Applies this frame's input. `mouse_captured` = the debug UI uses the mouse.
     void update(const Input& input, float dt_seconds, bool mouse_captured);
@@ -39,6 +41,9 @@ public:
     glm::vec3 position() const;
     glm::mat4 view() const;
     glm::mat4 projection(float aspect) const { return perspective_reverse_z(fov_y_, aspect, near_); }
+    glm::vec3 forward() const { return glm::normalize(target - position()); }
+    float fov_y() const { return fov_y_; }
+    float near_plane() const { return near_; }
 
     float yaw = 0.0f;    // radians, around +Y; 0 looks from +Z toward -Z
     float pitch = 0.0f;  // radians, positive looks down at the target
