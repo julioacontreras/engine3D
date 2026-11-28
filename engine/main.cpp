@@ -4,7 +4,7 @@
 #include "core/CommandLine.h"
 #include "core/Log.h"
 
-// The engine runtime: `engine [game-folder] [--frames N] [--log-level LEVEL]`.
+// The engine runtime: `engine [game-folder] [--frames N] [--screenshot PATH] [--log-level LEVEL]`.
 // Exit codes: 0 success, 1 startup failure, 2 bad command line.
 int main(int argc, char** argv) {
     engine::log::init();
@@ -26,6 +26,7 @@ int main(int argc, char** argv) {
     engine::ApplicationConfig config;
     config.game_folder = cl.options.game_folder;
     config.max_frames = cl.options.max_frames;
+    config.screenshot_path = cl.options.screenshot_path;
 
     int exit_code = 1;
     {

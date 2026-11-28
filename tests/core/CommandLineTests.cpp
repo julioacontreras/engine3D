@@ -49,3 +49,17 @@ TEST_CASE("Log level and help options", "[cli]") {
     REQUIRE(r.ok());
     REQUIRE(r.options.show_help);
 }
+
+TEST_CASE("Screenshot option takes a path and needs --frames", "[cli]") {
+    auto r = parse(std::array{"engine", "game", "--frames", "10", "--screenshot", "out.png"});
+    REQUIRE(r.ok());
+    REQUIRE(r.options.screenshot_path == "out.png");
+    REQUIRE(r.options.max_frames == 10);
+
+    r = parse(std::array{"engine", "--screenshot=shot.png", "--frames=3"});
+    REQUIRE(r.ok());
+    REQUIRE(r.options.screenshot_path == "shot.png");
+
+    REQUIRE_FALSE(parse(std::array{"engine", "--screenshot", "out.png"}).ok());
+    REQUIRE_FALSE(parse(std::array{"engine", "--frames", "3", "--screenshot"}).ok());
+}

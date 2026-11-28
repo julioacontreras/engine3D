@@ -70,3 +70,18 @@ TEST_CASE("Invalid JSON is reported with a position", "[gameconfig]") {
     const auto r = parse_game_config("{\n  \"name\": ,\n}");
     REQUIRE(r.error.starts_with("line 2"));
 }
+
+TEST_CASE("preview_model is read as a string (temporary Phase 2 key)", "[gameconfig]") {
+    auto r = parse_game_config(R"({ "preview_model": "assets/Bottle/Bottle.glb" })");
+    REQUIRE(r.ok());
+    REQUIRE(r.warnings.empty());
+    REQUIRE(r.config.preview_model == "assets/Bottle/Bottle.glb");
+
+    r = parse_game_config(R"({ "preview_model": 3 })");
+    REQUIRE(r.ok());
+    REQUIRE(r.warnings.size() == 1);
+    REQUIRE(r.config.preview_model.empty());
+
+    r = parse_game_config("{}");
+    REQUIRE(r.config.preview_model.empty());
+}

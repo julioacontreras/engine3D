@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 
 #include "core/EventDispatcher.h"
@@ -13,13 +14,17 @@
 
 namespace engine {
 
+class Renderer;
+
 struct ApplicationConfig {
     std::string game_folder;       // path to the game; empty = run with defaults
     std::uint64_t max_frames = 0;  // 0 = run until quit; N = run N frames, then exit 0
+    std::string screenshot_path;   // with max_frames: save the last frame as PNG
+    bool enable_renderer = true;   // false = window only (Phase 1 behaviour)
     bool exit_on_escape = true;    // development convenience; games will turn it off
     // Frame limiter target in Hz. 0 = the refresh rate of the window's display;
-    // negative = unlimited. Needed while nothing presents with vsync (Phase 1);
-    // once the renderer paces frames on present, it sets this to a negative value.
+    // negative = unlimited. Only used when no renderer paces frames: with the renderer
+    // (vsync present), the limiter is turned off.
     double frame_rate_limit = 0.0;
 };
 
@@ -32,13 +37,14 @@ struct ApplicationConfig {
 //   2. input.begin_frame   (clear per-frame edges)
 //   3. platform.pump_events (OS events -> Input -> EventDispatcher listeners)
 //   4. quit checks         (window close, OS quit, Escape)
-//   5. frame limiter       (sleep until the next frame deadline)
-//   6. frame statistics    (logged once per second)
-// Later phases insert the fixed-step simulation, the variable update and rendering
-// between 4 and 5. The loop body does not allocate; the per-second log line does.
+//   5. render              (waits for a frame slot and a drawable; presents with vsync)
+//   6. frame limiter       (only without a renderer: sleep until the next frame deadline)
+//   7. frame statistics    (logged once per second, with GPU time)
+// Later phases insert the fixed-step simulation and the variable update before 5.
+// The loop body does not allocate; the per-second log line does.
 class Application {
 public:
-    Application() = default;
+    Application();
     ~Application();
     Application(const Application&) = delete;
     Application& operator=(const Application&) = delete;
@@ -51,6 +57,7 @@ public:
     void request_quit() { quit_requested_ = true; }
 
     Window& window() { return window_; }
+    Renderer* renderer() { return renderer_.get(); }  // nullptr when disabled
     Input& input() { return input_; }
     const Input& input() const { return input_; }
     EventDispatcher& events() { return events_; }
@@ -62,6 +69,7 @@ private:
     bool load_game_config();
     void subscribe_core_events();
     void pace_frame();
+    bool init_renderer();
 
     ApplicationConfig config_;
     GameConfig game_config_;
@@ -76,7 +84,11 @@ private:
     FrameTimer timer_;
     FrameStats stats_;
 
+    // Destroyed first (declared last): GPU resources go before the window and platform.
+    std::unique_ptr<Renderer> renderer_;
+
     std::int64_t frame_period_ns_ = 0;  // 0 = no limiter
+    std::int64_t hitch_threshold_ns_ = 0;  // frames slower than this are logged as hitches
     std::int64_t next_frame_ns_ = 0;
     std::uint64_t clamped_frames_ = 0;
     bool initialized_ = false;

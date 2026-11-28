@@ -330,6 +330,13 @@ GameConfigResult parse_game_config(std::string_view json) {
             result.warnings.emplace_back("window.width and window.height must be given together; using the default size");
         }
     }
+    if (const JsonValue* model = root.find("preview_model")) {
+        if (model->type == JsonValue::Type::String && !model->string.empty()) {
+            cfg.preview_model = model->string;
+        } else {
+            result.warnings.emplace_back("preview_model must be a non-empty string; ignoring it");
+        }
+    }
     if (!title_set && result.name_from_file) {
         cfg.window_title = cfg.name;
     }

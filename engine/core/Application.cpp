@@ -1,13 +1,17 @@
 #include "core/Application.h"
 
+#include <algorithm>
 #include <utility>
 
 #include "core/Log.h"
+#include "core/Profiler.h"
 #include "platform/Events.h"
 #include "platform/FileSystem.h"
+#include "rendering/Renderer.h"
 
 namespace engine {
 
+Application::Application() = default;
 Application::~Application() { shutdown(); }
 
 bool Application::init(const ApplicationConfig& config) {
@@ -26,7 +30,30 @@ bool Application::init(const ApplicationConfig& config) {
         return false;
     }
 
-    if (config_.frame_rate_limit < 0.0) {
+#if !defined(__APPLE__)
+    if (config_.enable_renderer) {
+        // Only the Metal backend exists so far; the Vulkan backend is a parallel track.
+        ENGINE_LOG_WARN("No rendering backend on this platform yet; running without a renderer");
+        config_.enable_renderer = false;
+    }
+#endif
+    if (config_.enable_renderer && !init_renderer()) {
+        window_.destroy();
+        platform_.shutdown();
+        return false;
+    }
+
+    {
+        // A hitch is a frame longer than two refresh periods, but never less than 1.5x the
+        // 60 Hz target: the OS may present below the display's nominal rate (for example
+        // a 120 Hz ProMotion panel in Low Power Mode runs at 60 Hz).
+        const double refresh = window_.refresh_rate() > 0.0f ? window_.refresh_rate() : 60.0;
+        hitch_threshold_ns_ = std::max(static_cast<std::int64_t>(2e9 / refresh), std::int64_t{25'000'000});
+    }
+    if (renderer_ && renderer_->paces_frames()) {
+        frame_period_ns_ = 0;
+        ENGINE_LOG_INFO("Frame limiter off: presentation is paced by the display (vsync)");
+    } else if (config_.frame_rate_limit < 0.0) {
         frame_period_ns_ = 0;
         ENGINE_LOG_INFO("Frame limiter off");
     } else {
@@ -34,12 +61,33 @@ bool Application::init(const ApplicationConfig& config) {
         if (hz == 0.0) hz = window_.refresh_rate();
         if (hz <= 0.0) hz = 60.0;  // display did not report a rate
         frame_period_ns_ = static_cast<std::int64_t>(1e9 / hz);
+        hitch_threshold_ns_ = 2 * frame_period_ns_;
         ENGINE_LOG_INFO("Frame limiter: {:.1f} Hz ({:.3f} ms per frame)", hz, ns_to_ms(frame_period_ns_));
     }
 
     subscribe_core_events();
     initialized_ = true;
     if (config_.max_frames > 0) ENGINE_LOG_INFO("Running {} frames, then exiting", config_.max_frames);
+    return true;
+}
+
+bool Application::init_renderer() {
+    RendererDesc desc;
+    if (!game_config_.preview_model.empty()) {
+        if (game_folder_.empty()) {
+            ENGINE_LOG_WARN("preview_model needs a game folder; ignoring it");
+        } else {
+            desc.preview_model = game_folder_ / game_config_.preview_model;
+        }
+    }
+    desc.vsync = true;
+    desc.allow_screenshots = !config_.screenshot_path.empty();
+    renderer_ = std::make_unique<Renderer>();
+    if (!renderer_->init(window_, desc)) {
+        ENGINE_LOG_ERROR("Renderer initialization failed");
+        renderer_.reset();
+        return false;
+    }
     return true;
 }
 
@@ -91,9 +139,13 @@ void Application::subscribe_core_events() {
         ENGINE_LOG_INFO("Quit requested by the OS");
         request_quit();
     });
-    events_.subscribe<WindowResizedEvent>([](const WindowResizedEvent& e) {
+    events_.subscribe<WindowResizedEvent>([this](const WindowResizedEvent& e) {
         ENGINE_LOG_DEBUG("Window resized: {}x{} points, {}x{} pixels", e.width, e.height, e.pixel_width,
                          e.pixel_height);
+        if (renderer_ && e.width > 0 && e.pixel_width > 0) {
+            renderer_->resize(static_cast<std::uint32_t>(e.pixel_width), static_cast<std::uint32_t>(e.pixel_height),
+                              static_cast<float>(e.pixel_width) / static_cast<float>(e.width));
+        }
     });
     events_.subscribe<WindowDisplayScaleChangedEvent>([](const WindowDisplayScaleChangedEvent& e) {
         ENGINE_LOG_DEBUG("Display scale changed: {:.2f}", e.scale);
@@ -128,8 +180,8 @@ int Application::run() {
         // Frame 1's delta only measures the gap since reset(); keep it out of the stats.
         if (timer_.frame_count() > 1) {
             if (timer_.was_clamped()) ++clamped_frames_;
-            // Hitch report: a frame that took more than twice the target period.
-            if (frame_period_ns_ > 0 && timer_.raw_delta_ns() > 2 * frame_period_ns_) {
+            // Hitch report: a frame that took more than two display refresh periods.
+            if (hitch_threshold_ns_ > 0 && timer_.raw_delta_ns() > hitch_threshold_ns_) {
                 ENGINE_LOG_DEBUG("Hitch: frame {} took {:.2f} ms", timer_.frame_count(),
                                  ns_to_ms(timer_.raw_delta_ns()));
             }
@@ -137,19 +189,45 @@ int Application::run() {
                 const FrameStatsReport& r = stats_.last_report();
                 ENGINE_LOG_INFO("Frame time: avg {:.2f} ms, best {:.2f} ms, worst {:.2f} ms, {:.1f} fps ({} frames)",
                                 r.average_ms, r.best_ms, r.worst_ms, r.fps, r.frames);
+                if (renderer_) {
+                    const GpuTimeSummary g = renderer_->take_gpu_summary();
+                    if (g.frames > 0) {
+                        ENGINE_LOG_INFO("GPU time: avg {:.2f} ms, worst {:.2f} ms ({} frames)", g.average_ms,
+                                        g.worst_ms, g.frames);
+                    }
+                }
             }
         }
 
-        input_.begin_frame();
-        platform_.pump_events(window_, input_, events_);
+        {
+            ENGINE_PROFILE_SCOPE("Events and input");
+            input_.begin_frame();
+            platform_.pump_events(window_, input_, events_);
+        }
         if (config_.exit_on_escape && input_.key_pressed(Key::Escape)) {
             ENGINE_LOG_INFO("Escape pressed; quitting");
             request_quit();
         }
 
-        // Phase 2+: fixed-step simulation, update and render go here.
+        // Phase 4+: fixed-step simulation and the variable update go here.
 
-        if (config_.max_frames > 0 && timer_.frame_count() >= config_.max_frames) break;
+        const bool last_frame = config_.max_frames > 0 && timer_.frame_count() >= config_.max_frames;
+        if (renderer_) {
+            if (window_.is_minimized()) {
+                // Nothing to present to; do not spin.
+                Platform::sleep_precise(hitch_threshold_ns_ > 0 ? hitch_threshold_ns_ / 2 : 16'000'000);
+            } else {
+                if (last_frame && !config_.screenshot_path.empty()) {
+                    renderer_->request_screenshot(config_.screenshot_path);
+                }
+                const float frame_ms = timer_.frame_count() > 1 ? static_cast<float>(ns_to_ms(timer_.raw_delta_ns()))
+                                                                : -1.0f;
+                renderer_->render(input_, static_cast<float>(timer_.delta_seconds()), frame_ms);
+            }
+        }
+        ENGINE_PROFILE_FRAME();
+
+        if (last_frame) break;
         pace_frame();
     }
 
@@ -158,11 +236,16 @@ int Application::run() {
                     "worst {:.2f} ms; {} frames clamped",
                     timer_.frame_count(), ns_to_seconds(Clock::now_ns() - start), total.average_ms, total.best_ms,
                     total.worst_ms, clamped_frames_);
+    if (!config_.screenshot_path.empty() && (!renderer_ || !renderer_->screenshot_saved())) {
+        ENGINE_LOG_ERROR("The requested screenshot was not saved");
+        return 1;
+    }
     return 0;
 }
 
 void Application::shutdown() {
     if (!initialized_ && !window_.is_open() && !platform_.is_initialized()) return;
+    renderer_.reset();  // GPU resources and the swapchain go before the window
     window_.destroy();
     platform_.shutdown();
     if (initialized_) ENGINE_LOG_INFO("Engine shut down");
