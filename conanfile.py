@@ -9,7 +9,9 @@ class EngineConan(ConanFile):
     # Tracy only collects data while a profiler is connected, so it does not
     # buffer profile data in memory during normal runs. Must match TRACY_ON_DEMAND
     # in engine/CMakeLists.txt.
-    default_options = {"tracy/*:on_demand": True}
+    # ktx: only the library is needed at runtime (KTX2 loading + Basis Universal
+    # transcoding); its command-line tools require C++17 and are not built here.
+    default_options = {"tracy/*:on_demand": True, "ktx/*:tools": False}
 
     # Dependencies by phase (see docs/plan.md section 7). Slang is not on ConanCenter;
     # it is downloaded and pinned by cmake/EngineSlang.cmake.
@@ -23,6 +25,9 @@ class EngineConan(ConanFile):
         self.requires("stb/cci.20261021")      # MIT / public domain (stb_image)
         self.requires("imgui/1.93.0-docking")  # MIT (docking branch)
         self.requires("tracy/0.14.1")          # BSD-3-Clause
+        # Phase 3: rendering foundation
+        self.requires("ktx/4.4.2")                 # Apache-2.0 (KTX-Software; bundles Basis Universal, Apache-2.0)
+        self.requires("mikktspace/cci.20200325")   # zlib (tangent generation for glTF meshes without tangents)
 
     def layout(self):
         # Produces build/<BuildType>/ with generators in build/<BuildType>/generators.

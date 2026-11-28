@@ -30,6 +30,17 @@ std::uint32_t mip_level_count(std::uint32_t width, std::uint32_t height);
 // `error` on failure.
 bool decode_image_rgba8(std::span<const std::byte> encoded, ImageRgba8& out, std::string& error);
 
+// Floating-point RGB image (Radiance .hdr environment maps), top row first.
+struct ImageRgbF {
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::vector<float> pixels;  // width * height * 3, linear
+};
+
+// Decodes a Radiance HDR (.hdr / RGBE) image from memory. Returns false and sets `error`
+// on failure (including non-HDR input).
+bool decode_image_hdr(std::span<const std::byte> encoded, ImageRgbF& out, std::string& error);
+
 // Appends the full mip chain to an image that has only mip 0, with a 2x2 box filter
 // (edge texels repeated for odd sizes). `srgb` filters color channels in linear space,
 // as is correct for sRGB-encoded color textures; alpha is always linear.

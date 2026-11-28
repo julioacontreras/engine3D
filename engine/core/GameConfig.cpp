@@ -279,6 +279,17 @@ std::optional<std::int32_t> window_size(const JsonValue* v, std::string_view key
     return static_cast<std::int32_t>(v->number);
 }
 
+std::optional<std::array<float, 3>> vec3(const JsonValue* v) {
+    if (v == nullptr || v->type != JsonValue::Type::Array || v->array.size() != 3) return std::nullopt;
+    std::array<float, 3> out{};
+    for (std::size_t i = 0; i < 3; ++i) {
+        const JsonValue& e = v->array[i];
+        if (e.type != JsonValue::Type::Number || !std::isfinite(e.number)) return std::nullopt;
+        out[i] = static_cast<float>(e.number);
+    }
+    return out;
+}
+
 }  // namespace
 
 GameConfigResult parse_game_config(std::string_view json) {
@@ -335,6 +346,47 @@ GameConfigResult parse_game_config(std::string_view json) {
             cfg.preview_model = model->string;
         } else {
             result.warnings.emplace_back("preview_model must be a non-empty string; ignoring it");
+        }
+    }
+    if (const JsonValue* env = root.find("environment")) {
+        if (env->type == JsonValue::Type::String && !env->string.empty()) {
+            cfg.environment = env->string;
+        } else {
+            result.warnings.emplace_back("environment must be a non-empty string; ignoring it");
+        }
+    }
+    if (const JsonValue* rot = root.find("environment_rotation")) {
+        if (rot->type == JsonValue::Type::Number && std::isfinite(rot->number) && std::fabs(rot->number) <= 360.0) {
+            cfg.environment_rotation_degrees = static_cast<float>(rot->number);
+        } else {
+            result.warnings.emplace_back("environment_rotation must be a number of degrees in [-360, 360]; ignoring it");
+        }
+    }
+    if (const JsonValue* camera = root.find("camera")) {
+        if (camera->type != JsonValue::Type::Object) {
+            result.warnings.emplace_back("camera must be an object; ignoring it");
+        } else {
+            const JsonValue* pos = camera->find("position");
+            const JsonValue* target = camera->find("target");
+            if (pos != nullptr || target != nullptr) {
+                const auto p = vec3(pos);
+                const auto t = vec3(target);
+                if (p && t && *p != *t) {
+                    cfg.camera = GameConfig::Camera{*p, *t};
+                } else {
+                    result.warnings.emplace_back(
+                        "camera.position and camera.target must both be different [x, y, z] number arrays; "
+                        "ignoring them");
+                }
+            }
+            if (const JsonValue* exposure = camera->find("exposure")) {
+                if (exposure->type == JsonValue::Type::Number && std::isfinite(exposure->number) &&
+                    std::fabs(exposure->number) <= 20.0) {
+                    cfg.exposure_ev = static_cast<float>(exposure->number);
+                } else {
+                    result.warnings.emplace_back("camera.exposure must be a number of EV stops in [-20, 20]; ignoring it");
+                }
+            }
         }
     }
     if (!title_set && result.name_from_file) {

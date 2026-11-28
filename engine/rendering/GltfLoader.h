@@ -1,9 +1,22 @@
 #pragma once
 
-// Minimal glTF 2.0 loader (fastgltf) for Phase 2: triangle meshes with positions, normals
-// and UV0, indices, and each material's base color texture and factor. Node transforms
-// are baked into the vertices (there is no scene graph before Phase 4). Load time only;
-// blocking, allocates. Phase 5 replaces this with the asynchronous asset pipeline.
+// glTF 2.0 loader (fastgltf) for the Phase 3 renderer: triangle meshes with positions,
+// normals, tangents and UV0; metallic-roughness PBR materials (base color, metallic-
+// roughness, normal, occlusion, emissive, alpha mode, double-sided, emissive strength);
+// textures from PNG/JPEG or KTX2 (KHR_texture_basisu); KHR_lights_punctual lights.
+// Node transforms are baked into the vertices (no scene graph before Phase 4).
+// Load time only; blocking, allocates. Phase 5 replaces this with the asynchronous asset
+// pipeline.
+//
+// Tangents: taken from the file when present. Otherwise generated with MikkTSpace
+// (mikktspace.c, the reference implementation glTF names) on the unwelded triangles,
+// then the vertices are welded again, so the result matches what glTF exporters bake.
+// The bitangent sign is negated for glTF's UV convention (v grows downward), so the
+// shader's bitangent = cross(N, T) * w always points along the normal map's +Y (green).
+//
+// Not supported yet (logged): TEXCOORD_1, KHR_texture_transform, per-texture samplers
+// (every texture uses trilinear + anisotropic repeat), and the extensions beyond those
+// above (transmission, clearcoat, ...), which render as plain metallic-roughness.
 
 #include <cstdint>
 #include <filesystem>
@@ -13,26 +26,60 @@
 
 #include <glm/glm.hpp>
 
-#include "rendering/Image.h"
+#include "rendering/TextureLoader.h"
 
 namespace engine {
 
 struct MeshVertex {
     glm::vec3 position;
     glm::vec3 normal;
+    glm::vec4 tangent;  // xyz = tangent, w = bitangent sign (+-1)
     glm::vec2 uv;
 };
-static_assert(sizeof(MeshVertex) == 32);
+static_assert(sizeof(MeshVertex) == 48);
+
+enum class AlphaMode : std::uint8_t { Opaque, Mask, Blend };
 
 struct ModelMaterial {
     glm::vec4 base_color_factor{1.0f};
-    std::optional<std::uint32_t> base_color_image;  // index into ModelData::images
+    glm::vec3 emissive_factor{0.0f};  // already multiplied by KHR_materials_emissive_strength
+    float metallic_factor = 1.0f;
+    float roughness_factor = 1.0f;
+    float normal_scale = 1.0f;
+    float occlusion_strength = 1.0f;
+    float alpha_cutoff = 0.5f;
+    AlphaMode alpha_mode = AlphaMode::Opaque;
+    bool double_sided = false;
+    // Indices into ModelData::textures.
+    std::optional<std::uint32_t> base_color;
+    std::optional<std::uint32_t> metallic_roughness;
+    std::optional<std::uint32_t> normal;
+    std::optional<std::uint32_t> occlusion;
+    std::optional<std::uint32_t> emissive;
+    std::string name;
 };
 
 struct ModelPrimitive {
     std::uint32_t first_index = 0;
     std::uint32_t index_count = 0;
     std::uint32_t material = 0;  // index into ModelData::materials
+    glm::vec3 bounds_min{0.0f};  // world space
+    glm::vec3 bounds_max{0.0f};
+};
+
+enum class LightType : std::uint8_t { Directional, Point, Spot };
+
+// KHR_lights_punctual light in world space. Intensity units as in the extension:
+// candela for point and spot lights, lux for directional lights.
+struct ModelLight {
+    LightType type = LightType::Point;
+    glm::vec3 position{0.0f};
+    glm::vec3 direction{0.0f, 0.0f, -1.0f};  // the direction the light travels
+    glm::vec3 color{1.0f};
+    float intensity = 1.0f;
+    float range = 0.0f;  // 0 = infinite
+    float inner_cone = 0.0f;
+    float outer_cone = 0.7853982f;
 };
 
 struct ModelData {
@@ -40,14 +87,28 @@ struct ModelData {
     std::vector<std::uint32_t> indices;  // already offset into `vertices`
     std::vector<ModelPrimitive> primitives;
     std::vector<ModelMaterial> materials;  // always at least one (a default material)
-    std::vector<ImageRgba8> images;        // base color images, with full mip chains (sRGB)
+    std::vector<TextureData> textures;     // decoded, ready to upload
+    std::vector<ModelLight> lights;
     glm::vec3 bounds_min{0.0f};
     glm::vec3 bounds_max{0.0f};
+    std::uint32_t generated_tangent_primitives = 0;
+};
+
+struct GltfLoadOptions {
+    TranscodeTarget transcode_target = TranscodeTarget::RGBA8;  // for KTX2 / Basis textures
+    bool force_generate_tangents = false;  // ignore file tangents (tests compare both paths)
+    bool load_textures = true;
 };
 
 // Loads a .gltf or .glb file. Returns false and sets `error` on failure. Unsupported
-// features (non-triangle primitives, missing normals) are skipped or filled in with a
-// warning in the log.
-bool load_gltf_model(const std::filesystem::path& path, ModelData& out, std::string& error);
+// features are skipped or filled in with a warning in the log.
+bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& options, ModelData& out,
+                     std::string& error);
+
+// MikkTSpace tangents for an indexed triangle list, in place (vertices may be added:
+// the mesh is unwelded, processed and welded again). `indices` index `vertices`
+// starting at `first_vertex`. Exposed for tests.
+bool generate_tangents(std::vector<MeshVertex>& vertices, std::vector<std::uint32_t>& indices,
+                       std::uint32_t first_vertex);
 
 }  // namespace engine

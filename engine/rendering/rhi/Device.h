@@ -18,8 +18,12 @@ namespace engine::rhi {
 //
 // Rules that keep both backends correct:
 // - Draw state (pipeline, buffers, textures, samplers, viewport, scissor) is reset by
-//   begin_render_pass(): set it inside each pass, after the pipeline.
-// - Copies and barriers are recorded outside render passes.
+//   begin_render_pass() and begin_compute_pass(): set it inside each pass, after the
+//   pipeline.
+// - Copies, mip generation and barriers are recorded outside render and compute passes.
+// - Compute passes: dispatches inside one pass may run concurrently on Vulkan unless a
+//   barrier separates them, and barriers are only legal outside passes, so put dependent
+//   dispatches (write, then read) in separate compute passes with a barrier between.
 // - Attachments must be in RenderTarget / DepthWrite state when a pass begins, and the
 //   swapchain texture must be in Present state when the frame ends (see barrier()).
 // - Recording never allocates engine memory and never creates pipelines.
@@ -40,6 +44,14 @@ public:
     virtual void set_uniform_buffer(std::uint32_t slot, BufferHandle buffer, std::size_t offset) = 0;
     virtual void set_texture(std::uint32_t slot, TextureHandle texture) = 0;
     virtual void set_sampler(std::uint32_t slot, SamplerHandle sampler) = 0;
+    // Binds a texture (or view) for shader writes (RWTexture*). Compute passes only. The
+    // texture needs TextureUsage::Storage and must be in ShaderWrite state.
+    virtual void set_storage_texture(std::uint32_t slot, TextureHandle texture) = 0;
+    // Dynamic depth bias for pipelines created with depth_bias = true. In API units:
+    // `constant` is in units of the minimum resolvable depth difference, `slope` scales
+    // the polygon's depth slope. With reverse Z, pushing depth away from the viewer (or
+    // light) needs negative values.
+    virtual void set_depth_bias(float constant, float slope, float clamp) = 0;
 
     virtual void draw(std::uint32_t vertex_count, std::uint32_t instance_count = 1, std::uint32_t first_vertex = 0,
                       std::uint32_t first_instance = 0) = 0;
@@ -47,7 +59,22 @@ public:
                               std::uint32_t first_index = 0, std::int32_t vertex_offset = 0,
                               std::uint32_t first_instance = 0) = 0;
 
-    // Declares that `texture` moves from `before` to `after`. Outside render passes only.
+    // ---- Compute ------------------------------------------------------------------------
+    // Metal: one MTLComputeCommandEncoder per pass. Vulkan: no pass object; bindings are
+    // pushed with vkCmdPushDescriptorSetKHR on the compute bind point.
+    // `timing_slot`: see RenderPassDesc::timing_slot (frame command lists only).
+    virtual void begin_compute_pass(std::string_view label, std::uint32_t timing_slot = kNoTiming) = 0;
+    virtual void end_compute_pass() = 0;
+    virtual void set_compute_pipeline(ComputePipelineHandle pipeline) = 0;
+    // Dispatches thread groups (not threads); the group size is the pipeline's.
+    virtual void dispatch(std::uint32_t groups_x, std::uint32_t groups_y = 1, std::uint32_t groups_z = 1) = 0;
+
+    // Fills mips 1..n-1 of every layer from mip 0 with a box filter. Outside passes; the
+    // texture must be in CopyDst state and is left in CopyDst state.
+    // Metal: generateMipmapsForTexture. Vulkan: a vkCmdBlitImage chain with barriers.
+    virtual void generate_mips(TextureHandle texture) = 0;
+
+    // Declares that `texture` moves from `before` to `after`. Outside passes only.
     virtual void barrier(TextureHandle texture, ResourceState before, ResourceState after) = 0;
 
     // Copies mip 0 of a 2D texture into a Readback buffer, rows `row_pitch` bytes apart
@@ -103,12 +130,33 @@ public:
     // <name>.metal (with a warning) when the .metallib is missing.
     virtual ShaderLibraryHandle load_shader_library(std::string_view name) = 0;
     virtual GraphicsPipelineHandle create_graphics_pipeline(const GraphicsPipelineDesc& desc) = 0;
+    virtual ComputePipelineHandle create_compute_pipeline(const ComputePipelineDesc& desc) = 0;
+    // A view of part of an existing texture (see TextureViewDesc).
+    virtual TextureHandle create_texture_view(const TextureViewDesc& desc) = 0;
 
     virtual void destroy(BufferHandle handle) = 0;
     virtual void destroy(TextureHandle handle) = 0;
     virtual void destroy(SamplerHandle handle) = 0;
     virtual void destroy(ShaderLibraryHandle handle) = 0;
     virtual void destroy(GraphicsPipelineHandle handle) = 0;
+    virtual void destroy(ComputePipelineHandle handle) = 0;
+
+    // True when `format` can be created as a sampled texture on this device.
+    virtual bool supports_format(Format format) const = 0;
+
+    // Bytes of GPU memory the device currently has allocated for this process (Metal:
+    // MTLDevice.currentAllocatedSize; Vulkan: the sum of VK_EXT_memory_budget heap usage).
+    virtual std::uint64_t allocated_memory_bytes() const = 0;
+
+    // ---- Load-time GPU work ----------------------------------------------------------------
+    // Records GPU work outside the frame loop (environment map precomputation, mip
+    // generation). begin_immediate() returns a command list separate from the frame's;
+    // submit_immediate() submits it and blocks until the GPU has finished, returning false
+    // if the GPU reported an error. Never call these from the frame loop.
+    // Vulkan: a dedicated command pool and fence.
+    virtual CommandList& begin_immediate() = 0;
+    // `gpu_ms` (optional) receives the GPU execution time of the submitted work.
+    virtual bool submit_immediate(double* gpu_ms = nullptr) = 0;
 
     // Persistent CPU pointer to an Upload or Readback buffer; nullptr for GpuOnly.
     virtual void* mapped_data(BufferHandle handle) = 0;
@@ -143,6 +191,16 @@ public:
     // GPU execution time of the most recent completed frame in milliseconds, or a negative
     // value if not known yet.
     virtual double last_gpu_frame_ms() const = 0;
+
+    // Per-pass GPU times (ms) of the most recent completed frame, indexed by timing slot;
+    // negative for slots that frame did not time. Times are exclusive: passes overlap on
+    // tile-based GPUs, so each pass is charged from the end of the previously finishing
+    // timed pass to its own end, and the times add up to the frame. Metal: counter sample buffers sampled
+    // at stage boundaries (start of vertex to end of fragment work, or encoder start/end
+    // for compute), resolved into a per-frame buffer on the GPU. Vulkan: a timestamp
+    // query pool per frame, vkCmdWriteTimestamp2 around each pass, read after the frame
+    // fence (the same exclusive accounting). Returns false when the device cannot time passes.
+    virtual bool read_pass_timings(std::span<double, kMaxTimedPasses> out_ms) const = 0;
 };
 
 // Creates the native backend for this platform (Metal on Apple). Returns nullptr and logs

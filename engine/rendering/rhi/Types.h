@@ -29,6 +29,7 @@ using TextureHandle = Handle<struct TextureTag>;
 using SamplerHandle = Handle<struct SamplerTag>;
 using ShaderLibraryHandle = Handle<struct ShaderLibraryTag>;
 using GraphicsPipelineHandle = Handle<struct GraphicsPipelineTag>;
+using ComputePipelineHandle = Handle<struct ComputePipelineTag>;
 
 // ---- Limits and binding slots ---------------------------------------------------------
 // Resources are bound to numbered slots per kind, visible to every stage of the current
@@ -37,21 +38,35 @@ using GraphicsPipelineHandle = Handle<struct GraphicsPipelineTag>;
 //   uniform buffer slot N : register(bN), [[vk::binding(N)]]
 //   texture slot N        : register(tN), [[vk::binding(16 + N)]]
 //   sampler slot N        : register(sN), [[vk::binding(32 + N)]]
+//   storage texture slot N: register(uN), [[vk::binding(48 + N)]]
 // Metal uses the register index per kind; Vulkan uses one descriptor set (set 0) with the
 // offsets above (push descriptors).
+//
+// Storage textures on Metal: MSL has one texture index space for sampled and writable
+// textures, and Slang ignores `u` registers there: it gives each RW texture the lowest
+// [[texture(n)]] index that no sampled texture uses. The rule that keeps both backends in
+// step: a shader's sampled textures use slots t0..t(k-1) without gaps, and its storage
+// textures use u(k), u(k+1), ... in declaration order. The RHI's storage slot N is then
+// [[texture(N)]] on Metal and binding 48 + N on Vulkan.
 inline constexpr std::uint32_t kMaxUniformBuffers = 8;
 inline constexpr std::uint32_t kMaxTextures = 16;
 inline constexpr std::uint32_t kMaxSamplers = 8;
 inline constexpr std::uint32_t kVulkanTextureBindingOffset = 16;
 inline constexpr std::uint32_t kVulkanSamplerBindingOffset = 32;
+inline constexpr std::uint32_t kVulkanStorageTextureBindingOffset = 48;
 inline constexpr std::uint32_t kMaxVertexBuffers = 4;
 inline constexpr std::uint32_t kMaxVertexAttributes = 8;
 inline constexpr std::uint32_t kMaxColorTargets = 4;
 inline constexpr std::uint32_t kMaxFramesInFlight = 3;
+// GPU pass timing: passes may carry a timing slot (RenderPassDesc::timing_slot,
+// begin_compute_pass); Device::read_pass_timings() returns each slot's GPU time.
+inline constexpr std::uint32_t kMaxTimedPasses = 16;
+inline constexpr std::uint32_t kNoTiming = ~0u;
 
 // ---- Formats -----------------------------------------------------------------------------
 // One enum for texture and vertex formats (Vulkan uses VkFormat for both). RGB32Float is a
-// vertex format only.
+// vertex format only. Block-compressed formats (BC7, ASTC 4x4) are sampled-only texture
+// formats; check Device::supports_format() before creating them.
 enum class Format : std::uint8_t {
     Undefined,
     R8Unorm,
@@ -60,17 +75,36 @@ enum class Format : std::uint8_t {
     RGBA8Srgb,
     BGRA8Unorm,
     BGRA8Srgb,
+    R16Float,
+    RG16Float,
     RGBA16Float,
     R32Float,
     RG32Float,
     RGB32Float,
     RGBA32Float,
+    D16Unorm,  // shadow maps
     D32Float,
+    BC7Unorm,      // desktop GPUs (Vulkan textureCompressionBC); Apple Silicon also has it
+    BC7Srgb,
+    ASTC4x4Unorm,  // Apple GPUs and most mobile GPUs (Vulkan textureCompressionASTC_LDR)
+    ASTC4x4Srgb,
 };
 
-std::uint32_t format_bytes_per_pixel(Format format);
+// Size of one texel block: 1x1 for uncompressed formats, 4x4 for BC7 and ASTC 4x4.
+struct FormatBlock {
+    std::uint32_t width = 1;
+    std::uint32_t height = 1;
+    std::uint32_t bytes = 0;  // bytes per block (= bytes per pixel when uncompressed)
+};
+
+FormatBlock format_block(Format format);
+std::uint32_t format_bytes_per_pixel(Format format);  // 0 for block-compressed formats
 bool format_is_depth(Format format);
+bool format_is_compressed(Format format);
+bool format_is_srgb(Format format);
 std::string_view format_name(Format format);
+// Bytes of one mip level, rows tightly packed (whole blocks for compressed formats).
+std::size_t texture_level_bytes(Format format, std::uint32_t width, std::uint32_t height);
 
 // ---- Buffers -----------------------------------------------------------------------------
 enum class BufferUsage : std::uint32_t {
@@ -124,22 +158,48 @@ constexpr bool has_flag(TextureUsage set, TextureUsage flag) {
     return (static_cast<std::uint32_t>(set) & static_cast<std::uint32_t>(flag)) != 0;
 }
 
+// Texture2DArray: `array_layers` layers (cascaded shadow maps). TextureCube: six faces,
+// array_layers must be 6; faces are ordered +X, -X, +Y, -Y, +Z, -Z with the same face
+// orientation on Metal and Vulkan. Vulkan creates cubes with CUBE_COMPATIBLE so that
+// they can also be viewed as 2D arrays (compute writes).
+enum class TextureType : std::uint8_t { Texture2D, Texture2DArray, TextureCube };
+
 struct TextureDesc {
     std::uint32_t width = 1;
     std::uint32_t height = 1;
     std::uint32_t mip_levels = 1;
+    std::uint32_t array_layers = 1;
+    TextureType type = TextureType::Texture2D;
     Format format = Format::RGBA8Unorm;
     TextureUsage usage = TextureUsage::Sampled;
     std::string_view debug_name;
 };
 
-// Initial contents of one mip level, tightly packed rows unless row_pitch says otherwise.
+// Initial contents of one mip level of layer 0, tightly packed rows unless row_pitch says
+// otherwise. For block-compressed formats a "row" is one row of 4x4 blocks.
 struct TextureMipData {
     const void* data = nullptr;
-    std::size_t row_pitch = 0;  // bytes per row; 0 = width * bytes per pixel
+    std::size_t row_pitch = 0;  // bytes per row; 0 = tightly packed
+};
+
+// A view of a subresource range of a texture, reinterpreted as `type` (for example one
+// mip of a cube as a 2D array for compute writes, or one layer of a shadow map array as
+// a 2D depth attachment). Views are TextureHandles and can be used wherever a texture
+// can. Metal: newTextureViewWithPixelFormat:textureType:levels:slices:. Vulkan: a
+// VkImageView; barriers on a view transition only its subresource range.
+// Destroy views before the texture they view.
+struct TextureViewDesc {
+    TextureHandle texture;
+    TextureType type = TextureType::Texture2D;
+    std::uint32_t base_mip = 0;
+    std::uint32_t mip_count = 1;
+    std::uint32_t base_layer = 0;
+    std::uint32_t layer_count = 1;
+    std::string_view debug_name;
 };
 
 // ---- Samplers ----------------------------------------------------------------------------
+enum class CompareOp : std::uint8_t { Never, Less, LessEqual, Greater, GreaterEqual, Equal, NotEqual, Always };
 enum class Filter : std::uint8_t { Nearest, Linear };
 enum class AddressMode : std::uint8_t { Repeat, MirroredRepeat, ClampToEdge };
 
@@ -151,6 +211,10 @@ struct SamplerDesc {
     AddressMode address_v = AddressMode::Repeat;
     AddressMode address_w = AddressMode::Repeat;
     float max_anisotropy = 1.0f;  // 1 = off; clamped to the device limit (16)
+    // Comparison sampler for depth textures (shadow maps, SamplerComparisonState in
+    // Slang): the result is 1 where `reference <compare> texel` holds.
+    bool compare_enable = false;
+    CompareOp compare = CompareOp::GreaterEqual;
     std::string_view debug_name;
 };
 
@@ -188,8 +252,6 @@ struct VertexLayout {
 enum class PrimitiveTopology : std::uint8_t { TriangleList, TriangleStrip, LineList, PointList };
 enum class CullMode : std::uint8_t { None, Front, Back };
 enum class FrontFace : std::uint8_t { CounterClockwise, Clockwise };
-enum class CompareOp : std::uint8_t { Never, Less, LessEqual, Greater, GreaterEqual, Equal, NotEqual, Always };
-
 // The engine uses reverse Z (near = 1, far = 0): depth tests use Greater/GreaterEqual and
 // depth attachments clear to 0.
 struct DepthState {
@@ -231,6 +293,7 @@ struct BlendState {
 // Fully baked pipeline: shaders, vertex input, fixed-function state and attachment formats.
 // Created at load time only. Attachment formats instead of a render pass object: Vulkan
 // uses dynamic rendering (core in 1.3), Metal has no render pass objects.
+// A fragment stage with an invalid library makes a depth-only pipeline (shadow maps).
 struct GraphicsPipelineDesc {
     ShaderStageDesc vertex;
     ShaderStageDesc fragment;
@@ -239,10 +302,21 @@ struct GraphicsPipelineDesc {
     CullMode cull_mode = CullMode::Back;
     FrontFace front_face = FrontFace::CounterClockwise;  // glTF convention
     DepthState depth;
+    // Enables depth bias; the values are dynamic state, set with
+    // CommandList::set_depth_bias() (Vulkan: VK_DYNAMIC_STATE_DEPTH_BIAS).
+    bool depth_bias = false;
     std::array<Format, kMaxColorTargets> color_formats{};
     std::array<BlendState, kMaxColorTargets> blend{};
     std::uint32_t color_count = 0;
     Format depth_format = Format::Undefined;
+    std::string_view debug_name;
+};
+
+// Compute pipeline. `thread_group_size` must equal the shader's [numthreads(x, y, z)]:
+// Vulkan reads it from the SPIR-V, Metal needs it at every dispatch.
+struct ComputePipelineDesc {
+    ShaderStageDesc compute;
+    std::array<std::uint32_t, 3> thread_group_size{8, 8, 1};
     std::string_view debug_name;
 };
 
@@ -273,6 +347,9 @@ struct RenderPassDesc {
     std::uint32_t color_count = 0;
     DepthAttachment depth;
     std::string_view label;
+    // Measure this pass's GPU time into this slot (< kMaxTimedPasses), or kNoTiming.
+    // A slot is used by at most one pass per frame.
+    std::uint32_t timing_slot = kNoTiming;
 };
 
 // ---- Resource states -------------------------------------------------------------------------
@@ -285,6 +362,7 @@ enum class ResourceState : std::uint8_t {
     DepthWrite,    // depth attachment, read/write
     DepthRead,     // depth attachment read-only, or sampled depth
     ShaderRead,    // sampled in a shader
+    ShaderWrite,   // storage texture written (and possibly read) by compute shaders
     CopySrc,
     CopyDst,
     Present,       // swapchain image handed to the display

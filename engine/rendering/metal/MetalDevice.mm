@@ -9,6 +9,15 @@
 // - Bindings: uniform slot N -> [[buffer(N)]], texture slot N -> [[texture(N)]], sampler
 //   slot N -> [[sampler(N)]], bound to both the vertex and fragment stage. Vertex buffer
 //   slot N -> [[buffer(30 - N)]] so it never collides with uniform slots.
+// - Storage texture slot N -> [[texture(N)]] (one MSL texture index space; see Types.h).
+// - Compute passes are MTLComputeCommandEncoders with serial dispatch; the thread group
+//   size comes from ComputePipelineDesc at dispatch time.
+// - Pass timing: one MTLCounterSampleBuffer (timestamp counter set, sampled at stage
+//   boundaries, shared storage) per frame in flight. begin_frame() resolves it on the CPU
+//   once that frame has completed. (A GPU resolve blit at the end of the frame is not
+//   ordered after the last pass's fragment-stage counter writes: it read stale values.)
+//   resolveCounterRange returns an autoreleased NSData, a small framework allocation per
+//   frame like the command buffer and encoders.
 // - Barriers are no-ops: resources use Metal's automatic hazard tracking.
 // - Destruction is immediate: command buffers retain the resources they reference, so
 //   releasing our reference while a frame is in flight is safe.
@@ -45,10 +54,17 @@ MTLPixelFormat to_mtl_pixel(Format f) {
         case Format::RGBA8Srgb: return MTLPixelFormatRGBA8Unorm_sRGB;
         case Format::BGRA8Unorm: return MTLPixelFormatBGRA8Unorm;
         case Format::BGRA8Srgb: return MTLPixelFormatBGRA8Unorm_sRGB;
+        case Format::R16Float: return MTLPixelFormatR16Float;
+        case Format::RG16Float: return MTLPixelFormatRG16Float;
         case Format::RGBA16Float: return MTLPixelFormatRGBA16Float;
+        case Format::BC7Unorm: return MTLPixelFormatBC7_RGBAUnorm;
+        case Format::BC7Srgb: return MTLPixelFormatBC7_RGBAUnorm_sRGB;
+        case Format::ASTC4x4Unorm: return MTLPixelFormatASTC_4x4_LDR;
+        case Format::ASTC4x4Srgb: return MTLPixelFormatASTC_4x4_sRGB;
         case Format::R32Float: return MTLPixelFormatR32Float;
         case Format::RG32Float: return MTLPixelFormatRG32Float;
         case Format::RGBA32Float: return MTLPixelFormatRGBA32Float;
+        case Format::D16Unorm: return MTLPixelFormatDepth16Unorm;
         case Format::D32Float: return MTLPixelFormatDepth32Float;
         case Format::RGB32Float:
         case Format::Undefined: break;
@@ -142,6 +158,15 @@ MTLLoadAction to_mtl(LoadOp op) {
 
 MTLStoreAction to_mtl(StoreOp op) { return op == StoreOp::Store ? MTLStoreActionStore : MTLStoreActionDontCare; }
 
+MTLTextureType to_mtl(TextureType t, std::uint32_t layers) {
+    switch (t) {
+        case TextureType::Texture2D: return MTLTextureType2D;
+        case TextureType::Texture2DArray: return MTLTextureType2DArray;
+        case TextureType::TextureCube: return layers > 6 ? MTLTextureTypeCubeArray : MTLTextureTypeCube;
+    }
+    return MTLTextureType2D;
+}
+
 NSString* to_ns(std::string_view s) {
     return [[NSString alloc] initWithBytes:s.data() length:s.size() encoding:NSUTF8StringEncoding];
 }
@@ -174,6 +199,12 @@ struct MetalPipeline {
     MTLPrimitiveType primitive = MTLPrimitiveTypeTriangle;
     MTLCullMode cull = MTLCullModeBack;
     MTLWinding winding = MTLWindingCounterClockwise;
+    bool depth_bias = false;
+};
+
+struct MetalComputePipeline {
+    id<MTLComputePipelineState> state = nil;
+    MTLSize thread_group_size = MTLSizeMake(1, 1, 1);
 };
 
 class MetalDevice;
@@ -184,10 +215,14 @@ class MetalCommandList final : public CommandList {
 public:
     explicit MetalCommandList(MetalDevice& device);
 
-    void begin(id<MTLCommandBuffer> cb) {
+    void begin(id<MTLCommandBuffer> cb, id<MTLCounterSampleBuffer> timing = nil) {
         cb_ = cb;
         debug_depth_ = 0;
+        timing_ = timing;
+        timed_mask_ = 0;
     }
+    std::uint32_t timed_mask() const { return timed_mask_; }
+    id<MTLCommandBuffer> command_buffer() const { return cb_; }
     // Ends any open encoder; the command buffer is then ready to commit.
     void finish();
 
@@ -201,6 +236,13 @@ public:
     void set_uniform_buffer(std::uint32_t slot, BufferHandle buffer, std::size_t offset) override;
     void set_texture(std::uint32_t slot, TextureHandle texture) override;
     void set_sampler(std::uint32_t slot, SamplerHandle sampler) override;
+    void set_storage_texture(std::uint32_t slot, TextureHandle texture) override;
+    void set_depth_bias(float constant, float slope, float clamp) override;
+    void begin_compute_pass(std::string_view label, std::uint32_t timing_slot) override;
+    void end_compute_pass() override;
+    void set_compute_pipeline(ComputePipelineHandle pipeline) override;
+    void dispatch(std::uint32_t x, std::uint32_t y, std::uint32_t z) override;
+    void generate_mips(TextureHandle texture) override;
     void draw(std::uint32_t vertex_count, std::uint32_t instance_count, std::uint32_t first_vertex,
               std::uint32_t first_instance) override;
     void draw_indexed(std::uint32_t index_count, std::uint32_t instance_count, std::uint32_t first_index,
@@ -217,6 +259,11 @@ private:
     MetalDevice& device_;
     id<MTLCommandBuffer> cb_ = nil;
     id<MTLRenderCommandEncoder> encoder_ = nil;
+    id<MTLComputeCommandEncoder> compute_ = nil;
+    MTLComputePassDescriptor* compute_desc_ = nil;  // reused for every compute pass
+    id<MTLCounterSampleBuffer> timing_ = nil;     // nil: no pass timing this frame
+    std::uint32_t timed_mask_ = 0;
+    const MetalComputePipeline* compute_pipeline_ = nullptr;
     MTLRenderPassDescriptor* pass_desc_ = nil;  // reused for every pass
     const MetalPipeline* pipeline_ = nullptr;
     id<MTLBuffer> index_buffer_ = nil;
@@ -224,7 +271,8 @@ private:
     MTLIndexType index_type_ = MTLIndexTypeUInt32;
     std::uint32_t index_size_ = 4;
 
-    // Debug group nesting: true = pushed on the render encoder, false = on the command buffer.
+    // Debug group nesting: true = pushed on the current (render or compute) encoder,
+    // false = on the command buffer.
     std::array<bool, 32> debug_on_encoder_{};
     std::uint32_t debug_depth_ = 0;
 
@@ -242,7 +290,7 @@ private:
 
 class MetalDevice final : public Device {
 public:
-    MetalDevice() : cmd_(*this) {}
+    MetalDevice() : cmd_(*this), immediate_cmd_(*this) {}
     ~MetalDevice() override;
 
     bool init(const DeviceDesc& desc);
@@ -256,6 +304,8 @@ public:
     SamplerHandle create_sampler(const SamplerDesc& desc) override;
     ShaderLibraryHandle load_shader_library(std::string_view name) override;
     GraphicsPipelineHandle create_graphics_pipeline(const GraphicsPipelineDesc& desc) override;
+    ComputePipelineHandle create_compute_pipeline(const ComputePipelineDesc& desc) override;
+    TextureHandle create_texture_view(const TextureViewDesc& desc) override;
 
     void destroy(BufferHandle h) override { remove(buffers_, h); }
     void destroy(TextureHandle h) override {
@@ -265,6 +315,12 @@ public:
     void destroy(SamplerHandle h) override { remove(samplers_, h); }
     void destroy(ShaderLibraryHandle h) override { remove(libraries_, h); }
     void destroy(GraphicsPipelineHandle h) override { remove(pipelines_, h); }
+    void destroy(ComputePipelineHandle h) override { remove(compute_pipelines_, h); }
+
+    bool supports_format(Format format) const override;
+    std::uint64_t allocated_memory_bytes() const override { return device_.currentAllocatedSize; }
+    CommandList& begin_immediate() override;
+    bool submit_immediate(double* gpu_ms) override;
 
     void* mapped_data(BufferHandle h) override {
         MetalBuffer* b = buffers_.get(h);
@@ -284,12 +340,17 @@ public:
     void end_frame() override;
     void wait_idle() override;
     double last_gpu_frame_ms() const override { return last_gpu_ms_; }
+    bool read_pass_timings(std::span<double, kMaxTimedPasses> out_ms) const override {
+        for (std::size_t i = 0; i < kMaxTimedPasses; ++i) out_ms[i] = pass_ms_[i];
+        return timing_supported_;
+    }
 
     // Lookups for the command list.
     MetalBuffer* buffer(BufferHandle h) { return buffers_.get(h); }
     MetalTexture* texture(TextureHandle h) { return textures_.get(h); }
     MetalSampler* sampler(SamplerHandle h) { return samplers_.get(h); }
     MetalPipeline* pipeline(GraphicsPipelineHandle h) { return pipelines_.get(h); }
+    MetalComputePipeline* compute_pipeline(ComputePipelineHandle h) { return compute_pipelines_.get(h); }
 
 private:
     template <typename H, typename T>
@@ -315,6 +376,7 @@ private:
     HandlePool<SamplerHandle, MetalSampler> samplers_;
     HandlePool<ShaderLibraryHandle, MetalShaderLibrary> libraries_;
     HandlePool<GraphicsPipelineHandle, MetalPipeline> pipelines_;
+    HandlePool<ComputePipelineHandle, MetalComputePipeline> compute_pipelines_;
 
     // Swapchain
     CAMetalLayer* layer_ = nil;
@@ -326,6 +388,8 @@ private:
 
     // Frames
     MetalCommandList cmd_;
+    MetalCommandList immediate_cmd_;
+    bool in_immediate_ = false;
     std::uint32_t frames_in_flight_ = 3;
     std::uint32_t frame_index_ = 0;
     std::uint64_t frame_number_ = 0;     // frames begun; frame N signals N when it completes
@@ -334,12 +398,24 @@ private:
     id<MTLCommandBuffer> current_cb_ = nil;
     bool in_frame_ = false;
     double last_gpu_ms_ = -1.0;
+
+    // Pass timing
+    void init_pass_timing();
+    void read_frame_timings(std::uint32_t slot);
+    bool timing_supported_ = false;
+    std::array<id<MTLCounterSampleBuffer>, kMaxFramesInFlight> timing_samples_{};
+    std::array<std::uint32_t, kMaxFramesInFlight> timing_masks_{};
+    std::array<double, kMaxTimedPasses> pass_ms_{};
+    MTLTimestamp calib_cpu_ = 0, calib_gpu_ = 0;  // first (CPU ns, GPU tick) pair
+    double gpu_tick_ns_ = 1.0;
 };
 
 // ---- MetalCommandList implementation ------------------------------------------------------
 
 MetalCommandList::MetalCommandList(MetalDevice& device) : device_(device) {
     pass_desc_ = [MTLRenderPassDescriptor renderPassDescriptor];
+    compute_desc_ = [MTLComputePassDescriptor computePassDescriptor];
+    compute_desc_.dispatchType = MTLDispatchTypeSerial;
 }
 
 NSString* MetalCommandList::label(std::string_view s) {
@@ -355,6 +431,7 @@ NSString* MetalCommandList::label(std::string_view s) {
 
 void MetalCommandList::finish() {
     if (encoder_ != nil) end_render_pass();
+    if (compute_ != nil) end_compute_pass();
     while (debug_depth_ > 0) pop_debug_group();
     cb_ = nil;
 }
@@ -363,6 +440,10 @@ void MetalCommandList::begin_render_pass(const RenderPassDesc& desc) {
     if (encoder_ != nil) {
         ENGINE_LOG_ERROR("begin_render_pass: a render pass is already open");
         end_render_pass();
+    }
+    if (compute_ != nil) {
+        ENGINE_LOG_ERROR("begin_render_pass: a compute pass is still open");
+        end_compute_pass();
     }
     std::uint32_t width = 0, height = 0;
     for (std::uint32_t i = 0; i < kMaxColorTargets; ++i) {
@@ -389,6 +470,18 @@ void MetalCommandList::begin_render_pass(const RenderPassDesc& desc) {
         width = depth->desc.width;
         height = depth->desc.height;
     }
+    MTLRenderPassSampleBufferAttachmentDescriptor* sample = pass_desc_.sampleBufferAttachments[0];
+    if (timing_ != nil && desc.timing_slot < kMaxTimedPasses) {
+        sample.sampleBuffer = timing_;
+        sample.startOfVertexSampleIndex = desc.timing_slot * 2;
+        sample.endOfVertexSampleIndex = MTLCounterDontSample;
+        sample.startOfFragmentSampleIndex = MTLCounterDontSample;
+        sample.endOfFragmentSampleIndex = desc.timing_slot * 2 + 1;
+        timed_mask_ |= 1u << desc.timing_slot;
+
+    } else {
+        sample.sampleBuffer = nil;
+    }
     encoder_ = [cb_ renderCommandEncoderWithDescriptor:pass_desc_];
     if (!desc.label.empty()) encoder_.label = label(desc.label);
     pipeline_ = nullptr;
@@ -412,6 +505,7 @@ void MetalCommandList::set_pipeline(GraphicsPipelineHandle handle) {
     pipeline_ = p;
     [encoder_ setRenderPipelineState:p->state];
     if (p->depth != nil) [encoder_ setDepthStencilState:p->depth];
+    if (!p->depth_bias) [encoder_ setDepthBias:0.0f slopeScale:0.0f clamp:0.0f];
     [encoder_ setCullMode:p->cull];
     [encoder_ setFrontFacingWinding:p->winding];
 }
@@ -446,23 +540,102 @@ void MetalCommandList::set_index_buffer(BufferHandle handle, IndexType type, std
 
 void MetalCommandList::set_uniform_buffer(std::uint32_t slot, BufferHandle handle, std::size_t offset) {
     const MetalBuffer* b = device_.buffer(handle);
-    if (b == nullptr || encoder_ == nil || slot >= kMaxUniformBuffers) return;
+    if (b == nullptr || slot >= kMaxUniformBuffers) return;
+    if (compute_ != nil) {
+        [compute_ setBuffer:b->buffer offset:offset atIndex:slot];
+        return;
+    }
+    if (encoder_ == nil) return;
     [encoder_ setVertexBuffer:b->buffer offset:offset atIndex:slot];
     [encoder_ setFragmentBuffer:b->buffer offset:offset atIndex:slot];
 }
 
 void MetalCommandList::set_texture(std::uint32_t slot, TextureHandle handle) {
     const MetalTexture* t = device_.texture(handle);
-    if (t == nullptr || encoder_ == nil || slot >= kMaxTextures) return;
+    if (t == nullptr || slot >= kMaxTextures) return;
+    if (compute_ != nil) {
+        [compute_ setTexture:t->texture atIndex:slot];
+        return;
+    }
+    if (encoder_ == nil) return;
     [encoder_ setVertexTexture:t->texture atIndex:slot];
     [encoder_ setFragmentTexture:t->texture atIndex:slot];
 }
 
 void MetalCommandList::set_sampler(std::uint32_t slot, SamplerHandle handle) {
     const MetalSampler* s = device_.sampler(handle);
-    if (s == nullptr || encoder_ == nil || slot >= kMaxSamplers) return;
+    if (s == nullptr || slot >= kMaxSamplers) return;
+    if (compute_ != nil) {
+        [compute_ setSamplerState:s->sampler atIndex:slot];
+        return;
+    }
+    if (encoder_ == nil) return;
     [encoder_ setVertexSamplerState:s->sampler atIndex:slot];
     [encoder_ setFragmentSamplerState:s->sampler atIndex:slot];
+}
+
+void MetalCommandList::set_storage_texture(std::uint32_t slot, TextureHandle handle) {
+    const MetalTexture* t = device_.texture(handle);
+    if (t == nullptr || compute_ == nil || slot >= kMaxTextures) return;
+    [compute_ setTexture:t->texture atIndex:slot];
+}
+
+void MetalCommandList::set_depth_bias(float constant, float slope, float clamp) {
+    if (encoder_ == nil || pipeline_ == nullptr || !pipeline_->depth_bias) return;
+    [encoder_ setDepthBias:constant slopeScale:slope clamp:clamp];
+}
+
+void MetalCommandList::begin_compute_pass(std::string_view name, std::uint32_t timing_slot) {
+    if (encoder_ != nil) {
+        ENGINE_LOG_ERROR("begin_compute_pass: a render pass is still open");
+        end_render_pass();
+    }
+    if (compute_ != nil) end_compute_pass();
+    MTLComputePassSampleBufferAttachmentDescriptor* sample = compute_desc_.sampleBufferAttachments[0];
+    if (timing_ != nil && timing_slot < kMaxTimedPasses) {
+        sample.sampleBuffer = timing_;
+        sample.startOfEncoderSampleIndex = timing_slot * 2;
+        sample.endOfEncoderSampleIndex = timing_slot * 2 + 1;
+        timed_mask_ |= 1u << timing_slot;
+    } else {
+        sample.sampleBuffer = nil;
+    }
+    compute_ = [cb_ computeCommandEncoderWithDescriptor:compute_desc_];
+    if (!name.empty()) compute_.label = label(name);
+    compute_pipeline_ = nullptr;
+}
+
+void MetalCommandList::end_compute_pass() {
+    if (compute_ == nil) return;
+    while (debug_depth_ > 0 && debug_on_encoder_[debug_depth_ - 1]) pop_debug_group();
+    [compute_ endEncoding];
+    compute_ = nil;
+    compute_pipeline_ = nullptr;
+}
+
+void MetalCommandList::set_compute_pipeline(ComputePipelineHandle handle) {
+    const MetalComputePipeline* p = device_.compute_pipeline(handle);
+    if (p == nullptr || compute_ == nil) return;
+    compute_pipeline_ = p;
+    [compute_ setComputePipelineState:p->state];
+}
+
+void MetalCommandList::dispatch(std::uint32_t x, std::uint32_t y, std::uint32_t z) {
+    if (compute_ == nil || compute_pipeline_ == nullptr) return;
+    [compute_ dispatchThreadgroups:MTLSizeMake(x, y, z) threadsPerThreadgroup:compute_pipeline_->thread_group_size];
+}
+
+void MetalCommandList::generate_mips(TextureHandle handle) {
+    const MetalTexture* t = device_.texture(handle);
+    if (t == nullptr || cb_ == nil) return;
+    if (encoder_ != nil || compute_ != nil) {
+        ENGINE_LOG_ERROR("generate_mips inside a pass");
+        return;
+    }
+    if (t->texture.mipmapLevelCount < 2) return;
+    id<MTLBlitCommandEncoder> blit = [cb_ blitCommandEncoder];
+    [blit generateMipmapsForTexture:t->texture];
+    [blit endEncoding];
 }
 
 void MetalCommandList::draw(std::uint32_t vertex_count, std::uint32_t instance_count, std::uint32_t first_vertex,
@@ -494,8 +667,8 @@ void MetalCommandList::copy_texture_to_buffer(TextureHandle src, BufferHandle ds
     const MetalTexture* t = device_.texture(src);
     const MetalBuffer* b = device_.buffer(dst);
     if (t == nullptr || b == nullptr || cb_ == nil) return;
-    if (encoder_ != nil) {
-        ENGINE_LOG_ERROR("copy_texture_to_buffer inside a render pass");
+    if (encoder_ != nil || compute_ != nil) {
+        ENGINE_LOG_ERROR("copy_texture_to_buffer inside a pass");
         return;
     }
     const std::size_t needed = dst_offset + row_pitch * t->desc.height;
@@ -519,9 +692,11 @@ void MetalCommandList::copy_texture_to_buffer(TextureHandle src, BufferHandle ds
 void MetalCommandList::push_debug_group(std::string_view name) {
     if (debug_depth_ >= debug_on_encoder_.size()) return;
     NSString* s = label(name);
-    const bool on_encoder = encoder_ != nil;
-    if (on_encoder) {
+    const bool on_encoder = encoder_ != nil || compute_ != nil;
+    if (encoder_ != nil) {
         [encoder_ pushDebugGroup:s];
+    } else if (compute_ != nil) {
+        [compute_ pushDebugGroup:s];
     } else if (cb_ != nil) {
         [cb_ pushDebugGroup:s];
     } else {
@@ -534,7 +709,11 @@ void MetalCommandList::pop_debug_group() {
     if (debug_depth_ == 0) return;
     const bool on_encoder = debug_on_encoder_[--debug_depth_];
     if (on_encoder) {
-        if (encoder_ != nil) [encoder_ popDebugGroup];
+        if (encoder_ != nil) {
+            [encoder_ popDebugGroup];
+        } else if (compute_ != nil) {
+            [compute_ popDebugGroup];
+        }
     } else if (cb_ != nil) {
         [cb_ popDebugGroup];
     }
@@ -548,6 +727,7 @@ MetalDevice::~MetalDevice() {
     frame_cbs_ = {};
     current_cb_ = nil;
     pipelines_.clear();
+    compute_pipelines_.clear();
     libraries_.clear();
     samplers_.clear();
     textures_.clear();
@@ -575,11 +755,86 @@ bool MetalDevice::init(const DeviceDesc& desc) {
 
         // Reserve the swapchain texture slot up front so acquiring never touches the pool.
         swapchain_texture_ = textures_.insert(MetalTexture{});
+        pass_ms_.fill(-1.0);
+        init_pass_timing();
 
         ENGINE_LOG_INFO("Metal device: {} ({} memory, {} frames in flight, max buffer {} MB)", device_name_,
                         unified_memory_ ? "unified" : "discrete", frames_in_flight_,
                         device_.maxBufferLength / (1024 * 1024));
         return true;
+    }
+}
+
+void MetalDevice::init_pass_timing() {
+    if (![device_ supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+        ENGINE_LOG_INFO("Metal: GPU pass timing unavailable (no stage-boundary counter sampling)");
+        return;
+    }
+    id<MTLCounterSet> timestamps = nil;
+    for (id<MTLCounterSet> set in device_.counterSets) {
+        if ([set.name isEqualToString:MTLCommonCounterSetTimestamp]) timestamps = set;
+    }
+    if (timestamps == nil) return;
+    MTLCounterSampleBufferDescriptor* d = [MTLCounterSampleBufferDescriptor new];
+    d.counterSet = timestamps;
+    d.storageMode = MTLStorageModeShared;  // resolved on the CPU after the frame completes
+    d.sampleCount = kMaxTimedPasses * 2;
+    d.label = @"Pass timing";
+    for (std::uint32_t i = 0; i < frames_in_flight_; ++i) {
+        NSError* error = nil;
+        timing_samples_[i] = [device_ newCounterSampleBufferWithDescriptor:d error:&error];
+        if (timing_samples_[i] == nil) {
+            ENGINE_LOG_WARN("Metal: GPU pass timing unavailable: {}",
+                            error != nil ? error.localizedDescription.UTF8String : "allocation failed");
+            timing_samples_ = {};
+            return;
+        }
+    }
+    [device_ sampleTimestamps:&calib_cpu_ gpuTimestamp:&calib_gpu_];
+    timing_supported_ = true;
+}
+
+void MetalDevice::read_frame_timings(std::uint32_t slot) {
+    const std::uint32_t mask = timing_masks_[slot];
+    timing_masks_[slot] = 0;
+    if (!timing_supported_ || mask == 0) return;
+    // GPU ticks -> ns, calibrated over the whole run so far.
+    MTLTimestamp cpu = 0, gpu = 0;
+    [device_ sampleTimestamps:&cpu gpuTimestamp:&gpu];
+    if (gpu > calib_gpu_ + 1000000 && cpu > calib_cpu_) {
+        gpu_tick_ns_ = static_cast<double>(cpu - calib_cpu_) / static_cast<double>(gpu - calib_gpu_);
+    }
+    std::uint32_t count = 0;
+    for (std::uint32_t i = 0; i < kMaxTimedPasses; ++i) {
+        if (mask & (1u << i)) count = (i + 1) * 2;
+    }
+    NSData* data = [timing_samples_[slot] resolveCounterRange:NSMakeRange(0, count)];
+    if (data == nil || data.length < count * sizeof(MTLCounterResultTimestamp)) return;
+    const auto* r = static_cast<const MTLCounterResultTimestamp*>(data.bytes);
+    // Passes overlap on a tile-based GPU (the next pass's vertex work starts while the
+    // previous pass's fragments still run), so start-to-end spans double count. Report
+    // exclusive times instead: each pass gets the time from the end of the previously
+    // finishing timed pass (or its own start, for the first) to its own end. The sum is
+    // the frame's timed span.
+    struct Span {
+        std::uint32_t slot;
+        std::uint64_t begin, end;
+    };
+    std::array<Span, kMaxTimedPasses> spans{};
+    std::uint32_t n = 0;
+    pass_ms_.fill(-1.0);
+    for (std::uint32_t i = 0; i < kMaxTimedPasses; ++i) {
+        if ((mask & (1u << i)) == 0) continue;
+        const std::uint64_t t0 = r[i * 2].timestamp, t1 = r[i * 2 + 1].timestamp;
+        if (t0 == MTLCounterErrorValue || t1 == MTLCounterErrorValue || t1 < t0) continue;
+        spans[n++] = {i, t0, t1};
+    }
+    std::sort(spans.begin(), spans.begin() + n, [](const Span& a, const Span& b) { return a.end < b.end; });
+    std::uint64_t previous_end = 0;
+    for (std::uint32_t k = 0; k < n; ++k) {
+        const std::uint64_t start = k == 0 ? spans[k].begin : previous_end;
+        pass_ms_[spans[k].slot] = static_cast<double>(spans[k].end - start) * gpu_tick_ns_ * 1e-6;
+        previous_end = spans[k].end;
     }
 }
 
@@ -601,12 +856,12 @@ bool MetalDevice::upload_to_buffer(id<MTLBuffer> dst, const void* data, std::siz
 bool MetalDevice::upload_to_texture(id<MTLTexture> dst, const TextureDesc& desc,
                                     std::span<const TextureMipData> mips) {
     @autoreleasepool {
-        const std::uint32_t bpp = format_bytes_per_pixel(desc.format);
-        // Pack every provided mip into one staging buffer.
+        const FormatBlock block = format_block(desc.format);
+        // Pack every provided mip into one staging buffer (rows of whole blocks).
         std::size_t total = 0;
         for (std::size_t m = 0; m < mips.size(); ++m) {
             const std::uint32_t w = std::max(1u, desc.width >> m), h = std::max(1u, desc.height >> m);
-            total += std::size_t{w} * h * bpp;
+            total += texture_level_bytes(desc.format, w, h);
         }
         id<MTLBuffer> staging = [device_ newBufferWithLength:total options:MTLResourceStorageModeShared];
         if (staging == nil) return false;
@@ -617,20 +872,21 @@ bool MetalDevice::upload_to_texture(id<MTLTexture> dst, const TextureDesc& desc,
         std::size_t offset = 0;
         for (std::size_t m = 0; m < mips.size(); ++m) {
             const std::uint32_t w = std::max(1u, desc.width >> m), h = std::max(1u, desc.height >> m);
-            const std::size_t row = std::size_t{w} * bpp;
+            const std::size_t rows = (h + block.height - 1) / block.height;
+            const std::size_t row = (std::size_t{w} + block.width - 1) / block.width * block.bytes;
             const std::size_t src_pitch = mips[m].row_pitch != 0 ? mips[m].row_pitch : row;
             const auto* src = static_cast<const std::uint8_t*>(mips[m].data);
-            for (std::uint32_t y = 0; y < h; ++y) std::memcpy(base + offset + y * row, src + y * src_pitch, row);
+            for (std::size_t y = 0; y < rows; ++y) std::memcpy(base + offset + y * row, src + y * src_pitch, row);
             [blit copyFromBuffer:staging
                        sourceOffset:offset
                   sourceBytesPerRow:row
-                sourceBytesPerImage:row * h
+                sourceBytesPerImage:row * rows
                          sourceSize:MTLSizeMake(w, h, 1)
                           toTexture:dst
                    destinationSlice:0
                    destinationLevel:m
                   destinationOrigin:MTLOriginMake(0, 0, 0)];
-            offset += row * h;
+            offset += row * rows;
         }
         [blit endEncoding];
         [cb commit];
@@ -682,10 +938,25 @@ TextureHandle MetalDevice::create_texture(const TextureDesc& desc, std::span<con
             ENGINE_LOG_ERROR("Metal: texture '{}': more initial mips than mip levels", desc.debug_name);
             return {};
         }
-        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf
-                                                                                      width:desc.width
-                                                                                     height:desc.height
-                                                                                  mipmapped:NO];
+        if (desc.type == TextureType::TextureCube && (desc.array_layers % 6 != 0 || desc.width != desc.height)) {
+            ENGINE_LOG_ERROR("Metal: cube texture '{}' needs square faces and 6 layers", desc.debug_name);
+            return {};
+        }
+        if (desc.array_layers == 0 || (desc.type == TextureType::Texture2D && desc.array_layers != 1)) {
+            ENGINE_LOG_ERROR("Metal: texture '{}' has an invalid layer count", desc.debug_name);
+            return {};
+        }
+        if (!supports_format(desc.format)) {
+            ENGINE_LOG_ERROR("Metal: texture '{}': format {} is not supported on this GPU", desc.debug_name,
+                             format_name(desc.format));
+            return {};
+        }
+        MTLTextureDescriptor* td = [MTLTextureDescriptor new];
+        td.pixelFormat = pf;
+        td.width = desc.width;
+        td.height = desc.height;
+        td.textureType = to_mtl(desc.type, desc.array_layers);
+        td.arrayLength = desc.type == TextureType::TextureCube ? desc.array_layers / 6 : desc.array_layers;
         td.mipmapLevelCount = desc.mip_levels;
         MTLTextureUsage usage = 0;
         if (has_flag(desc.usage, TextureUsage::Sampled)) usage |= MTLTextureUsageShaderRead;
@@ -713,6 +984,117 @@ TextureHandle MetalDevice::create_texture(const TextureDesc& desc, std::span<con
     }
 }
 
+TextureHandle MetalDevice::create_texture_view(const TextureViewDesc& desc) {
+    @autoreleasepool {
+        const MetalTexture* parent = textures_.get(desc.texture);
+        if (parent == nullptr || parent->texture == nil) {
+            ENGINE_LOG_ERROR("Metal: texture view '{}' of an invalid texture", desc.debug_name);
+            return {};
+        }
+        const TextureDesc& p = parent->desc;
+        if (desc.mip_count == 0 || desc.layer_count == 0 || desc.base_mip + desc.mip_count > p.mip_levels ||
+            desc.base_layer + desc.layer_count > p.array_layers) {
+            ENGINE_LOG_ERROR("Metal: texture view '{}' is out of range", desc.debug_name);
+            return {};
+        }
+        id<MTLTexture> view = [parent->texture newTextureViewWithPixelFormat:parent->texture.pixelFormat
+                                                                 textureType:to_mtl(desc.type, desc.layer_count)
+                                                                      levels:NSMakeRange(desc.base_mip, desc.mip_count)
+                                                                      slices:NSMakeRange(desc.base_layer,
+                                                                                         desc.layer_count)];
+        if (view == nil) {
+            ENGINE_LOG_ERROR("Metal: texture view '{}' creation failed", desc.debug_name);
+            return {};
+        }
+        if (!desc.debug_name.empty()) view.label = to_ns(desc.debug_name);
+        MetalTexture entry{view, p};
+        entry.desc.width = std::max(1u, p.width >> desc.base_mip);
+        entry.desc.height = std::max(1u, p.height >> desc.base_mip);
+        entry.desc.mip_levels = desc.mip_count;
+        entry.desc.array_layers = desc.layer_count;
+        entry.desc.type = desc.type;
+        entry.desc.debug_name = {};
+        return textures_.insert(std::move(entry));
+    }
+}
+
+bool MetalDevice::supports_format(Format format) const {
+    switch (format) {
+        case Format::ASTC4x4Unorm:
+        case Format::ASTC4x4Srgb: return [device_ supportsFamily:MTLGPUFamilyApple2];
+        case Format::BC7Unorm:
+        case Format::BC7Srgb: return device_.supportsBCTextureCompression;
+        case Format::RGB32Float:
+        case Format::Undefined: return false;
+        default: return true;
+    }
+}
+
+CommandList& MetalDevice::begin_immediate() {
+    @autoreleasepool {
+        if (in_immediate_) ENGINE_LOG_ERROR("begin_immediate called twice without submit_immediate");
+        in_immediate_ = true;
+        id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+        cb.label = @"Load-time GPU work";
+        immediate_cmd_.begin(cb);
+        return immediate_cmd_;
+    }
+}
+
+bool MetalDevice::submit_immediate(double* gpu_ms) {
+    @autoreleasepool {
+        if (!in_immediate_) return false;
+        id<MTLCommandBuffer> cb = immediate_cmd_.command_buffer();
+        immediate_cmd_.finish();
+        in_immediate_ = false;
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            ENGINE_LOG_ERROR("Metal: load-time command buffer failed: {}",
+                             cb.error != nil ? cb.error.localizedDescription.UTF8String : "unknown");
+            return false;
+        }
+        if (gpu_ms != nullptr) *gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+        return true;
+    }
+}
+
+ComputePipelineHandle MetalDevice::create_compute_pipeline(const ComputePipelineDesc& desc) {
+    @autoreleasepool {
+        const MetalShaderLibrary* lib = libraries_.get(desc.compute.library);
+        if (lib == nullptr) {
+            ENGINE_LOG_ERROR("Metal: compute pipeline '{}' has no shader library", desc.debug_name);
+            return {};
+        }
+        id<MTLFunction> f = [lib->library newFunctionWithName:to_ns(desc.compute.entry_point)];
+        if (f == nil) {
+            ENGINE_LOG_ERROR("Metal: entry point '{}' not found in shader library '{}'", desc.compute.entry_point,
+                             lib->name);
+            return {};
+        }
+        MTLComputePipelineDescriptor* pd = [MTLComputePipelineDescriptor new];
+        pd.computeFunction = f;
+        if (!desc.debug_name.empty()) pd.label = to_ns(desc.debug_name);
+        NSError* error = nil;
+        id<MTLComputePipelineState> state = [device_ newComputePipelineStateWithDescriptor:pd
+                                                                                   options:MTLPipelineOptionNone
+                                                                                reflection:nil
+                                                                                     error:&error];
+        if (state == nil) {
+            ENGINE_LOG_ERROR("Metal: compute pipeline '{}' creation failed: {}", desc.debug_name,
+                             error != nil ? error.localizedDescription.UTF8String : "unknown error");
+            return {};
+        }
+        const auto& g = desc.thread_group_size;
+        if (std::size_t{g[0]} * g[1] * g[2] > state.maxTotalThreadsPerThreadgroup) {
+            ENGINE_LOG_ERROR("Metal: compute pipeline '{}': thread group {}x{}x{} exceeds the limit of {}",
+                             desc.debug_name, g[0], g[1], g[2], state.maxTotalThreadsPerThreadgroup);
+            return {};
+        }
+        return compute_pipelines_.insert(MetalComputePipeline{state, MTLSizeMake(g[0], g[1], g[2])});
+    }
+}
+
 SamplerHandle MetalDevice::create_sampler(const SamplerDesc& desc) {
     @autoreleasepool {
         MTLSamplerDescriptor* sd = [MTLSamplerDescriptor new];
@@ -723,6 +1105,7 @@ SamplerHandle MetalDevice::create_sampler(const SamplerDesc& desc) {
         sd.tAddressMode = to_mtl(desc.address_v);
         sd.rAddressMode = to_mtl(desc.address_w);
         sd.maxAnisotropy = static_cast<NSUInteger>(std::clamp(desc.max_anisotropy, 1.0f, 16.0f));
+        if (desc.compare_enable) sd.compareFunction = to_mtl(desc.compare);
         if (!desc.debug_name.empty()) sd.label = to_ns(desc.debug_name);
         id<MTLSamplerState> s = [device_ newSamplerStateWithDescriptor:sd];
         if (s == nil) {
@@ -791,8 +1174,9 @@ GraphicsPipelineHandle MetalDevice::create_graphics_pipeline(const GraphicsPipel
             return f;
         };
         id<MTLFunction> vs = function(desc.vertex);
-        id<MTLFunction> fs = function(desc.fragment);
-        if (vs == nil || fs == nil) {
+        const bool depth_only = !desc.fragment.library.valid();
+        id<MTLFunction> fs = depth_only ? nil : function(desc.fragment);
+        if (vs == nil || (fs == nil && !depth_only)) {
             ENGINE_LOG_ERROR("Metal: pipeline '{}' is missing shaders", desc.debug_name);
             return {};
         }
@@ -868,6 +1252,7 @@ GraphicsPipelineHandle MetalDevice::create_graphics_pipeline(const GraphicsPipel
                  : desc.cull_mode == CullMode::Front ? MTLCullModeFront
                                                      : MTLCullModeBack;
         p.winding = desc.front_face == FrontFace::CounterClockwise ? MTLWindingCounterClockwise : MTLWindingClockwise;
+        p.depth_bias = desc.depth_bias;
         return pipelines_.insert(std::move(p));
     }
 }
@@ -933,8 +1318,9 @@ CommandList& MetalDevice::begin_frame() {
             }
             frame_cbs_[frame_index_] = nil;
         }
+        read_frame_timings(frame_index_);
         current_cb_ = [queue_ commandBuffer];
-        cmd_.begin(current_cb_);
+        cmd_.begin(current_cb_, timing_samples_[frame_index_]);
         in_frame_ = true;
         return cmd_;
     }
@@ -961,6 +1347,7 @@ void MetalDevice::end_frame() {
         ENGINE_PROFILE_SCOPE("rhi::end_frame");
         if (!in_frame_) return;
         cmd_.finish();
+        timing_masks_[frame_index_] = timing_supported_ ? cmd_.timed_mask() : 0;
         if (drawable_ != nil) [current_cb_ presentDrawable:drawable_];
         [current_cb_ encodeSignalEvent:frame_event_ value:frame_number_];
         [current_cb_ commit];

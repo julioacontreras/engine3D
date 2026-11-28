@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <array>
 
 #include "core/GameConfig.h"
 
@@ -84,4 +85,55 @@ TEST_CASE("preview_model is read as a string (temporary Phase 2 key)", "[gamecon
 
     r = parse_game_config("{}");
     REQUIRE(r.config.preview_model.empty());
+}
+
+TEST_CASE("environment is read as a string (temporary Phase 3 key)", "[gameconfig]") {
+    auto r = parse_game_config(R"({ "environment": "assets/sky.hdr" })");
+    REQUIRE(r.ok());
+    REQUIRE(r.warnings.empty());
+    REQUIRE(r.config.environment == "assets/sky.hdr");
+
+    r = parse_game_config(R"({ "environment": "a.hdr", "environment_rotation": -75.5 })");
+    REQUIRE(r.warnings.empty());
+    REQUIRE(r.config.environment_rotation_degrees == -75.5f);
+    r = parse_game_config(R"({ "environment_rotation": "x" })");
+    REQUIRE(r.warnings.size() == 1);
+    REQUIRE(r.config.environment_rotation_degrees == 0.0f);
+
+    r = parse_game_config(R"({ "environment": "" })");
+    REQUIRE(r.ok());
+    REQUIRE(r.warnings.size() == 1);
+    REQUIRE(r.config.environment.empty());
+}
+
+TEST_CASE("camera position, target and exposure (temporary Phase 3 key)", "[gameconfig]") {
+    auto r = parse_game_config(R"({ "camera": { "position": [1, 2.5, -3], "target": [0, 1, 0], "exposure": -1.5 } })");
+    REQUIRE(r.ok());
+    REQUIRE(r.warnings.empty());
+    REQUIRE(r.config.camera.has_value());
+    REQUIRE(r.config.camera->position == std::array<float, 3>{1.0f, 2.5f, -3.0f});
+    REQUIRE(r.config.camera->target == std::array<float, 3>{0.0f, 1.0f, 0.0f});
+    REQUIRE(r.config.exposure_ev == -1.5f);
+
+    // Exposure alone is fine; position without target is not.
+    r = parse_game_config(R"({ "camera": { "exposure": 2 } })");
+    REQUIRE(r.warnings.empty());
+    REQUIRE_FALSE(r.config.camera.has_value());
+    REQUIRE(r.config.exposure_ev == 2.0f);
+
+    r = parse_game_config(R"({ "camera": { "position": [1, 2, 3] } })");
+    REQUIRE(r.warnings.size() == 1);
+    REQUIRE_FALSE(r.config.camera.has_value());
+
+    r = parse_game_config(R"({ "camera": { "position": [1, 2], "target": [0, 0, 0], "exposure": "x" } })");
+    REQUIRE(r.warnings.size() == 2);
+    REQUIRE_FALSE(r.config.camera.has_value());
+    REQUIRE_FALSE(r.config.exposure_ev.has_value());
+
+    r = parse_game_config(R"({ "camera": { "position": [1, 1, 1], "target": [1, 1, 1] } })");
+    REQUIRE(r.warnings.size() == 1);
+    REQUIRE_FALSE(r.config.camera.has_value());
+
+    r = parse_game_config(R"({ "camera": 5 })");
+    REQUIRE(r.warnings.size() == 1);
 }

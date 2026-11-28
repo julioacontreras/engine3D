@@ -13,9 +13,12 @@ add_library(engine STATIC
     platform/Window.cpp
     rendering/Camera.cpp
     rendering/DebugOverlay.cpp
+    rendering/Environment.cpp
     rendering/GltfLoader.cpp
     rendering/Image.cpp
     rendering/Renderer.cpp
+    rendering/ShadowCascades.cpp
+    rendering/TextureLoader.cpp
     rendering/UniformRing.cpp
     rendering/rhi/Device.cpp
     rendering/rhi/Types.cpp
@@ -57,6 +60,12 @@ engine_set_warnings(engine_runtime)
 # STB_IMAGE_IMPLEMENTATION in exactly one .cpp). fastgltf: `#include <fastgltf/core.hpp>`.
 target_link_libraries(engine PUBLIC glm::glm)
 target_link_libraries(engine PRIVATE fastgltf::fastgltf stb::stb)
+# Phase 3: KTX2 loading and Basis Universal transcoding (`#include <ktx.h>`), and
+# MikkTSpace tangent generation (`#include <mikktspace.h>`). Both PRIVATE.
+# Found here rather than in the top-level CMakeLists.txt: only the engine library uses them.
+find_package(Ktx REQUIRED CONFIG)
+find_package(mikktspace REQUIRED CONFIG)
+target_link_libraries(engine PRIVATE KTX::ktx mikktspace::mikktspace)
 target_compile_definitions(engine PUBLIC GLM_FORCE_DEPTH_ZERO_TO_ONE GLM_FORCE_RADIANS)
 
 # Dear ImGui (docking branch) core comes from Conan; the platform/renderer backends ship
@@ -98,8 +107,29 @@ endif()
 
 # ---- Shaders (Slang, compiled ahead of time) ---------------------------------------------
 # Outputs land in <build>/engine/shaders/, next to the `engine` binary.
-engine_add_shaders(TARGET engine_runtime
-    SOURCES
-        rendering/shaders/imgui.slang
-        rendering/shaders/mesh.slang
-        rendering/shaders/triangle.slang)
+set(ENGINE_SHADER_SOURCES
+    rendering/shaders/ibl_brdf_lut.slang
+    rendering/shaders/ibl_convolve.slang
+    rendering/shaders/ibl_equirect.slang
+    rendering/shaders/imgui.slang
+    rendering/shaders/pbr.slang
+    rendering/shaders/shadow.slang
+    rendering/shaders/sky.slang
+    rendering/shaders/tonemap.slang
+    rendering/shaders/triangle.slang)
+engine_add_shaders(TARGET engine_runtime SOURCES ${ENGINE_SHADER_SOURCES})
+
+# Shared shader code (#include'd, not compiled on its own). engine_add_shaders() only
+# tracks each .slang file itself, so make every shader output depend on the includes too.
+set(ENGINE_SHADER_INCLUDES
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/common.slang)
+foreach(_shader IN LISTS ENGINE_SHADER_SOURCES)
+    cmake_path(GET _shader STEM _stem)
+    set(_outputs "${CMAKE_CURRENT_BINARY_DIR}/shaders/${_stem}.spv")
+    if(APPLE)
+        list(APPEND _outputs "${CMAKE_CURRENT_BINARY_DIR}/shaders/${_stem}.metal")
+    endif()
+    foreach(_out IN LISTS _outputs)
+        add_custom_command(OUTPUT "${_out}" APPEND DEPENDS ${ENGINE_SHADER_INCLUDES})
+    endforeach()
+endforeach()

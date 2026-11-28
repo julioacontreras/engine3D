@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 
 #include <glm/gtc/matrix_transform.hpp>
@@ -17,23 +18,6 @@
 namespace engine {
 namespace {
 
-// Matches FrameData in shaders/mesh.slang.
-struct FrameData {
-    glm::mat4 view_proj;
-    glm::vec4 camera_position;
-    glm::vec4 light_direction;
-    glm::vec4 light_color;
-    glm::vec4 sky_color;
-    glm::vec4 ground_color;
-};
-
-// Matches ObjectData in shaders/mesh.slang.
-struct ObjectData {
-    glm::mat4 model;
-    glm::mat4 normal_matrix;
-    glm::vec4 base_color_factor;
-};
-
 // Matches VSInput in shaders/triangle.slang.
 struct TriangleVertex {
     float position[2];
@@ -41,7 +25,53 @@ struct TriangleVertex {
 };
 
 constexpr std::size_t kUniformBytesPerFrame = 256 * 1024;
-constexpr rhi::ClearColor kClearColor{0.018f, 0.022f, 0.030f, 1.0f};  // linear
+constexpr float kPi = 3.14159265358979f;
+
+// Default sun when neither the environment nor the model provides one.
+const glm::vec3 kDefaultSunDirection = glm::normalize(glm::vec3(-0.35f, -0.85f, -0.4f));
+
+bool is_masked(std::uint32_t kind) { return kind >= 2; }
+
+// Rotates a direction by elevation/azimuth offsets in degrees (overlay sun controls).
+glm::vec3 offset_direction(const glm::vec3& dir, float elevation_deg, float azimuth_deg) {
+    const glm::vec3 to_sun = -dir;
+    float elevation = std::asin(std::clamp(to_sun.y, -1.0f, 1.0f));
+    float azimuth = std::atan2(to_sun.x, to_sun.z);
+    elevation = std::clamp(elevation + glm::radians(elevation_deg), glm::radians(-89.0f), glm::radians(89.0f));
+    azimuth += glm::radians(azimuth_deg);
+    const glm::vec3 s(std::cos(elevation) * std::sin(azimuth), std::sin(elevation),
+                      std::cos(elevation) * std::cos(azimuth));
+    return -glm::normalize(s);
+}
+
+// Frustum planes (ax + by + cz + d >= 0 inside) from a reverse-Z, infinite-far
+// view-projection matrix: left, right, bottom, top, near.
+std::array<glm::vec4, 5> frustum_planes(const glm::mat4& m) {
+    const glm::vec4 r0(m[0][0], m[1][0], m[2][0], m[3][0]);
+    const glm::vec4 r1(m[0][1], m[1][1], m[2][1], m[3][1]);
+    const glm::vec4 r2(m[0][2], m[1][2], m[2][2], m[3][2]);
+    const glm::vec4 r3(m[0][3], m[1][3], m[2][3], m[3][3]);
+    std::array<glm::vec4, 5> p = {r3 + r0, r3 - r0, r3 + r1, r3 - r1, r3 - r2};  // near: z <= w
+    for (glm::vec4& plane : p) plane /= glm::length(glm::vec3(plane));
+    return p;
+}
+
+bool box_visible(const std::array<glm::vec4, 5>& planes, const glm::vec3& bmin, const glm::vec3& bmax) {
+    for (const glm::vec4& p : planes) {
+        const glm::vec3 v(p.x >= 0.0f ? bmax.x : bmin.x, p.y >= 0.0f ? bmax.y : bmin.y, p.z >= 0.0f ? bmax.z : bmin.z);
+        if (p.x * v.x + p.y * v.y + p.z * v.z + p.w < 0.0f) return false;
+    }
+    return true;
+}
+
+const char* transcode_name(TranscodeTarget t) {
+    switch (t) {
+        case TranscodeTarget::ASTC4x4: return "KTX2 -> ASTC 4x4";
+        case TranscodeTarget::BC7: return "KTX2 -> BC7";
+        case TranscodeTarget::RGBA8: return "KTX2 -> RGBA8";
+    }
+    return "";
+}
 
 }  // namespace
 
@@ -53,6 +83,7 @@ bool Renderer::init(Window& window, const RendererDesc& desc) {
     window_ = &window;
     vsync_ = desc.vsync;
     allow_screenshots_ = desc.allow_screenshots;
+    render_scale_ = std::clamp(desc.render_scale, 0.25f, 2.0f);
 
     rhi::DeviceDesc dd;
     dd.shader_dir = fs::executable_directory() / "shaders";
@@ -70,32 +101,22 @@ bool Renderer::init(Window& window, const RendererDesc& desc) {
     sd.width = static_cast<std::uint32_t>(px.width);
     sd.height = static_cast<std::uint32_t>(px.height);
     sd.content_scale = scale;
-    sd.format = color_format_;
+    sd.format = output_format_;
     sd.vsync = vsync_;
     sd.allow_readback = allow_screenshots_;
     if (!device_->create_swapchain(sd)) return false;
 
     if (!uniforms_.init(*device_, kUniformBytesPerFrame)) return false;
-    if (!create_depth_buffer(sd.width, sd.height)) return false;
+    if (!create_render_targets(sd.width, sd.height)) return false;
+    if (!create_shadow_map()) return false;
     if (!create_pipelines()) return false;
-    if (!overlay_.init(*device_, color_format_, depth_format_, scale)) {
+    if (!create_default_textures()) return false;
+    if (!overlay_.init(*device_, output_format_, rhi::Format::Undefined, scale)) {
         ENGINE_LOG_ERROR("Debug overlay initialization failed");
         return false;
     }
 
-    // 1x1 white texture for materials without a base color texture.
-    rhi::TextureDesc wt;
-    wt.format = rhi::Format::RGBA8Srgb;
-    wt.debug_name = "White";
-    const std::uint32_t white = 0xFFFFFFFFu;
-    const rhi::TextureMipData white_mip{&white, 0};
-    white_texture_ = device_->create_texture(wt, std::span(&white_mip, 1));
-
-    rhi::SamplerDesc ms;
-    ms.max_anisotropy = 8.0f;
-    ms.debug_name = "Material sampler";
-    material_sampler_ = device_->create_sampler(ms);
-    if (!white_texture_.valid() || !material_sampler_.valid()) return false;
+    if (!load_environment(desc.environment, desc.environment_rotation_degrees)) return false;
 
     if (!desc.preview_model.empty()) {
         if (load_model(desc.preview_model)) {
@@ -105,12 +126,25 @@ bool Renderer::init(Window& window, const RendererDesc& desc) {
         }
     }
     if (!has_model_ && !create_triangle()) return false;
+    if (desc.camera) camera_.look_at(desc.camera->position, desc.camera->target);
+    settings_.exposure_ev = desc.exposure_ev;
+    // Cascades cover the scene from anywhere inside it; constant so splits never move.
+    settings_.shadow_distance = std::clamp(glm::length(scene_max_ - scene_min_), 1.0f, 200.0f);
+
+    warm_up();
 
     const rhi::DeviceInfo info = device_->info();
     overlay_info_.backend = info.backend.data();
     overlay_info_.device = info.device_name.data();
     overlay_info_.model = model_label_.c_str();
+    overlay_info_.environment = environment_label_.c_str();
+    overlay_info_.texture_format = texture_label_.c_str();
     overlay_info_.triangles = triangle_count_;
+    overlay_info_.texture_memory_mb = static_cast<double>(texture_bytes_) / (1024.0 * 1024.0);
+    ENGINE_LOG_INFO("Renderer ready: GPU memory {:.1f} MB allocated (material textures {:.1f} MB, IBL {:.1f} MB)",
+                    static_cast<double>(device_->allocated_memory_bytes()) / (1024.0 * 1024.0),
+                    overlay_info_.texture_memory_mb,
+                    static_cast<double>(environment_.gpu_bytes()) / (1024.0 * 1024.0));
     return true;
 }
 
@@ -119,64 +153,211 @@ void Renderer::shutdown() {
     device_->wait_idle();
     overlay_.shutdown();
     uniforms_.shutdown(*device_);
+    environment_.shutdown(*device_);
     for (rhi::TextureHandle t : textures_) device_->destroy(t);
     textures_.clear();
-    primitives_.clear();
+    materials_.clear();
+    draws_.clear();
     auto destroy = [&](auto& h) {
         if (h.valid()) device_->destroy(h);
         h = {};
     };
+    for (auto& p : pbr_pipelines_) destroy(p);
+    for (auto& v : shadow_layers_) destroy(v);
     destroy(vertex_buffer_);
     destroy(index_buffer_);
-    destroy(white_texture_);
+    destroy(material_buffer_);
+    destroy(white_srgb_);
+    destroy(white_linear_);
+    destroy(flat_normal_);
     destroy(material_sampler_);
+    destroy(data_sampler_);
+    destroy(linear_clamp_);
+    destroy(shadow_sampler_);
+    destroy(hdr_color_);
     destroy(depth_);
-    destroy(mesh_pipeline_);
+    destroy(shadow_map_);
+    destroy(shadow_pipeline_);
+    destroy(shadow_masked_pipeline_);
+    destroy(sky_pipeline_);
+    destroy(tonemap_pipeline_);
     destroy(triangle_pipeline_);
-    destroy(mesh_shaders_);
+    destroy(pbr_shaders_);
+    destroy(shadow_shaders_);
+    destroy(sky_shaders_);
+    destroy(tonemap_shaders_);
     destroy(triangle_shaders_);
     device_.reset();
     window_ = nullptr;
 }
 
-bool Renderer::create_depth_buffer(std::uint32_t width, std::uint32_t height) {
+// ---- Resources ------------------------------------------------------------------------------
+
+bool Renderer::create_render_targets(std::uint32_t output_width, std::uint32_t output_height) {
+    if (hdr_color_.valid()) device_->destroy(hdr_color_);
     if (depth_.valid()) device_->destroy(depth_);
+    output_width_ = output_width;
+    output_height_ = output_height;
+    render_width_ = std::max(1u, static_cast<std::uint32_t>(std::lround(output_width * render_scale_)));
+    render_height_ = std::max(1u, static_cast<std::uint32_t>(std::lround(output_height * render_scale_)));
+
+    rhi::TextureDesc hd;
+    hd.width = render_width_;
+    hd.height = render_height_;
+    hd.format = hdr_format_;
+    hd.usage = rhi::TextureUsage::RenderTarget | rhi::TextureUsage::Sampled;
+    hd.debug_name = "HDR scene color";
+    hdr_color_ = device_->create_texture(hd);
+
+    // Stored and sampleable: Phase 3b's SSAO, TAA and upscaler read scene depth.
+    rhi::TextureDesc dd;
+    dd.width = render_width_;
+    dd.height = render_height_;
+    dd.format = depth_format_;
+    dd.usage = rhi::TextureUsage::DepthStencil | rhi::TextureUsage::Sampled;
+    dd.debug_name = "Scene depth";
+    depth_ = device_->create_texture(dd);
+    overlay_info_.render_width = render_width_;
+    overlay_info_.render_height = render_height_;
+    return hdr_color_.valid() && depth_.valid();
+}
+
+bool Renderer::create_shadow_map() {
     rhi::TextureDesc td;
-    td.width = width;
-    td.height = height;
-    td.format = depth_format_;
-    // Nobody samples depth in Phase 2: keep it in tile memory only.
-    td.usage = rhi::TextureUsage::DepthStencil | rhi::TextureUsage::Transient;
-    td.debug_name = "Depth";
-    depth_ = device_->create_texture(td);
-    depth_width_ = width;
-    depth_height_ = height;
-    return depth_.valid();
+    td.width = td.height = shadow_resolution_;
+    td.array_layers = kShadowCascades;
+    td.type = rhi::TextureType::Texture2DArray;
+    td.format = shadow_format_;
+    td.usage = rhi::TextureUsage::DepthStencil | rhi::TextureUsage::Sampled;
+    td.debug_name = "Cascaded shadow map";
+    shadow_map_ = device_->create_texture(td);
+    if (!shadow_map_.valid()) return false;
+    for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
+        rhi::TextureViewDesc v;
+        v.texture = shadow_map_;
+        v.type = rhi::TextureType::Texture2D;
+        v.base_layer = c;
+        v.debug_name = "Shadow cascade";
+        shadow_layers_[c] = device_->create_texture_view(v);
+        if (!shadow_layers_[c].valid()) return false;
+    }
+    return true;
+}
+
+bool Renderer::create_default_textures() {
+    auto one_texel = [&](std::uint32_t rgba, rhi::Format format, std::string_view name) {
+        rhi::TextureDesc td;
+        td.format = format;
+        td.debug_name = name;
+        const rhi::TextureMipData mip{&rgba, 0};
+        return device_->create_texture(td, std::span(&mip, 1));
+    };
+    white_srgb_ = one_texel(0xFFFFFFFFu, rhi::Format::RGBA8Srgb, "Default white (sRGB)");
+    white_linear_ = one_texel(0xFFFFFFFFu, rhi::Format::RGBA8Unorm, "Default white (linear)");
+    flat_normal_ = one_texel(0xFFFF8080u, rhi::Format::RGBA8Unorm, "Default flat normal");  // (128, 128, 255, 255)
+
+    rhi::SamplerDesc ms;
+    ms.max_anisotropy = 8.0f;
+    ms.debug_name = "Material detail sampler";
+    material_sampler_ = device_->create_sampler(ms);
+    rhi::SamplerDesc ds;
+    ds.debug_name = "Material data sampler";
+    data_sampler_ = device_->create_sampler(ds);
+    rhi::SamplerDesc lc;
+    lc.address_u = lc.address_v = lc.address_w = rhi::AddressMode::ClampToEdge;
+    lc.debug_name = "Linear clamp";
+    linear_clamp_ = device_->create_sampler(lc);
+    rhi::SamplerDesc sc;
+    sc.address_u = sc.address_v = sc.address_w = rhi::AddressMode::ClampToEdge;
+    sc.mip_filter = rhi::Filter::Nearest;
+    sc.compare_enable = true;
+    sc.compare = rhi::CompareOp::GreaterEqual;  // reverse Z: lit where receiver >= occluder
+    sc.debug_name = "Shadow comparison";
+    shadow_sampler_ = device_->create_sampler(sc);
+    return white_srgb_.valid() && white_linear_.valid() && flat_normal_.valid() && material_sampler_.valid() &&
+           data_sampler_.valid() &&
+           linear_clamp_.valid() && shadow_sampler_.valid();
 }
 
 bool Renderer::create_pipelines() {
     ENGINE_PROFILE_FUNCTION();
-    mesh_shaders_ = device_->load_shader_library("mesh");
+    pbr_shaders_ = device_->load_shader_library("pbr");
+    shadow_shaders_ = device_->load_shader_library("shadow");
+    sky_shaders_ = device_->load_shader_library("sky");
+    tonemap_shaders_ = device_->load_shader_library("tonemap");
     triangle_shaders_ = device_->load_shader_library("triangle");
-    if (!mesh_shaders_.valid() || !triangle_shaders_.valid()) return false;
+    if (!pbr_shaders_.valid() || !shadow_shaders_.valid() || !sky_shaders_.valid() || !tonemap_shaders_.valid() ||
+        !triangle_shaders_.valid()) {
+        return false;
+    }
 
-    rhi::GraphicsPipelineDesc mesh;
-    mesh.debug_name = "Mesh (Phase 2)";
-    mesh.vertex = {mesh_shaders_, "vertexMain"};
-    mesh.fragment = {mesh_shaders_, "fragmentMain"};
-    mesh.vertex_layout.buffer_count = 1;
-    mesh.vertex_layout.buffers[0] = {sizeof(MeshVertex), rhi::VertexStepRate::PerVertex};
-    mesh.vertex_layout.attribute_count = 3;
-    mesh.vertex_layout.attributes[0] = {0, 0, rhi::Format::RGB32Float, offsetof(MeshVertex, position)};
-    mesh.vertex_layout.attributes[1] = {1, 0, rhi::Format::RGB32Float, offsetof(MeshVertex, normal)};
-    mesh.vertex_layout.attributes[2] = {2, 0, rhi::Format::RG32Float, offsetof(MeshVertex, uv)};
-    mesh.cull_mode = rhi::CullMode::Back;
-    mesh.front_face = rhi::FrontFace::CounterClockwise;
-    mesh.depth = {true, true, rhi::CompareOp::GreaterEqual};  // reverse Z
-    mesh.color_count = 1;
-    mesh.color_formats[0] = color_format_;
-    mesh.depth_format = depth_format_;
-    mesh_pipeline_ = device_->create_graphics_pipeline(mesh);
+    rhi::VertexLayout mesh_layout;
+    mesh_layout.buffer_count = 1;
+    mesh_layout.buffers[0] = {sizeof(MeshVertex), rhi::VertexStepRate::PerVertex};
+    mesh_layout.attribute_count = 4;
+    mesh_layout.attributes[0] = {0, 0, rhi::Format::RGB32Float, offsetof(MeshVertex, position)};
+    mesh_layout.attributes[1] = {1, 0, rhi::Format::RGB32Float, offsetof(MeshVertex, normal)};
+    mesh_layout.attributes[2] = {2, 0, rhi::Format::RGBA32Float, offsetof(MeshVertex, tangent)};
+    mesh_layout.attributes[3] = {3, 0, rhi::Format::RG32Float, offsetof(MeshVertex, uv)};
+
+    static constexpr std::array<std::string_view, 4> kPbrNames = {"PBR opaque", "PBR opaque double-sided",
+                                                                  "PBR masked", "PBR masked double-sided"};
+    bool ok = true;
+    for (std::uint32_t k = 0; k < pbr_pipelines_.size(); ++k) {
+        rhi::GraphicsPipelineDesc p;
+        p.debug_name = kPbrNames[k];
+        p.vertex = {pbr_shaders_, "vertexMain"};
+        p.fragment = {pbr_shaders_, is_masked(k) ? "fragmentMasked" : "fragmentOpaque"};
+        p.vertex_layout = mesh_layout;
+        p.cull_mode = (k % 2 == 1) ? rhi::CullMode::None : rhi::CullMode::Back;
+        p.depth = {true, true, rhi::CompareOp::GreaterEqual};  // reverse Z
+        p.color_count = 1;
+        p.color_formats[0] = hdr_format_;
+        p.depth_format = depth_format_;
+        pbr_pipelines_[k] = device_->create_graphics_pipeline(p);
+        ok = ok && pbr_pipelines_[k].valid();
+    }
+
+    // Shadows: no culling (thin and single-sided geometry still casts), dynamic bias.
+    rhi::GraphicsPipelineDesc sp;
+    sp.debug_name = "Shadow depth";
+    sp.vertex = {shadow_shaders_, "vertexDepth"};
+    sp.vertex_layout.buffer_count = 1;
+    sp.vertex_layout.buffers[0] = {sizeof(MeshVertex), rhi::VertexStepRate::PerVertex};
+    sp.vertex_layout.attribute_count = 1;
+    sp.vertex_layout.attributes[0] = {0, 0, rhi::Format::RGB32Float, offsetof(MeshVertex, position)};
+    sp.cull_mode = rhi::CullMode::None;
+    sp.depth = {true, true, rhi::CompareOp::GreaterEqual};
+    sp.depth_bias = true;
+    sp.depth_format = shadow_format_;
+    shadow_pipeline_ = device_->create_graphics_pipeline(sp);
+    rhi::GraphicsPipelineDesc smp = sp;
+    smp.debug_name = "Shadow depth masked";
+    smp.vertex = {shadow_shaders_, "vertexMasked"};
+    smp.fragment = {shadow_shaders_, "fragmentMasked"};
+    smp.vertex_layout.attribute_count = 2;
+    smp.vertex_layout.attributes[1] = {1, 0, rhi::Format::RG32Float, offsetof(MeshVertex, uv)};
+    shadow_masked_pipeline_ = device_->create_graphics_pipeline(smp);
+
+    rhi::GraphicsPipelineDesc sky;
+    sky.debug_name = "Sky";
+    sky.vertex = {sky_shaders_, "vertexMain"};
+    sky.fragment = {sky_shaders_, "fragmentMain"};
+    sky.cull_mode = rhi::CullMode::None;
+    sky.depth = {true, false, rhi::CompareOp::GreaterEqual};  // only where depth is still the far plane (0)
+    sky.color_count = 1;
+    sky.color_formats[0] = hdr_format_;
+    sky.depth_format = depth_format_;
+    sky_pipeline_ = device_->create_graphics_pipeline(sky);
+
+    rhi::GraphicsPipelineDesc tm;
+    tm.debug_name = "Tone mapping";
+    tm.vertex = {tonemap_shaders_, "vertexMain"};
+    tm.fragment = {tonemap_shaders_, "fragmentMain"};
+    tm.cull_mode = rhi::CullMode::None;
+    tm.color_count = 1;
+    tm.color_formats[0] = output_format_;
+    tonemap_pipeline_ = device_->create_graphics_pipeline(tm);
 
     rhi::GraphicsPipelineDesc tri;
     tri.debug_name = "Test triangle";
@@ -190,18 +371,67 @@ bool Renderer::create_pipelines() {
     tri.cull_mode = rhi::CullMode::None;
     tri.depth = {false, false, rhi::CompareOp::Always};
     tri.color_count = 1;
-    tri.color_formats[0] = color_format_;
+    tri.color_formats[0] = hdr_format_;
     tri.depth_format = depth_format_;
     triangle_pipeline_ = device_->create_graphics_pipeline(tri);
 
-    return mesh_pipeline_.valid() && triangle_pipeline_.valid();
+    return ok && shadow_pipeline_.valid() && shadow_masked_pipeline_.valid() && sky_pipeline_.valid() &&
+           tonemap_pipeline_.valid() && triangle_pipeline_.valid();
+}
+
+bool Renderer::load_environment(const std::filesystem::path& path, float rotation_degrees) {
+    ENGINE_PROFILE_FUNCTION();
+    ImageRgbF image;
+    if (!path.empty()) {
+        std::string error;
+        auto bytes = fs::read_text_file(path, error);  // reads in binary mode
+        if (bytes && decode_image_hdr(std::span(reinterpret_cast<const std::byte*>(bytes->data()), bytes->size()),
+                                      image, error)) {
+            environment_label_ = path.filename().string();
+        } else {
+            ENGINE_LOG_WARN("Environment {}: {}; using the built-in sky", path.string(), error);
+        }
+    }
+    if (image.pixels.empty()) {
+        image = make_default_sky();
+        environment_label_ = "built-in sky";
+    }
+
+    rotate_environment(image, rotation_degrees);
+    const SunEstimate sun = extract_sun(image);
+    if (sun.found) {
+        sun_direction_ = sun.direction;
+        sun_illuminance_ = sun.illuminance;
+        const glm::vec3 to_sun = -sun.direction;
+        ENGINE_LOG_INFO("Environment sun: elevation {:.1f} deg, azimuth {:.1f} deg, illuminance ({:.1f}, {:.1f}, "
+                        "{:.1f}); peak luminance {:.0f} clamped to {:.1f}; sky mean luminance {:.3f}",
+                        glm::degrees(std::asin(to_sun.y)), glm::degrees(std::atan2(to_sun.x, to_sun.z)),
+                        sun.illuminance.r, sun.illuminance.g, sun.illuminance.b, sun.peak_luminance,
+                        sun.clamp_luminance, sun.sky_luminance);
+    } else {
+        // No distinct sun (studio, overcast, built-in sky): a moderate key light.
+        sun_direction_ = kDefaultSunDirection;
+        sun_illuminance_ = glm::vec3(1.0f, 0.97f, 0.92f) * (2.0f * kPi * sun.sky_luminance);
+        ENGINE_LOG_INFO("Environment has no distinct sun (peak luminance {:.1f}, mean {:.3f}); using a default key "
+                        "light",
+                        sun.peak_luminance, sun.sky_luminance);
+    }
+    // Base exposure: a white Lambertian surface lit by the sun and the sky maps to ~1.
+    const float sun_lum = 0.2126f * sun_illuminance_.r + 0.7152f * sun_illuminance_.g + 0.0722f * sun_illuminance_.b;
+    const float white_radiance = (sun_lum + kPi * sun.sky_luminance) / kPi;
+    base_exposure_ev_ = white_radiance > 0.0f ? -std::log2(white_radiance) : 0.0f;
+
+    return environment_.init(*device_, image);
 }
 
 bool Renderer::load_model(const std::filesystem::path& path) {
     ENGINE_PROFILE_FUNCTION();
+    GltfLoadOptions options;
+    options.transcode_target = choose_transcode_target(device_->supports_format(rhi::Format::ASTC4x4Srgb),
+                                                       device_->supports_format(rhi::Format::BC7Srgb));
     ModelData model;
     std::string error;
-    if (!load_gltf_model(path, model, error)) {
+    if (!load_gltf_model(path, options, model, error)) {
         ENGINE_LOG_ERROR("Preview model {}: {}", path.string(), error);
         return false;
     }
@@ -218,32 +448,112 @@ bool Renderer::load_model(const std::filesystem::path& path) {
     index_buffer_ = device_->create_buffer(ib, model.indices.data());
     if (!vertex_buffer_.valid() || !index_buffer_.valid()) return false;
 
-    textures_.reserve(model.images.size());
-    for (const ImageRgba8& image : model.images) {
-        rhi::TextureDesc td;
-        td.width = image.width;
-        td.height = image.height;
-        td.mip_levels = static_cast<std::uint32_t>(image.mips.size());
-        td.format = rhi::Format::RGBA8Srgb;
-        td.usage = rhi::TextureUsage::Sampled;
-        td.debug_name = "Base color";
-        std::vector<rhi::TextureMipData> mips;
-        for (const auto& mip : image.mips) mips.push_back({mip.data(), 0});
-        const rhi::TextureHandle t = device_->create_texture(td, mips);
-        textures_.push_back(t.valid() ? t : white_texture_);
+    textures_.reserve(model.textures.size());
+    std::uint32_t compressed = 0;
+    for (const TextureData& t : model.textures) {
+        if (rhi::format_is_compressed(t.format)) ++compressed;
+        rhi::TextureHandle h;
+        if (t.format != rhi::Format::Undefined && !t.mips.empty()) {
+            rhi::TextureDesc td;
+            td.width = t.width;
+            td.height = t.height;
+            td.mip_levels = static_cast<std::uint32_t>(t.mips.size());
+            td.format = t.format;
+            td.usage = rhi::TextureUsage::Sampled;
+            td.debug_name = "Material texture";
+            std::vector<rhi::TextureMipData> mips;
+            mips.reserve(t.mips.size());
+            for (const auto& mip : t.mips) mips.push_back({mip.data(), 0});
+            h = device_->create_texture(td, mips);
+            if (h.valid()) texture_bytes_ += t.byte_size();
+        }
+        textures_.push_back(h);  // invalid = decode/upload failed: the default is used
+    }
+    const auto total = static_cast<std::uint32_t>(model.textures.size());
+    if (compressed == total && total > 0) {
+        texture_label_ = transcode_name(options.transcode_target);
+    } else if (compressed == 0) {
+        texture_label_ = "PNG/JPEG -> RGBA8";
+    } else {
+        texture_label_ = std::to_string(compressed) + " of " + std::to_string(total) + " " +
+                         transcode_name(options.transcode_target);
     }
 
-    primitives_.reserve(model.primitives.size());
+    // Materials: uniform data in one GPU buffer, 256-byte aligned slots.
+    const std::size_t align = device_->uniform_buffer_alignment();
+    std::vector<std::uint8_t> material_data(model.materials.size() * align, 0);
+    materials_.reserve(model.materials.size());
+    for (std::size_t i = 0; i < model.materials.size(); ++i) {
+        const ModelMaterial& m = model.materials[i];
+        auto pick = [&](const std::optional<std::uint32_t>& slot, rhi::TextureHandle fallback) {
+            return slot && textures_[*slot].valid() ? textures_[*slot] : fallback;
+        };
+        GpuMaterial g;
+        g.base_color = pick(m.base_color, white_srgb_);
+        g.metallic_roughness = pick(m.metallic_roughness, white_linear_);
+        g.normal = pick(m.normal, flat_normal_);
+        g.occlusion = pick(m.occlusion, white_linear_);
+        g.emissive = pick(m.emissive, white_srgb_);
+        g.uniform_offset = i * align;
+        g.masked = m.alpha_mode != AlphaMode::Opaque;  // BLEND is alpha-tested for now
+        gpu::MaterialData d;
+        d.base_color_factor = m.base_color_factor;
+        d.emissive_factor = glm::vec4(m.emissive_factor, m.alpha_mode == AlphaMode::Mask ? m.alpha_cutoff : 0.5f);
+        d.params = glm::vec4(m.metallic_factor, m.roughness_factor, m.normal_scale, m.occlusion_strength);
+        std::memcpy(&material_data[i * align], &d, sizeof(d));
+        materials_.push_back(g);
+    }
+    rhi::BufferDesc mb;
+    mb.size = material_data.size();
+    mb.usage = rhi::BufferUsage::Uniform;
+    mb.debug_name = "Materials";
+    material_buffer_ = device_->create_buffer(mb, material_data.data());
+    if (!material_buffer_.valid()) return false;
+
+    draws_.reserve(model.primitives.size());
     for (const ModelPrimitive& p : model.primitives) {
         const ModelMaterial& m = model.materials[p.material];
-        GpuPrimitive g;
-        g.first_index = p.first_index;
-        g.index_count = p.index_count;
-        g.base_color = m.base_color_image ? textures_[*m.base_color_image] : white_texture_;
-        std::memcpy(g.base_color_factor, &m.base_color_factor[0], sizeof(g.base_color_factor));
-        primitives_.push_back(g);
+        DrawItem d;
+        d.first_index = p.first_index;
+        d.index_count = p.index_count;
+        d.material = p.material;
+        const bool masked = m.alpha_mode != AlphaMode::Opaque;
+        d.kind = static_cast<PassKind>((masked ? 2 : 0) + (m.double_sided ? 1 : 0));
+        d.bounds_min = p.bounds_min;
+        d.bounds_max = p.bounds_max;
+        draws_.push_back(d);
     }
+    std::sort(draws_.begin(), draws_.end(), [](const DrawItem& a, const DrawItem& b) {
+        return a.kind != b.kind ? a.kind < b.kind : a.material < b.material;
+    });
+
+    // Lights: the first directional light replaces the environment's sun; point and spot
+    // lights go into the frame's light list.
+    bool warned_lights = false;
+    for (const ModelLight& l : model.lights) {
+        if (l.type == LightType::Directional) {
+            sun_direction_ = l.direction;
+            sun_illuminance_ = l.color * l.intensity;
+            continue;
+        }
+        if (light_count_ >= gpu::kMaxLights) {
+            if (!warned_lights) ENGINE_LOG_WARN("More than {} punctual lights; the rest are ignored", gpu::kMaxLights);
+            warned_lights = true;
+            continue;
+        }
+        gpu::Light& g = lights_[light_count_++];
+        g.position_range = glm::vec4(l.position, l.range);
+        g.color = glm::vec4(l.color * l.intensity, 0.0f);
+        const bool spot = l.type == LightType::Spot;
+        g.direction_type = glm::vec4(l.direction, spot ? 1.0f : 0.0f);
+        const float cos_outer = std::cos(l.outer_cone), cos_inner = std::cos(l.inner_cone);
+        const float scale = 1.0f / std::max(0.001f, cos_inner - cos_outer);
+        g.spot = glm::vec4(scale, -cos_outer * scale, 0.0f, 0.0f);
+    }
+
     triangle_count_ = static_cast<std::uint32_t>(model.indices.size() / 3);
+    scene_min_ = model.bounds_min;
+    scene_max_ = model.bounds_max;
     camera_.frame_bounds(model.bounds_min, model.bounds_max);
     model_label_ = path.filename().string();
     return true;
@@ -280,7 +590,41 @@ void Renderer::request_screenshot(const std::filesystem::path& path) {
     screenshot_pending_ = true;
 }
 
+void Renderer::update_pass_timings() {
+    std::array<double, rhi::kMaxTimedPasses> ms{};
+    if (!device_->read_pass_timings(ms)) return;
+    double shadows = 0.0;
+    bool shadows_valid = false;
+    for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
+        if (ms[kTimingShadowFirst + c] >= 0.0) {
+            shadows += ms[kTimingShadowFirst + c];
+            shadows_valid = true;
+        }
+    }
+    const std::array<double, kPassGroups> groups = {shadows_valid ? shadows : -1.0, ms[kTimingForward],
+                                                    ms[kTimingOutput]};
+    static constexpr std::array<const char*, kPassGroups> kNames = {"shadows", "forward", "output"};
+    overlay_info_.pass_count = kPassGroups;
+    bool all_valid = true;
+    for (std::size_t i = 0; i < kPassGroups; ++i) {
+        overlay_info_.pass_names[i] = kNames[i];
+        overlay_info_.pass_ms[i] = static_cast<float>(groups[i]);
+        all_valid = all_valid && groups[i] >= 0.0;
+    }
+    if (all_valid) {
+        for (std::size_t i = 0; i < kPassGroups; ++i) pass_sum_ms_[i] += groups[i];
+        ++pass_frames_;
+    }
+}
+
 GpuTimeSummary Renderer::take_gpu_summary() {
+    if (pass_frames_ > 0) {
+        const double n = pass_frames_;
+        ENGINE_LOG_DEBUG("GPU passes (avg of {} frames): shadows {:.2f} ms, forward {:.2f} ms, output {:.2f} ms",
+                         pass_frames_, pass_sum_ms_[0] / n, pass_sum_ms_[1] / n, pass_sum_ms_[2] / n);
+    }
+    pass_sum_ms_ = {};
+    pass_frames_ = 0;
     GpuTimeSummary s;
     if (gpu_frames_ > 0) {
         s.average_ms = gpu_sum_ms_ / gpu_frames_;
@@ -293,46 +637,218 @@ GpuTimeSummary Renderer::take_gpu_summary() {
     return s;
 }
 
-void Renderer::record_scene(rhi::CommandList& cmd, float aspect) {
-    ENGINE_PROFILE_SCOPE("Record scene");
+// ---- Frame ----------------------------------------------------------------------------------
+
+void Renderer::update_frame_data(float aspect) {
+    ENGINE_PROFILE_SCOPE("Frame data and cascades");
+    gpu::FrameData& f = frame_;
+    f.view = camera_.view();
+    f.proj = camera_.projection(aspect);
+    f.view_proj = f.proj * f.view;
+    f.inv_view_proj = glm::inverse(f.view_proj);
+    f.camera_position = glm::vec4(camera_.position(), 1.0f);
+    const glm::vec3 sun_dir =
+        offset_direction(sun_direction_, settings_.sun_elevation_offset, settings_.sun_azimuth_offset);
+    f.sun_direction = glm::vec4(sun_dir, 0.0f);
+    f.sun_color = glm::vec4(sun_illuminance_ * settings_.sun_intensity, 0.0f);
+
+    CascadeSettings cs;
+    cs.max_distance = settings_.shadow_distance;
+    cs.split_lambda = settings_.split_lambda;
+    cs.first_split_near = std::max(camera_.near_plane(), 0.05f);
+    cs.resolution = shadow_resolution_;
+    CascadeView cv;
+    cv.position = camera_.position();
+    cv.forward = camera_.forward();
+    cv.fov_y = camera_.fov_y();
+    cv.aspect = aspect;
+    cascades_ = compute_cascades(cv, sun_dir, scene_min_, scene_max_, cs);
+    for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
+        f.cascade_view_proj[c] = cascades_.view_proj[c];
+        f.cascade_splits[static_cast<int>(c)] = cascades_.split_far[c];
+        f.cascade_texel_size[static_cast<int>(c)] = cascades_.texel_world[c];
+    }
+    // No shadows when the sun is below the horizon.
+    const bool shadows = settings_.shadows && sun_dir.y < 0.0f;
+    f.shadow_params = glm::vec4(settings_.normal_offset, settings_.cascade_blend,
+                                static_cast<float>(shadow_resolution_), shadows ? 1.0f : 0.0f);
+    f.ibl_params = glm::vec4(settings_.ibl_intensity, static_cast<float>(environment_.prefiltered_mip_count() - 1),
+                             settings_.ibl_intensity, 0.0f);
+    f.debug = glm::uvec4(static_cast<std::uint32_t>(settings_.debug_view), settings_.show_cascades ? 1u : 0u,
+                         light_count_, 0u);
+    std::memcpy(f.lights, lights_.data(), sizeof(f.lights));
+    frustum_planes_ = frustum_planes(f.view_proj);
+
+    frame_alloc_ = uniforms_.push(f);
+    for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
+        shadow_allocs_[c] = uniforms_.push(gpu::ShadowPassData{cascades_.view_proj[c]});
+    }
+}
+
+void Renderer::warm_up() {
+    ENGINE_PROFILE_FUNCTION();
+    // A small stand-in for the swapchain image (same format) for the output pipeline.
+    rhi::TextureDesc td;
+    td.width = td.height = 64;
+    td.format = output_format_;
+    td.usage = rhi::TextureUsage::RenderTarget;
+    td.debug_name = "Warm-up output";
+    const rhi::TextureHandle target = device_->create_texture(td);
+    if (!target.valid()) return;
+    uniforms_.begin_frame(0);  // the GPU is idle: frame 0's region is free
+    rhi::CommandList& cmd = device_->begin_immediate();
+    update_frame_data(static_cast<float>(render_width_) / static_cast<float>(std::max(render_height_, 1u)));
+    if (frame_alloc_) {
+        record_shadows(cmd);
+        record_forward(cmd);
+        record_output(cmd, target);
+    }
+    double gpu_ms = 0.0;
+    device_->submit_immediate(&gpu_ms);
+    device_->destroy(target);
+    ENGINE_LOG_INFO("Renderer warm-up frame: {:.1f} ms GPU", gpu_ms);
+}
+
+void Renderer::bind_material(rhi::CommandList& cmd, const GpuMaterial& m, bool all_textures) {
+    cmd.set_uniform_buffer(1, material_buffer_, m.uniform_offset);
+    cmd.set_texture(0, m.base_color);
+    if (!all_textures) return;
+    cmd.set_texture(1, m.metallic_roughness);
+    cmd.set_texture(2, m.normal);
+    cmd.set_texture(3, m.occlusion);
+    cmd.set_texture(4, m.emissive);
+}
+
+void Renderer::record_shadows(rhi::CommandList& cmd) {
+    ENGINE_PROFILE_SCOPE("Record shadows");
+    std::uint32_t draws = 0;
+    const bool enabled = frame_.shadow_params.w != 0.0f && has_model_;
+    for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
+        cmd.barrier(shadow_layers_[c], rhi::ResourceState::Undefined, rhi::ResourceState::DepthWrite);
+        rhi::RenderPassDesc pass;
+        pass.label = "Shadow cascade";
+        pass.timing_slot = kTimingShadowFirst + c;
+        pass.depth = {shadow_layers_[c], rhi::LoadOp::Clear, rhi::StoreOp::Store, 0.0f};
+        cmd.begin_render_pass(pass);
+        if (enabled && shadow_allocs_[c]) {
+            cmd.set_vertex_buffer(0, vertex_buffer_);
+            cmd.set_index_buffer(index_buffer_, rhi::IndexType::Uint32);
+            bool masked_bound = false;
+            cmd.set_pipeline(shadow_pipeline_);
+            cmd.set_depth_bias(settings_.depth_bias, settings_.slope_bias, 0.0f);
+            cmd.set_uniform_buffer(0, shadow_allocs_[c].buffer, shadow_allocs_[c].offset);
+            std::uint32_t last_material = ~0u;
+            for (const DrawItem& d : draws_) {
+                if (settings_.frustum_culling && !cascade_overlaps(cascades_, c, d.bounds_min, d.bounds_max)) continue;
+                if (is_masked(static_cast<std::uint32_t>(d.kind))) {
+                    if (!masked_bound) {
+                        cmd.set_pipeline(shadow_masked_pipeline_);
+                        cmd.set_depth_bias(settings_.depth_bias, settings_.slope_bias, 0.0f);
+                        cmd.set_uniform_buffer(0, shadow_allocs_[c].buffer, shadow_allocs_[c].offset);
+                        cmd.set_sampler(0, material_sampler_);
+                        masked_bound = true;
+                    }
+                    if (d.material != last_material) {
+                        bind_material(cmd, materials_[d.material], false);
+                        last_material = d.material;
+                    }
+                }
+                cmd.draw_indexed(d.index_count, 1, d.first_index, 0, 0);
+                ++draws;
+            }
+        }
+        cmd.end_render_pass();
+    }
+    cmd.barrier(shadow_map_, rhi::ResourceState::DepthWrite, rhi::ResourceState::ShaderRead);
+    overlay_info_.shadow_draws = draws;
+}
+
+void Renderer::record_forward(rhi::CommandList& cmd) {
+    ENGINE_PROFILE_SCOPE("Record forward");
+    cmd.barrier(hdr_color_, rhi::ResourceState::Undefined, rhi::ResourceState::RenderTarget);
+    cmd.barrier(depth_, rhi::ResourceState::Undefined, rhi::ResourceState::DepthWrite);
+    rhi::RenderPassDesc pass;
+    pass.label = "Forward (HDR)";
+    pass.timing_slot = kTimingForward;
+    pass.color_count = 1;
+    pass.colors[0] = {hdr_color_, rhi::LoadOp::DontCare, rhi::StoreOp::Store, {}};
+    pass.depth = {depth_, rhi::LoadOp::Clear, rhi::StoreOp::Store, 0.0f};
+    cmd.begin_render_pass(pass);
+
+    std::uint32_t draws = 0;
+    if (has_model_) {
+        cmd.push_debug_group("Scene");
+        PassKind bound = PassKind::Count;
+        std::uint32_t last_material = ~0u;
+        for (const DrawItem& d : draws_) {
+            if (settings_.frustum_culling && !box_visible(frustum_planes_, d.bounds_min, d.bounds_max)) continue;
+            if (d.kind != bound) {
+                bound = d.kind;
+                last_material = ~0u;
+                cmd.set_pipeline(pbr_pipelines_[static_cast<std::size_t>(d.kind)]);
+                cmd.set_vertex_buffer(0, vertex_buffer_);
+                cmd.set_index_buffer(index_buffer_, rhi::IndexType::Uint32);
+                cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
+                cmd.set_texture(5, environment_.irradiance_cube());
+                cmd.set_texture(6, environment_.prefiltered_cube());
+                cmd.set_texture(7, environment_.brdf_lut());
+                cmd.set_texture(8, shadow_map_);
+                cmd.set_sampler(0, material_sampler_);
+                cmd.set_sampler(1, linear_clamp_);
+                cmd.set_sampler(2, shadow_sampler_);
+                cmd.set_sampler(3, data_sampler_);
+            }
+            if (d.material != last_material) {
+                bind_material(cmd, materials_[d.material], true);
+                last_material = d.material;
+            }
+            cmd.draw_indexed(d.index_count, 1, d.first_index, 0, 0);
+            ++draws;
+        }
+        cmd.pop_debug_group();
+    }
+
+    // Background after opaque geometry: only pixels still at the far plane.
+    cmd.push_debug_group("Sky");
+    cmd.set_pipeline(sky_pipeline_);
+    cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
+    cmd.set_texture(0, environment_.environment_cube());
+    cmd.set_sampler(0, linear_clamp_);
+    cmd.draw(3);
+    cmd.pop_debug_group();
+
     if (!has_model_) {
-        cmd.push_debug_group("Test triangle");
         cmd.set_pipeline(triangle_pipeline_);
         cmd.set_vertex_buffer(0, vertex_buffer_);
         cmd.draw(3);
-        cmd.pop_debug_group();
-        return;
     }
+    cmd.end_render_pass();
+    cmd.barrier(hdr_color_, rhi::ResourceState::RenderTarget, rhi::ResourceState::ShaderRead);
+    overlay_info_.draws = draws;
+}
 
-    FrameData frame;
-    frame.view_proj = camera_.projection(aspect) * camera_.view();
-    frame.camera_position = glm::vec4(camera_.position(), 1.0f);
-    frame.light_direction = glm::vec4(glm::normalize(glm::vec3(-0.45f, -0.8f, -0.4f)), 0.0f);
-    frame.light_color = glm::vec4(0.95f, 0.92f, 0.86f, 0.0f);
-    frame.sky_color = glm::vec4(0.30f, 0.33f, 0.38f, 0.0f);
-    frame.ground_color = glm::vec4(0.10f, 0.09f, 0.08f, 0.0f);
-    const UniformRing::Allocation frame_alloc = uniforms_.push(frame);
-    if (!frame_alloc) return;
-
-    cmd.push_debug_group("Preview model");
-    cmd.set_pipeline(mesh_pipeline_);
-    cmd.set_vertex_buffer(0, vertex_buffer_);
-    cmd.set_index_buffer(index_buffer_, rhi::IndexType::Uint32);
-    cmd.set_uniform_buffer(0, frame_alloc.buffer, frame_alloc.offset);
-    cmd.set_sampler(0, material_sampler_);
-    for (const GpuPrimitive& p : primitives_) {
-        ObjectData object;
-        object.model = glm::mat4(1.0f);  // node transforms are baked into the vertices
-        object.normal_matrix = glm::mat4(1.0f);
-        object.base_color_factor =
-            glm::vec4(p.base_color_factor[0], p.base_color_factor[1], p.base_color_factor[2], p.base_color_factor[3]);
-        const UniformRing::Allocation obj = uniforms_.push(object);
-        if (!obj) break;
-        cmd.set_uniform_buffer(1, obj.buffer, obj.offset);
-        cmd.set_texture(0, p.base_color);
-        cmd.draw_indexed(p.index_count, 1, p.first_index, 0, 0);
+void Renderer::record_output(rhi::CommandList& cmd, rhi::TextureHandle backbuffer) {
+    ENGINE_PROFILE_SCOPE("Record output");
+    cmd.barrier(backbuffer, rhi::ResourceState::Undefined, rhi::ResourceState::RenderTarget);
+    rhi::RenderPassDesc pass;
+    pass.label = "Tone mapping + overlay";
+    pass.timing_slot = kTimingOutput;
+    pass.color_count = 1;
+    pass.colors[0] = {backbuffer, rhi::LoadOp::DontCare, rhi::StoreOp::Store, {}};
+    cmd.begin_render_pass(pass);
+    gpu::TonemapParams tp;
+    tp.values = glm::vec4(std::exp2(base_exposure_ev_ + settings_.exposure_ev), settings_.punchy_look ? 1.0f : 0.0f,
+                          settings_.nan_check ? 1.0f : 0.0f, 0.0f);
+    const UniformRing::Allocation params = uniforms_.push(tp);
+    if (params) {
+        cmd.set_pipeline(tonemap_pipeline_);
+        cmd.set_uniform_buffer(0, params.buffer, params.offset);
+        cmd.set_texture(0, hdr_color_);
+        cmd.set_sampler(0, linear_clamp_);
+        cmd.draw(3);
     }
-    cmd.pop_debug_group();
+    overlay_.record(cmd);
+    cmd.end_render_pass();
 }
 
 void Renderer::render(const Input& input, float dt, float cpu_frame_ms) {
@@ -348,7 +864,9 @@ void Renderer::render(const Input& input, float dt, float cpu_frame_ms) {
         camera_.update(input, dt, overlay_.wants_mouse());
         overlay_info_.width = device_->swapchain_width();
         overlay_info_.height = device_->swapchain_height();
+        overlay_info_.gpu_memory_mb = static_cast<double>(device_->allocated_memory_bytes()) / (1024.0 * 1024.0);
         overlay_.build_stats_window(history_, overlay_info_);
+        overlay_.build_settings_window(settings_);
     }
 
     rhi::CommandList& cmd = device_->begin_frame();
@@ -360,8 +878,24 @@ void Renderer::render(const Input& input, float dt, float cpu_frame_ms) {
         ++gpu_frames_;
     }
     ENGINE_PROFILE_PLOT("GPU frame ms", gpu_ms);
+    update_pass_timings();
     uniforms_.begin_frame(device_->frame_index());
     overlay_.prepare(device_->frame_index(), uniforms_);
+
+    const std::uint32_t width = device_->swapchain_width(), height = device_->swapchain_height();
+    if (width != output_width_ || height != output_height_) {
+        // Window resized: not steady state, so recreating (allocating) here is acceptable.
+        create_render_targets(width, height);
+    }
+
+    {
+        ENGINE_PROFILE_SCOPE("Record scene");
+        update_frame_data(static_cast<float>(render_width_) / static_cast<float>(std::max(render_height_, 1u)));
+        if (frame_alloc_) {
+            record_shadows(cmd);
+            record_forward(cmd);
+        }
+    }
 
     // Acquire as late as possible: this is where the loop waits for the display.
     const rhi::TextureHandle backbuffer = device_->acquire_swapchain_texture();
@@ -369,27 +903,7 @@ void Renderer::render(const Input& input, float dt, float cpu_frame_ms) {
         device_->end_frame();
         return;
     }
-    const std::uint32_t width = device_->swapchain_width(), height = device_->swapchain_height();
-    if (width != depth_width_ || height != depth_height_) {
-        // Window resized: not steady state, so recreating (allocating) here is acceptable.
-        create_depth_buffer(width, height);
-    }
-
-    {
-        ENGINE_PROFILE_SCOPE("Record frame");
-        cmd.barrier(backbuffer, rhi::ResourceState::Undefined, rhi::ResourceState::RenderTarget);
-        cmd.barrier(depth_, rhi::ResourceState::Undefined, rhi::ResourceState::DepthWrite);
-
-        rhi::RenderPassDesc pass;
-        pass.label = "Forward";
-        pass.color_count = 1;
-        pass.colors[0] = {backbuffer, rhi::LoadOp::Clear, rhi::StoreOp::Store, kClearColor};
-        pass.depth = {depth_, rhi::LoadOp::Clear, rhi::StoreOp::DontCare, 0.0f};
-        cmd.begin_render_pass(pass);
-        record_scene(cmd, height > 0 ? static_cast<float>(width) / static_cast<float>(height) : 1.0f);
-        overlay_.record(cmd);
-        cmd.end_render_pass();
-    }
+    record_output(cmd, backbuffer);
 
     if (screenshot_pending_) {
         save_screenshot(cmd, backbuffer);  // records the copy, submits, waits, writes the file
@@ -426,7 +940,7 @@ void Renderer::save_screenshot(rhi::CommandList& cmd, rhi::TextureHandle backbuf
     // Swapchain pixels are BGRA (sRGB-encoded bytes); PNG wants RGBA.
     const auto* src = static_cast<const std::uint8_t*>(device_->mapped_data(readback));
     std::vector<std::uint8_t> rgba(std::size_t{width} * height * 4);
-    const bool bgra = color_format_ == rhi::Format::BGRA8Srgb || color_format_ == rhi::Format::BGRA8Unorm;
+    const bool bgra = output_format_ == rhi::Format::BGRA8Srgb || output_format_ == rhi::Format::BGRA8Unorm;
     for (std::uint32_t y = 0; y < height; ++y) {
         const std::uint8_t* row = src + y * row_pitch;
         std::uint8_t* out = &rgba[std::size_t{y} * width * 4];
