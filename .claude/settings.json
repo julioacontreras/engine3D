@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(clang++ --version)",
+      "Bash(xcrun --show-sdk-version)",
+      "Bash(cmake --version)",
+      "Bash(ninja --version)",
+      "Bash(conan --version)",
+      "Bash(brew --version)",
+      "Bash(brew list *)"
+    ]
+  },
+  "model": "opus"
+}

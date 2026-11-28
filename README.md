@@ -1,0 +1,54 @@
+# Engine
+
+An open-source 3D game engine in C++20. Metal is the first rendering backend (macOS), Vulkan follows
+for Windows and Linux. Games are folders of JSON scenes and Lua scripts that the engine opens:
+`engine my-game/`. The full specification is in [docs/plan.md](docs/plan.md).
+
+Status: Phase 1 (core foundation) is done: window, input (keyboard, mouse, gamepads), events,
+time management and the main loop. Phase 2 (RHI and Metal renderer) is next.
+
+## Build on macOS
+
+Requirements: Apple Clang (Xcode command line tools), CMake >= 3.25, Ninja, Conan 2.
+
+    brew install cmake ninja conan
+    conan profile detect                      # once
+
+    conan install . -s build_type=Debug -s compiler.cppstd=20 --build=missing
+    cmake --preset debug
+    cmake --build --preset debug
+    ctest --preset debug
+    ./build/Debug/engine/engine examples/hello
+
+For release use `Release` and the `release` preset. The `ci` preset also enables
+`ENGINE_WARNINGS_AS_ERRORS`. `compile_commands.json` is written to the build folder.
+
+## Run
+
+    engine [game-folder] [--frames N] [--log-level LEVEL] [--help]
+
+- `game-folder`: a folder with a `game.json` (see "Game Project Structure" in `docs/plan.md`).
+  The engine reads `name` and `window.title` / `window.width` / `window.height` from it and
+  logs which values came from the file. Without a folder, or without a `game.json`, it runs
+  with defaults (1280x720).
+- `--frames N`: run N frames, then exit with code 0 (for automated runs).
+- `--log-level`: trace, debug, info (default), warn, error, critical or off. At debug level
+  the engine also logs single frames that take more than twice the frame period.
+- Close the window or press Escape to quit.
+
+Without a renderer, the main loop is paced to the display refresh rate by a precise sleep. It
+logs average, best and worst frame time once per second, plus a summary at exit. Exit codes:
+0 success, 1 startup failure (for example a missing game folder), 2 bad command line.
+
+## Layout
+
+    engine/core       application loop, time, events, logging, command line, game.json reading
+    engine/platform   SDL3 window, OS events, input state, filesystem (the only code that sees SDL)
+    engine/main.cpp   the `engine` executable
+    tests/                         Catch2 unit tests (run through CTest)
+    examples/                      sample games
+    docs/ tools/ third_party/
+
+## License
+
+MIT, see [LICENSE](LICENSE). Dependencies: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

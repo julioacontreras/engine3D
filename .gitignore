@@ -1,0 +1,10 @@
+build/
+CMakeUserPresets.json
+compile_commands.json
+.cache/
+.DS_Store
+.idea/
+.vscode/
+.vs/
+*.swp
+Testing/

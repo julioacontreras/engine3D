@@ -1,0 +1,32 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+
+#include "core/Log.h"
+
+namespace engine {
+
+// Parsed command line of the `engine` executable:
+//
+//   engine [game-folder] [--frames N] [--log-level LEVEL] [--help]
+struct CommandLineOptions {
+    std::string game_folder;            // empty = run with defaults
+    std::uint64_t max_frames = 0;       // 0 = run until the window closes
+    std::optional<log::Level> log_level;
+    bool show_help = false;
+};
+
+struct CommandLineResult {
+    CommandLineOptions options;
+    std::string error;  // empty on success
+    bool ok() const { return error.empty(); }
+};
+
+CommandLineResult parse_command_line(int argc, const char* const* argv);
+
+std::string_view command_line_usage();
+
+}  // namespace engine
