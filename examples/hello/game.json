@@ -1,0 +1,8 @@
+{
+  "name": "Hello",
+  "window": {
+    "title": "Hello Engine",
+    "width": 1280,
+    "height": 720
+  }
+}

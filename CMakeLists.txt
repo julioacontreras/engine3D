@@ -1,0 +1,23 @@
+cmake_minimum_required(VERSION 3.25)
+project(Engine VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(ENGINE_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
+option(ENGINE_BUILD_TESTS "Build the unit tests" ON)
+
+include(cmake/EngineWarnings.cmake)
+
+find_package(SDL3 REQUIRED CONFIG)
+find_package(spdlog REQUIRED CONFIG)
+
+add_subdirectory(engine)
+
+if(ENGINE_BUILD_TESTS)
+    enable_testing()
+    find_package(Catch2 3 REQUIRED CONFIG)
+    add_subdirectory(tests)
+endif()

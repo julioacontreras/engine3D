@@ -1,0 +1,137 @@
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include "core/Time.h"
+
+using namespace engine;
+
+namespace {
+constexpr std::int64_t ms(std::int64_t v) { return v * 1'000'000; }
+}  // namespace
+
+TEST_CASE("Clock is monotonic", "[time]") {
+    const auto a = Clock::now_ns();
+    const auto b = Clock::now_ns();
+    REQUIRE(b >= a);
+}
+
+TEST_CASE("FrameTimer measures deltas, totals and frames", "[time]") {
+    FrameTimer timer;
+    timer.reset(ms(1000));
+    REQUIRE(timer.frame_count() == 0);
+    REQUIRE(timer.total_ns() == 0);
+
+    timer.tick(ms(1016));
+    REQUIRE(timer.delta_ns() == ms(16));
+    REQUIRE(timer.delta_seconds() == Catch::Approx(0.016));
+    REQUIRE(timer.frame_count() == 1);
+
+    timer.tick(ms(1033));
+    REQUIRE(timer.delta_ns() == ms(17));
+    REQUIRE(timer.total_ns() == ms(33));
+    REQUIRE(timer.total_seconds() == Catch::Approx(0.033));
+    REQUIRE(timer.frame_count() == 2);
+    REQUIRE_FALSE(timer.was_clamped());
+}
+
+TEST_CASE("FrameTimer clamps huge deltas but keeps the raw value", "[time]") {
+    FrameTimer timer(ms(100));
+    timer.reset(0);
+    timer.tick(ms(5000));  // e.g. resumed from a breakpoint
+    REQUIRE(timer.delta_ns() == ms(100));
+    REQUIRE(timer.raw_delta_ns() == ms(5000));
+    REQUIRE(timer.was_clamped());
+    REQUIRE(timer.total_ns() == ms(100));
+}
+
+TEST_CASE("FrameTimer treats a backwards timestamp as zero", "[time]") {
+    FrameTimer timer;
+    timer.reset(ms(50));
+    timer.tick(ms(40));
+    REQUIRE(timer.delta_ns() == 0);
+}
+
+TEST_CASE("FrameTimer starts itself on the first tick without reset", "[time]") {
+    FrameTimer timer;
+    timer.tick(ms(123));
+    REQUIRE(timer.delta_ns() == 0);
+    REQUIRE(timer.frame_count() == 1);
+    timer.tick(ms(133));
+    REQUIRE(timer.delta_ns() == ms(10));
+}
+
+TEST_CASE("FixedTimestep runs whole steps and keeps the remainder as alpha", "[time]") {
+    FixedTimestep fixed(0.010);  // 10 ms steps
+    REQUIRE(fixed.step_ns() == ms(10));
+
+    REQUIRE(fixed.advance(ms(4)) == 0);
+    REQUIRE(fixed.alpha() == Catch::Approx(0.4));
+
+    REQUIRE(fixed.advance(ms(8)) == 1);  // 12 ms accumulated -> 1 step, 2 ms left
+    REQUIRE(fixed.accumulator_ns() == ms(2));
+    REQUIRE(fixed.alpha() == Catch::Approx(0.2));
+
+    REQUIRE(fixed.advance(ms(28)) == 3);  // 30 ms -> 3 steps, 0 left
+    REQUIRE(fixed.alpha() == Catch::Approx(0.0));
+    REQUIRE(fixed.total_steps() == 4);
+}
+
+TEST_CASE("FixedTimestep alpha stays in [0, 1)", "[time]") {
+    FixedTimestep fixed(1.0 / 60.0);
+    for (int i = 0; i < 1000; ++i) {
+        fixed.advance(ms(7) + i * 13'337);
+        REQUIRE(fixed.alpha() >= 0.0);
+        REQUIRE(fixed.alpha() < 1.0);
+    }
+}
+
+TEST_CASE("FixedTimestep is deterministic for the same frame deltas", "[time]") {
+    FixedTimestep a(1.0 / 60.0), b(1.0 / 60.0);
+    std::uint64_t steps_a = 0, steps_b = 0;
+    for (int i = 0; i < 500; ++i) {
+        const std::int64_t dt = ms(5) + (i % 7) * 1'234'567;
+        steps_a += a.advance(dt);
+        steps_b += b.advance(dt);
+    }
+    REQUIRE(steps_a == steps_b);
+    REQUIRE(a.accumulator_ns() == b.accumulator_ns());
+}
+
+TEST_CASE("FixedTimestep caps steps per frame and drops the excess", "[time]") {
+    FixedTimestep fixed(0.010, 4);
+    REQUIRE(fixed.advance(ms(105)) == 4);  // would be 10 steps
+    REQUIRE(fixed.dropped_ns() == ms(60));
+    REQUIRE(fixed.accumulator_ns() == ms(5));  // fractional part kept
+    REQUIRE(fixed.advance(ms(5)) == 1);
+}
+
+TEST_CASE("FixedTimestep ignores negative deltas and resets", "[time]") {
+    FixedTimestep fixed(0.010);
+    REQUIRE(fixed.advance(-ms(50)) == 0);
+    REQUIRE(fixed.accumulator_ns() == 0);
+    fixed.advance(ms(25));
+    fixed.reset();
+    REQUIRE(fixed.accumulator_ns() == 0);
+    REQUIRE(fixed.total_steps() == 0);
+}
+
+TEST_CASE("FrameStats reports average, best and worst per window", "[time]") {
+    FrameStats stats(ms(100));
+    REQUIRE_FALSE(stats.add(ms(10)));
+    REQUIRE_FALSE(stats.add(ms(30)));
+    REQUIRE_FALSE(stats.add(ms(20)));
+    REQUIRE(stats.add(ms(40)));  // 100 ms reached
+
+    const FrameStatsReport& r = stats.last_report();
+    REQUIRE(r.frames == 4);
+    REQUIRE(r.average_ms == Catch::Approx(25.0));
+    REQUIRE(r.best_ms == Catch::Approx(10.0));
+    REQUIRE(r.worst_ms == Catch::Approx(40.0));
+    REQUIRE(r.fps == Catch::Approx(40.0));
+
+    REQUIRE_FALSE(stats.add(ms(50)));
+    const FrameStatsReport life = stats.lifetime();
+    REQUIRE(life.frames == 5);
+    REQUIRE(life.worst_ms == Catch::Approx(50.0));
+    REQUIRE(life.average_ms == Catch::Approx(30.0));
+}

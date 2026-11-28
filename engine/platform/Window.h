@@ -1,0 +1,74 @@
+#pragma once
+
+#include <cstdint>
+#include <string_view>
+
+namespace engine {
+
+struct WindowDesc {
+    std::string_view title = "Engine";
+    std::int32_t width = 1280;   // logical points; the pixel size depends on the display scale
+    std::int32_t height = 720;
+    bool resizable = true;
+};
+
+struct Extent2D {
+    std::int32_t width = 0;
+    std::int32_t height = 0;
+};
+
+// OS window handles for graphics backends. The engine never interprets them; a
+// backend casts them to its own types (for example NSWindow* on macOS).
+enum class NativeWindowSystem : std::uint8_t { Unknown, Cocoa, Win32, X11, Wayland };
+
+struct NativeWindowHandle {
+    NativeWindowSystem system = NativeWindowSystem::Unknown;
+    void* window = nullptr;   // Cocoa: NSWindow*. Win32: HWND. Wayland: wl_surface*. X11: unused.
+    void* display = nullptr;  // Win32: HINSTANCE. Wayland: wl_display*. X11: Display*. Cocoa: unused.
+    std::uint64_t x11_window = 0;  // X11: Window
+};
+
+// One OS window. Move-only RAII: the window closes when the object is destroyed.
+// Requires an initialized Platform (see platform/Platform.h).
+//
+// The window is created high-DPI aware (back buffer at full pixel density) and, on
+// macOS, as a Metal-capable window, so the Phase 2 Metal backend can attach a
+// CAMetalLayer to it. Renderers must size their swapchain from pixel_size(), not
+// size().
+class Window {
+public:
+    Window() = default;
+    ~Window();
+    Window(const Window&) = delete;
+    Window& operator=(const Window&) = delete;
+    Window(Window&& other) noexcept;
+    Window& operator=(Window&& other) noexcept;
+
+    // Opens the window. Returns false (and logs why) on failure.
+    bool create(const WindowDesc& desc);
+    void destroy();
+    bool is_open() const { return handle_ != nullptr; }
+
+    Extent2D size() const;        // logical points
+    Extent2D pixel_size() const;  // drawable pixels
+    float display_scale() const;  // pixels per point times the OS UI scale; 1.0 if unknown
+    float refresh_rate() const;   // Hz of the display showing the window; 0 if unknown
+    bool is_minimized() const;
+    bool has_focus() const;
+
+    // Copies the title (allocates); not for per-frame use.
+    void set_title(std::string_view title);
+
+    // Hides the cursor and reports unbounded relative motion (mouse-look).
+    bool set_relative_mouse_mode(bool enabled);
+
+    // Platform-neutral id used to route OS events to this window.
+    std::uint32_t id() const;
+
+    NativeWindowHandle native_handle() const;
+
+private:
+    void* handle_ = nullptr;  // SDL_Window*; kept opaque so no SDL header leaks out
+};
+
+}  // namespace engine

@@ -1,0 +1,39 @@
+#include <cstdio>
+
+#include "core/Application.h"
+#include "core/CommandLine.h"
+#include "core/Log.h"
+
+// The engine runtime: `engine [game-folder] [--frames N] [--log-level LEVEL]`.
+// Exit codes: 0 success, 1 startup failure, 2 bad command line.
+int main(int argc, char** argv) {
+    engine::log::init();
+
+    const engine::CommandLineResult cl = engine::parse_command_line(argc, argv);
+    if (!cl.ok()) {
+        ENGINE_LOG_ERROR("{}", cl.error);
+        std::fputs(engine::command_line_usage().data(), stderr);
+        engine::log::shutdown();
+        return 2;
+    }
+    if (cl.options.show_help) {
+        std::fputs(engine::command_line_usage().data(), stdout);
+        engine::log::shutdown();
+        return 0;
+    }
+    if (cl.options.log_level) engine::log::set_level(*cl.options.log_level);
+
+    engine::ApplicationConfig config;
+    config.game_folder = cl.options.game_folder;
+    config.max_frames = cl.options.max_frames;
+
+    int exit_code = 1;
+    {
+        engine::Application app;
+        if (app.init(config)) exit_code = app.run();
+        app.shutdown();
+    }
+
+    engine::log::shutdown();
+    return exit_code;
+}
