@@ -6,12 +6,23 @@ class EngineConan(ConanFile):
     name = "engine"
     settings = "os", "compiler", "build_type", "arch"
     generators = "CMakeDeps", "CMakeToolchain"
+    # Tracy only collects data while a profiler is connected, so it does not
+    # buffer profile data in memory during normal runs. Must match TRACY_ON_DEMAND
+    # in engine/CMakeLists.txt.
+    default_options = {"tracy/*:on_demand": True}
 
-    # Phase 1 dependencies only. Later phases add theirs here (see docs/plan.md section 7).
+    # Dependencies by phase (see docs/plan.md section 7). Slang is not on ConanCenter;
+    # it is downloaded and pinned by cmake/EngineSlang.cmake.
     def requirements(self):
         self.requires("sdl/3.4.16")      # zlib
         self.requires("spdlog/1.17.0")   # MIT
         self.requires("catch2/3.16.1")   # BSL-1.0
+        # Phase 2: RHI and Metal renderer
+        self.requires("glm/1.0.3")             # MIT
+        self.requires("fastgltf/1.0.1")        # MIT
+        self.requires("stb/cci.20261021")      # MIT / public domain (stb_image)
+        self.requires("imgui/1.93.0-docking")  # MIT (docking branch)
+        self.requires("tracy/0.14.1")          # BSD-3-Clause
 
     def layout(self):
         # Produces build/<BuildType>/ with generators in build/<BuildType>/generators.

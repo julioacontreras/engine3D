@@ -1,0 +1,318 @@
+#include "rendering/DebugOverlay.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#include <imgui.h>
+
+#include "core/Log.h"
+#include "core/Profiler.h"
+#include "platform/Input.h"
+
+namespace engine {
+namespace {
+
+ImTextureID to_imgui(rhi::TextureHandle h) {
+    return (static_cast<ImTextureID>(h.index) << 32) | static_cast<ImTextureID>(h.generation);
+}
+
+rhi::TextureHandle from_imgui(ImTextureID id) {
+    return rhi::TextureHandle{static_cast<std::uint32_t>(id >> 32), static_cast<std::uint32_t>(id & 0xFFFFFFFFu)};
+}
+
+ImGuiContext* ctx(void* p) { return static_cast<ImGuiContext*>(p); }
+
+}  // namespace
+
+// ---- FrameHistory -------------------------------------------------------------------------
+
+void FrameHistory::push(float cpu_ms, float gpu_ms) {
+    cpu_[next_] = cpu_ms;
+    gpu_[next_] = gpu_ms;
+    next_ = (next_ + 1) % kSize;
+    count_ = std::min(count_ + 1, kSize);
+}
+
+float FrameHistory::average(const std::array<float, kSize>& a) const {
+    float sum = 0.0f;
+    std::size_t n = 0;
+    for (std::size_t i = 0; i < count_; ++i) {
+        if (a[i] >= 0.0f) {
+            sum += a[i];
+            ++n;
+        }
+    }
+    return n > 0 ? sum / static_cast<float>(n) : -1.0f;
+}
+
+float FrameHistory::worst(const std::array<float, kSize>& a) const {
+    float w = -1.0f;
+    for (std::size_t i = 0; i < count_; ++i) w = std::max(w, a[i]);
+    return w;
+}
+
+// ---- DebugOverlay -------------------------------------------------------------------------
+
+DebugOverlay::~DebugOverlay() { shutdown(); }
+
+bool DebugOverlay::init(rhi::Device& device, rhi::Format color_format, rhi::Format depth_format,
+                        float content_scale) {
+    device_ = &device;
+    IMGUI_CHECKVERSION();
+    ImGuiContext* context = ImGui::CreateContext();
+    context_ = context;
+    ImGui::SetCurrentContext(context);
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;  // no imgui.ini in the working directory
+    io.LogFilename = nullptr;
+    io.BackendPlatformName = "engine";
+    io.BackendRendererName = "engine_rhi";
+    io.BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
+
+    // Font atlas baked once at the display's pixel density and drawn at 13 points.
+    // (ImGuiBackendFlags_RendererHasTextures is not set: the atlas never changes after init,
+    // so no texture work happens in the frame loop.)
+    const float scale = std::max(content_scale, 1.0f);
+    ImFontConfig font;
+    font.SizePixels = std::round(13.0f * scale);
+    io.Fonts->AddFontDefault(&font);
+    ImGui::GetStyle().FontScaleMain = 1.0f / scale;
+    ImGui::StyleColorsDark();
+    ImGui::GetStyle().WindowRounding = 4.0f;
+
+    unsigned char* pixels = nullptr;
+    int w = 0, h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
+    rhi::TextureDesc td;
+    td.width = static_cast<std::uint32_t>(w);
+    td.height = static_cast<std::uint32_t>(h);
+    td.format = rhi::Format::RGBA8Unorm;
+    td.usage = rhi::TextureUsage::Sampled;
+    td.debug_name = "ImGui font atlas";
+    const rhi::TextureMipData mip{pixels, 0};
+    font_texture_ = device.create_texture(td, std::span(&mip, 1));
+    if (!font_texture_.valid()) return false;
+    io.Fonts->SetTexID(to_imgui(font_texture_));
+
+    rhi::SamplerDesc sd;
+    sd.address_u = sd.address_v = sd.address_w = rhi::AddressMode::ClampToEdge;
+    sd.mip_filter = rhi::Filter::Nearest;
+    sd.debug_name = "ImGui sampler";
+    sampler_ = device.create_sampler(sd);
+
+    shaders_ = device.load_shader_library("imgui");
+    if (!shaders_.valid() || !sampler_.valid()) return false;
+
+    rhi::GraphicsPipelineDesc pd;
+    pd.debug_name = "ImGui";
+    pd.vertex = {shaders_, "vertexMain"};
+    pd.fragment = {shaders_, "fragmentMain"};
+    pd.vertex_layout.buffer_count = 1;
+    pd.vertex_layout.buffers[0] = {sizeof(ImDrawVert), rhi::VertexStepRate::PerVertex};
+    pd.vertex_layout.attribute_count = 3;
+    pd.vertex_layout.attributes[0] = {0, 0, rhi::Format::RG32Float, offsetof(ImDrawVert, pos)};
+    pd.vertex_layout.attributes[1] = {1, 0, rhi::Format::RG32Float, offsetof(ImDrawVert, uv)};
+    pd.vertex_layout.attributes[2] = {2, 0, rhi::Format::RGBA8Unorm, offsetof(ImDrawVert, col)};
+    pd.cull_mode = rhi::CullMode::None;
+    pd.depth = {false, false, rhi::CompareOp::Always};
+    pd.color_count = 1;
+    pd.color_formats[0] = color_format;
+    pd.blend[0] = rhi::BlendState::alpha_blend();
+    pd.depth_format = depth_format;
+    pipeline_ = device.create_graphics_pipeline(pd);
+    if (!pipeline_.valid()) return false;
+
+    vertex_stride_ = sizeof(ImDrawVert);
+    index_size_ = sizeof(ImDrawIdx);
+    rhi::BufferDesc vb;
+    vb.size = kMaxVertices * vertex_stride_ * device.frames_in_flight();
+    vb.usage = rhi::BufferUsage::Vertex;
+    vb.memory = rhi::MemoryType::Upload;
+    vb.debug_name = "ImGui vertices";
+    vertex_buffer_ = device.create_buffer(vb);
+    rhi::BufferDesc ib = vb;
+    ib.size = kMaxIndices * index_size_ * device.frames_in_flight();
+    ib.usage = rhi::BufferUsage::Index;
+    ib.debug_name = "ImGui indices";
+    index_buffer_ = device.create_buffer(ib);
+    if (!vertex_buffer_.valid() || !index_buffer_.valid()) return false;
+
+    // Build one frame so ImGui's own buffers reach their working size before the loop.
+    io.DisplaySize = ImVec2(1.0f, 1.0f);
+    io.DeltaTime = 1.0f / 60.0f;
+    ImGui::NewFrame();
+    ImGui::EndFrame();
+    return true;
+}
+
+void DebugOverlay::shutdown() {
+    if (context_ != nullptr) {
+        ImGui::DestroyContext(ctx(context_));
+        context_ = nullptr;
+    }
+    if (device_ != nullptr) {
+        if (pipeline_.valid()) device_->destroy(pipeline_);
+        if (shaders_.valid()) device_->destroy(shaders_);
+        if (font_texture_.valid()) device_->destroy(font_texture_);
+        if (sampler_.valid()) device_->destroy(sampler_);
+        if (vertex_buffer_.valid()) device_->destroy(vertex_buffer_);
+        if (index_buffer_.valid()) device_->destroy(index_buffer_);
+        pipeline_ = {};
+        shaders_ = {};
+        font_texture_ = {};
+        sampler_ = {};
+        vertex_buffer_ = {};
+        index_buffer_ = {};
+        device_ = nullptr;
+    }
+}
+
+void DebugOverlay::begin_frame(const Input& input, float dt, float width_points, float height_points,
+                               float width_pixels, float height_pixels) {
+    ENGINE_PROFILE_SCOPE("DebugOverlay::begin_frame");
+    ImGui::SetCurrentContext(ctx(context_));
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(std::max(width_points, 1.0f), std::max(height_points, 1.0f));
+    io.DisplayFramebufferScale = ImVec2(width_points > 0.0f ? width_pixels / width_points : 1.0f,
+                                        height_points > 0.0f ? height_pixels / height_points : 1.0f);
+    io.DeltaTime = dt > 0.0f ? dt : 1.0f / 120.0f;
+
+    const Vec2f mouse = input.mouse_position();
+    io.AddMousePosEvent(mouse.x, mouse.y);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, input.mouse_down(MouseButton::Left));
+    io.AddMouseButtonEvent(ImGuiMouseButton_Right, input.mouse_down(MouseButton::Right));
+    io.AddMouseButtonEvent(ImGuiMouseButton_Middle, input.mouse_down(MouseButton::Middle));
+    const Vec2f wheel = input.mouse_wheel();
+    if (wheel.x != 0.0f || wheel.y != 0.0f) io.AddMouseWheelEvent(wheel.x, wheel.y);
+
+    ImGui::NewFrame();
+    frame_ready_ = false;
+}
+
+bool DebugOverlay::wants_mouse() const { return context_ != nullptr && ImGui::GetIO().WantCaptureMouse; }
+
+void DebugOverlay::build_stats_window(const FrameHistory& history, const OverlayInfo& info) {
+    ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.65f);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                                   ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove;
+    if (ImGui::Begin("Frame stats", nullptr, flags)) {
+        const float cpu_avg = history.cpu_average();
+        ImGui::Text("%s | %s", info.backend, info.device);
+        ImGui::Text("%u x %u px | %u triangles", info.width, info.height, info.triangles);
+        if (info.model[0] != '\0') ImGui::Text("%s", info.model);
+        ImGui::Separator();
+        ImGui::Text("FPS %.1f", cpu_avg > 0.0f ? 1000.0f / cpu_avg : 0.0f);
+        ImGui::Text("Frame  avg %6.2f ms  worst %6.2f ms", cpu_avg, history.cpu_worst());
+        const float gpu_avg = history.gpu_average();
+        if (gpu_avg >= 0.0f) {
+            ImGui::Text("GPU    avg %6.2f ms  worst %6.2f ms", gpu_avg, history.gpu_worst());
+        } else {
+            ImGui::TextUnformatted("GPU    (measuring)");
+        }
+
+        // Frame-time graph, 0..33.3 ms, with a line at the 16.6 ms target.
+        constexpr float kMaxMs = 33.3f;
+        const ImVec2 size(300.0f, 70.0f);
+        // Until the ring is full, plot only the samples written so far.
+        const bool full = history.count() == FrameHistory::kSize;
+        ImGui::PlotLines("##frametime", history.cpu_samples(), static_cast<int>(history.count()),
+                         full ? static_cast<int>(history.offset()) : 0, "frame time (last 240)", 0.0f, kMaxMs, size);
+        const ImVec2 min = ImGui::GetItemRectMin();
+        const ImVec2 max = ImGui::GetItemRectMax();
+        const float y = max.y - (max.y - min.y) * (16.6f / kMaxMs);
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(min.x, y), ImVec2(max.x, y), IM_COL32(255, 80, 80, 160));
+        ImGui::TextDisabled("red line: 16.6 ms   drag: orbit   wheel: zoom   F: frame");
+    }
+    ImGui::End();
+}
+
+void DebugOverlay::prepare(std::uint32_t frame_index, UniformRing& uniforms) {
+    ENGINE_PROFILE_SCOPE("DebugOverlay::prepare");
+    ImGui::Render();
+    frame_index_ = frame_index;
+    const ImDrawData* dd = ImGui::GetDrawData();
+    if (dd == nullptr || dd->TotalVtxCount == 0) return;
+
+    auto* vtx = static_cast<std::uint8_t*>(device_->mapped_data(vertex_buffer_)) +
+                frame_index * kMaxVertices * vertex_stride_;
+    auto* idx = static_cast<std::uint8_t*>(device_->mapped_data(index_buffer_)) +
+                frame_index * kMaxIndices * index_size_;
+    std::size_t vcount = 0, icount = 0;
+    for (const ImDrawList* list : dd->CmdLists) {
+        const auto nv = static_cast<std::size_t>(list->VtxBuffer.Size);
+        const auto ni = static_cast<std::size_t>(list->IdxBuffer.Size);
+        if (vcount + nv > kMaxVertices || icount + ni > kMaxIndices) {
+            if (!overflow_logged_) {
+                ENGINE_LOG_WARN("Debug overlay: more than {} vertices or {} indices; some UI is not drawn",
+                                kMaxVertices, kMaxIndices);
+                overflow_logged_ = true;
+            }
+            break;
+        }
+        std::memcpy(vtx + vcount * vertex_stride_, list->VtxBuffer.Data, nv * vertex_stride_);
+        std::memcpy(idx + icount * index_size_, list->IdxBuffer.Data, ni * index_size_);
+        vcount += nv;
+        icount += ni;
+    }
+
+    // Points -> clip space (y up).
+    const float sx = 2.0f / dd->DisplaySize.x, sy = -2.0f / dd->DisplaySize.y;
+    struct {
+        float scale_translate[4];
+    } data{{sx, sy, -1.0f - dd->DisplayPos.x * sx, 1.0f - dd->DisplayPos.y * sy}};
+    projection_ = uniforms.push(data);
+    frame_ready_ = static_cast<bool>(projection_);
+}
+
+void DebugOverlay::record(rhi::CommandList& cmd) {
+    if (!frame_ready_) return;
+    ENGINE_PROFILE_SCOPE("DebugOverlay::record");
+    const ImDrawData* dd = ImGui::GetDrawData();
+    const ImVec2 clip_off = dd->DisplayPos;
+    const ImVec2 clip_scale = dd->FramebufferScale;
+    const float fb_w = dd->DisplaySize.x * clip_scale.x, fb_h = dd->DisplaySize.y * clip_scale.y;
+
+    cmd.push_debug_group("Debug overlay");
+    cmd.set_pipeline(pipeline_);
+    cmd.set_vertex_buffer(0, vertex_buffer_, frame_index_ * kMaxVertices * vertex_stride_);
+    cmd.set_index_buffer(index_buffer_, index_size_ == 2 ? rhi::IndexType::Uint16 : rhi::IndexType::Uint32,
+                         frame_index_ * kMaxIndices * index_size_);
+    cmd.set_uniform_buffer(0, projection_.buffer, projection_.offset);
+    cmd.set_sampler(0, sampler_);
+
+    std::size_t vbase = 0, ibase = 0;
+    ImTextureID bound = ImTextureID_Invalid;
+    for (const ImDrawList* list : dd->CmdLists) {
+        if (vbase + static_cast<std::size_t>(list->VtxBuffer.Size) > kMaxVertices ||
+            ibase + static_cast<std::size_t>(list->IdxBuffer.Size) > kMaxIndices) {
+            break;  // was not copied in prepare()
+        }
+        for (const ImDrawCmd& dc : list->CmdBuffer) {
+            if (dc.UserCallback != nullptr) continue;  // the engine overlay uses no callbacks
+            const float x0 = std::max((dc.ClipRect.x - clip_off.x) * clip_scale.x, 0.0f);
+            const float y0 = std::max((dc.ClipRect.y - clip_off.y) * clip_scale.y, 0.0f);
+            const float x1 = std::min((dc.ClipRect.z - clip_off.x) * clip_scale.x, fb_w);
+            const float y1 = std::min((dc.ClipRect.w - clip_off.y) * clip_scale.y, fb_h);
+            if (x1 <= x0 || y1 <= y0) continue;
+            cmd.set_scissor({static_cast<std::int32_t>(x0), static_cast<std::int32_t>(y0),
+                             static_cast<std::uint32_t>(x1 - x0), static_cast<std::uint32_t>(y1 - y0)});
+            const ImTextureID tex = dc.GetTexID();
+            if (tex != bound) {
+                cmd.set_texture(0, from_imgui(tex));
+                bound = tex;
+            }
+            cmd.draw_indexed(dc.ElemCount, 1, static_cast<std::uint32_t>(ibase + dc.IdxOffset),
+                             static_cast<std::int32_t>(vbase + dc.VtxOffset), 0);
+        }
+        vbase += static_cast<std::size_t>(list->VtxBuffer.Size);
+        ibase += static_cast<std::size_t>(list->IdxBuffer.Size);
+    }
+    // Leave the scissor covering the whole target for anything drawn after the overlay.
+    cmd.set_scissor({0, 0, static_cast<std::uint32_t>(fb_w), static_cast<std::uint32_t>(fb_h)});
+    cmd.pop_debug_group();
+}
+
+}  // namespace engine

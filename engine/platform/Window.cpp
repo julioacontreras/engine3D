@@ -16,12 +16,14 @@ SDL_Window* sdl(void* handle) { return static_cast<SDL_Window*>(handle); }
 
 Window::~Window() { destroy(); }
 
-Window::Window(Window&& other) noexcept : handle_(std::exchange(other.handle_, nullptr)) {}
+Window::Window(Window&& other) noexcept
+    : handle_(std::exchange(other.handle_, nullptr)), metal_view_(std::exchange(other.metal_view_, nullptr)) {}
 
 Window& Window::operator=(Window&& other) noexcept {
     if (this != &other) {
         destroy();
         handle_ = std::exchange(other.handle_, nullptr);
+        metal_view_ = std::exchange(other.metal_view_, nullptr);
     }
     return *this;
 }
@@ -47,6 +49,7 @@ bool Window::create(const WindowDesc& desc) {
 }
 
 void Window::destroy() {
+    destroy_metal_view();  // SDL requires the view to go before the window
     if (handle_ != nullptr) {
         SDL_DestroyWindow(sdl(handle_));
         handle_ = nullptr;
@@ -100,6 +103,34 @@ bool Window::set_relative_mouse_mode(bool enabled) {
         return false;
     }
     return true;
+}
+
+void* Window::metal_layer() {
+#if defined(__APPLE__)
+    if (handle_ == nullptr) return nullptr;
+    if (metal_view_ == nullptr) {
+        metal_view_ = SDL_Metal_CreateView(sdl(handle_));
+        if (metal_view_ == nullptr) {
+            ENGINE_LOG_ERROR("Metal view creation failed: {}", SDL_GetError());
+            return nullptr;
+        }
+    }
+    void* layer = SDL_Metal_GetLayer(static_cast<SDL_MetalView>(metal_view_));
+    if (layer == nullptr) ENGINE_LOG_ERROR("Metal view has no CAMetalLayer: {}", SDL_GetError());
+    return layer;
+#else
+    ENGINE_LOG_ERROR("Metal is not available on this platform");
+    return nullptr;
+#endif
+}
+
+void Window::destroy_metal_view() {
+#if defined(__APPLE__)
+    if (metal_view_ != nullptr) {
+        SDL_Metal_DestroyView(static_cast<SDL_MetalView>(metal_view_));
+        metal_view_ = nullptr;
+    }
+#endif
 }
 
 std::uint32_t Window::id() const { return handle_ != nullptr ? SDL_GetWindowID(sdl(handle_)) : 0; }

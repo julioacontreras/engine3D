@@ -11,8 +11,24 @@ add_library(engine STATIC
     platform/InputTypes.cpp
     platform/Platform.cpp
     platform/Window.cpp
+    rendering/Camera.cpp
+    rendering/DebugOverlay.cpp
+    rendering/GltfLoader.cpp
+    rendering/Image.cpp
+    rendering/Renderer.cpp
+    rendering/UniformRing.cpp
+    rendering/rhi/Device.cpp
+    rendering/rhi/Types.cpp
 )
 add_library(engine::engine ALIAS engine)
+
+# Rendering (Phase 2). render-engineer: add platform-independent .cpp files to the list
+# above, and Apple-only .mm/.cpp files here (they are compiled as Objective-C++ with ARC).
+if(APPLE)
+    target_sources(engine PRIVATE
+        rendering/metal/MetalDevice.mm
+    )
+endif()
 
 # Public headers are included as <core/Log.h>, <platform/...> etc.
 target_include_directories(engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -34,3 +50,56 @@ add_executable(engine_runtime main.cpp)
 set_target_properties(engine_runtime PROPERTIES OUTPUT_NAME engine)
 target_link_libraries(engine_runtime PRIVATE engine::engine)
 engine_set_warnings(engine_runtime)
+
+# ---- Rendering dependencies -------------------------------------------------------------
+# glm is PUBLIC (math types appear in public headers). fastgltf, stb and Dear ImGui are
+# implementation details: PRIVATE. stb: `#include <stb_image.h>` (define
+# STB_IMAGE_IMPLEMENTATION in exactly one .cpp). fastgltf: `#include <fastgltf/core.hpp>`.
+target_link_libraries(engine PUBLIC glm::glm)
+target_link_libraries(engine PRIVATE fastgltf::fastgltf stb::stb)
+target_compile_definitions(engine PUBLIC GLM_FORCE_DEPTH_ZERO_TO_ONE GLM_FORCE_RADIANS)
+
+# Dear ImGui (docking branch) core comes from Conan; the platform/renderer backends ship
+# as sources under res/bindings and are compiled here.
+# imgui_INCLUDE_DIRS is set by the Conan-generated find_package(imgui) config.
+list(GET imgui_INCLUDE_DIRS 0 _imgui_inc0)
+cmake_path(APPEND _imgui_inc0 ".." "res" "bindings" OUTPUT_VARIABLE IMGUI_BINDINGS_DIR)
+cmake_path(NORMAL_PATH IMGUI_BINDINGS_DIR)
+if(NOT EXISTS "${IMGUI_BINDINGS_DIR}/imgui_impl_sdl3.cpp")
+    message(FATAL_ERROR "Dear ImGui backends not found at ${IMGUI_BINDINGS_DIR}")
+endif()
+add_library(imgui_backends STATIC "${IMGUI_BINDINGS_DIR}/imgui_impl_sdl3.cpp")
+if(APPLE)
+    target_sources(imgui_backends PRIVATE "${IMGUI_BINDINGS_DIR}/imgui_impl_metal.mm")
+    target_compile_options(imgui_backends PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+    target_link_libraries(imgui_backends PUBLIC "-framework Metal" "-framework QuartzCore"
+        "-framework Foundation")
+endif()
+target_include_directories(imgui_backends PUBLIC "${IMGUI_BINDINGS_DIR}")
+target_link_libraries(imgui_backends PUBLIC imgui::imgui ${ENGINE_SDL_TARGET})
+# Third-party code: no engine warning flags. Usage: #include <imgui_impl_sdl3.h>, <imgui_impl_metal.h>
+target_link_libraries(engine PRIVATE imgui_backends)
+
+# ---- Tracy ------------------------------------------------------------------------------
+# Only core/Profiler.h includes Tracy headers. PUBLIC so that code using the macros compiles.
+if(ENGINE_ENABLE_TRACY)
+    target_link_libraries(engine PUBLIC Tracy::TracyClient)
+    # TRACY_ON_DEMAND must match the Conan option tracy/*:on_demand=True in conanfile.py.
+    target_compile_definitions(engine PUBLIC ENGINE_TRACY_ENABLED TRACY_ON_DEMAND)
+endif()
+
+# ---- Apple: Objective-C++ with ARC, Metal frameworks ------------------------------------
+if(APPLE)
+    target_compile_options(engine PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+    # CAMetalLayer lives in QuartzCore; MetalFX is for Phase 3 upscaling.
+    target_link_libraries(engine PUBLIC "-framework Metal" "-framework QuartzCore"
+        "-framework MetalFX" "-framework Foundation")
+endif()
+
+# ---- Shaders (Slang, compiled ahead of time) ---------------------------------------------
+# Outputs land in <build>/engine/shaders/, next to the `engine` binary.
+engine_add_shaders(TARGET engine_runtime
+    SOURCES
+        rendering/shaders/imgui.slang
+        rendering/shaders/mesh.slang
+        rendering/shaders/triangle.slang)

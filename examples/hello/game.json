@@ -4,5 +4,6 @@
     "title": "Hello Engine",
     "width": 1280,
     "height": 720
-  }
+  },
+  "preview_model": "assets/WaterBottle/WaterBottle.glb"
 }

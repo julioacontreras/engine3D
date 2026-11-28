@@ -1,0 +1,103 @@
+#pragma once
+
+// Dear ImGui debug overlay, rendered through the RHI with an engine Slang shader. ImGui is
+// fed from the engine's Input (no SDL backend: SDL stays inside platform/), and its draw
+// lists are recorded with the portable CommandList, so it works on every backend.
+//
+// No ImGui types appear in this header. All GPU memory is created in init(): per frame in
+// flight, one vertex and one index region of fixed capacity. Draw lists that do not fit
+// are dropped (logged once) instead of growing buffers in the frame loop.
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
+#include "rendering/UniformRing.h"
+#include "rendering/rhi/Device.h"
+
+namespace engine {
+
+class Input;
+
+// Rolling frame-time history for the overlay graph and statistics.
+class FrameHistory {
+public:
+    static constexpr std::size_t kSize = 240;
+
+    void push(float cpu_ms, float gpu_ms);  // gpu_ms < 0 = unknown
+    std::size_t count() const { return count_; }
+    std::size_t offset() const { return next_; }  // oldest sample, for ring-buffer plots
+    const float* cpu_samples() const { return cpu_.data(); }
+    const float* gpu_samples() const { return gpu_.data(); }
+    float cpu_average() const { return average(cpu_); }
+    float cpu_worst() const { return worst(cpu_); }
+    float gpu_average() const { return average(gpu_); }
+    float gpu_worst() const { return worst(gpu_); }
+
+private:
+    float average(const std::array<float, kSize>& a) const;
+    float worst(const std::array<float, kSize>& a) const;
+
+    std::array<float, kSize> cpu_{};
+    std::array<float, kSize> gpu_{};
+    std::size_t next_ = 0;
+    std::size_t count_ = 0;
+};
+
+struct OverlayInfo {
+    const char* backend = "";
+    const char* device = "";
+    std::uint32_t width = 0;  // render target pixels
+    std::uint32_t height = 0;
+    std::uint32_t triangles = 0;
+    const char* model = "";
+};
+
+class DebugOverlay {
+public:
+    DebugOverlay() = default;
+    ~DebugOverlay();
+    DebugOverlay(const DebugOverlay&) = delete;
+    DebugOverlay& operator=(const DebugOverlay&) = delete;
+
+    // `content_scale` = pixels per point; fonts are rasterized at that density.
+    bool init(rhi::Device& device, rhi::Format color_format, rhi::Format depth_format, float content_scale);
+    void shutdown();
+
+    // Starts the ImGui frame from engine input; sizes in points and pixels.
+    void begin_frame(const Input& input, float dt_seconds, float width_points, float height_points,
+                     float width_pixels, float height_pixels);
+    // True when ImGui wants the mouse (hovering a window): the camera ignores it then.
+    bool wants_mouse() const;
+
+    void build_stats_window(const FrameHistory& history, const OverlayInfo& info);
+
+    // Finishes the ImGui frame and copies vertices/indices into this frame's region.
+    // Call after Device::begin_frame() and before recording.
+    void prepare(std::uint32_t frame_index, UniformRing& uniforms);
+    // Records the draws into the current render pass.
+    void record(rhi::CommandList& cmd);
+
+private:
+    static constexpr std::size_t kMaxVertices = 128 * 1024;
+    static constexpr std::size_t kMaxIndices = 384 * 1024;
+
+    rhi::Device* device_ = nullptr;
+    void* context_ = nullptr;  // ImGuiContext*
+    rhi::GraphicsPipelineHandle pipeline_;
+    rhi::ShaderLibraryHandle shaders_;
+    rhi::TextureHandle font_texture_;
+    rhi::SamplerHandle sampler_;
+    rhi::BufferHandle vertex_buffer_;  // frames_in_flight regions of kMaxVertices
+    rhi::BufferHandle index_buffer_;   // frames_in_flight regions of kMaxIndices
+    std::size_t vertex_stride_ = 0;
+    std::size_t index_size_ = 0;
+
+    // Per-frame state between prepare() and record().
+    std::uint32_t frame_index_ = 0;
+    UniformRing::Allocation projection_;
+    bool frame_ready_ = false;
+    bool overflow_logged_ = false;
+};
+
+}  // namespace engine

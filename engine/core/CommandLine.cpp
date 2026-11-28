@@ -61,6 +61,13 @@ CommandLineResult parse_command_line(int argc, const char* const* argv) {
                     return result;
                 }
                 opt.max_frames = n;
+            } else if (flag.name == "--screenshot") {
+                const auto value = take_value();
+                if (!value || value->empty()) {
+                    result.error = "--screenshot needs a file path";
+                    return result;
+                }
+                opt.screenshot_path = std::string(*value);
             } else if (flag.name == "--log-level") {
                 const auto value = take_value();
                 const auto level = value ? parse_level(*value) : std::nullopt;
@@ -81,6 +88,9 @@ CommandLineResult parse_command_line(int argc, const char* const* argv) {
         }
         opt.game_folder = std::string(arg);
     }
+    if (!opt.screenshot_path.empty() && opt.max_frames == 0 && !opt.show_help) {
+        result.error = "--screenshot needs --frames N (the last of the N frames is saved)";
+    }
     return result;
 }
 
@@ -88,6 +98,7 @@ std::string_view command_line_usage() {
     return "usage: engine [game-folder] [options]\n"
            "  game-folder          folder with game.json (defaults are used if omitted)\n"
            "  --frames N           run N frames, then exit with code 0\n"
+           "  --screenshot PATH    with --frames: save the last frame (with the debug overlay) as PNG\n"
            "  --log-level LEVEL    trace, debug, info, warn, error, critical or off\n"
            "  -h, --help           show this help\n";
 }

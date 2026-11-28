@@ -1,0 +1,8 @@
+WaterBottle (glTF 2.0 binary)
+
+Source:    https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/WaterBottle
+           (commit e124e8d8d7330a5372bc2b4d00d39a4a9d7997ea)
+Author:    Microsoft
+License:   Creative Commons Zero v1.0 Universal (CC0 1.0), public domain dedication
+           https://creativecommons.org/publicdomain/zero/1.0/legalcode
+Attribution is not required; credit is given here and in THIRD_PARTY_NOTICES.md anyway.

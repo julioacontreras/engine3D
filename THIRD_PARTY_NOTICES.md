@@ -11,6 +11,20 @@ dependencies) are not yet audited; this is tracked by the SBOM/license-check wor
 | SDL3 | 3.4.16 | zlib | Window and input (Phase 1) |
 | spdlog | 1.17.0 | MIT | Logging backend |
 | Catch2 | 3.16.1 | BSL-1.0 | Unit tests only; not linked into the shipped runtime |
+| GLM | 1.0.3 | MIT (Happy Bunny modified) | Math (Phase 2) |
+| fastgltf | 1.0.1 | MIT | glTF 2.0 loading (Phase 2). Pulls in simdjson (Apache-2.0) and simdutf (MIT / Apache-2.0) via Conan |
+| stb (stb_image) | cci.20261021 | MIT or public domain (choose either) | PNG/JPEG decoding for textures (Phase 2) |
+| Dear ImGui (docking branch) | 1.93.0-docking | MIT | Debug UI; the SDL3 and Metal backends (`imgui_impl_sdl3.cpp`, `imgui_impl_metal.mm`) are compiled from the Conan package's `res/bindings` |
+| Tracy (client) | 0.14.1 | BSD-3-Clause | Profiler client; linked only when `ENGINE_ENABLE_TRACY=ON` (on in debug and release presets, off in the `ci` preset). The Tracy profiler GUI is a separate tool and is not shipped |
+| Slang | 2026.23 | Apache-2.0 with LLVM exception | Shader compiler. Not on Conan: official release archive pinned by version and SHA256 in `cmake/EngineSlang.cmake`, unpacked into `third_party/slang/` (gitignored). Used at build time (`slangc`); the shipped binary does not include it yet (runtime hot reload comes in Phase 3) |
 
 Each library's full license text and copyright notice is available from its upstream
 repository and in the Conan package metadata (`conan inspect` / the package's `licenses` folder).
+
+## Assets
+
+Sample assets under `examples/` are licensed separately from the engine code.
+
+| Asset | Source | License | Notes |
+|---|---|---|---|
+| `examples/hello/assets/WaterBottle/WaterBottle.glb` | [Khronos glTF-Sample-Assets](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/WaterBottle), commit e124e8d, by Microsoft | CC0 1.0 Universal | Textured PBR model used by the Phase 2 renderer demo. Attribution is not required. Details in `LICENSE.txt` next to the asset. SHA256 b337e526fd6a162013c2984aeec163f5fbb4f717252724dfc3f3458bd51df94b. DamagedHelmet was considered and rejected: its upstream README also credits an earlier non-commercial (CC BY-NC) model |

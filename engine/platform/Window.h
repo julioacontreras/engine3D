@@ -67,8 +67,17 @@ public:
 
     NativeWindowHandle native_handle() const;
 
+    // macOS: creates (once) a Metal view covering the window's content area and returns
+    // its CAMetalLayer* as an opaque pointer, for the Metal backend's swapchain. The view
+    // is owned by the window and destroyed with it. Returns nullptr (and logs why) on
+    // failure or on platforms without Metal. Repeated calls return the same layer.
+    void* metal_layer();
+
 private:
-    void* handle_ = nullptr;  // SDL_Window*; kept opaque so no SDL header leaks out
+    void destroy_metal_view();
+
+    void* handle_ = nullptr;      // SDL_Window*; kept opaque so no SDL header leaks out
+    void* metal_view_ = nullptr;  // SDL_MetalView (macOS only)
 };
 
 }  // namespace engine

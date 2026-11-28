@@ -15,7 +15,7 @@
       "inherits": "base",
       "toolchainFile": "${sourceDir}/build/Debug/generators/conan_toolchain.cmake",
       "binaryDir": "${sourceDir}/build/Debug",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "ENGINE_ENABLE_TRACY": "ON" }
     },
     {
       "name": "release",
@@ -23,13 +23,13 @@
       "inherits": "base",
       "toolchainFile": "${sourceDir}/build/Release/generators/conan_toolchain.cmake",
       "binaryDir": "${sourceDir}/build/Release",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "ENGINE_ENABLE_TRACY": "ON" }
     },
     {
       "name": "ci",
       "displayName": "Release with warnings as errors (CI)",
       "inherits": "release",
-      "cacheVariables": { "ENGINE_WARNINGS_AS_ERRORS": "ON" }
+      "cacheVariables": { "ENGINE_WARNINGS_AS_ERRORS": "ON", "ENGINE_ENABLE_TRACY": "OFF" }
     }
   ],
   "buildPresets": [
