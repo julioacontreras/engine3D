@@ -1,0 +1,105 @@
+#include <catch2/catch_test_macros.hpp>
+
+#include "TempGameFolder.h"
+#include "runtime/GameSession.h"
+
+using namespace engine;
+
+namespace {
+
+void write_game(const test::TempGameFolder& game) {
+    game.write("assets/Bottle.glb", "not parsed by the session");
+    game.write("assets/Other.glb", "x");
+    game.write("scenes/a.json", R"({ "format_version": 1, "name": "A", "entities": [
+        { "id": "cam", "transform": { "position": [0, 1, 4] }, "camera": {} },
+        { "id": "b1", "transform": { "position": [1, 0, 0] }, "mesh_renderer": { "model": "assets/Bottle.glb" } },
+        { "id": "b2", "transform": { "position": [2, 0, 0] }, "mesh_renderer": { "model": "assets/Bottle.glb" },
+          "script": { "path": "scripts/switch.lua" } },
+        { "id": "other", "mesh_renderer": { "model": "assets/Other.glb" } },
+        { "id": "sun", "light": { "type": "directional" } }
+    ] })");
+    game.write("scenes/b.json", R"({ "format_version": 1, "name": "B", "entities": [
+        { "id": "only", "mesh_renderer": { "model": "assets/Bottle.glb" }, "script": { "path": "scripts/b.lua" } }
+    ] })");
+    game.write("scenes/broken.json", R"({ "format_version": 1, "entities": [ }")");
+    game.write("scripts/switch.lua", R"(
+        function on_update(self, dt)
+          if time.frame() == 2 then scene.load("scenes/b.json") end
+        end)");
+    game.write("scripts/b.lua", "function on_start(self) self.entity:set_position(vec3(5, 0, 0)) end");
+}
+
+}  // namespace
+
+TEST_CASE("Scene assets are shared and the render world has every instance", "[session]") {
+    test::TempGameFolder game;
+    write_game(game);
+    GameSession session;
+    GameSessionDesc desc;
+    desc.game_folder = game.path();
+    desc.start_scene = "scenes/a.json";
+    desc.hot_reload = false;
+    REQUIRE(session.init(desc));
+    REQUIRE(session.scene().name == "A");
+    REQUIRE(session.assets().live_model_count() == 2);
+
+    const SceneRenderAssets assets = session.render_assets();
+    REQUIRE(assets.models.size() == 2);
+    REQUIRE(assets.models[0].path.filename() == "Bottle.glb");  // first used in the file
+
+    session.update(1.0 / 60.0);
+    RenderWorld world;
+    session.build_render_world(world);
+    REQUIRE(world.meshes.size() == 3);
+    REQUIRE(world.lights.size() == 1);
+    REQUIRE(world.has_camera);
+    REQUIRE(glm::vec3(world.camera.world[3]) == glm::vec3(0, 1, 4));
+    int bottles = 0;
+    for (const auto& m : world.meshes) bottles += m.model == assets.models[0].id ? 1 : 0;
+    REQUIRE(bottles == 2);
+}
+
+TEST_CASE("Scene switching from Lua happens between frames; a broken scene keeps the current one", "[session]") {
+    test::TempGameFolder game;
+    write_game(game);
+    GameSession session;
+    GameSessionDesc desc;
+    desc.game_folder = game.path();
+    desc.start_scene = "scenes/a.json";
+    desc.hot_reload = false;
+    REQUIRE(session.init(desc));
+
+    for (int frame = 0; frame < 2; ++frame) {
+        REQUIRE_FALSE(session.apply_pending());
+        session.update(1.0 / 60.0);
+    }
+    // Frame 2 requested the switch; it happens at the next apply_pending.
+    REQUIRE(session.scene().name == "A");
+    REQUIRE(session.apply_pending());
+    REQUIRE(session.scene().name == "B");
+    REQUIRE(session.scene_path() == "scenes/b.json");
+    REQUIRE(session.assets().live_model_count() == 1);  // Other.glb released, Bottle.glb kept
+    session.update(1.0 / 60.0);
+    const auto only = session.scene().find("only");
+    REQUIRE(session.scene().registry().get<Transform>(only).position().x == 5.0f);  // b.lua started
+
+    session.request_scene("scenes/broken.json");
+    REQUIRE_FALSE(session.apply_pending());
+    REQUIRE(session.scene().name == "B");
+    session.request_scene("scenes/missing.json");
+    REQUIRE_FALSE(session.apply_pending());
+    REQUIRE(session.scene().name == "B");
+}
+
+TEST_CASE("A start scene that fails leaves an empty scene running", "[session]") {
+    test::TempGameFolder game;
+    write_game(game);
+    GameSession session;
+    GameSessionDesc desc;
+    desc.game_folder = game.path();
+    desc.start_scene = "scenes/broken.json";
+    desc.hot_reload = false;
+    REQUIRE(session.init(desc));
+    REQUIRE(session.scene().entity_count() == 0);
+    session.update(0.016);
+}

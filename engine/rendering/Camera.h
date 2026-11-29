@@ -43,6 +43,10 @@ public:
     glm::mat4 projection(float aspect) const { return perspective_reverse_z(fov_y_, aspect, near_); }
     glm::vec3 forward() const { return glm::normalize(target - position()); }
     float fov_y() const { return fov_y_; }
+    void set_projection(float fov_y_radians, float near_plane) {
+        fov_y_ = fov_y_radians;
+        near_ = near_plane;
+    }
     float near_plane() const { return near_; }
 
     float yaw = 0.0f;    // radians, around +Y; 0 looks from +Z toward -Z

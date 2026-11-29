@@ -1,16 +1,13 @@
 {
   "name": "Sponza",
+  "start_scene": "scenes/main.json",
   "window": {
     "title": "Sponza (rendering reference scene)",
     "width": 1280,
     "height": 720
   },
-  "preview_model": "assets/Sponza/Sponza_ktx2.gltf",
-  "environment": "assets/kloofendal_48d_partly_cloudy_2k.hdr",
-  "environment_rotation": 105,
-  "camera": {
-    "position": [-9.5, 1.7, -0.4],
-    "target": [4.0, 3.2, 0.6],
-    "exposure": 1.5
+  "render": {
+    "anti_aliasing": "taa",
+    "vsync": true
   }
 }

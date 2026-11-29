@@ -1,11 +1,13 @@
 include(Catch)
 
 add_executable(engine_tests
+    assets/AssetManagerTests.cpp
     core/CommandLineTests.cpp
     core/EventDispatcherTests.cpp
     core/GameConfigTests.cpp
     core/LogTests.cpp
     core/TimeTests.cpp
+    ecs/TransformTests.cpp
     platform/InputTests.cpp
     rendering/CameraTests.cpp
     rendering/EnvironmentTests.cpp
@@ -15,7 +17,11 @@ add_executable(engine_tests
     rendering/ShadowCascadesTests.cpp
     rendering/TangentTests.cpp
     rendering/TemporalJitterTests.cpp
+    runtime/GameSessionTests.cpp
+    scene/SceneSerializerTests.cpp
+    scripting/ScriptHostTests.cpp
 )
+target_include_directories(engine_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(engine_tests PRIVATE engine::engine Catch2::Catch2WithMain)
 engine_set_warnings(engine_tests)
 # The KTX2 transcode test encodes a small KTX2 file with libktx (Apache-2.0).

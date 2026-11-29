@@ -20,6 +20,10 @@ dependencies) are not yet audited; this is tracked by the SBOM/license-check wor
 | KTX-Software (libktx) | 4.4.2 | Apache-2.0 | KTX2 texture loading and Basis Universal transcoding to ASTC/BC7 (Phase 3). Bundles the Basis Universal transcoder (Apache-2.0) and dfdutils (Apache-2.0). Built without the `ktx` command-line tools (`ktx/*:tools=False`). **Note:** the Conan `libktx.a` also contains `lib/etcdec.cxx`, which is *not* open source (Ericsson ETCSLA: use only in products for OpenGL / OpenGL ES / WebGL). It is only referenced by libktx's OpenGL upload path, which the engine does not call, so the static linker leaves it out; verified with `nm build/*/engine/engine` (no `decompressBlockETC*` or `_ktxUnpackETC` symbols). Keep it that way: do not call `ktxTexture_GLUpload`. CI enforces this: the "Check that no Ericsson ETC decoder code is linked" step in `.github/workflows/ci.yml` fails the build if `nm` finds `decompressBlockETC*`, `_ktxUnpackETC`, `readCompressParams` or `setupAlphaTable*` in the engine binary |
 | Zstandard (zstd) | 1.6.0 (via ktx) | BSD-3-Clause (dual BSD / GPLv2; used under BSD) | KTX2 supercompression; transitive dependency of libktx |
 | MikkTSpace | cci.20200325 | zlib | Tangent generation for glTF meshes without tangents (Phase 3) |
+| EnTT | 4.0.0 | MIT | Entity component system registry (Phase 4); header-only, used in `engine/ecs/` and `engine/scene/` |
+| nlohmann/json | 3.12.0 | MIT | game.json and scene files (Phase 4); header-only, used only in `.cpp` files and the internal `core/JsonUtil.h` |
+| Lua | 5.4.8 | MIT | Gameplay scripting runtime (Phase 4); built from source by Conan as a static C library. `sol2/3.5.0` pins Lua 5.4.6; `conanfile.py` forces 5.4.8 (same 5.4 API, bug fixes) |
+| sol2 | 3.5.0 | MIT | C++ binding for Lua (Phase 4); header-only, used only inside `engine/scripting/` |
 
 Each library's full license text and copyright notice is available from its upstream
 repository and in the Conan package metadata (`conan inspect` / the package's `licenses` folder).

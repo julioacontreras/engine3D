@@ -39,6 +39,11 @@ struct FrameData {
     glm::vec4 render_size;    // xy internal resolution, zw reciprocal
     glm::vec4 jitter;         // xy NDC jitter this frame, zw previous frame
     glm::vec4 ao_params;      // x SSAO on, y strength, zw AO texture size
+    // Phase 4 stopgap: the transform of the one drawn model instance (TODO(render-engineer):
+    // per-instance transforms in per-draw data when the renderer draws every instance).
+    glm::mat4 model;          // model to world
+    glm::mat4 prev_model;     // previous frame's model to world (motion vectors)
+    glm::mat4 normal_model;   // inverse transpose of model (normals)
     Light lights[kMaxLights];
 };
 

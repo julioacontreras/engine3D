@@ -27,10 +27,12 @@ For release use `Release` and the `release` preset. The `ci` preset also enables
 
     engine [game-folder] [--frames N] [--log-level LEVEL] [--help]
 
-- `game-folder`: a folder with a `game.json` (see "Game Project Structure" in `docs/plan.md`).
-  The engine reads `name` and `window.title` / `window.width` / `window.height` from it and
-  logs which values came from the file. Without a folder, or without a `game.json`, it runs
-  with defaults (1280x720).
+- `game-folder`: a folder with a `game.json`, `scenes/` (JSON), `scripts/` (Lua) and `assets/`
+  (see "Game Project Structure" in `docs/plan.md`). `game.json` gives the name, the window,
+  render settings and the `start_scene` (`engine/core/GameConfig.h`). The scene format is in
+  [docs/scene-format.md](docs/scene-format.md) and the Lua API is in
+  [engine/scripting/README.md](engine/scripting/README.md). Scenes and scripts reload while the
+  game runs. Without a folder, or without a `game.json`, the engine runs with defaults (1280x720).
 - `--frames N`: run N frames, then exit with code 0 (for automated runs).
 - `--log-level`: trace, debug, info (default), warn, error, critical or off. At debug level
   the engine also logs single frames that take more than twice the frame period.
@@ -43,7 +45,13 @@ logs average, best and worst frame time once per second, plus a summary at exit.
 ## Layout
 
     engine/core       application loop, time, events, logging, command line, game.json reading
-    engine/platform   SDL3 window, OS events, input state, filesystem (the only code that sees SDL)
+    engine/platform   SDL3 window, OS events, input state, filesystem, file watcher (the only code that sees SDL)
+    engine/ecs        components (EnTT) and the transform hierarchy system
+    engine/scene      Scene (registry, ids, hierarchy), scene JSON loading and saving
+    engine/assets     asset registry and handles (models shared between entities)
+    engine/scripting  Lua 5.4 host and bindings (sol2), sandboxed, one state per scene
+    engine/runtime    GameSession: current scene, scripts, scene switching, hot reload, RenderWorld
+    engine/rendering  RHI, Metal backend, renderer; RenderWorld.h is the scene-to-renderer interface
     engine/main.cpp   the `engine` executable
     tests/                         Catch2 unit tests (run through CTest)
     examples/                      sample games

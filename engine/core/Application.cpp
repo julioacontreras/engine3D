@@ -8,6 +8,7 @@
 #include "platform/Events.h"
 #include "platform/FileSystem.h"
 #include "rendering/Renderer.h"
+#include "runtime/GameSession.h"
 
 namespace engine {
 
@@ -28,6 +29,17 @@ bool Application::init(const ApplicationConfig& config) {
     if (!window_.create(desc)) {
         platform_.shutdown();
         return false;
+    }
+
+    session_ = std::make_unique<GameSession>();
+    {
+        GameSessionDesc sd;
+        sd.game_folder = game_folder_;
+        sd.start_scene = game_config_.start_scene;
+        sd.input = &input_;
+        sd.set_mouse_captured = [this](bool on) { return window_.set_relative_mouse_mode(on); };
+        sd.fixed_step_seconds = fixed_.step_seconds();
+        session_->init(sd);
     }
 
 #if !defined(__APPLE__)
@@ -73,25 +85,16 @@ bool Application::init(const ApplicationConfig& config) {
 
 bool Application::init_renderer() {
     RendererDesc desc;
-    if (!game_config_.preview_model.empty()) {
-        if (game_folder_.empty()) {
-            ENGINE_LOG_WARN("preview_model needs a game folder; ignoring it");
-        } else {
-            desc.preview_model = game_folder_ / game_config_.preview_model;
-        }
+    desc.scene = session_->render_assets();
+    switch (game_config_.anti_aliasing) {
+        case GameConfig::AntiAliasing::Default: desc.anti_aliasing = AntiAliasing::Auto; break;
+        case GameConfig::AntiAliasing::Taa: desc.anti_aliasing = AntiAliasing::Taa; break;
+        case GameConfig::AntiAliasing::Upscaler: desc.anti_aliasing = AntiAliasing::TemporalUpscaler; break;
+        case GameConfig::AntiAliasing::Off: desc.anti_aliasing = AntiAliasing::Off; break;
     }
-    // Temporary Phase 3 keys (see GameConfig.h): environment map and initial camera.
-    if (!game_config_.environment.empty() && !game_folder_.empty()) {
-        desc.environment = game_folder_ / game_config_.environment;
-    }
-    desc.environment_rotation_degrees = game_config_.environment_rotation_degrees;
-    if (game_config_.camera) {
-        const auto& c = *game_config_.camera;
-        desc.camera = RendererDesc::Camera{glm::vec3(c.position[0], c.position[1], c.position[2]),
-                                           glm::vec3(c.target[0], c.target[1], c.target[2])};
-    }
-    desc.exposure_ev = game_config_.exposure_ev.value_or(0.0f);
-    desc.vsync = true;
+    if (game_config_.render_scale) desc.render_scale = *game_config_.render_scale;
+    // ENGINE_AA, ENGINE_RENDER_SCALE and ENGINE_VSYNC still override these (Renderer::init).
+    desc.vsync = game_config_.vsync;
     desc.allow_screenshots = !config_.screenshot_path.empty();
     renderer_ = std::make_unique<Renderer>();
     if (!renderer_->init(window_, desc)) {
@@ -220,7 +223,15 @@ int Application::run() {
             request_quit();
         }
 
-        // Phase 4+: fixed-step simulation and the variable update go here.
+        {
+            ENGINE_PROFILE_SCOPE("Scene and scripts");
+            // Between frames: hot reload and scene switches (not steady state: may load files).
+            if (session_->apply_pending() && renderer_) renderer_->load_scene_assets(session_->render_assets());
+            const std::uint32_t steps = fixed_.advance(timer_.delta_ns());
+            for (std::uint32_t i = 0; i < steps; ++i) session_->fixed_update(fixed_.step_seconds());
+            session_->update(timer_.delta_seconds());
+            session_->build_render_world(render_world_);
+        }
 
         const bool last_frame = config_.max_frames > 0 && timer_.frame_count() >= config_.max_frames;
         if (renderer_) {
@@ -233,7 +244,7 @@ int Application::run() {
                 }
                 const float frame_ms = timer_.frame_count() > 1 ? static_cast<float>(ns_to_ms(timer_.raw_delta_ns()))
                                                                 : -1.0f;
-                renderer_->render(input_, static_cast<float>(timer_.delta_seconds()), frame_ms);
+                renderer_->render(render_world_, input_, static_cast<float>(timer_.delta_seconds()), frame_ms);
             }
         }
         ENGINE_PROFILE_FRAME();
@@ -257,6 +268,8 @@ int Application::run() {
 void Application::shutdown() {
     if (!initialized_ && !window_.is_open() && !platform_.is_initialized()) return;
     renderer_.reset();  // GPU resources and the swapchain go before the window
+    if (session_) session_->shutdown();  // scripts' on_destroy, then the scene
+    session_.reset();
     window_.destroy();
     platform_.shutdown();
     if (initialized_) ENGINE_LOG_INFO("Engine shut down");

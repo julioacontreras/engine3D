@@ -1,0 +1,112 @@
+#pragma once
+
+// Lua scripting host: one sandboxed Lua 5.4 state per scene (sol2 bindings). Runs the
+// Script components' callbacks:
+//
+//   on_start(self)            once, before the instance's first update (and after a hot reload)
+//   on_fixed_update(self, dt) every fixed simulation step (FixedTimestep), dt = step length
+//   on_update(self, dt)       every frame, dt = the frame's (clamped) delta
+//   on_destroy(self)          when the entity is destroyed or the scene unloads
+//
+// Every callback is optional. `self` is a table per instance: self.entity (the entity),
+// self.id (its id) and the script's properties from the scene file (self.speed, ...);
+// scripts may store their own state in it.
+//
+// Error policy: a Lua error never reaches the engine. It is logged with file:line and a
+// traceback, and that one instance is disabled until its script is reloaded. A callback
+// that runs too long (an endless loop) is stopped by an instruction budget the same way.
+//
+// Sandbox: no io, os.execute and friends, loadfile, dofile, load, string.dump, debug or
+// package. require() loads modules from the game's scripts/ folder only. The API is
+// listed in engine/scripting/README.md.
+//
+// Lua and sol2 types stay inside engine/scripting/ (pimpl).
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+
+#include <entt/entity/fwd.hpp>
+
+namespace engine {
+
+class AssetManager;
+class Input;
+class Scene;
+
+// Clock values the `time` API returns; the owner updates them each frame.
+struct ScriptTime {
+    double delta = 0.0;        // this frame's delta (s), clamped
+    double fixed_delta = 0.0;  // fixed step length (s)
+    double elapsed = 0.0;      // time since the scene started (s), sum of clamped deltas
+    std::uint64_t frame = 0;   // frames since the scene started
+};
+
+// Services the scripting API uses. Pointers are borrowed and must outlive the host;
+// any of them may be null (the API then reports "not available" or neutral values).
+struct ScriptContext {
+    std::filesystem::path game_folder;  // scripts and require() resolve inside it
+    const Input* input = nullptr;
+    const ScriptTime* time = nullptr;
+    AssetManager* assets = nullptr;  // scene.spawn with a mesh_renderer uses already loaded models only
+    // scene.load(path): the owner switches scenes between frames. Null = unavailable.
+    std::function<void(const std::string& path)> request_scene_load;
+    // input.set_mouse_captured(on): hides the cursor and reports relative motion (mouse
+    // look). Returns whether it worked. Null = unavailable.
+    std::function<bool(bool)> set_mouse_captured;
+    // hud.text(...) appends lines here; the owner clears it every frame and shows it.
+    std::string* overlay_text = nullptr;
+    // Called for entities created by scene.spawn (for example to resolve their assets).
+    std::function<void(entt::entity)> on_spawned;
+    // Instruction budget per callback (endless-loop protection); 0 = unlimited.
+    std::uint64_t instruction_budget = 200'000'000;
+};
+
+class ScriptHost {
+public:
+    ScriptHost();
+    ~ScriptHost();
+    ScriptHost(const ScriptHost&) = delete;
+    ScriptHost& operator=(const ScriptHost&) = delete;
+
+    // Creates the Lua state for `scene` and queues every Script component for start.
+    bool init(Scene& scene, ScriptContext context);
+    // Runs on_destroy for every live instance and closes the Lua state.
+    void shutdown();
+    bool initialized() const { return impl_ != nullptr; }
+
+    // Creates instances for queued Script components (scene load, scene.spawn) and runs
+    // their on_start. Cheap when nothing is queued.
+    void start_pending();
+    void fixed_update(double dt);
+    void update(double dt);
+
+    // The entity is about to be destroyed: runs its on_destroy and frees the instance.
+    void on_entity_destroyed(entt::entity e);
+    // Queues an entity's Script component for start (after it was added from C++).
+    void queue_start(entt::entity e);
+
+    // Hot reload: re-reads `game_path` (for example "scripts/rotate.lua"), rebuilds every
+    // instance that uses it (or every instance, if it is a module loaded by require) and
+    // runs on_start again; entity state (transforms, components) is kept. Returns the
+    // number of instances reloaded.
+    std::size_t reload_script(std::string_view game_path);
+
+    // Runs a chunk in a fresh sandboxed environment (tests, debugging). Returns false and
+    // sets `error` on a Lua error.
+    bool run_string(std::string_view code, std::string_view chunk_name, std::string* error = nullptr);
+
+    std::size_t instance_count() const;  // live instances
+    std::size_t disabled_count() const;  // instances disabled by an error
+    std::size_t error_count() const;     // errors logged since init
+
+    struct Impl;
+
+private:
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace engine

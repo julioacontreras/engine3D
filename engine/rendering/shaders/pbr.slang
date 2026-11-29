@@ -82,19 +82,21 @@ struct ForwardOutput
 [shader("vertex")]
 VSOutput vertexMain(VSInput input)
 {
-    // Node transforms are baked into the vertices at load time (no scene graph yet).
+    // Node transforms of the glTF file are baked into the vertices at load time; frame.model
+    // places the instance in the world (Phase 4: one instance; see ShaderTypes.h).
     VSOutput output;
-    float4 world = float4(input.position, 1.0);
+    float4 local = float4(input.position, 1.0);
+    float4 world = mul(frame.model, local);
     output.position = mul(frame.viewProj, world);
-    output.worldPosition = input.position;
-    output.normal = input.normal;
-    output.tangent = input.tangent;
+    output.worldPosition = world.xyz;
+    output.normal = normalize(mul(frame.normalModel, float4(input.normal, 0.0)).xyz);
+    output.tangent = float4(normalize(mul(frame.model, float4(input.tangent.xyz, 0.0)).xyz), input.tangent.w);
     output.uv = input.uv;
     output.viewDepth = -mul(frame.view, world).z;
-    // Static geometry: the previous position is the same world point seen by the previous
-    // camera. Moving objects (Phase 4) need their previous transform here.
+    // Motion vectors: this frame's position against the previous frame's transform seen by
+    // the previous camera.
     output.currentClip = mul(frame.unjitteredViewProj, world);
-    output.previousClip = mul(frame.prevUnjitteredViewProj, world);
+    output.previousClip = mul(frame.prevUnjitteredViewProj, mul(frame.prevModel, local));
     return output;
 }
 

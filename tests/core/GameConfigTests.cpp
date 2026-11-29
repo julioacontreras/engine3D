@@ -1,5 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
-#include <array>
+#include <string>
 
 #include "core/GameConfig.h"
 
@@ -10,7 +10,7 @@ TEST_CASE("Reads name, window title and size", "[gameconfig]") {
         "name": "Hello",
         "start_scene": "scenes/main.json",
         "window": { "title": "Hello Engine", "width": 1600, "height": 900 },
-        "settings": { "vsync": true, "list": [1, 2.5, -3e2, null, "x"] }
+        "render": { "anti_aliasing": "upscaler", "render_scale": 0.5, "vsync": false }
     })");
     REQUIRE(r.ok());
     REQUIRE(r.warnings.empty());
@@ -21,6 +21,10 @@ TEST_CASE("Reads name, window title and size", "[gameconfig]") {
     REQUIRE(r.name_from_file);
     REQUIRE(r.title_from_file);
     REQUIRE(r.size_from_file);
+    REQUIRE(r.config.start_scene == "scenes/main.json");
+    REQUIRE(r.config.anti_aliasing == GameConfig::AntiAliasing::Upscaler);
+    REQUIRE(r.config.render_scale == 0.5f);
+    REQUIRE_FALSE(r.config.vsync);
 }
 
 TEST_CASE("Missing fields fall back to defaults; the title falls back to the name", "[gameconfig]") {
@@ -72,68 +76,46 @@ TEST_CASE("Invalid JSON is reported with a position", "[gameconfig]") {
     REQUIRE(r.error.starts_with("line 2"));
 }
 
-TEST_CASE("preview_model is read as a string (temporary Phase 2 key)", "[gameconfig]") {
-    auto r = parse_game_config(R"({ "preview_model": "assets/Bottle/Bottle.glb" })");
-    REQUIRE(r.ok());
+TEST_CASE("Render settings: defaults, values and bad values", "[gameconfig]") {
+    auto r = parse_game_config("{}");
+    REQUIRE(r.config.anti_aliasing == GameConfig::AntiAliasing::Default);
+    REQUIRE_FALSE(r.config.render_scale.has_value());
+    REQUIRE(r.config.vsync);
+    REQUIRE(r.config.start_scene.empty());
+
+    r = parse_game_config(R"({ "render": { "anti_aliasing": "taa" } })");
     REQUIRE(r.warnings.empty());
-    REQUIRE(r.config.preview_model == "assets/Bottle/Bottle.glb");
+    REQUIRE(r.config.anti_aliasing == GameConfig::AntiAliasing::Taa);
+    r = parse_game_config(R"({ "render": { "anti_aliasing": "off" } })");
+    REQUIRE(r.config.anti_aliasing == GameConfig::AntiAliasing::Off);
 
-    r = parse_game_config(R"({ "preview_model": 3 })");
+    r = parse_game_config(R"({ "render": { "anti_aliasing": "fxaa", "render_scale": 2, "vsync": "yes" } })");
     REQUIRE(r.ok());
-    REQUIRE(r.warnings.size() == 1);
-    REQUIRE(r.config.preview_model.empty());
+    REQUIRE(r.warnings.size() == 3);
+    REQUIRE(r.warnings[0].starts_with("render.anti_aliasing: "));
+    REQUIRE(r.warnings[1].starts_with("render.render_scale: "));
+    REQUIRE(r.warnings[2].starts_with("render.vsync: "));
+    REQUIRE(r.config.anti_aliasing == GameConfig::AntiAliasing::Default);
+    REQUIRE_FALSE(r.config.render_scale.has_value());
+    REQUIRE(r.config.vsync);
 
-    r = parse_game_config("{}");
-    REQUIRE(r.config.preview_model.empty());
-}
-
-TEST_CASE("environment is read as a string (temporary Phase 3 key)", "[gameconfig]") {
-    auto r = parse_game_config(R"({ "environment": "assets/sky.hdr" })");
-    REQUIRE(r.ok());
-    REQUIRE(r.warnings.empty());
-    REQUIRE(r.config.environment == "assets/sky.hdr");
-
-    r = parse_game_config(R"({ "environment": "a.hdr", "environment_rotation": -75.5 })");
-    REQUIRE(r.warnings.empty());
-    REQUIRE(r.config.environment_rotation_degrees == -75.5f);
-    r = parse_game_config(R"({ "environment_rotation": "x" })");
-    REQUIRE(r.warnings.size() == 1);
-    REQUIRE(r.config.environment_rotation_degrees == 0.0f);
-
-    r = parse_game_config(R"({ "environment": "" })");
-    REQUIRE(r.ok());
-    REQUIRE(r.warnings.size() == 1);
-    REQUIRE(r.config.environment.empty());
-}
-
-TEST_CASE("camera position, target and exposure (temporary Phase 3 key)", "[gameconfig]") {
-    auto r = parse_game_config(R"({ "camera": { "position": [1, 2.5, -3], "target": [0, 1, 0], "exposure": -1.5 } })");
-    REQUIRE(r.ok());
-    REQUIRE(r.warnings.empty());
-    REQUIRE(r.config.camera.has_value());
-    REQUIRE(r.config.camera->position == std::array<float, 3>{1.0f, 2.5f, -3.0f});
-    REQUIRE(r.config.camera->target == std::array<float, 3>{0.0f, 1.0f, 0.0f});
-    REQUIRE(r.config.exposure_ev == -1.5f);
-
-    // Exposure alone is fine; position without target is not.
-    r = parse_game_config(R"({ "camera": { "exposure": 2 } })");
-    REQUIRE(r.warnings.empty());
-    REQUIRE_FALSE(r.config.camera.has_value());
-    REQUIRE(r.config.exposure_ev == 2.0f);
-
-    r = parse_game_config(R"({ "camera": { "position": [1, 2, 3] } })");
-    REQUIRE(r.warnings.size() == 1);
-    REQUIRE_FALSE(r.config.camera.has_value());
-
-    r = parse_game_config(R"({ "camera": { "position": [1, 2], "target": [0, 0, 0], "exposure": "x" } })");
+    r = parse_game_config(R"({ "render": 1, "start_scene": "" })");
     REQUIRE(r.warnings.size() == 2);
-    REQUIRE_FALSE(r.config.camera.has_value());
-    REQUIRE_FALSE(r.config.exposure_ev.has_value());
+    REQUIRE(r.config.start_scene.empty());
+}
 
-    r = parse_game_config(R"({ "camera": { "position": [1, 1, 1], "target": [1, 1, 1] } })");
-    REQUIRE(r.warnings.size() == 1);
-    REQUIRE_FALSE(r.config.camera.has_value());
+TEST_CASE("Unknown keys warn with their key path", "[gameconfig]") {
+    const auto r = parse_game_config(R"({ "nmae": "x", "window": { "titel": "y" } })");
+    REQUIRE(r.ok());
+    REQUIRE(r.warnings.size() == 2);
+    REQUIRE(r.warnings[0].starts_with("nmae: unknown key"));
+    REQUIRE(r.warnings[1].starts_with("window.titel: unknown key"));
+}
 
-    r = parse_game_config(R"({ "camera": 5 })");
-    REQUIRE(r.warnings.size() == 1);
+TEST_CASE("Removed Phase 2-3 keys warn and are ignored", "[gameconfig]") {
+    const auto r = parse_game_config(
+        R"({ "preview_model": "a.glb", "environment": "b.hdr", "environment_rotation": 3, "camera": {} })");
+    REQUIRE(r.ok());
+    REQUIRE(r.warnings.size() == 4);
+    for (const auto& w : r.warnings) REQUIRE(w.find("removed") != std::string::npos);
 }

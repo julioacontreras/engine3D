@@ -37,6 +37,11 @@ struct FrameData
     float4 renderSize;          // internal resolution: xy pixels, zw 1 / pixels
     float4 jitter;              // xy this frame's projection jitter in NDC units, zw previous frame's
     float4 aoParams;            // x SSAO enabled, y strength (power), z AO texture width, w height
+    // Phase 4 stopgap: transform of the one drawn model instance (moves to per-draw data
+    // when the renderer draws every instance).
+    float4x4 model;             // model to world
+    float4x4 prevModel;         // previous frame's model to world (motion vectors)
+    float4x4 normalModel;       // inverse transpose of model
     Light lights[kMaxLights];
 };
 

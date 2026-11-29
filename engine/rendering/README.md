@@ -13,6 +13,7 @@ temporal upscaling, bloom, shader hot reloading). Build wiring is in `engine/CMa
 | `rhi/Device.h` | `rhi::Device` (resources, swapchain, frames, load-time work) and `rhi::CommandList`. Portable. |
 | `rhi/HandlePool.h` | Slot pool behind the handles, for backends only. |
 | `metal/MetalDevice.mm` | Metal backend (Objective-C++, ARC). The only place Metal types appear. |
+| `RenderWorld.h` | The scene-to-renderer interface: `SceneRenderAssets` (models + environment, once per scene load) and `RenderWorld` (mesh instances with world and previous world matrices, camera, lights, script text; every frame). Plain data, no ECS types. |
 | `Renderer.h/.cpp` | The frame: shadow, forward (HDR) and output passes; scene, materials, lights, overlay, screenshots. |
 | `ShaderTypes.h` | C++ mirrors of the shader uniform structs. |
 | `GltfLoader.h/.cpp` | fastgltf loader: meshes with tangents (MikkTSpace fallback), PBR materials, KTX2 textures, punctual lights. |
@@ -457,7 +458,8 @@ thread inserts). Vulkan: the same mutex; `vkCreate*Pipelines` is thread-safe per
 
 ## Development overrides (environment variables)
 
-Read once at startup by the renderer, until game.json / command-line options exist for them:
+Read once at startup by the renderer. `ENGINE_AA`, `ENGINE_RENDER_SCALE` and `ENGINE_VSYNC`
+override game.json's `render.anti_aliasing`, `render.render_scale` and `render.vsync`:
 `ENGINE_AA=off|taa|metalfx`, `ENGINE_RENDER_SCALE=0.34..1`, `ENGINE_BLOOM=0|1`,
 `ENGINE_SSAO=0|1`, `ENGINE_DEBUG_VIEW=n`, `ENGINE_CAMERA_MOTION=1` (slow automatic orbit, to
 judge ghosting), `ENGINE_VSYNC=0` (uncapped: see measurements), `ENGINE_SHADER_SOURCE_DIR`.
@@ -558,11 +560,33 @@ Left drag orbits, right/middle drag pans, the wheel zooms, W/A/S/D/Q/E move, F f
 `engine <game> --frames N --screenshot out.png` saves the last frame, including the overlay, as
 PNG. The swapchain is then created readable (`framebufferOnly = NO`).
 
-## Temporary game.json keys
+## Scene input (Phase 4)
 
-Until Phase 4 brings scenes: `preview_model`, `environment`, `environment_rotation` and
-`camera` (`position`, `target`, `exposure`); see `engine/core/GameConfig.h` and
-`examples/README.md`. They will be removed when scenes exist.
+The renderer no longer reads game.json keys for content. `GameSession` (engine/runtime) builds
+the input from the scene (see `RenderWorld.h`):
+
+- `Renderer::init(desc)` loads `desc.scene` (a `SceneRenderAssets`). `load_scene_assets()`
+  replaces it between frames on a scene switch or hot reload. It waits for the GPU, keeps the
+  environment and the model when their paths did not change, and runs the warm-up frame again.
+- `Renderer::render(world, ...)`: each frame's `RenderWorld`.
+
+Phase 4 stopgaps (TODO(render-engineer)):
+
+- Only the **first model** in `SceneRenderAssets::models` is loaded. Only its **first
+  instance** in `RenderWorld::meshes` is drawn (a warning is logged once). Its transform
+  comes in `FrameData::model / prev_model / normal_model` (`ShaderTypes.h`,
+  `include/common.slang`). The PBR vertex shader applies it, including motion vectors from
+  the previous transform. The shadow pass gets `cascade_view_proj * model` in
+  `ShadowPassData`. Culling and the cascade bounds use the model's bounds transformed by
+  the instance matrix. Per-instance data, every model, `mesh_index` and the scene lights'
+  `casts_shadows` are still to do.
+- Camera: the scene camera is applied to the orbit camera when it changes. When a script
+  moves it after the first frame, the scene camera drives the view and the orbit controls
+  are off until the next scene. The far plane is ignored (infinite reverse Z).
+- Lights: the first directional light replaces the environment's sun for the frame. Its
+  intensity is in lux, but the automatic exposure is still calibrated from the environment
+  only. Point and spot lights follow the model's glTF lights (8 in total).
+- `RenderWorld::overlay_text` (Lua `hud.text`) is drawn by `DebugOverlay::build_text_window`.
 
 ## Available includes
 
