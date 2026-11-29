@@ -39,12 +39,15 @@ struct FrameData {
     glm::vec4 render_size;    // xy internal resolution, zw reciprocal
     glm::vec4 jitter;         // xy NDC jitter this frame, zw previous frame
     glm::vec4 ao_params;      // x SSAO on, y strength, zw AO texture size
-    // Phase 4 stopgap: the transform of the one drawn model instance (TODO(render-engineer):
-    // per-instance transforms in per-draw data when the renderer draws every instance).
-    glm::mat4 model;          // model to world
-    glm::mat4 prev_model;     // previous frame's model to world (motion vectors)
-    glm::mat4 normal_model;   // inverse transpose of model (normals)
     Light lights[kMaxLights];
+};
+
+// Per drawn instance (b2 in pbr.slang and shadow.slang): one 256-byte slot of the instance
+// ring per visible instance per frame, shared by the shadow, prepass and forward draws.
+struct InstanceData {
+    glm::mat4 model;         // model to world
+    glm::mat4 prev_model;    // previous frame's model to world (motion vectors)
+    glm::mat4 normal_model;  // inverse transpose of model's upper 3x3 (normals)
 };
 
 struct MaterialData {
@@ -69,6 +72,7 @@ struct SsaoParams {
     glm::vec4 size;     // xy AO resolution, zw 1 / AO resolution
     glm::vec4 params;   // x falloff fraction, y max radius (AO texels), z slice count, w steps per side
     glm::uvec4 frame;   // x frame index, y unused
+    glm::vec4 depth;    // x near / far (0 = infinite far plane), for depth linearization
 };
 
 struct TaaParams {
@@ -88,5 +92,6 @@ struct IblParams {
 
 static_assert(sizeof(FrameData) % 16 == 0);
 static_assert(sizeof(Light) == 64);
+static_assert(sizeof(InstanceData) == 192);
 
 }  // namespace engine::gpu

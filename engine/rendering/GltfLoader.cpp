@@ -279,6 +279,8 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
 
     bool warned_missing_normals = false;
     std::vector<std::uint32_t> prim_indices;
+    out.meshes.resize(asset.meshes.size());
+    for (std::size_t i = 0; i < asset.meshes.size(); ++i) out.meshes[i].name = std::string(asset.meshes[i].name);
     fastgltf::iterateSceneNodes(asset, scene, fastgltf::math::fmat4x4(), [&](fastgltf::Node& node,
                                                                               const fastgltf::math::fmat4x4& m) {
         const glm::mat4 world = to_glm(m);
@@ -298,6 +300,12 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
             out.lights.push_back(light);
         }
         if (!node.meshIndex) return;
+        const auto node_index = static_cast<std::uint32_t>(&node - asset.nodes.data());
+        ModelMesh& mesh_info = out.meshes[*node.meshIndex];
+        if (mesh_info.first_node == ~0u) {
+            mesh_info.first_node = node_index;
+            mesh_info.node_world = world;
+        }
         const glm::mat3 linear(world);
         const glm::mat3 normal_matrix = glm::transpose(glm::inverse(linear));
         const bool mirrored = glm::determinant(linear) < 0.0f;
@@ -372,6 +380,8 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
             p.first_index = static_cast<std::uint32_t>(out.indices.size());
             p.index_count = static_cast<std::uint32_t>(prim_indices.size());
             p.material = material;
+            p.mesh = static_cast<std::uint32_t>(*node.meshIndex);
+            p.node = node_index;
             p.bounds_min = glm::vec3(std::numeric_limits<float>::max());
             p.bounds_max = glm::vec3(std::numeric_limits<float>::lowest());
             for (std::uint32_t i : prim_indices) {

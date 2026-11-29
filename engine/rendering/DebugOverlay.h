@@ -53,16 +53,17 @@ struct OverlayInfo {
     std::uint32_t height = 0;
     std::uint32_t render_width = 0;  // internal (HDR) resolution
     std::uint32_t render_height = 0;
-    std::uint32_t triangles = 0;
+    std::uint32_t triangles = 0;     // main-view triangles after culling, last frame
     std::uint32_t draws = 0;         // main-view draws after culling, last frame
     std::uint32_t shadow_draws = 0;  // all cascades, last frame
     const char* model = "";
     const char* environment = "";
     const char* texture_format = "";  // GPU format KTX2/Basis textures are transcoded to
     const char* anti_aliasing = "";   // e.g. "MetalFX x1.49" or "TAA"
+    const char* camera = "";          // which camera drives the view
     double gpu_memory_mb = 0.0;       // Device::allocated_memory_bytes()
     double texture_memory_mb = 0.0;   // material textures
-    // GPU time per pass group of the last completed frame (ms, < 0 = unknown).
+    // GPU time per pass group, moving average over ~0.5 s (ms, < 0 = not measured).
     static constexpr std::size_t kMaxPassGroups = 8;
     std::array<const char*, kMaxPassGroups> pass_names{};
     std::array<float, kMaxPassGroups> pass_ms{};
@@ -130,9 +131,11 @@ public:
     void build_stats_window(const FrameHistory& history, const OverlayInfo& info);
     // Collapsible "Rendering" window with exposure, lighting, shadow and debug controls.
     void build_settings_window(RenderSettings& settings);
-    // Phase 4 stopgap for script text (hud.text in Lua): a small panel at the top centre.
-    // Does nothing for empty text. TODO(render-engineer): real in-game text when UI exists.
-    void build_text_window(std::string_view text);
+    // Game HUD for script text (hud.text in Lua): large text on a subtle panel at the top
+    // centre, drawn whether or not the debug windows are. With `debug_windows` visible it
+    // moves below the stats window if they would overlap. Does nothing for empty text.
+    // Call after build_stats_window().
+    void build_hud(std::string_view text, bool debug_windows);
 
     // Finishes the ImGui frame and copies vertices/indices into this frame's region.
     // Call after Device::begin_frame() and before recording.
@@ -149,6 +152,10 @@ private:
     rhi::GraphicsPipelineHandle pipeline_;
     rhi::ShaderLibraryHandle shaders_;
     rhi::TextureHandle font_texture_;
+    void* hud_font_ = nullptr;  // ImFont*: the HUD's larger font, baked into the same atlas
+    // Stats window rectangle (points) of the current frame, for HUD placement.
+    float stats_right_ = 0.0f, stats_bottom_ = 0.0f;
+    bool stats_visible_ = false;
     rhi::SamplerHandle sampler_;
     rhi::BufferHandle vertex_buffer_;  // frames_in_flight regions of kMaxVertices
     rhi::BufferHandle index_buffer_;   // frames_in_flight regions of kMaxIndices

@@ -14,18 +14,19 @@ temporal upscaling, bloom, shader hot reloading). Build wiring is in `engine/CMa
 | `rhi/HandlePool.h` | Slot pool behind the handles, for backends only. |
 | `metal/MetalDevice.mm` | Metal backend (Objective-C++, ARC). The only place Metal types appear. |
 | `RenderWorld.h` | The scene-to-renderer interface: `SceneRenderAssets` (models + environment, once per scene load) and `RenderWorld` (mesh instances with world and previous world matrices, camera, lights, script text; every frame). Plain data, no ECS types. |
-| `Renderer.h/.cpp` | The frame: shadow, forward (HDR) and output passes; scene, materials, lights, overlay, screenshots. |
+| `Renderer.h/.cpp` | The frame: shadow, forward (HDR) and output passes; models, instances, draw lists, materials, lights, camera, overlay, screenshots. |
+| `DrawCulling.h` | Bounding boxes, frustum planes (reverse Z, optional far plane), culling, per-instance GPU data, draw sort key (header-only, unit tested). |
 | `ShaderTypes.h` | C++ mirrors of the shader uniform structs. |
 | `GltfLoader.h/.cpp` | fastgltf loader: meshes with tangents (MikkTSpace fallback), PBR materials, KTX2 textures, punctual lights. |
 | `TextureLoader.h/.cpp` | PNG/JPEG (stb) and KTX2/Basis Universal (libktx) decoding to GPU-ready mips. |
 | `Environment.h/.cpp` | Equirectangular HDR -> IBL maps on the GPU at load time; sun extraction; environment rotation. |
 | `ShadowCascades.h/.cpp` | Stable cascade splits and light matrices (pure math, unit tested). |
-| `Camera.h/.cpp` | Reverse-Z projection and orbit camera (glm). |
+| `Camera.h/.cpp` | Reverse-Z projection (infinite or finite far plane) and orbit camera (glm). |
 | `Image.h/.cpp` | stb_image decode (LDR and HDR), sRGB-correct mip generation, PNG writing. The only stb implementation TU. |
 | `UniformRing.h/.cpp` | Per-frame linear allocator for uniform data. |
 | `TemporalJitter.h/.cpp` | Halton (2, 3) sub-pixel jitter and jittered projections (pure math, unit tested). |
 | `ShaderHotReload.h/.cpp` | Debug-build shader watcher: recompiles on a worker thread, swaps pipelines between frames. |
-| `DebugOverlay.h/.cpp` | Dear ImGui overlay: frame stats, per-pass GPU times, memory, "Rendering" settings window. |
+| `DebugOverlay.h/.cpp` | Dear ImGui overlay: frame stats, per-pass GPU times, memory, "Rendering" settings window, and the game HUD (`hud.text`). |
 | `shaders/*.slang` | `pbr`, `shadow`, `sky`, `ssao_depth`, `ssao_gtao`, `ssao_blur`, `taa`, `bloom`, `tonemap`, `ibl_equirect`, `ibl_convolve`, `ibl_brdf_lut`, `imgui`, `triangle`. |
 | `shaders/include/common.slang` | Shared BRDF, sampling, direction mappings, motion vectors and the frame uniform layout (`#include`d). |
 | `shaders/include/ssao_common.slang` | SSAO parameter block and view-space reconstruction. |
@@ -524,6 +525,25 @@ drawable timeouts); those runs were discarded. Several remaining runs show isola
 and 1 s stalls while the machine was in use; the table uses clean captures and gives ranges
 where repeats differed.
 
+## Reference measurements (Phase 4)
+
+Same machine and settings as Phase 3b (Low Power Mode off, 120 Hz display, Release, 1440p
+output and internal, TAA, vsync), 10 s Tracy capture after load (`measure2.sh` in the session
+scratch directory). Interval = time between "GPU frame ms" plot points.
+
+| Scene | GPU median | Interval mean / p99 / max | > 16.6 ms | CPU "Record scene" mean / max | Culling + draw lists mean / max | footprint |
+|---|---|---|---|---|---|---|
+| Sponza, before (42e3df6) | 5.94 ms | 8.33 / 9.42 / 9.87 ms | 0 | 0.61 / 1.31 ms | - | 871 MB |
+| Sponza, after | 5.91 ms | 8.35 / 9.46 / 15.4 ms | 0 | 0.72 / 1.41 ms | 0.025 / 0.056 ms | 877 MB |
+| Stress: Sponza + 50 WaterBottles (x3 scale) floating and spinning, scripted camera dolly, one bottle destroyed and respawned every 0.2 s | 5.95 ms | 8.33 / 10.09 / 10.78 ms | 0 | 0.82 / 1.50 ms | 0.048 / 0.151 ms | 1085 MB |
+
+Per pass, stress scene: shadows 1.49, depth 0.23, SSAO 0.66, forward 1.59, TAA 1.18, bloom
+0.39, output 0.38 ms; 116 main-view draws, 505 shadow draws, ~426k triangles drawn. The 50
+bottles cost ~0.4 ms of shadow and ~0.05 ms of depth time; the GPU total is unchanged because
+the clock governor raises clocks (see "Reading the numbers"). No instance-ring or draw-list
+growth was logged. CPU per frame stays far below the 8.3 ms interval, so GPU instancing is not
+needed at this scale.
+
 ## Shaders
 
 Slang only, compiled ahead of time by `engine_add_shaders()` into `<build>/engine/shaders/`
@@ -538,7 +558,11 @@ and shared include files to `ENGINE_SHADER_INCLUDES` (every shader output depend
   uniform data go into preallocated per-frame regions. Exceptions, outside steady state: a
   resize, or a change of anti-aliasing mode or render scale in the overlay, recreates the
   scene targets and the upscaler; a screenshot allocates its readback buffer and PNG data; in
-  debug builds a shader hot reload swaps in pipelines a worker thread created.
+  debug builds a shader hot reload swaps in pipelines a worker thread created; a frame with
+  more instances or draws than any before grows the instance ring or a draw list (x2, with a
+  warning in the log). Checked on the stress scene (Phase 4 measurements) with an allocation
+  counter over 300 vs 600 frames: no growth in renderer code; the per-frame allocations are
+  in Metal calls (below) and in Lua / JSON for `scene.spawn` (scene runtime).
 - Metal itself creates a command buffer, encoders and a drawable object each frame, and the
   pass-timing resolve returns an `NSData`; these are framework objects drawn from Metal's own
   pools, wrapped in `@autoreleasepool` per call.
@@ -555,38 +579,129 @@ offsets, shadow toggles and parameters, cascade visualization, anti-aliasing mod
 scale presets, sharpening and TAA weights, camera motion test, bloom and SSAO toggles and
 strengths, debug views (base color, normals, roughness/metallic, material AO, sun shadow,
 SSAO, combined AO, motion vectors), frustum culling and the NaN check.
-Left drag orbits, right/middle drag pans, the wheel zooms, W/A/S/D/Q/E move, F frames the model.
+The orbit camera (no scene camera, or F2 in debug builds): left drag orbits, right/middle
+drag pans, the wheel zooms, W/A/S/D/Q/E move, F frames the scene. F1 hides the overlay.
+
+Per-pass GPU times are a moving average over ~0.5 s. "-" means the pass was not measured:
+Metal samples timestamps at vertex/fragment stage boundaries, so a render pass with no draws
+(an empty scene's depth prepass, an empty cascade) has none, and its clear and store are
+charged to the next timed pass. (This was the "depth -1.00" seen in an empty scene.)
+
+Reading the numbers: per-pass times scale with the GPU clock, which macOS lowers when the
+GPU is lightly loaded. A light scene (one bottle) therefore shows *higher* times for its
+fixed-cost full-screen passes (TAA, bloom, tone mapping, SSAO) than Sponza does. Measured on
+the hello scene, Release, 1440p, paced at 120 Hz: TAA 1.68 ms, bloom 0.53, output 0.51 ms;
+the same frame with 600 extra bottles hidden inside the visible one (identical image, mean
+difference 0.05 levels; the extra work is only in the depth and forward passes) shows TAA
+1.03, bloom 0.45, output 0.35 ms. The TAA shader costs ~1.0-1.2 ms at 1440p at high clocks,
+as measured in Phase 3b; the "TAA 4.22 ms" of an engine-systems screenshot was a single-frame
+value of a debug build of that light scene at low clocks. Compare passes only between runs
+with similar total GPU load. Windowed macOS presents at most at the display rate even
+without vsync, so `ENGINE_VSYNC=0` no longer gives an uncapped, GPU-saturated run (the
+output pass then absorbs the wait for a drawable).
 
 `engine <game> --frames N --screenshot out.png` saves the last frame, including the overlay, as
 PNG. The swapchain is then created readable (`framebufferOnly = NO`).
 
 ## Scene input (Phase 4)
 
-The renderer no longer reads game.json keys for content. `GameSession` (engine/runtime) builds
+The renderer does not read game.json keys for content. `GameSession` (engine/runtime) builds
 the input from the scene (see `RenderWorld.h`):
 
 - `Renderer::init(desc)` loads `desc.scene` (a `SceneRenderAssets`). `load_scene_assets()`
-  replaces it between frames on a scene switch or hot reload. It waits for the GPU, keeps the
-  environment and the model when their paths did not change, and runs the warm-up frame again.
+  replaces it between frames on a scene switch or hot reload: it waits for the GPU, keeps the
+  environment and every model whose file did not change, loads the new ones, releases the
+  rest, and runs the warm-up frame again (every model drawn once, unculled, so pipelines and
+  textures see first use before the loop). The warm-up image is not used as TAA history.
 - `Renderer::render(world, ...)`: each frame's `RenderWorld`.
 
-Phase 4 stopgaps (TODO(render-engineer)):
+### Models and instances
 
-- Only the **first model** in `SceneRenderAssets::models` is loaded. Only its **first
-  instance** in `RenderWorld::meshes` is drawn (a warning is logged once). Its transform
-  comes in `FrameData::model / prev_model / normal_model` (`ShaderTypes.h`,
-  `include/common.slang`). The PBR vertex shader applies it, including motion vectors from
-  the previous transform. The shadow pass gets `cascade_view_proj * model` in
-  `ShadowPassData`. Culling and the cascade bounds use the model's bounds transformed by
-  the instance matrix. Per-instance data, every model, `mesh_index` and the scene lights'
-  `casts_shadows` are still to do.
-- Camera: the scene camera is applied to the orbit camera when it changes. When a script
-  moves it after the first frame, the scene camera drives the view and the orbit controls
-  are off until the next scene. The far plane is ignored (infinite reverse Z).
-- Lights: the first directional light replaces the environment's sun for the frame. Its
-  intensity is in lux, but the automatic exposure is still calibrated from the environment
-  only. Point and spot lights follow the model's glTF lights (8 in total).
-- `RenderWorld::overlay_text` (Lua `hud.text`) is drawn by `DebugOverlay::build_text_window`.
+Every model in `SceneRenderAssets::models` is a `GpuModel` (its own vertex, index and
+material buffers, textures, primitives sorted by pipeline and material). `model_slot_` maps
+the `RenderModelId` of a `RenderMeshInstance` to it. Per frame (`resolve_instances`), each
+instance becomes a `FrameInstance`: model, mesh selection, world and previous-world matrix,
+world bounds. Unknown model ids and bad meshes are logged a few times and skipped.
+
+- **Per-instance data**: `gpu::InstanceData` (model, previous model, normal matrix; 192
+  bytes) in one 256-byte slot of the *instance ring* (a `UniformRing` of its own, one region
+  per frame in flight), bound at `b2` in `pbr.slang` and `shadow.slang`. One slot per instance
+  that some view sees, shared by the shadow, prepass and forward draws; nothing else is
+  per-draw. The vertex shaders read `instance.model`, `instance.prevModel` (motion vectors
+  from each instance's own previous transform, so spinning objects get correct TAA
+  reprojection) and `instance.normalModel`. A degenerate matrix (scale 0) gets a finite
+  normal matrix (`pack_instance`), so shrinking an object away cannot put NaN into the TAA
+  history. `FrameData` has no model matrices any more.
+- **Culling** (`build_draw_lists`, `DrawCulling.h`): each instance's world box is tested
+  against the main view (6 planes; the far plane only when finite) and each shadow cascade
+  (`cascade_overlaps`). Models with several primitives (Sponza) are culled per primitive as
+  well. Instances with `casts_shadows = false` are left out of the cascades.
+- **Draw lists**: `main_draws_` (prepass and forward) and one list per cascade, sorted by
+  `draw_sort_key` = pipeline (pass kind), model, material, instance. Recording rebinds vertex
+  and index buffers only when the model changes, material bindings when the material changes,
+  and the instance slot when the instance changes. No GPU instancing: at this scale (tens to
+  a few hundred instances) draw submission is not the bottleneck (see measurements).
+- **No allocation**: the instance list and draw lists keep their capacity (reserved at init
+  and at scene load for the scene's models); the instance ring holds 512 instances per frame.
+  If a frame needs more, the list or ring grows geometrically (x2) and a warning is logged;
+  the ring's old buffer is released by the device when the frames that use it complete.
+- **`mesh_index` / `mesh_name`**: draws one glTF mesh: the primitives of the first node of
+  the default scene that instances it, with that node's transform removed (`inverse(node
+  world)` multiplied into the instance matrix), so the mesh sits at the entity's origin. A
+  mesh whose first node mirrors (negative determinant) is drawn where the file puts it (its
+  winding was flipped at load), with a warning. `mesh_name` is matched against the glTF
+  mesh names when `mesh_index` is -1.
+
+### Camera
+
+- When the scene has an active camera, it drives the view every frame (position, rotation,
+  `fov`, `near`, `far`), whether or not a script moves it. The orbit camera is only used
+  when the scene has no camera (it frames the instances' bounds on the first frame), and in
+  **debug builds** F2 toggles it over a scene camera (it starts from the scene camera's view;
+  F2 again returns to the scene camera). A script that reads the mouse and W/A/S/D therefore
+  never fights the orbit controls.
+- `far` > `near` gives a finite reverse-Z projection (depth 1 at near, 0 at far);
+  `far` = 0 keeps the infinite far plane. With a finite far plane the frustum gets a far
+  plane, the shadow cascades end at `far`, and the SSAO linearization uses
+  `z = near / (depth * (1 - near / far) + near / far)` (`SsaoParams::depth.x = near / far`).
+
+### Lights and exposure
+
+- The first directional light of the scene replaces the sun (the environment's, or a glTF
+  directional light of the first model that has one). Its `casts_shadows = false` turns the
+  sun's shadows off. Point and spot lights: scene lights first, then each instance's glTF
+  punctual lights (transformed by the instance), 8 in total; more are dropped with one warning.
+  Only the sun casts shadows; `casts_shadows` on point and spot lights has no effect yet.
+- **Units and calibration** (`calibrate_scene`, once on the first frame after a scene load).
+  The environment map is in relative units. The sun in use sets the absolute scale: the
+  environment counts as `sun lux / environment sun` lux per unit, which keeps the
+  photographed sun-to-sky ratio. Without a scene directional light (or glTF sun) the
+  environment's units count as lux. Rendering stays in environment units: the sun and the
+  point/spot lights are multiplied by `1 / scale` when the frame data is written, so HDR
+  values stay in the same range as before (a 100000 lux sun would otherwise push specular
+  highlights past the RGBA16F limit of 65504). The automatic base exposure maps a white
+  Lambertian surface lit by that sun and the sky to ~1. Result: the image depends on the
+  sun's direction and color, not on its absolute lux value; candela values of point and spot
+  lights are relative to it (a 200 cd lamp is invisible next to a 100000 lux sun, as in
+  reality). Emissive materials stay in environment units. The scene's `exposure` is added on
+  top. Changing the sun's intensity during play makes it brighter or darker against that
+  fixed calibration; a hot reload recalibrates. Verified: Sponza with an explicit
+  `"intensity": 100000` sun along the environment's sun direction matches the Phase 3 image
+  (mean 37.45 vs 37.43 levels, mean absolute difference 0.67, which is TAA jitter noise).
+- The calibration also fixes the shadow distance (the instances' bounds, 1-200 m) and the AO
+  radius (2% of the scene) for the scene. The cascades' depth range is the union of the
+  instances' bounds since load (only grows, so it stays put while objects move).
+
+### HUD and overlay
+
+- `RenderWorld::overlay_text` (Lua `hud.text`) is the **game HUD**: large text (the overlay's
+  font baked at 26 points, crisp at any density) centred at the top of the window on a subtle
+  rounded panel, drawn whether or not the debug overlay is visible. With the debug overlay
+  visible and too wide, it moves below the stats window so they never overlap.
+- **F1** toggles the debug overlay (stats and "Rendering" windows). `RendererDesc::
+  show_debug_overlay` sets the start state (default visible); `ENGINE_DEBUG_OVERLAY=0|1`
+  overrides it. Screenshots show what is on screen, so `ENGINE_DEBUG_OVERLAY=0` gives a clean
+  game image.
 
 ## Available includes
 

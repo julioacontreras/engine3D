@@ -1,6 +1,8 @@
 #pragma once
 
-// Phase 3 forward renderer. Owns the RHI device and every GPU resource.
+// Forward renderer. Owns the RHI device and every GPU resource. Draws every mesh instance of
+// the RenderWorld (per-instance transforms in an instance ring, culled per view and shadow
+// cascade, sorted by pipeline, model and material); see engine/rendering/README.md.
 //
 // Frame (render graph by hand for now; see engine/rendering/README.md):
 //   1. Shadow: 4 cascades of the sun into a 2D-array depth map (one pass per cascade).
@@ -19,7 +21,9 @@
 // MetalFX scaler. Exceptions, each outside steady state: a window resize or a change of
 // the anti-aliasing mode / render scale in the overlay recreates the render targets (and
 // the upscaler); a requested screenshot allocates its readback buffer and PNG memory; in
-// debug builds, a shader hot reload swaps pipelines that a worker thread compiled.
+// debug builds, a shader hot reload swaps pipelines that a worker thread compiled; more
+// instances or draws in one frame than ever before grow the instance ring or a draw list
+// (x2, logged).
 
 #include <cstdint>
 #include <filesystem>
@@ -30,6 +34,7 @@
 
 #include "rendering/Camera.h"
 #include "rendering/DebugOverlay.h"
+#include "rendering/DrawCulling.h"
 #include "rendering/Environment.h"
 #include "rendering/RenderWorld.h"
 #include "rendering/ShaderTypes.h"
@@ -56,6 +61,9 @@ struct RendererDesc {
     float render_scale = 0.67f;
     bool vsync = true;
     bool allow_screenshots = false;  // makes the swapchain readable (slightly slower)
+    // Debug overlay (stats and "Rendering" windows) visible at start; F1 toggles it. The
+    // game HUD (hud.text) is drawn either way. ENGINE_DEBUG_OVERLAY=0|1 overrides it.
+    bool show_debug_overlay = true;
 };
 
 // Per-second GPU timing summary for the application's frame log.
@@ -82,11 +90,9 @@ public:
     // The window's pixel size or density changed.
     void resize(std::uint32_t width_pixels, std::uint32_t height_pixels, float content_scale);
 
-    // Loads (or keeps, when the path is unchanged) the GPU resources of a scene: models
-    // and environment. Called between frames at scene load or switch; waits for the GPU
-    // and may allocate. Phase 4 limitation: only the first model is loaded and only its
-    // first instance in the RenderWorld is drawn (TODO(render-engineer): every model,
-    // every instance, per-instance transforms in the draw data).
+    // Loads (or keeps, when the path is unchanged) the GPU resources of a scene: every
+    // model and the environment. Called between frames at scene load or switch; waits for
+    // the GPU and may allocate. Models the new scene no longer uses are released.
     bool load_scene_assets(const SceneRenderAssets& assets);
 
     // Records and submits one frame of `world`. `cpu_frame_ms` is the last frame's
@@ -104,44 +110,120 @@ public:
 private:
     enum class PassKind : std::uint8_t { Opaque, OpaqueDoubleSided, Masked, MaskedDoubleSided, Count };
 
+    // One glTF primitive of a loaded model.
     struct DrawItem {
         std::uint32_t first_index = 0;
         std::uint32_t index_count = 0;
         std::uint32_t material = 0;
         PassKind kind = PassKind::Opaque;
-        glm::vec3 bounds_min{0.0f};  // model space
+        std::uint32_t mesh = 0;      // glTF mesh index
+        std::uint32_t node = 0;      // glTF node that instanced it
+        glm::vec3 bounds_min{0.0f};  // model space (node transforms baked in)
         glm::vec3 bounds_max{0.0f};
-        glm::vec3 world_min{0.0f};   // bounds under this frame's instance transform (culling)
-        glm::vec3 world_max{0.0f};
     };
 
     struct GpuMaterial {
         rhi::TextureHandle base_color, metallic_roughness, normal, occlusion, emissive;
-        std::size_t uniform_offset = 0;  // into material_buffer_
+        std::size_t uniform_offset = 0;  // into the model's material buffer
         bool masked = false;
+    };
+
+    // A glTF mesh that mesh_renderer.mesh can select: the primitives of its first node.
+    struct MeshInfo {
+        std::string name;
+        bool valid = false;           // a node of the default scene uses it
+        glm::mat4 unbake{1.0f};       // inverse of that node's transform (mesh-local space)
+        glm::vec3 bounds_min{0.0f};   // model space, before unbake
+        glm::vec3 bounds_max{0.0f};
+        std::uint32_t first_item = 0;  // its items are contiguous in GpuModel::mesh_items
+        std::uint32_t item_count = 0;
+    };
+
+    struct ModelPointLight {  // KHR_lights_punctual point or spot light, model space
+        gpu::Light light;
+        glm::vec3 position{0.0f};
+        glm::vec3 direction{0.0f, 0.0f, -1.0f};
+    };
+
+    // GPU resources of one model file, shared by all its instances.
+    struct GpuModel {
+        RenderModelId id = kInvalidRenderModel;
+        std::filesystem::path path;
+        std::string label;
+        rhi::BufferHandle vertex_buffer, index_buffer, material_buffer;
+        std::vector<rhi::TextureHandle> textures;
+        std::vector<GpuMaterial> materials;
+        std::vector<DrawItem> items;                // sorted by PassKind, then material
+        std::vector<std::uint32_t> mesh_items;      // item indices grouped by mesh (MeshInfo)
+        std::vector<MeshInfo> meshes;
+        std::vector<ModelPointLight> lights;
+        bool has_sun = false;
+        glm::vec3 sun_direction{0.0f, -1.0f, 0.0f}, sun_illuminance{0.0f};
+        glm::vec3 bounds_min{-1.0f}, bounds_max{1.0f};
+        std::uint32_t triangles = 0;
+        std::uint64_t texture_bytes = 0;
+        std::string texture_label;
+    };
+
+    // One drawn instance this frame (a RenderMeshInstance that resolved to a model).
+    struct FrameInstance {
+        std::uint32_t model = 0;  // index into models_
+        std::int32_t mesh = -1;   // -1 = every item of the model
+        glm::mat4 world{1.0f};    // including the mesh unbake transform
+        glm::mat4 previous_world{1.0f};
+        glm::vec3 bounds_min{0.0f}, bounds_max{0.0f};  // world space
+        bool casts_shadows = true;
+        UniformRing::Allocation data;  // InstanceData, allocated when some view sees it
+    };
+
+    // A draw of one item of one instance. Sorted by key (pipeline, model, material).
+    struct DrawRef {
+        std::uint64_t key = 0;
+        std::uint32_t instance = 0;
+        std::uint32_t item = 0;
     };
 
     // Anti-aliasing actually in use (Auto resolved, upscaler availability checked).
     enum class AaMode : std::uint8_t { Off, Taa, Upscaler };
+
+    // The view this frame: the scene camera or the orbit camera.
+    struct View {
+        glm::mat4 view{1.0f};
+        glm::vec3 position{0.0f};
+        glm::vec3 forward{0.0f, 0.0f, -1.0f};
+        float fov_y = 0.785398f;
+        float near_plane = 0.05f;
+        float far_plane = 0.0f;  // 0 = infinite
+    };
 
     bool create_render_targets(std::uint32_t output_width, std::uint32_t output_height);
     void destroy_render_targets();
     bool create_shadow_map();
     bool create_pipelines();
     bool create_default_textures();
-    bool load_model(const std::filesystem::path& path);
-    void unload_model();
-    // Per frame: picks the drawn instance, its transform and the scene camera and lights.
-    void apply_world(const RenderWorld& world);
+    bool load_model(const RenderModelAsset& asset, GpuModel& out);
+    void unload_model(GpuModel& model);
+    void update_model_labels();
+    // Per frame: resolves the RenderWorld's instances, the camera and the lights.
+    void apply_world(const RenderWorld& world, const Input& input, float dt);
+    void resolve_instances(const RenderWorld& world);
+    void apply_lights(const RenderWorld& world);
+    // First frame after a scene load: shadow distance, AO radius, exposure calibration and
+    // the orbit camera's framing, from the instances' bounds and the scene sun.
+    void calibrate_scene(const RenderWorld& world);
+    // Visibility per view and cascade, instance data and the sorted draw lists.
+    void build_draw_lists();
+    // Grows the instance ring (logged) so `count` instances fit; call before begin_frame().
+    void ensure_instance_capacity(std::size_t count);
     bool load_environment(const std::filesystem::path& path, float rotation_degrees);
     bool create_triangle();
     AaMode resolve_aa_mode(AntiAliasing requested) const;
     void start_hot_reload();
 
     void update_frame_data(float aspect);
-    // Renders one frame's passes once at load time (immediate command list) so that the
-    // first frames of the loop do not pay for first use of render targets, textures and
-    // pipelines on the GPU.
+    // Renders one frame's passes once at load time (immediate command list), with every
+    // model drawn once, so that the first frames of the loop do not pay for first use of
+    // render targets, textures and pipelines on the GPU.
     void warm_up();
     // Every pass up to (not including) the swapchain output.
     void record_scene(rhi::CommandList& cmd);
@@ -152,10 +234,14 @@ private:
     void record_resolve(rhi::CommandList& cmd);
     void record_bloom(rhi::CommandList& cmd);
     void record_output(rhi::CommandList& cmd, rhi::TextureHandle backbuffer);
-    void bind_material(rhi::CommandList& cmd, const GpuMaterial& m, bool all_textures);
+    void bind_material(rhi::CommandList& cmd, const GpuModel& model, const GpuMaterial& m, bool all_textures);
     void save_screenshot(rhi::CommandList& cmd, rhi::TextureHandle swapchain_texture);
     void fullscreen_pass(rhi::CommandList& cmd, rhi::TextureHandle target, rhi::LoadOp load, std::string_view label,
                          std::uint32_t timing_slot);
+    // Appends to a per-frame list; growth past the reserved capacity is logged (it
+    // allocates in the frame loop).
+    template <typename T>
+    void push_logged(std::vector<T>& list, const T& value, const char* what);
 
     std::unique_ptr<rhi::Device> device_;
     Window* window_ = nullptr;
@@ -224,49 +310,57 @@ private:
     rhi::TextureHandle white_srgb_, white_linear_, flat_normal_;
 
     // ---- Scene --------------------------------------------------------------------------------
-    bool has_model_ = false;   // a model is loaded
-    bool draw_model_ = false;  // this frame: the RenderWorld has an instance of it
-    RenderModelId model_id_ = kInvalidRenderModel;
-    std::filesystem::path model_path_;
+    std::vector<GpuModel> models_;              // in SceneRenderAssets order
+    std::vector<std::uint32_t> model_slot_;     // RenderModelId -> index into models_ (~0u = none)
     bool environment_loaded_ = false;
     std::filesystem::path environment_path_;
     float environment_rotation_ = 0.0f;
-    glm::mat4 model_world_{1.0f};       // this frame's instance transform
-    glm::mat4 prev_model_world_{1.0f};  // and the previous frame's (motion vectors)
-    glm::mat4 bounds_world_{0.0f};      // transform the world bounds were computed for
-    glm::vec3 model_min_{-1.0f}, model_max_{1.0f};  // model-space bounds of the loaded model
-    bool warned_instances_ = false;
-    // Scene camera last applied to the orbit camera: re-applied only when it changes, so
-    // the orbit controls keep working with a static scene camera.
-    bool scene_camera_applied_ = false;
-    // A script moved the scene camera after it was first applied: the scene camera then
-    // drives the view every frame and the orbit controls are off (until the next scene).
-    bool scene_camera_driven_ = false;
-    RenderCamera applied_camera_;
-    rhi::BufferHandle vertex_buffer_;
-    rhi::BufferHandle index_buffer_;
-    rhi::BufferHandle material_buffer_;
-    std::vector<DrawItem> draws_;  // sorted by PassKind, then material; filled at load time
-    std::vector<GpuMaterial> materials_;
-    std::vector<rhi::TextureHandle> textures_;
+    rhi::BufferHandle triangle_buffer_;          // test triangle when the scene has no model
     std::uint64_t texture_bytes_ = 0;
-    std::uint32_t triangle_count_ = 0;
-    glm::vec3 scene_min_{-1.0f}, scene_max_{1.0f};
+    std::uint32_t triangles_drawn_ = 0;
+    glm::vec3 scene_min_{-1.0f}, scene_max_{1.0f};  // world bounds of this frame's instances
+    glm::vec3 shadow_bounds_min_{-1.0f}, shadow_bounds_max_{1.0f};  // union since load (cascade depth range)
+    bool scene_calibrated_ = false;  // calibrate_scene() ran since the last scene load
+    bool warming_up_ = false;        // warm_up(): draw everything, no culling
+    std::uint32_t warned_missing_model_ = 0;  // log-once flags for bad instance references
+    bool warned_bad_mesh_ = false;
+
+    // Camera. The scene's active camera drives the view whenever the scene has one; the
+    // orbit camera is used when it has none, and (debug builds) when F2 toggles it on.
+    View view_;
+    bool scene_has_camera_ = false;
+    bool debug_camera_ = false;          // F2 (debug builds): orbit camera over a scene camera
+    bool orbit_framed_ = false;          // the orbit camera was placed for this scene
+    RenderCamera last_scene_camera_;
+    bool show_debug_overlay_ = true;     // F1
+
+    // Per-frame lists (capacity kept; growth is logged).
+    std::vector<FrameInstance> instances_;
+    std::vector<DrawRef> main_draws_;
+    std::array<std::vector<DrawRef>, kShadowCascades> shadow_draws_;
+    UniformRing instance_ring_;          // InstanceData, one 256-byte slot per drawn instance
 
     // ---- Lighting -----------------------------------------------------------------------------
     Environment environment_;
     glm::vec3 sun_direction_{0.0f, -1.0f, 0.0f};  // direction the light travels
     glm::vec3 sun_illuminance_{0.0f};
-    // Sun from the environment (or the model's glTF directional light); a scene
-    // directional light replaces it per frame.
+    bool sun_casts_shadows_ = true;
+    // Sun from the environment (or a model's glTF directional light); a scene directional
+    // light replaces it per frame.
     glm::vec3 base_sun_direction_{0.0f, -1.0f, 0.0f};
     glm::vec3 base_sun_illuminance_{0.0f};
-    bool model_has_sun_ = false;
-    glm::vec3 model_sun_direction_{0.0f}, model_sun_illuminance_{0.0f};
-    std::uint32_t model_light_count_ = 0;  // lights_[0, n) come from the model's glTF
-    float base_exposure_ev_ = 0.0f;  // automatic, from the environment's light level
+    glm::vec3 env_sun_direction_{0.0f, -1.0f, 0.0f};
+    glm::vec3 env_sun_illuminance_{0.0f};  // the environment's own sun (or default key light)
+    float env_sky_luminance_ = 0.0f;       // mean sky luminance after sun extraction
+    // Calibration (calibrate_scene): lux per environment unit, so that the environment's
+    // sun matches the scene sun; lights are multiplied by light_scale_ = 1 / that, and the
+    // automatic exposure targets the sun plus the sky.
+    float environment_scale_ = 1.0f;
+    float light_scale_ = 1.0f;
+    float base_exposure_ev_ = 0.0f;
     std::array<gpu::Light, gpu::kMaxLights> lights_{};
     std::uint32_t light_count_ = 0;
+    bool warned_lights_ = false;
 
     // ---- GPU pass timing ----------------------------------------------------------------------
     // Timing slots: one per shadow cascade, then the other passes. Only the last pass of a
@@ -281,6 +375,7 @@ private:
     static constexpr std::size_t kPassGroups = 7;  // shadows, depth, SSAO, forward, resolve, bloom, output
     std::array<double, kPassGroups> pass_sum_ms_{};
     std::uint32_t pass_frames_ = 0;
+    std::array<float, kPassGroups> pass_smoothed_ms_{};  // overlay: moving average (~0.5 s)
     void update_pass_timings();
 
     // ---- Per-frame state (no allocation) -------------------------------------------------------
@@ -288,7 +383,7 @@ private:
     CascadeSetup cascades_{};
     UniformRing::Allocation frame_alloc_;
     std::array<UniformRing::Allocation, kShadowCascades> shadow_allocs_{};
-    std::array<glm::vec4, 5> frustum_planes_{};  // main view: left, right, bottom, top, near
+    FrustumPlanes frustum_planes_{};             // main view (unjittered)
     std::uint64_t frame_counter_ = 0;            // drives the jitter sequence
     glm::vec2 jitter_pixels_{0.0f};              // this frame's jitter (x right, y down)
     glm::mat4 prev_unjittered_view_proj_{1.0f};

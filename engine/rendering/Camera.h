@@ -6,7 +6,7 @@
 // - Right-handed world and view space, +Y up, the camera looks down -Z in view space.
 // - Clip space: x, y in [-1, 1] with +Y up, depth in [0, 1] (GLM_FORCE_DEPTH_ZERO_TO_ONE).
 //   The Vulkan backend flips its viewport so the same matrices work on both APIs.
-// - Reverse Z with an infinite far plane: the near plane maps to depth 1, infinity to 0.
+// - Reverse Z: the near plane maps to depth 1, the far plane (infinity by default) to 0.
 //   Depth buffers clear to 0 and test with GreaterEqual. With a 32-bit float depth buffer
 //   this keeps precision nearly uniform with distance.
 
@@ -16,8 +16,9 @@ namespace engine {
 
 class Input;
 
-// Reverse-Z, infinite far plane, right-handed perspective projection.
-glm::mat4 perspective_reverse_z(float vertical_fov_radians, float aspect, float near_plane);
+// Reverse-Z, right-handed perspective projection. `far_plane` <= near_plane (0 by default)
+// means an infinite far plane.
+glm::mat4 perspective_reverse_z(float vertical_fov_radians, float aspect, float near_plane, float far_plane = 0.0f);
 
 struct CameraControls {
     float orbit_speed = 0.005f;   // radians per point of mouse motion

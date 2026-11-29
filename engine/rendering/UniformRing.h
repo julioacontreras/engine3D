@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string_view>
 
 #include "rendering/rhi/Device.h"
 
@@ -22,8 +23,12 @@ public:
         explicit operator bool() const { return cpu != nullptr; }
     };
 
-    bool init(rhi::Device& device, std::size_t bytes_per_frame);
+    bool init(rhi::Device& device, std::size_t bytes_per_frame, std::string_view debug_name = "Uniform ring");
     void shutdown(rhi::Device& device);
+    // Replaces the buffer with a larger one (contents are not kept); call begin_frame()
+    // again afterwards. The old buffer is released by the device when the frames in flight
+    // that read it have completed. Allocates GPU memory: scene load or logged growth only.
+    bool resize(rhi::Device& device, std::size_t bytes_per_frame);
 
     // Call once per frame after Device::begin_frame().
     void begin_frame(std::uint32_t frame_index);
@@ -38,6 +43,8 @@ public:
     }
 
     std::size_t used_bytes() const { return cursor_; }
+    std::size_t capacity_per_frame() const { return region_size_; }
+    std::size_t alignment() const { return alignment_; }
 
 private:
     rhi::BufferHandle buffer_;
@@ -47,6 +54,7 @@ private:
     std::size_t cursor_ = 0;
     std::size_t alignment_ = 256;
     bool overflow_logged_ = false;
+    std::string_view debug_name_;
 };
 
 }  // namespace engine

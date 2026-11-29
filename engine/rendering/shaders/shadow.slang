@@ -3,11 +3,19 @@
 // fragmentMasked) sample base color alpha and discard like the main pass does.
 // Reverse Z like the main view: depth 1 is nearest the light, cleared to 0.
 //
-// Bindings: b0 ShadowPassData, b1 MaterialData (masked only), t0 base color, s0 material sampler.
+// Bindings: b0 ShadowPassData, b1 MaterialData (masked only), b2 InstanceData (the drawn
+// instance; same layout as in include/common.slang), t0 base color, s0 material sampler.
 
 struct ShadowPassData
 {
     float4x4 lightViewProj;
+};
+
+struct InstanceData
+{
+    float4x4 model;
+    float4x4 prevModel;
+    float4x4 normalModel;
 };
 
 struct MaterialData
@@ -19,6 +27,7 @@ struct MaterialData
 
 [[vk::binding(0)]] ConstantBuffer<ShadowPassData> pass : register(b0);
 [[vk::binding(1)]] ConstantBuffer<MaterialData> material : register(b1);
+[[vk::binding(2)]] ConstantBuffer<InstanceData> instance : register(b2);
 [[vk::binding(16)]] Texture2D baseColorTexture : register(t0);
 [[vk::binding(32)]] SamplerState materialSampler : register(s0);
 
@@ -30,7 +39,7 @@ struct DepthInput
 [shader("vertex")]
 float4 vertexDepth(DepthInput input) : SV_Position
 {
-    return mul(pass.lightViewProj, float4(input.position, 1.0));
+    return mul(pass.lightViewProj, mul(instance.model, float4(input.position, 1.0)));
 }
 
 struct MaskedInput
@@ -49,7 +58,7 @@ struct MaskedOutput
 MaskedOutput vertexMasked(MaskedInput input)
 {
     MaskedOutput output;
-    output.position = mul(pass.lightViewProj, float4(input.position, 1.0));
+    output.position = mul(pass.lightViewProj, mul(instance.model, float4(input.position, 1.0)));
     output.uv = input.uv;
     return output;
 }

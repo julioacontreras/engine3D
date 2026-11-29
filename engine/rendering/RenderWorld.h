@@ -45,7 +45,10 @@ struct SceneRenderAssets {
 // One drawn instance of a model (MeshRenderer + Transform).
 struct RenderMeshInstance {
     RenderModelId model = kInvalidRenderModel;
-    std::int32_t mesh_index = -1;  // glTF mesh index; -1 = the whole model
+    std::int32_t mesh_index = -1;  // glTF mesh index; -1 = the whole model (or mesh_name)
+    // glTF mesh name, used when mesh_index is -1; empty = the whole model. Points into the
+    // scene runtime's component data; valid until the next frame is built.
+    std::string_view mesh_name;
     glm::mat4 world{1.0f};
     glm::mat4 previous_world{1.0f};  // last frame's world matrix (motion vectors)
     std::uint32_t entity = 0;        // opaque id for debugging and picking
