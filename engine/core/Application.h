@@ -48,9 +48,11 @@ struct ApplicationConfig {
 //   3. platform.pump_events (OS events -> Input -> EventDispatcher listeners)
 //   4. quit checks         (window close, OS quit, Escape)
 //   5. main-thread tasks   (callbacks that jobs posted with JobSystem::post_to_main)
-//      scene changes       (finished asset loads, hot reload, scene swap when the next
-//                           scene's assets are ready; reads no files except the small
-//                           scene JSON; the renderer's GPU upload still runs here)
+//      scene changes       (finished asset loads, hot reload; a loaded scene's GPU upload
+//                           starts, then advances a few ms per frame (Renderer::
+//                           update_scene_upload); the swap happens at the frame boundary
+//                           after the GPU finished it; reads no files except the small
+//                           scene JSON)
 //   6. fixed steps         (FixedTimestep at 60 Hz: scripts' on_fixed_update)
 //   7. update              (scripts' on_update, deferred destruction, world transforms)
 //   8. render              (RenderWorld from the scene; waits for a frame slot and a
@@ -90,7 +92,9 @@ private:
     void pace_frame();
     bool init_renderer();
     void run_startup_phase();
-    void upload_scene_assets();
+    void upload_scene_assets();  // blocking (startup phase)
+    void begin_scene_upload();   // asynchronous (main loop)
+    void poll_scene_upload();
 
     ApplicationConfig config_;
     GameConfig game_config_;
@@ -117,6 +121,8 @@ private:
     std::int64_t hitch_threshold_ns_ = 0;  // frames slower than this are logged as hitches
     std::int64_t next_frame_ns_ = 0;
     std::uint64_t clamped_frames_ = 0;
+    bool upload_in_flight_ = false;     // the renderer is uploading render_assets()
+    std::uint64_t upload_serial_ = 0;   // GameSession::render_assets_serial() of that upload
     bool initialized_ = false;
     bool quit_requested_ = false;
 };

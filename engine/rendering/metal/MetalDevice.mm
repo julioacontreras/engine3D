@@ -24,6 +24,10 @@
 // - Thread safety (shader hot reload): the shader library and pipeline pools are guarded
 //   by shader_mutex_, held only around pool access, never during Metal compilation. The
 //   command list looks pipelines up under the same mutex (uncontended: tens of ns).
+// - Background work (scene uploads, IBL precomputation): a second MTLCommandQueue. Its
+//   command buffers are kept in a 16-entry ring; completion is polled from their status
+//   (no completion handlers, so nothing is allocated per submit beyond the command buffer).
+//   Consecutive copies share one blit encoder.
 // - Temporal upscaling: MTLFXTemporalScaler, created with synchronous initialization;
 //   upscale() encodes it into the frame's command buffer between passes.
 
@@ -264,14 +268,23 @@ public:
     void upscale(UpscalerHandle upscaler, const UpscaleParams& params) override;
     void copy_texture_to_buffer(TextureHandle src, BufferHandle dst, std::size_t dst_offset,
                                 std::size_t row_pitch) override;
+    void copy_buffer(BufferHandle src, std::size_t src_offset, BufferHandle dst, std::size_t dst_offset,
+                     std::size_t size) override;
+    void copy_buffer_to_texture(BufferHandle src, std::size_t src_offset, std::size_t row_pitch, TextureHandle dst,
+                                std::uint32_t mip, std::uint32_t layer, std::uint32_t y,
+                                std::uint32_t height) override;
     void push_debug_group(std::string_view name) override;
     void pop_debug_group() override;
 
 private:
     NSString* label(std::string_view s);
+    // The blit encoder shared by consecutive copies; any other command ends it.
+    id<MTLBlitCommandEncoder> blit();
+    void end_blit();
 
     MetalDevice& device_;
     id<MTLCommandBuffer> cb_ = nil;
+    id<MTLBlitCommandEncoder> blit_ = nil;
     id<MTLRenderCommandEncoder> encoder_ = nil;
     id<MTLComputeCommandEncoder> compute_ = nil;
     MTLComputePassDescriptor* compute_desc_ = nil;  // reused for every compute pass
@@ -304,7 +317,7 @@ private:
 
 class MetalDevice final : public Device {
 public:
-    MetalDevice() : cmd_(*this), immediate_cmd_(*this) {}
+    MetalDevice() : cmd_(*this), immediate_cmd_(*this), background_cmd_(*this) {}
     ~MetalDevice() override;
 
     bool init(const DeviceDesc& desc);
@@ -351,6 +364,16 @@ public:
     std::uint64_t allocated_memory_bytes() const override { return device_.currentAllocatedSize; }
     CommandList& begin_immediate() override;
     bool submit_immediate(double* gpu_ms) override;
+    CommandList& begin_background() override;
+    std::uint64_t submit_background() override;
+    bool background_complete(std::uint64_t ticket) override;
+    void wait_background(std::uint64_t ticket) override;
+    double background_gpu_ms(std::uint64_t ticket) const override {
+        if (ticket == 0 || ticket > background_completed_ || background_completed_ - ticket >= kBackgroundSlots) {
+            return -1.0;
+        }
+        return background_ms_[ticket % kBackgroundSlots];
+    }
 
     void* mapped_data(BufferHandle h) override {
         MetalBuffer* b = buffers_.get(h);
@@ -435,6 +458,17 @@ private:
     MetalCommandList cmd_;
     MetalCommandList immediate_cmd_;
     bool in_immediate_ = false;
+
+    // Background queue
+    static constexpr std::uint64_t kBackgroundSlots = 16;
+    void poll_background();
+    id<MTLCommandQueue> background_queue_ = nil;
+    MetalCommandList background_cmd_;
+    bool in_background_ = false;
+    std::uint64_t background_submitted_ = 0;  // last ticket handed out
+    std::uint64_t background_completed_ = 0;  // every ticket <= this has finished
+    std::array<id<MTLCommandBuffer>, kBackgroundSlots> background_cbs_{};
+    std::array<double, kBackgroundSlots> background_ms_{};
     std::uint32_t frames_in_flight_ = 3;
     std::uint32_t frame_index_ = 0;
     std::uint64_t frame_number_ = 0;     // frames begun; frame N signals N when it completes
@@ -474,7 +508,19 @@ NSString* MetalCommandList::label(std::string_view s) {
     return to_ns(s);  // cache full: correct, but allocates
 }
 
+id<MTLBlitCommandEncoder> MetalCommandList::blit() {
+    if (blit_ == nil && cb_ != nil) blit_ = [cb_ blitCommandEncoder];
+    return blit_;
+}
+
+void MetalCommandList::end_blit() {
+    if (blit_ == nil) return;
+    [blit_ endEncoding];
+    blit_ = nil;
+}
+
 void MetalCommandList::finish() {
+    end_blit();
     if (encoder_ != nil) end_render_pass();
     if (compute_ != nil) end_compute_pass();
     while (debug_depth_ > 0) pop_debug_group();
@@ -482,6 +528,7 @@ void MetalCommandList::finish() {
 }
 
 void MetalCommandList::begin_render_pass(const RenderPassDesc& desc) {
+    end_blit();
     if (encoder_ != nil) {
         ENGINE_LOG_ERROR("begin_render_pass: a render pass is already open");
         end_render_pass();
@@ -631,6 +678,7 @@ void MetalCommandList::set_depth_bias(float constant, float slope, float clamp) 
 }
 
 void MetalCommandList::begin_compute_pass(std::string_view name, std::uint32_t timing_slot) {
+    end_blit();
     if (encoder_ != nil) {
         ENGINE_LOG_ERROR("begin_compute_pass: a render pass is still open");
         end_render_pass();
@@ -678,9 +726,7 @@ void MetalCommandList::generate_mips(TextureHandle handle) {
         return;
     }
     if (t->texture.mipmapLevelCount < 2) return;
-    id<MTLBlitCommandEncoder> blit = [cb_ blitCommandEncoder];
-    [blit generateMipmapsForTexture:t->texture];
-    [blit endEncoding];
+    [blit() generateMipmapsForTexture:t->texture];
 }
 
 void MetalCommandList::draw(std::uint32_t vertex_count, std::uint32_t instance_count, std::uint32_t first_vertex,
@@ -721,8 +767,7 @@ void MetalCommandList::copy_texture_to_buffer(TextureHandle src, BufferHandle ds
         ENGINE_LOG_ERROR("copy_texture_to_buffer: destination buffer too small");
         return;
     }
-    id<MTLBlitCommandEncoder> blit = [cb_ blitCommandEncoder];
-    [blit copyFromTexture:t->texture
+    [blit() copyFromTexture:t->texture
                      sourceSlice:0
                      sourceLevel:0
                     sourceOrigin:MTLOriginMake(0, 0, 0)
@@ -731,7 +776,52 @@ void MetalCommandList::copy_texture_to_buffer(TextureHandle src, BufferHandle ds
                destinationOffset:dst_offset
           destinationBytesPerRow:row_pitch
         destinationBytesPerImage:row_pitch * t->desc.height];
-    [blit endEncoding];
+}
+
+void MetalCommandList::copy_buffer(BufferHandle src, std::size_t src_offset, BufferHandle dst, std::size_t dst_offset,
+                                   std::size_t size) {
+    const MetalBuffer* s = device_.buffer(src);
+    const MetalBuffer* d = device_.buffer(dst);
+    if (s == nullptr || d == nullptr || cb_ == nil || size == 0) return;
+    if (encoder_ != nil || compute_ != nil) {
+        ENGINE_LOG_ERROR("copy_buffer inside a pass");
+        return;
+    }
+    if (src_offset + size > s->size || dst_offset + size > d->size) {
+        ENGINE_LOG_ERROR("copy_buffer: range out of bounds");
+        return;
+    }
+    [blit() copyFromBuffer:s->buffer sourceOffset:src_offset toBuffer:d->buffer destinationOffset:dst_offset size:size];
+}
+
+void MetalCommandList::copy_buffer_to_texture(BufferHandle src, std::size_t src_offset, std::size_t row_pitch,
+                                              TextureHandle dst, std::uint32_t mip, std::uint32_t layer,
+                                              std::uint32_t y, std::uint32_t height) {
+    const MetalBuffer* s = device_.buffer(src);
+    const MetalTexture* t = device_.texture(dst);
+    if (s == nullptr || t == nullptr || cb_ == nil || height == 0) return;
+    if (encoder_ != nil || compute_ != nil) {
+        ENGINE_LOG_ERROR("copy_buffer_to_texture inside a pass");
+        return;
+    }
+    const TextureDesc& desc = t->desc;
+    const std::uint32_t w = std::max(1u, desc.width >> mip), h = std::max(1u, desc.height >> mip);
+    const FormatBlock block = format_block(desc.format);
+    const std::size_t rows = (std::size_t{height} + block.height - 1) / block.height;
+    if (mip >= desc.mip_levels || layer >= desc.array_layers || y + height > h || y % block.height != 0 ||
+        src_offset + row_pitch * rows > s->size) {
+        ENGINE_LOG_ERROR("copy_buffer_to_texture: region out of range");
+        return;
+    }
+    [blit() copyFromBuffer:s->buffer
+               sourceOffset:src_offset
+          sourceBytesPerRow:row_pitch
+        sourceBytesPerImage:row_pitch * rows
+                 sourceSize:MTLSizeMake(w, height, 1)
+                  toTexture:t->texture
+           destinationSlice:layer
+           destinationLevel:mip
+          destinationOrigin:MTLOriginMake(0, y, 0)];
 }
 
 void MetalCommandList::upscale(UpscalerHandle handle, const UpscaleParams& p) {
@@ -782,6 +872,7 @@ void MetalCommandList::upscale(UpscalerHandle handle, const UpscaleParams& p) {
 
 void MetalCommandList::push_debug_group(std::string_view name) {
     if (debug_depth_ >= debug_on_encoder_.size()) return;
+    end_blit();
     NSString* s = label(name);
     const bool on_encoder = encoder_ != nil || compute_ != nil;
     if (encoder_ != nil) {
@@ -798,6 +889,7 @@ void MetalCommandList::push_debug_group(std::string_view name) {
 
 void MetalCommandList::pop_debug_group() {
     if (debug_depth_ == 0) return;
+    end_blit();
     const bool on_encoder = debug_on_encoder_[--debug_depth_];
     if (on_encoder) {
         if (encoder_ != nil) {
@@ -814,6 +906,8 @@ void MetalCommandList::pop_debug_group() {
 
 MetalDevice::~MetalDevice() {
     if (device_ != nil) wait_idle();
+    if (background_submitted_ > 0) wait_background(background_submitted_);
+    background_cbs_ = {};
     drawable_ = nil;
     frame_cbs_ = {};
     current_cb_ = nil;
@@ -840,6 +934,12 @@ bool MetalDevice::init(const DeviceDesc& desc) {
             return false;
         }
         queue_.label = @"Main queue";
+        background_queue_ = [device_ newCommandQueue];
+        if (background_queue_ == nil) {
+            ENGINE_LOG_ERROR("Metal: background command queue creation failed");
+            return false;
+        }
+        background_queue_.label = @"Background queue (uploads, precomputation)";
         device_name_ = device_.name.UTF8String;
         unified_memory_ = device_.hasUnifiedMemory;
         shader_dir_ = desc.shader_dir;
@@ -1149,6 +1249,74 @@ bool MetalDevice::submit_immediate(double* gpu_ms) {
         }
         if (gpu_ms != nullptr) *gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         return true;
+    }
+}
+
+CommandList& MetalDevice::begin_background() {
+    @autoreleasepool {
+        if (in_background_) ENGINE_LOG_ERROR("begin_background called twice without submit_background");
+        in_background_ = true;
+        id<MTLCommandBuffer> cb = [background_queue_ commandBuffer];
+        cb.label = @"Background GPU work";
+        background_cmd_.begin(cb);
+        return background_cmd_;
+    }
+}
+
+std::uint64_t MetalDevice::submit_background() {
+    @autoreleasepool {
+        if (!in_background_) return 0;
+        id<MTLCommandBuffer> cb = background_cmd_.command_buffer();
+        background_cmd_.finish();
+        in_background_ = false;
+        const std::uint64_t ticket = background_submitted_ + 1;
+        // The ring slot for this ticket must be free: wait for the submission 16 back
+        // (only happens if the GPU is 16 background submits behind).
+        if (ticket > kBackgroundSlots && background_completed_ < ticket - kBackgroundSlots) {
+            ENGINE_PROFILE_SCOPE("Wait for background slot");
+            wait_background(ticket - kBackgroundSlots);
+        }
+        [cb commit];
+        background_cbs_[ticket % kBackgroundSlots] = cb;
+        background_submitted_ = ticket;
+        return ticket;
+    }
+}
+
+void MetalDevice::poll_background() {
+    // Submissions complete in order on one queue; advance over the finished prefix.
+    while (background_completed_ < background_submitted_) {
+        const std::uint64_t next = background_completed_ + 1;
+        __strong id<MTLCommandBuffer>& cb = background_cbs_[next % kBackgroundSlots];
+        if (cb != nil) {
+            const MTLCommandBufferStatus status = cb.status;
+            if (status != MTLCommandBufferStatusCompleted && status != MTLCommandBufferStatusError) return;
+            if (status == MTLCommandBufferStatusError) {
+                ENGINE_LOG_ERROR("Metal: background command buffer {} failed: {}", next,
+                                 cb.error != nil ? cb.error.localizedDescription.UTF8String : "unknown");
+                background_ms_[next % kBackgroundSlots] = -1.0;
+            } else {
+                background_ms_[next % kBackgroundSlots] = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+            }
+            cb = nil;
+        }
+        background_completed_ = next;
+    }
+}
+
+bool MetalDevice::background_complete(std::uint64_t ticket) {
+    if (ticket <= background_completed_) return true;
+    poll_background();
+    return ticket <= background_completed_;
+}
+
+void MetalDevice::wait_background(std::uint64_t ticket) {
+    ticket = std::min(ticket, background_submitted_);
+    while (background_completed_ < ticket) {
+        if (id<MTLCommandBuffer> cb = background_cbs_[(background_completed_ + 1) % kBackgroundSlots]; cb != nil) {
+            [cb waitUntilCompleted];
+        }
+        poll_background();
     }
 }
 

@@ -3,7 +3,9 @@
 Rendering code. Status: Phase 2 (RHI, Metal backend, overlay, screenshots) and Phase 3
 (materials, PBR lighting, image-based lighting, HDR + tone mapping, cascaded shadow maps,
 KTX2 textures, GPU pass timing; 3b: depth prepass, motion vectors, GTAO, TAA, MetalFX
-temporal upscaling, bloom, shader hot reloading). Build wiring is in `engine/CMakeLists.txt`.
+temporal upscaling, bloom, shader hot reloading), Phase 5 rendering step (asynchronous scene
+upload: staging ring, background queue, IBL precomputation in bands). Build wiring is in
+`engine/CMakeLists.txt`.
 
 ## Layout
 
@@ -18,7 +20,9 @@ temporal upscaling, bloom, shader hot reloading). Build wiring is in `engine/CMa
 | `Renderer.h/.cpp` | The frame: shadow, forward (HDR) and output passes; models, instances, draw lists, materials, lights, camera, overlay, screenshots. |
 | `DrawCulling.h` | Bounding boxes, frustum planes (reverse Z, optional far plane), culling, per-instance GPU data, draw sort key (header-only, unit tested). |
 | `ShaderTypes.h` | C++ mirrors of the shader uniform structs. |
-| `Environment.h/.cpp` | Equirectangular HDR -> IBL maps on the GPU at load time. The CPU side (decode, rotation, sun extraction: `EnvironmentData`) is `engine/assets/EnvironmentImage.h`. |
+| `Environment.h/.cpp` | Equirectangular HDR -> IBL maps on the GPU, in bands over several frames (`IblShared`: pipelines and BRDF LUT, created once). The CPU side (decode, rotation, sun extraction: `EnvironmentData`) is `engine/assets/EnvironmentImage.h`. |
+| `UploadQueue.h` | Asynchronous uploads: staging ring in Upload memory, copy tasks (buffers, texture mips in bands of rows, RGB float -> RGBA16F), per-frame budgets, the background command list (header-only). |
+| `StagingRing.h` | Offset allocator of the staging ring, freed per submission ticket (header-only, unit tested). |
 | `ShadowCascades.h/.cpp` | Stable cascade splits and light matrices (pure math, unit tested). |
 | `Camera.h/.cpp` | Reverse-Z projection (infinite or finite far plane) and orbit camera (glm). |
 | `UniformRing.h/.cpp` | Per-frame linear allocator for uniform data. |
@@ -100,8 +104,17 @@ Metal: a `MTLSharedEvent` signalled with the frame number. Vulkan: one `VkFence`
 per slot, binary semaphores for acquire/present.
 
 **Load-time GPU work.** `begin_immediate()` returns a second command list outside the frame;
-`submit_immediate()` submits it and waits. Used for IBL precomputation and the renderer's
-warm-up frame. Vulkan: a dedicated command pool and a fence.
+`submit_immediate()` submits it and waits. Used only at renderer init (BRDF LUT) and by the
+blocking `load_scene_assets()` (start-up warm-up frame). Vulkan: a dedicated command pool and a fence.
+
+**Background GPU work.** `begin_background()` / `submit_background()` record and submit a
+command list to a second queue without waiting; the submit returns a ticket,
+`background_complete(ticket)` polls and `wait_background(ticket)` blocks. Scene uploads and
+the IBL precomputation run there (see "Asynchronous scene upload"). Frames use what it wrote
+only after the CPU has seen its ticket complete. `CommandList::copy_buffer()` and
+`copy_buffer_to_texture()` (a band of rows of one mip and layer) copy from staging memory.
+Metal: a second `MTLCommandQueue`, a 16-entry ring of command buffers whose status is polled,
+consecutive copies share one blit encoder. Vulkan: see the mapping below.
 
 **Pacing.** The swapchain presents with vsync (`CAMetalLayer.displaySyncEnabled`, 3 drawables;
 Vulkan: FIFO). The application's sleep-based frame limiter is turned off when the renderer
@@ -253,19 +266,31 @@ intensities are used as given; scenes mixing them with an HDRI may need exposure
 
 ## Image-based lighting (load time, GPU compute)
 
-`Environment::init()` runs once in an immediate command list (Sponza's 2k HDRI: 60-80 ms GPU):
+When a scene's environment changes, `Environment::begin()` creates the textures and enqueues
+the source image; `record()` then adds dispatches to the background queue a fixed amount per
+frame (one cube face and a band of rows per dispatch, selected by `IblParams::region`). The
+amount follows the GPU headroom: smoothed frame interval - GPU frame time - 1 ms, clamped to
+0.3-2.5 ms, at 0.2 ns per sample (texels x samples per texel; measured 0.1-0.2 ns when the
+GPU runs it alone). The whole precomputation is ~140M samples for a 1k map and ~600M for
+Sponza's 2k map (22-30 ms of GPU time when run alone), so it spreads over ~15-60 frames.
+GPU times of background submissions are not used to adapt this: work that overlaps frames
+reads 2-5x longer, and a first version that calibrated from them throttled itself to 400
+frames. The old environment keeps lighting the scene until the new one has finished. The
+pipelines, sampler and the BRDF LUT (independent of the image) are created once at renderer
+init (`IblShared`), so loading an environment creates no pipeline.
 
-1. Equirectangular `.hdr` (stb_image) -> RGBA16F texture (CPU half conversion, clamped to
-   65000) -> environment cube (`ibl_equirect.slang`), face size = image width / 4 (512 for a
-   2k map), then `generate_mips`.
+1. Equirectangular `.hdr` (stb_image) -> RGBA16F texture (half conversion, clamped to
+   65000, done while copying into the staging ring) -> environment cube (`ibl_equirect.slang`),
+   face size = image width / 4 (512 for a 2k map), then `generate_mips`.
 2. Irradiance cube 32² (cosine convolution, 512 samples) and prefiltered specular cube
    (min(face, 512)², 6 mips, GGX, 1024 samples), both with filtered importance sampling: each
    sample reads the environment mip whose texel solid angle matches the sample's pdf, which
    avoids fireflies and noise (`ibl_convolve.slang`).
-3. BRDF LUT 256² RGBA16F (`ibl_brdf_lut.slang`; RG16F is not a Metal tier-2 read-write format).
+3. BRDF LUT 256² RGBA16F (`ibl_brdf_lut.slang`; RG16F is not a Metal tier-2 read-write
+   format), once at renderer init.
 
-The equirect source, views, pipelines and parameters are released afterwards; the four
-results stay (32.6 MB for a 2k map). The background is the environment cube's mip 0, drawn by
+The equirect source and the storage views are released when the GPU has finished; the
+three cubes stay (32 MB for a 2k map), plus the shared LUT. Parameters live in the staging ring. The background is the environment cube's mip 0, drawn by
 `sky.slang` after opaque geometry where depth is still 0.
 
 **Sun extraction.** A clear-sky HDRI holds most of its energy in a few sun pixels. Left in
@@ -542,6 +567,101 @@ the clock governor raises clocks (see "Reading the numbers"). No instance-ring o
 growth was logged. CPU per frame stays far below the 8.3 ms interval, so GPU instancing is not
 needed at this scale.
 
+## Asynchronous scene upload (Phase 5)
+
+A scene switch, a scene hot reload or an asset hot reload never blocks a frame on the GPU
+upload. Interface (`Renderer.h`, wired in `core/Application.cpp` and `runtime/GameSession.h`):
+
+1. `GameSession::apply_pending()` returns true once a requested scene's assets have loaded
+   (CPU side, job system). With `GameSessionDesc::swap_after_upload` (set by the
+   Application) the scene is *not* swapped yet: `render_assets()` describes the pending
+   scene, and `render_assets_serial()` identifies the request.
+2. The Application calls `Renderer::begin_scene_upload(assets)` and then, every frame,
+   `update_scene_upload()`; the old scene keeps running and rendering.
+3. When `update_scene_upload()` returns true (every copy and dispatch has finished on the
+   GPU), the Application checks the serial is still current, calls
+   `commit_scene_upload()` (the renderer swaps models and environment) and
+   `GameSession::render_assets_uploaded()` (the session swaps the scene: old scripts get
+   on_destroy, new ones start). Both happen in the same frame, before update and render.
+   A newer request before the commit replaces the upload; assets both requests use carry
+   over. A stale completion (the request was dropped) is ignored.
+
+What `update_scene_upload()` does each frame, within budgets (constants in `Renderer.cpp`):
+
+- Creates the next GPU resources of new models (buffers first, then one texture at a time;
+  `newBuffer`/`newTexture` cost 0.03-0.16 ms each on the M3 Pro, so creation stays on the
+  main thread: a worker would need a mutex on every texture/buffer lookup during recording
+  and would gain nothing) and enqueues their copies on the `UploadQueue`.
+- Copies data into the 64 MB staging ring (Upload memory, persistent, ~16 GB/s memcpy) in
+  1 MB chunks, up to 2 ms of main-thread time and 24 MB per frame, and records the GPU copies
+  (textures in bands of rows, so any size fits) into the background command list.
+- Records the IBL precomputation's next dispatches (sized by the GPU headroom).
+- Submits the background command list (one per frame). Staging space is reused when the
+  GPU has finished the submission that read it (`StagingRing`, freed by ticket).
+
+Nothing is allocated per frame by the queue (the task list grows at `begin_scene_upload`);
+no pipeline is created. `commit_scene_upload()` releases what the new scene no longer uses
+without waiting (the RHI keeps resources alive while frames in flight use them), and there
+is no warm-up frame and no `wait_idle()` on the switch (both used to cost 3-15 ms each).
+A request whose models and environment are all held already (collector -> win, a scene hot
+reload) commits in the same frame. The blocking `load_scene_assets()` (begin, upload
+without budgets, commit, then the warm-up frame) remains for renderer init and the
+Application's start-up phase, while the window is still hidden.
+
+Warm-up: none on switches. The first frame that draws newly uploaded models showed no
+extra frame time (swap-frame intervals equal the vsync period, below), so first use of
+textures costs nothing measurable here; pipelines and render targets are not new on a switch.
+
+Memory: the staging ring adds 64 MB of Upload memory (GPU memory at load 416 MB instead of
+366 MB on Sponza; the ring's pages are touched once).
+
+**Vulkan mapping.**
+
+| Here | Vulkan |
+|---|---|
+| Background queue | A second `VkQueue` of the graphics family (copies, `vkCmdBlitImage` for mips and compute are all needed; the same family needs no queue-family ownership transfers). A device with a single queue submits background work to the main queue (still non-blocking). A dedicated transfer-only queue could take the copies alone; it would then need release/acquire ownership barriers for every uploaded resource. |
+| Tickets, `background_complete`, `wait_background` | One timeline semaphore signalled with the ticket by each background submit; `vkGetSemaphoreCounterValue` polls, `vkWaitSemaphores` waits. A command pool (or a reset command buffer) per in-flight ticket slot (16). |
+| Visibility of uploaded data to frames | The CPU sees the ticket complete before a frame uses the resources; for a formal memory dependency the frame's `vkQueueSubmit2` also waits on the background timeline semaphore at the last completed value (already signalled, so it never stalls). |
+| Staging ring | One `HOST_VISIBLE \| HOST_COHERENT` buffer, persistently mapped, usage `TRANSFER_SRC \| UNIFORM_BUFFER`; offsets 256-aligned (covers `optimalBufferCopyOffsetAlignment` and the uniform offset alignment). |
+| `copy_buffer`, `copy_buffer_to_texture` | `vkCmdCopyBuffer`, `vkCmdCopyBufferToImage` (`bufferRowLength` from the row pitch, `imageOffset.y` = first row). |
+| Texture states | `barrier(Undefined -> CopyDst)` before the first band and `CopyDst -> ShaderRead` after the last become image layout transitions on the background queue. |
+| Destroying a resource background work still uses (a superseded upload) | The deletion queue keys each object on the frame *and* the background ticket that last used it. |
+
+**Measurements.** See "Reference measurements (Phase 5: asynchronous scene upload)".
+
+## Reference measurements (Phase 5: asynchronous scene upload)
+
+MacBook Pro M3 Pro **on battery, Low Power Mode on (display at 60 Hz)**, Release, 1280x720
+window points (2560x1440 output), TAA, vsync. Another agent's low-priority build ran at the
+same time (load average 3-5). Lua-driven switches hello -> sponza -> collector -> hello,
+three cycles (`rs_switch` in the session scratch directory). Frame intervals from Tracy
+("GPU frame ms" plot timestamps) and from the dt that scripts see; "upload" = from
+`begin_scene_upload` to the commit.
+
+| Switch | Before (HEAD b26bef4): swap frame | After: worst interval, request to 3 frames after the swap | After: upload | After: request -> swap |
+|---|---|---|---|---|
+| hello -> sponza (new model, 69 textures, new 2k environment) | 116.5 ms | 19.5-21.0 ms | 118.5 MB, 57 frames, 934 ms | 1.23-1.34 s |
+| sponza -> collector (bottle model, same environment) | 65.8 ms | 18.7-20.5 ms (one 48.5 ms `nextDrawable` wait, see below) | 85.5 MB, 5-7 frames, 67-117 ms | 219-286 ms |
+| collector -> hello (environment 1k) | 49.8 ms | 19.2-21.3 ms (one 30 ms) | 4 MB + IBL, 14-18 frames, 217-284 ms | 269-351 ms |
+| collector main -> win (autoplay; no new asset) | 17-28 ms (engine-systems) | 17.2 ms (worst frame of that second) | nothing: committed on the request frame | 8 ms |
+| scene hot reload (no new asset) | 17-28 ms (engine-systems) | 18.4 ms (worst frame of that second) | nothing: committed on the request frame | 1 ms |
+| asset hot reload (WaterBottle.glb) | (synchronous) | 17.7 ms | 85.5 MB, 5-7 frames, 67-100 ms | - |
+
+Main-thread time of `update_scene_upload()`: worst 2.0-3.4 ms per frame (budget 2 ms, checked
+per 1 MB chunk). Texture creation 0.03-0.16 ms each. Copy throughput into the staging ring
+~16 GB/s. Memory (`footprint`) over three cycles: Sponza 1060-1080 MB, collector 1150-1190
+MB, hello 1020-1110 MB, no growth from cycle to cycle (HEAD showed the same retention when
+returning to hello: 712 -> 979 MB). GPU memory +50 MB for the staging ring.
+
+Missed vsyncs: every interval above 25 ms in these runs is a wait in `nextDrawable` (the
+display had no free drawable), at the same rate inside upload windows as outside them
+(0.37% of 538 frames vs 0.43% of 3240, two Tracy runs), including plain gameplay frames
+of 33-83 ms with no load in progress. In Low Power Mode the GPU clock governor keeps the
+collector at a median GPU frame of 13.3 ms (p99 16.1, 1% of frames above 16.6 ms), so
+occasional misses are expected there; they are not caused by the upload. Not measured: AC
+power at 120 Hz (the machine was on battery); the IBL band size adapts to the GPU headroom
+for that case (README "Image-based lighting").
+
 ## Shaders
 
 Slang only, compiled ahead of time by `engine_add_shaders()` into `<build>/engine/shaders/`
@@ -606,18 +726,14 @@ PNG. The swapchain is then created readable (`framebufferOnly = NO`).
 The renderer does not read game.json keys for content. `GameSession` (engine/runtime) builds
 the input from the scene (see `RenderWorld.h`):
 
-- `Renderer::init(desc)` starts without scene content (built-in sky). `load_scene_assets()`
-  receives a `SceneRenderAssets` between frames when a scene becomes active or an asset was
-  hot-reloaded. Since Phase 5 it reads no files: models arrive as decoded `ModelData` and the
-  environment as `EnvironmentData` (decoded, rotated, sun extracted), prepared by the asset
-  pipeline on worker threads (`engine/assets/AssetManager.h`). A null data pointer means "you
-  already hold this": a model is kept while its (path, version) is unchanged, the environment
-  while (hdri, rotation, version) is; version 0 means the file failed to load. It still waits
-  for the GPU, uploads synchronously, releases models the scene no longer uses, and runs the
-  warm-up frame again (every model drawn once, unculled, so pipelines and textures see first
-  use before the loop). The warm-up image is not used as TAA history. The upload is the
-  remaining main-thread cost of a scene switch (Phase 5 measurement: Sponza 68-85 ms on AC
-  power, 115-134 ms in Low Power Mode; a switch that changes no asset 17-28 ms).
+- `Renderer::init(desc)` starts without scene content (built-in sky). A `SceneRenderAssets`
+  arrives through `begin_scene_upload()` when a scene has loaded or an asset was
+  hot-reloaded (see "Asynchronous scene upload"). The renderer reads no files: models arrive
+  as decoded `ModelData` and the environment as `EnvironmentData` (decoded, rotated, sun
+  extracted), prepared by the asset pipeline on worker threads (`engine/assets/AssetManager.h`).
+  A null data pointer means "you already hold this": a model is kept while its (path,
+  version) is unchanged, the environment while (hdri, rotation, version) is; version 0 means
+  the file failed to load.
 - `Renderer::texture_transcode_target()`: what the asset pipeline transcodes KTX2 to.
 - `Renderer::render(world, ...)`: each frame's `RenderWorld`.
 

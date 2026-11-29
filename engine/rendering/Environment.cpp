@@ -1,21 +1,16 @@
 #include "rendering/Environment.h"
 
 #include <algorithm>
-#include <array>
-#include <cmath>
 #include <cstring>
-#include <vector>
-
-#include <glm/gtc/packing.hpp>
+#include <utility>
 
 #include "core/Log.h"
 #include "core/Profiler.h"
 #include "rendering/ShaderTypes.h"
+#include "rendering/UploadQueue.h"
 
 namespace engine {
 namespace {
-
-constexpr float kHalfMax = 65000.0f;
 
 constexpr std::uint32_t kIrradianceSize = 32;
 constexpr std::uint32_t kIrradianceSamples = 512;
@@ -23,6 +18,7 @@ constexpr std::uint32_t kPrefilterMips = 6;
 constexpr std::uint32_t kPrefilterSamples = 1024;
 constexpr std::uint32_t kBrdfLutSize = 256;
 constexpr std::uint32_t kBrdfLutSamples = 1024;
+constexpr std::uint32_t kGroup = 8;  // thread group edge of every IBL kernel
 
 std::uint32_t next_pow2(std::uint32_t v) {
     std::uint32_t p = 1;
@@ -39,37 +35,143 @@ std::uint32_t mip_count(std::uint32_t size) {
     return n;
 }
 
-std::uint32_t groups(std::uint32_t n) { return (n + 7) / 8; }
+std::uint32_t groups(std::uint32_t n) { return (n + kGroup - 1) / kGroup; }
 
 }  // namespace
 
-bool Environment::init(rhi::Device& device, const ImageRgbF& image) {
+// ---- IblShared -------------------------------------------------------------------------------
+
+bool IblShared::create(rhi::Device& device) {
     ENGINE_PROFILE_FUNCTION();
     using namespace rhi;
+    lib_equirect = device.load_shader_library("ibl_equirect");
+    lib_convolve = device.load_shader_library("ibl_convolve");
+    const ShaderLibraryHandle lib_lut = device.load_shader_library("ibl_brdf_lut");
+    auto pipeline = [&](ShaderLibraryHandle lib, std::string_view entry, std::string_view name) {
+        ComputePipelineDesc d;
+        d.compute = {lib, entry};
+        d.thread_group_size = {kGroup, kGroup, 1};
+        d.debug_name = name;
+        return device.create_compute_pipeline(d);
+    };
+    equirect = pipeline(lib_equirect, "equirectToCubeMain", "IBL equirect to cube");
+    irradiance = pipeline(lib_convolve, "irradianceMain", "IBL irradiance");
+    prefilter = pipeline(lib_convolve, "prefilterMain", "IBL prefilter");
+    const ComputePipelineHandle p_lut = pipeline(lib_lut, "brdfLutMain", "IBL BRDF LUT");
 
-    // ---- Source: equirectangular RGBA16F (filterable on every GPU) ----------------------
-    std::vector<std::uint16_t> half(std::size_t{image.width} * image.height * 4);
-    for (std::size_t i = 0, n = std::size_t{image.width} * image.height; i < n; ++i) {
-        for (std::size_t c = 0; c < 3; ++c) {
-            const float v = image.pixels[i * 3 + c];
-            half[i * 4 + c] = glm::packHalf1x16(std::isfinite(v) ? std::clamp(v, 0.0f, kHalfMax) : 0.0f);
-        }
-        half[i * 4 + 3] = glm::packHalf1x16(1.0f);
+    SamplerDesc sd;
+    sd.address_u = AddressMode::Repeat;  // equirect wraps horizontally
+    sd.address_v = sd.address_w = AddressMode::ClampToEdge;
+    sd.debug_name = "IBL sampler";
+    sampler = device.create_sampler(sd);
+
+    TextureDesc ld;
+    ld.width = ld.height = kBrdfLutSize;
+    ld.format = Format::RGBA16Float;
+    ld.usage = TextureUsage::Sampled | TextureUsage::Storage;
+    ld.debug_name = "BRDF LUT";
+    brdf_lut = device.create_texture(ld);
+
+    BufferDesc bd;
+    bd.size = sizeof(gpu::IblParams);
+    bd.usage = BufferUsage::Uniform;
+    bd.memory = MemoryType::Upload;
+    bd.debug_name = "BRDF LUT parameters";
+    const BufferHandle params = device.create_buffer(bd);
+    void* mapped = device.mapped_data(params);
+
+    bool ok = equirect.valid() && irradiance.valid() && prefilter.valid() && p_lut.valid() && sampler.valid() &&
+              brdf_lut.valid() && mapped != nullptr;
+    double gpu_ms = 0.0;
+    if (ok) {
+        const gpu::IblParams p{{kBrdfLutSize, 0, kBrdfLutSamples, 0}, {}, {}};
+        std::memcpy(mapped, &p, sizeof(p));
+        CommandList& cmd = device.begin_immediate();
+        cmd.barrier(brdf_lut, ResourceState::Undefined, ResourceState::ShaderWrite);
+        cmd.begin_compute_pass("IBL: BRDF LUT");
+        cmd.set_compute_pipeline(p_lut);
+        cmd.set_uniform_buffer(0, params, 0);
+        cmd.set_storage_texture(0, brdf_lut);
+        cmd.dispatch(groups(kBrdfLutSize), groups(kBrdfLutSize), 1);
+        cmd.end_compute_pass();
+        cmd.barrier(brdf_lut, ResourceState::ShaderWrite, ResourceState::ShaderRead);
+        ok = device.submit_immediate(&gpu_ms);
     }
+    if (params.valid()) device.destroy(params);
+    if (p_lut.valid()) device.destroy(p_lut);
+    if (lib_lut.valid()) device.destroy(lib_lut);
+    if (!ok) {
+        ENGINE_LOG_ERROR("IBL pipelines or BRDF LUT creation failed");
+        destroy(device);
+        return false;
+    }
+    ENGINE_LOG_INFO("IBL: pipelines ready, BRDF LUT {}x{} in {:.1f} ms GPU", kBrdfLutSize, kBrdfLutSize, gpu_ms);
+    return true;
+}
+
+void IblShared::destroy(rhi::Device& device) {
+    auto d = [&](auto& h) {
+        if (h.valid()) device.destroy(h);
+        h = {};
+    };
+    d(equirect);
+    d(irradiance);
+    d(prefilter);
+    d(lib_equirect);
+    d(lib_convolve);
+    d(sampler);
+    d(brdf_lut);
+}
+
+// ---- Environment -----------------------------------------------------------------------------
+
+Environment::Environment(Environment&& o) noexcept { *this = std::move(o); }
+
+Environment& Environment::operator=(Environment&& o) noexcept {
+    if (this == &o) return *this;
+    state_ = std::exchange(o.state_, State::Empty);
+    owner_ = o.owner_;
+    environment_ = std::exchange(o.environment_, {});
+    irradiance_ = std::exchange(o.irradiance_, {});
+    prefiltered_ = std::exchange(o.prefiltered_, {});
+    brdf_lut_ = std::exchange(o.brdf_lut_, {});
+    equirect_ = std::exchange(o.equirect_, {});
+    env_view_ = std::exchange(o.env_view_, {});
+    irradiance_view_ = std::exchange(o.irradiance_view_, {});
+    prefilter_views_ = std::move(o.prefilter_views_);
+    o.prefilter_views_.clear();
+    steps_ = std::move(o.steps_);
+    o.steps_.clear();
+    next_step_ = std::exchange(o.next_step_, 0);
+    next_row_ = std::exchange(o.next_row_, 0);
+    source_width_ = o.source_width_;
+    face_ = o.face_;
+    env_mips_ = o.env_mips_;
+    prefiltered_mips_ = std::exchange(o.prefiltered_mips_, 0);
+    gpu_bytes_ = std::exchange(o.gpu_bytes_, 0);
+    return *this;
+}
+
+bool Environment::begin(rhi::Device& device, const IblShared& shared, const ImageRgbF& image, UploadQueue& queue,
+                        std::uint32_t owner) {
+    ENGINE_PROFILE_FUNCTION();
+    using namespace rhi;
+    owner_ = owner;
+    brdf_lut_ = shared.brdf_lut;
+    source_width_ = image.width;
+
     TextureDesc ed;
     ed.width = image.width;
     ed.height = image.height;
-    ed.format = Format::RGBA16Float;
+    ed.format = Format::RGBA16Float;  // filterable on every GPU
     ed.usage = TextureUsage::Sampled;
     ed.debug_name = "Environment (equirectangular)";
-    const TextureMipData equirect_mip{half.data(), 0};
-    const TextureHandle equirect = device.create_texture(ed, std::span(&equirect_mip, 1));
+    equirect_ = device.create_texture(ed);
 
-    // ---- Targets ------------------------------------------------------------------------------
     // Cube faces match the source's resolution at the equator (width / 4).
-    const std::uint32_t face = std::clamp(next_pow2(image.width / 4), 64u, 2048u);
-    const std::uint32_t env_mips = mip_count(face);
-    const std::uint32_t prefilter_size = std::min(face, 512u);
+    face_ = std::clamp(next_pow2(image.width / 4), 64u, 2048u);
+    env_mips_ = mip_count(face_);
+    const std::uint32_t prefilter_size = std::min(face_, 512u);
     prefiltered_mips_ = std::min(kPrefilterMips, mip_count(prefilter_size));
 
     auto cube = [&](std::uint32_t size, std::uint32_t mips, std::string_view name) {
@@ -84,16 +186,9 @@ bool Environment::init(rhi::Device& device, const ImageRgbF& image) {
         gpu_bytes_ += texture_level_bytes(d.format, size, size) * 6 * 4 / 3;
         return device.create_texture(d);
     };
-    environment_ = cube(face, env_mips, "Environment cube");
+    environment_ = cube(face_, env_mips_, "Environment cube");
     irradiance_ = cube(kIrradianceSize, 1, "Irradiance cube");
     prefiltered_ = cube(prefilter_size, prefiltered_mips_, "Prefiltered specular cube");
-    TextureDesc ld;
-    ld.width = ld.height = kBrdfLutSize;
-    ld.format = Format::RGBA16Float;
-    ld.usage = TextureUsage::Sampled | TextureUsage::Storage;
-    ld.debug_name = "BRDF LUT";
-    brdf_lut_ = device.create_texture(ld);
-    gpu_bytes_ += texture_level_bytes(ld.format, kBrdfLutSize, kBrdfLutSize);
 
     // Storage views: one 2D-array view per written cube mip.
     auto array_view = [&](TextureHandle tex, std::uint32_t mip) {
@@ -105,148 +200,174 @@ bool Environment::init(rhi::Device& device, const ImageRgbF& image) {
         v.debug_name = "IBL storage view";
         return device.create_texture_view(v);
     };
-    std::vector<TextureHandle> views;
-    const TextureHandle env_view = array_view(environment_, 0);
-    const TextureHandle irradiance_view = array_view(irradiance_, 0);
-    views.push_back(env_view);
-    views.push_back(irradiance_view);
-    std::vector<TextureHandle> prefilter_views;
-    for (std::uint32_t m = 0; m < prefiltered_mips_; ++m) prefilter_views.push_back(array_view(prefiltered_, m));
-    views.insert(views.end(), prefilter_views.begin(), prefilter_views.end());
-
-    // ---- Pipelines and parameters (load time; released after the precomputation) ----------
-    const ShaderLibraryHandle lib_equirect = device.load_shader_library("ibl_equirect");
-    const ShaderLibraryHandle lib_convolve = device.load_shader_library("ibl_convolve");
-    const ShaderLibraryHandle lib_lut = device.load_shader_library("ibl_brdf_lut");
-    auto pipeline = [&](ShaderLibraryHandle lib, std::string_view entry, std::string_view name) {
-        ComputePipelineDesc d;
-        d.compute = {lib, entry};
-        d.thread_group_size = {8, 8, 1};
-        d.debug_name = name;
-        return device.create_compute_pipeline(d);
-    };
-    const ComputePipelineHandle p_equirect = pipeline(lib_equirect, "equirectToCubeMain", "IBL equirect to cube");
-    const ComputePipelineHandle p_irradiance = pipeline(lib_convolve, "irradianceMain", "IBL irradiance");
-    const ComputePipelineHandle p_prefilter = pipeline(lib_convolve, "prefilterMain", "IBL prefilter");
-    const ComputePipelineHandle p_lut = pipeline(lib_lut, "brdfLutMain", "IBL BRDF LUT");
-
-    SamplerDesc sd;
-    sd.address_u = AddressMode::Repeat;  // equirect wraps horizontally
-    sd.address_v = sd.address_w = AddressMode::ClampToEdge;
-    sd.debug_name = "IBL sampler";
-    const SamplerHandle sampler = device.create_sampler(sd);
-
-    const std::size_t align = device.uniform_buffer_alignment();
-    const std::size_t slots = 3 + prefiltered_mips_;
-    BufferDesc bd;
-    bd.size = slots * align;
-    bd.usage = BufferUsage::Uniform;
-    bd.memory = MemoryType::Upload;
-    bd.debug_name = "IBL parameters";
-    const BufferHandle params = device.create_buffer(bd);
-    auto* param_base = static_cast<std::uint8_t*>(device.mapped_data(params));
-
-    bool ok = equirect.valid() && environment_.valid() && irradiance_.valid() && prefiltered_.valid() &&
-              brdf_lut_.valid() && p_equirect.valid() && p_irradiance.valid() && p_prefilter.valid() &&
-              p_lut.valid() && sampler.valid() && param_base != nullptr;
-    for (TextureHandle v : views) ok = ok && v.valid();
-
+    bool ok = equirect_.valid() && environment_.valid() && irradiance_.valid() && prefiltered_.valid();
     if (ok) {
-        std::size_t slot = 0;
-        auto set_params = [&](CommandList& cmd, const gpu::IblParams& p) {
-            std::memcpy(param_base + slot * align, &p, sizeof(p));
-            cmd.set_uniform_buffer(0, params, slot * align);
-            ++slot;
-        };
-        CommandList& cmd = device.begin_immediate();
-        cmd.push_debug_group("IBL precomputation");
-
-        // 1. Equirect -> cube mip 0, then the mip chain for filtered importance sampling.
-        cmd.barrier(env_view, ResourceState::Undefined, ResourceState::ShaderWrite);
-        cmd.begin_compute_pass("IBL: equirect to cube");
-        cmd.set_compute_pipeline(p_equirect);
-        set_params(cmd, {{face, image.width, 0, 1}, {}});
-        cmd.set_texture(0, equirect);
-        cmd.set_sampler(0, sampler);
-        cmd.set_storage_texture(1, env_view);
-        cmd.dispatch(groups(face), groups(face), 6);
-        cmd.end_compute_pass();
-        cmd.barrier(environment_, ResourceState::ShaderWrite, ResourceState::CopyDst);
-        cmd.generate_mips(environment_);
-        cmd.barrier(environment_, ResourceState::CopyDst, ResourceState::ShaderRead);
-
-        // 2. Irradiance and prefiltered specular (independent outputs: one pass).
-        cmd.barrier(irradiance_, ResourceState::Undefined, ResourceState::ShaderWrite);
-        cmd.barrier(prefiltered_, ResourceState::Undefined, ResourceState::ShaderWrite);
-        cmd.begin_compute_pass("IBL: irradiance and prefilter");
-        cmd.set_compute_pipeline(p_irradiance);
-        set_params(cmd, {{kIrradianceSize, face, kIrradianceSamples, env_mips}, {}});
-        cmd.set_texture(0, environment_);
-        cmd.set_sampler(0, sampler);
-        cmd.set_storage_texture(1, irradiance_view);
-        cmd.dispatch(groups(kIrradianceSize), groups(kIrradianceSize), 6);
-        cmd.set_compute_pipeline(p_prefilter);
-        for (std::uint32_t m = 0; m < prefiltered_mips_; ++m) {
-            const std::uint32_t size = std::max(1u, prefilter_size >> m);
-            const float roughness = static_cast<float>(m) / static_cast<float>(prefiltered_mips_ - 1);
-            set_params(cmd, {{size, face, kPrefilterSamples, env_mips}, {roughness, 0.0f, 0.0f, 0.0f}});
-            cmd.set_texture(0, environment_);
-            cmd.set_sampler(0, sampler);
-            cmd.set_storage_texture(1, prefilter_views[m]);
-            cmd.dispatch(groups(size), groups(size), 6);
-        }
-        cmd.end_compute_pass();
-
-        // 3. BRDF LUT.
-        cmd.barrier(brdf_lut_, ResourceState::Undefined, ResourceState::ShaderWrite);
-        cmd.begin_compute_pass("IBL: BRDF LUT");
-        cmd.set_compute_pipeline(p_lut);
-        set_params(cmd, {{kBrdfLutSize, 0, kBrdfLutSamples, 0}, {}});
-        cmd.set_storage_texture(0, brdf_lut_);
-        cmd.dispatch(groups(kBrdfLutSize), groups(kBrdfLutSize), 1);
-        cmd.end_compute_pass();
-
-        cmd.barrier(irradiance_, ResourceState::ShaderWrite, ResourceState::ShaderRead);
-        cmd.barrier(prefiltered_, ResourceState::ShaderWrite, ResourceState::ShaderRead);
-        cmd.barrier(brdf_lut_, ResourceState::ShaderWrite, ResourceState::ShaderRead);
-        cmd.pop_debug_group();
-        ok = device.submit_immediate(&gpu_ms_);
+        env_view_ = array_view(environment_, 0);
+        irradiance_view_ = array_view(irradiance_, 0);
+        for (std::uint32_t m = 0; m < prefiltered_mips_; ++m) prefilter_views_.push_back(array_view(prefiltered_, m));
+        ok = env_view_.valid() && irradiance_view_.valid();
+        for (TextureHandle v : prefilter_views_) ok = ok && v.valid();
     }
-
-    for (TextureHandle v : views) {
-        if (v.valid()) device.destroy(v);
-    }
-    auto destroy = [&](auto h) {
-        if (h.valid()) device.destroy(h);
-    };
-    destroy(equirect);
-    destroy(params);
-    destroy(sampler);
-    destroy(p_equirect);
-    destroy(p_irradiance);
-    destroy(p_prefilter);
-    destroy(p_lut);
-    destroy(lib_equirect);
-    destroy(lib_convolve);
-    destroy(lib_lut);
     if (!ok) {
-        ENGINE_LOG_ERROR("Environment precomputation failed");
+        ENGINE_LOG_ERROR("Environment: texture creation failed");
         shutdown(device);
         return false;
     }
-    ENGINE_LOG_INFO("Environment: {}x{} source, cube {} ({} mips), irradiance {}, prefiltered {} ({} mips), "
-                    "BRDF LUT {}; {:.1f} MB; GPU precomputation {:.1f} ms",
-                    image.width, image.height, face, env_mips, kIrradianceSize, prefilter_size, prefiltered_mips_,
-                    kBrdfLutSize, static_cast<double>(gpu_bytes_) / (1024.0 * 1024.0), gpu_ms_);
+
+    // The work, in GPU order. Each step runs one face; record() splits big ones into bands.
+    for (std::uint32_t f = 0; f < 6; ++f) steps_.push_back({Pass::Equirect, 0, f, face_, 1, 0.0f});
+    steps_.push_back({Pass::Mips, 0, 0, face_, 1, 0.0f});
+    for (std::uint32_t f = 0; f < 6; ++f) {
+        steps_.push_back({Pass::Irradiance, 0, f, kIrradianceSize, kIrradianceSamples, 0.0f});
+    }
+    for (std::uint32_t m = 0; m < prefiltered_mips_; ++m) {
+        const std::uint32_t size = std::max(1u, prefilter_size >> m);
+        const float roughness = static_cast<float>(m) / static_cast<float>(prefiltered_mips_ - 1);
+        for (std::uint32_t f = 0; f < 6; ++f) {
+            steps_.push_back({Pass::Prefilter, m, f, size, m == 0 ? 1u : kPrefilterSamples, roughness});
+        }
+    }
+
+    queue.enqueue_texture_rgb32f_as_rgba16f(owner, equirect_, image.width, image.height, image.pixels.data());
+    state_ = State::Uploading;
     return true;
 }
 
+double Environment::record(UploadQueue& queue, const IblShared& shared, double max_samples) {
+    using namespace rhi;
+    if (state_ == State::Uploading && !queue.has_tasks(owner_)) state_ = State::Recording;
+    if (state_ != State::Recording) return 0.0;
+
+    const double budget_samples = std::max(1.0, max_samples);
+    double recorded = 0.0;
+    bool in_pass = false;
+    CommandList& cmd = queue.commands();
+    auto end_pass = [&] {
+        if (in_pass) cmd.end_compute_pass();
+        in_pass = false;
+    };
+    cmd.push_debug_group("IBL precomputation");
+    while (next_step_ < steps_.size()) {
+        const Step& s = steps_[next_step_];
+        const bool first_of_pass = next_row_ == 0 && (next_step_ == 0 || steps_[next_step_ - 1].pass != s.pass);
+        if (s.pass == Pass::Mips) {
+            end_pass();
+            cmd.barrier(environment_, ResourceState::ShaderWrite, ResourceState::CopyDst);
+            cmd.generate_mips(environment_);
+            cmd.barrier(environment_, ResourceState::CopyDst, ResourceState::ShaderRead);
+            recorded += static_cast<double>(face_) * face_ * 6 / 3;  // a blit: a nominal cost
+            ++next_step_;
+            continue;
+        }
+        if (first_of_pass) {
+            end_pass();
+            const TextureHandle target = s.pass == Pass::Equirect     ? environment_
+                                         : s.pass == Pass::Irradiance ? irradiance_
+                                                                      : prefiltered_;
+            if (s.pass != Pass::Prefilter || s.mip == 0) {
+                cmd.barrier(target, ResourceState::Undefined, ResourceState::ShaderWrite);
+            }
+        }
+        // A band of rows within the remaining budget (at least one row of thread groups).
+        const double per_row = static_cast<double>(s.size) * s.samples;
+        const double left = budget_samples - recorded;
+        if (recorded > 0.0 && left < per_row * kGroup) break;
+        auto rows = static_cast<std::uint32_t>(std::max(1.0, left / per_row));
+        rows = std::max(kGroup, rows / kGroup * kGroup);
+        rows = std::min(rows, s.size - next_row_);
+
+        UploadQueue::Span params;
+        if (!queue.allocate(sizeof(gpu::IblParams), params)) break;  // staging ring full: next frame
+        gpu::IblParams p{};
+        TextureHandle out;
+        ComputePipelineHandle pipeline;
+        TextureHandle source;
+        switch (s.pass) {
+            case Pass::Equirect:
+                p = {{face_, source_width_, 0, 1}, {}, {s.face, next_row_, 0, 0}};
+                pipeline = shared.equirect;
+                source = equirect_;
+                out = env_view_;
+                break;
+            case Pass::Irradiance:
+                p = {{kIrradianceSize, face_, kIrradianceSamples, env_mips_}, {}, {s.face, next_row_, 0, 0}};
+                pipeline = shared.irradiance;
+                source = environment_;
+                out = irradiance_view_;
+                break;
+            case Pass::Prefilter:
+                p = {{s.size, face_, kPrefilterSamples, env_mips_},
+                     {s.roughness, 0.0f, 0.0f, 0.0f},
+                     {s.face, next_row_, 0, 0}};
+                pipeline = shared.prefilter;
+                source = environment_;
+                out = prefilter_views_[s.mip];
+                break;
+            case Pass::Mips: break;
+        }
+        std::memcpy(params.data, &p, sizeof(p));
+        if (!in_pass) {
+            cmd.begin_compute_pass("IBL precomputation band");
+            in_pass = true;
+        }
+        cmd.set_compute_pipeline(pipeline);
+        cmd.set_uniform_buffer(0, params.buffer, params.offset);
+        cmd.set_texture(0, source);
+        cmd.set_sampler(0, shared.sampler);
+        cmd.set_storage_texture(1, out);
+        cmd.dispatch(groups(s.size), groups(rows), 1);
+        recorded += per_row * rows;
+        next_row_ += rows;
+        if (next_row_ >= s.size) {
+            next_row_ = 0;
+            ++next_step_;
+        }
+    }
+    end_pass();
+    if (next_step_ == steps_.size()) {
+        cmd.barrier(irradiance_, ResourceState::ShaderWrite, ResourceState::ShaderRead);
+        cmd.barrier(prefiltered_, ResourceState::ShaderWrite, ResourceState::ShaderRead);
+        state_ = State::Recorded;
+    }
+    cmd.pop_debug_group();
+    return recorded;
+}
+
+void Environment::destroy_temporaries(rhi::Device& device) {
+    auto d = [&](rhi::TextureHandle& h) {
+        if (h.valid()) device.destroy(h);
+        h = {};
+    };
+    for (rhi::TextureHandle& v : prefilter_views_) d(v);
+    prefilter_views_.clear();
+    d(env_view_);
+    d(irradiance_view_);
+    d(equirect_);
+    steps_.clear();
+    steps_.shrink_to_fit();
+}
+
+void Environment::finish(rhi::Device& device) {
+    if (state_ != State::Recorded) return;
+    destroy_temporaries(device);
+    state_ = State::Ready;
+    ENGINE_LOG_INFO("Environment: {} source, cube {} ({} mips), irradiance {}, prefiltered {} mips; {:.1f} MB",
+                    source_width_, face_, env_mips_, kIrradianceSize, prefiltered_mips_,
+                    static_cast<double>(gpu_bytes_) / (1024.0 * 1024.0));
+}
+
 void Environment::shutdown(rhi::Device& device) {
-    for (rhi::TextureHandle* t : {&environment_, &irradiance_, &prefiltered_, &brdf_lut_}) {
+    destroy_temporaries(device);
+    for (rhi::TextureHandle* t : {&environment_, &irradiance_, &prefiltered_}) {
         if (t->valid()) device.destroy(*t);
         *t = {};
     }
+    brdf_lut_ = {};
     gpu_bytes_ = 0;
+    prefiltered_mips_ = 0;
+    next_step_ = 0;
+    next_row_ = 0;
+    state_ = State::Empty;
 }
 
 }  // namespace engine

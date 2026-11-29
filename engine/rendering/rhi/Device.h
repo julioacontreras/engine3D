@@ -83,6 +83,21 @@ public:
     virtual void copy_texture_to_buffer(TextureHandle src, BufferHandle dst, std::size_t dst_offset,
                                         std::size_t row_pitch) = 0;
 
+    // ---- Copies from staging memory (uploads) ----------------------------------------------
+    // Outside passes. `src` is an Upload buffer. Offsets must be multiples of 256 bytes
+    // (covers Metal's pixel-size rule and Vulkan's optimalBufferCopyOffsetAlignment).
+    // Metal: one MTLBlitCommandEncoder is kept open across consecutive copies.
+    // Vulkan: vkCmdCopyBuffer / vkCmdCopyBufferToImage (legal on a transfer queue).
+    virtual void copy_buffer(BufferHandle src, std::size_t src_offset, BufferHandle dst, std::size_t dst_offset,
+                             std::size_t size) = 0;
+    // Copies rows [y, y + height) of mip `mip`, array layer `layer` of `dst` from `src`,
+    // `row_pitch` bytes between rows of texels (rows of blocks for compressed formats; `y`
+    // and `height` are then multiples of the block height, except a last band that ends at
+    // the mip's height). The texture must be in CopyDst state.
+    virtual void copy_buffer_to_texture(BufferHandle src, std::size_t src_offset, std::size_t row_pitch,
+                                        TextureHandle dst, std::uint32_t mip, std::uint32_t layer, std::uint32_t y,
+                                        std::uint32_t height) = 0;
+
     // ---- Temporal upscaling -------------------------------------------------------------
     // Runs `upscaler` on the given inputs (see UpscaleParams for states and usage). Outside
     // passes. Metal: sets the MTLFXTemporalScaler's textures and parameters and encodes it
@@ -189,6 +204,32 @@ public:
     virtual CommandList& begin_immediate() = 0;
     // `gpu_ms` (optional) receives the GPU execution time of the submitted work.
     virtual bool submit_immediate(double* gpu_ms = nullptr) = 0;
+
+    // ---- Background GPU work (asynchronous uploads and precomputation) ----------------------
+    // A second queue whose work the frame loop never waits for: staging copies of scene
+    // uploads and the IBL precomputation run here while frames keep rendering. One
+    // background command list at a time, recorded on the render thread between frames.
+    // submit_background() returns a ticket (increasing from 1; 0 = nothing was recorded or
+    // the submit failed) and does not block. Resources written by background work may be
+    // used by frames only after background_complete(ticket) returned true (there is no GPU
+    // dependency between the queues; the CPU observes completion first, so no cross-queue
+    // synchronization is needed). destroy() of a resource that submitted background work
+    // still uses is legal, as for frames.
+    // Metal: a second MTLCommandQueue; completion is the command buffer's status, polled.
+    // Vulkan: a second VkQueue of the graphics family (blits and compute are needed, and the
+    // same family needs no queue-family ownership transfers), a command pool per in-flight
+    // submit, and a timeline semaphore signalled with the ticket (polled with
+    // vkGetSemaphoreCounterValue, waited with vkWaitSemaphores). A device without a second
+    // queue submits to the main queue in order (still non-blocking).
+    virtual CommandList& begin_background() = 0;
+    virtual std::uint64_t submit_background() = 0;
+    // Non-blocking: true when the ticket's work finished (or failed: see the log).
+    virtual bool background_complete(std::uint64_t ticket) = 0;
+    // Blocks until `ticket` finished (synchronous loads, shutdown).
+    virtual void wait_background(std::uint64_t ticket) = 0;
+    // GPU execution time of a completed background submission, negative if unknown (the
+    // device remembers the last 16).
+    virtual double background_gpu_ms(std::uint64_t ticket) const = 0;
 
     // Persistent CPU pointer to an Upload or Readback buffer; nullptr for GpuOnly.
     virtual void* mapped_data(BufferHandle handle) = 0;

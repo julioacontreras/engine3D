@@ -17,8 +17,10 @@
 //      then the debug overlay.
 //
 // Frame-loop guarantees: render() does not allocate and does not create shaders or
-// pipelines; everything is created in init(), including the IBL precomputation and the
-// MetalFX scaler. Exceptions, each outside steady state: a window resize or a change of
+// pipelines; everything is created in init(), including the IBL pipelines and the MetalFX
+// scaler. Scene content arrives asynchronously (begin_scene_upload / update_scene_upload /
+// commit_scene_upload): new GPU resources are created and filled a few at a time between
+// frames, and the IBL precomputation runs in bands, on the device's background queue. Exceptions, each outside steady state: a window resize or a change of
 // the anti-aliasing mode / render scale in the overlay recreates the render targets (and
 // the upscaler); a requested screenshot allocates its readback buffer and PNG memory; in
 // debug builds, a shader hot reload swaps pipelines that a worker thread compiled; more
@@ -42,6 +44,7 @@
 #include "rendering/ShaderHotReload.h"
 #include "rendering/ShadowCascades.h"
 #include "rendering/UniformRing.h"
+#include "rendering/UploadQueue.h"
 #include "rendering/rhi/Device.h"
 
 namespace engine {
@@ -91,12 +94,29 @@ public:
     // The window's pixel size or density changed.
     void resize(std::uint32_t width_pixels, std::uint32_t height_pixels, float content_scale);
 
-    // Uploads (or keeps, when path and version are unchanged) the GPU resources of a
-    // scene: every model and the environment, from CPU data the asset pipeline decoded on
-    // worker threads (no file is read here). Called between frames when a scene becomes
-    // active or an asset was hot-reloaded; still waits for the GPU and uploads
-    // synchronously (Phase 5 handoff: asynchronous GPU upload). Models the new scene no
-    // longer uses are released.
+    // ---- Scene upload (asynchronous) ------------------------------------------------------
+    // The GPU resources of a scene: every model and the environment, from CPU data the
+    // asset pipeline decoded on worker threads (no file is read here). Models and the
+    // environment whose (path, version) the renderer already holds are kept.
+    //
+    // begin_scene_upload() starts uploading what is new; the current scene keeps
+    // rendering. It copies `assets` (the shared_ptrs keep the CPU data alive until the
+    // upload is done). A second call before the commit replaces the request (work for
+    // assets both requests share continues).
+    void begin_scene_upload(const SceneRenderAssets& assets);
+    // Call once per frame between frames while an upload is in progress: creates a few
+    // resources, copies data into the staging ring and records copies and IBL dispatches
+    // on the background queue, within a per-frame CPU time, byte and GPU budget. Returns
+    // true once everything has finished on the GPU: commit_scene_upload() may then swap.
+    // Never waits for the GPU.
+    bool update_scene_upload();
+    bool scene_upload_in_progress() const { return upload_.active; }
+    // Swaps the uploaded scene in: the next render() draws it. Releases models the scene
+    // no longer uses and the previous environment (no GPU wait: the RHI keeps resources
+    // alive for frames in flight). Cheap; no warm-up frame and no wait_idle.
+    void commit_scene_upload();
+    // Blocking version (renderer init, the application's startup phase while the window
+    // is hidden, tools): begin, upload without budgets, commit, then a warm-up frame.
     bool load_scene_assets(const SceneRenderAssets& assets);
 
     // What the asset pipeline should transcode KTX2 / Basis textures to on this device.
@@ -209,7 +229,24 @@ private:
     bool create_shadow_map();
     bool create_pipelines();
     bool create_default_textures();
-    bool load_model(const RenderModelAsset& asset, GpuModel& out);
+    // A model of a scene upload: CPU-side tables first, then its GPU resources one at a
+    // time (create_next_model_resource), then materials once the textures exist.
+    struct StagedModel {
+        GpuModel model;
+        std::shared_ptr<const ModelData> data;
+        std::uint32_t owner = 0;           // UploadQueue task owner
+        std::vector<std::uint8_t> material_data;  // uniform bytes (alive until copied)
+        std::uint32_t next_resource = 0;   // 0 = buffers, 1 + i = texture i
+        bool prepared = false;             // every resource created and enqueued
+        bool failed = false;
+    };
+    bool prepare_model_tables(const RenderModelAsset& asset, StagedModel& out);
+    // Creates the next GPU resource of `m` and enqueues its copy. False when none is left.
+    bool create_next_model_resource(StagedModel& m);
+    void resolve_materials(GpuModel& model);
+    // One frame of upload work; `blocking` lifts the budgets (load_scene_assets).
+    bool advance_scene_upload(bool blocking);
+    void drop_staged(StagedModel& m);
     void unload_model(GpuModel& model);
     void update_model_labels();
     // Per frame: resolves the RenderWorld's instances, the camera and the lights.
@@ -223,7 +260,9 @@ private:
     void build_draw_lists();
     // Grows the instance ring (logged) so `count` instances fit; call before begin_frame().
     void ensure_instance_capacity(std::size_t count);
-    bool load_environment(const RenderEnvironment& env);
+    // Starts the staged environment's precomputation (upload_.env).
+    bool begin_environment(const RenderEnvironment& env);
+    void apply_environment_lighting();
     bool create_triangle();
     AaMode resolve_aa_mode(AntiAliasing requested) const;
     void start_hot_reload();
@@ -348,6 +387,31 @@ private:
     std::vector<DrawRef> main_draws_;
     std::array<std::vector<DrawRef>, kShadowCascades> shadow_draws_;
     UniformRing instance_ring_;          // InstanceData, one 256-byte slot per drawn instance
+
+    // ---- Asynchronous scene upload (Phase 5; see README "Asynchronous scene upload") ---------
+    UploadQueue uploads_;  // staging ring + background command list
+    IblShared ibl_;
+    struct SceneUpload {
+        bool active = false;
+        SceneRenderAssets assets;          // the request (its shared_ptrs keep the CPU data alive)
+        std::vector<StagedModel> staged;   // new models being uploaded
+        // Environment being precomputed (when the request's differs from the active one).
+        bool has_env = false;
+        Environment env;
+        std::shared_ptr<const EnvironmentData> env_data;
+        EnvironmentData env_fallback;      // built-in sky, when the request has no data
+        std::filesystem::path env_path;
+        float env_rotation = 0.0f;
+        std::uint64_t env_version = 0;
+        std::int64_t start_ns = 0;
+        std::uint32_t frames = 0;
+        std::size_t bytes = 0;
+        double worst_frame_ms = 0.0;  // main-thread time of update_scene_upload
+    };
+    SceneUpload upload_;
+    std::uint32_t next_owner_ = 1;
+    double smoothed_interval_ms_ = 16.7;  // frame interval and GPU frame time (EMA, ~10 frames)
+    double smoothed_gpu_ms_ = 16.7;       // pessimistic until measured
 
     // ---- Lighting -----------------------------------------------------------------------------
     Environment environment_;

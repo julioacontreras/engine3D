@@ -12,6 +12,7 @@ struct IblParams
 {
     uint4 sizes;   // x output face size, y source face size (or width), z sample count, w source mip count
     float4 values; // x roughness
+    uint4 region;  // cube passes: x face, y first row (the precomputation runs in bands over frames)
 };
 
 [[vk::binding(0)]] ConstantBuffer<IblParams> params : register(b0);
@@ -26,9 +27,10 @@ struct IblParams
 void equirectToCubeMain(uint3 id : SV_DispatchThreadID)
 {
     uint size = params.sizes.x;
-    if (id.x >= size || id.y >= size) return;
-    float3 d = cubeDirection(id.z, (float2(id.xy) + 0.5) / float(size));
+    uint3 p = uint3(id.x, id.y + params.region.y, params.region.x);
+    if (p.x >= size || p.y >= size) return;
+    float3 d = cubeDirection(p.z, (float2(p.xy) + 0.5) / float(size));
     float4 c = equirect.SampleLevel(linearSampler, directionToEquirect(d), 0);
-    cubeOut[id] = float4(c.rgb, 1.0);
+    cubeOut[p] = float4(c.rgb, 1.0);
 }
 

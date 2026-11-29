@@ -18,6 +18,7 @@ add_executable(engine_tests
     platform/InputTests.cpp
     rendering/CameraTests.cpp
     rendering/ShadowCascadesTests.cpp
+    rendering/StagingRingTests.cpp
     rendering/TemporalJitterTests.cpp
     runtime/GameSessionTests.cpp
     scene/SceneSerializerTests.cpp

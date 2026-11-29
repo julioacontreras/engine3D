@@ -88,6 +88,7 @@ struct BloomParams {
 struct IblParams {
     glm::uvec4 sizes;  // x output size, y source size, z sample count, w source mip count
     glm::vec4 values;  // x roughness
+    glm::uvec4 region;  // cube passes: x face, y first row
 };
 
 static_assert(sizeof(FrameData) % 16 == 0);
