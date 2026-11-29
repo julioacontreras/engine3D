@@ -13,16 +13,14 @@ temporal upscaling, bloom, shader hot reloading). Build wiring is in `engine/CMa
 | `rhi/Device.h` | `rhi::Device` (resources, swapchain, frames, load-time work) and `rhi::CommandList`. Portable. |
 | `rhi/HandlePool.h` | Slot pool behind the handles, for backends only. |
 | `metal/MetalDevice.mm` | Metal backend (Objective-C++, ARC). The only place Metal types appear. |
+| (moved in Phase 5) | The CPU decoders now live in `engine/assets/` and run on the job system's workers: `GltfLoader.h` (fastgltf: meshes with tangents, PBR materials, KTX2 textures, punctual lights -> `ModelData`), `TextureLoader.h` (PNG/JPEG via stb, KTX2/Basis via libktx -> `TextureData`), `Image.h` (stb decode, mips, PNG writing for screenshots; the only stb implementation TU), `EnvironmentImage.h`. |
 | `RenderWorld.h` | The scene-to-renderer interface: `SceneRenderAssets` (models + environment, once per scene load) and `RenderWorld` (mesh instances with world and previous world matrices, camera, lights, script text; every frame). Plain data, no ECS types. |
 | `Renderer.h/.cpp` | The frame: shadow, forward (HDR) and output passes; models, instances, draw lists, materials, lights, camera, overlay, screenshots. |
 | `DrawCulling.h` | Bounding boxes, frustum planes (reverse Z, optional far plane), culling, per-instance GPU data, draw sort key (header-only, unit tested). |
 | `ShaderTypes.h` | C++ mirrors of the shader uniform structs. |
-| `GltfLoader.h/.cpp` | fastgltf loader: meshes with tangents (MikkTSpace fallback), PBR materials, KTX2 textures, punctual lights. |
-| `TextureLoader.h/.cpp` | PNG/JPEG (stb) and KTX2/Basis Universal (libktx) decoding to GPU-ready mips. |
-| `Environment.h/.cpp` | Equirectangular HDR -> IBL maps on the GPU at load time; sun extraction; environment rotation. |
+| `Environment.h/.cpp` | Equirectangular HDR -> IBL maps on the GPU at load time. The CPU side (decode, rotation, sun extraction: `EnvironmentData`) is `engine/assets/EnvironmentImage.h`. |
 | `ShadowCascades.h/.cpp` | Stable cascade splits and light matrices (pure math, unit tested). |
 | `Camera.h/.cpp` | Reverse-Z projection (infinite or finite far plane) and orbit camera (glm). |
-| `Image.h/.cpp` | stb_image decode (LDR and HDR), sRGB-correct mip generation, PNG writing. The only stb implementation TU. |
 | `UniformRing.h/.cpp` | Per-frame linear allocator for uniform data. |
 | `TemporalJitter.h/.cpp` | Halton (2, 3) sub-pixel jitter and jittered projections (pure math, unit tested). |
 | `ShaderHotReload.h/.cpp` | Debug-build shader watcher: recompiles on a worker thread, swaps pipelines between frames. |
@@ -608,11 +606,19 @@ PNG. The swapchain is then created readable (`framebufferOnly = NO`).
 The renderer does not read game.json keys for content. `GameSession` (engine/runtime) builds
 the input from the scene (see `RenderWorld.h`):
 
-- `Renderer::init(desc)` loads `desc.scene` (a `SceneRenderAssets`). `load_scene_assets()`
-  replaces it between frames on a scene switch or hot reload: it waits for the GPU, keeps the
-  environment and every model whose file did not change, loads the new ones, releases the
-  rest, and runs the warm-up frame again (every model drawn once, unculled, so pipelines and
-  textures see first use before the loop). The warm-up image is not used as TAA history.
+- `Renderer::init(desc)` starts without scene content (built-in sky). `load_scene_assets()`
+  receives a `SceneRenderAssets` between frames when a scene becomes active or an asset was
+  hot-reloaded. Since Phase 5 it reads no files: models arrive as decoded `ModelData` and the
+  environment as `EnvironmentData` (decoded, rotated, sun extracted), prepared by the asset
+  pipeline on worker threads (`engine/assets/AssetManager.h`). A null data pointer means "you
+  already hold this": a model is kept while its (path, version) is unchanged, the environment
+  while (hdri, rotation, version) is; version 0 means the file failed to load. It still waits
+  for the GPU, uploads synchronously, releases models the scene no longer uses, and runs the
+  warm-up frame again (every model drawn once, unculled, so pipelines and textures see first
+  use before the loop). The warm-up image is not used as TAA history. The upload is the
+  remaining main-thread cost of a scene switch (Phase 5 measurement: Sponza 68-85 ms on AC
+  power, 115-134 ms in Low Power Mode; a switch that changes no asset 17-28 ms).
+- `Renderer::texture_transcode_target()`: what the asset pipeline transcodes KTX2 to.
 - `Renderer::render(world, ...)`: each frame's `RenderWorld`.
 
 ### Models and instances

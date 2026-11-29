@@ -2,20 +2,22 @@ include(Catch)
 
 add_executable(engine_tests
     assets/AssetManagerTests.cpp
+    assets/AssetPipelineTests.cpp
+    assets/EnvironmentTests.cpp
+    assets/FormatTests.cpp
+    assets/ImageTests.cpp
+    assets/Ktx2TranscodeTests.cpp
+    assets/TangentTests.cpp
     core/CommandLineTests.cpp
     core/EventDispatcherTests.cpp
     core/GameConfigTests.cpp
+    core/JobSystemTests.cpp
     core/LogTests.cpp
     core/TimeTests.cpp
     ecs/TransformTests.cpp
     platform/InputTests.cpp
     rendering/CameraTests.cpp
-    rendering/EnvironmentTests.cpp
-    rendering/FormatTests.cpp
-    rendering/ImageTests.cpp
-    rendering/Ktx2TranscodeTests.cpp
     rendering/ShadowCascadesTests.cpp
-    rendering/TangentTests.cpp
     rendering/TemporalJitterTests.cpp
     runtime/GameSessionTests.cpp
     scene/SceneSerializerTests.cpp

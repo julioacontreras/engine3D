@@ -1,4 +1,4 @@
-#include "rendering/Image.h"
+#include "assets/Image.h"
 
 #include <algorithm>
 #include <array>

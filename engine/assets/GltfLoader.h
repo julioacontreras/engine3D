@@ -5,8 +5,8 @@
 // roughness, normal, occlusion, emissive, alpha mode, double-sided, emissive strength);
 // textures from PNG/JPEG or KTX2 (KHR_texture_basisu); KHR_lights_punctual lights.
 // Node transforms are baked into the vertices (no scene graph before Phase 4).
-// Load time only; blocking, allocates. Phase 5 replaces this with the asynchronous asset
-// pipeline.
+// Pure CPU work, blocking, allocates: the asset pipeline (assets/AssetManager.h) runs it
+// on a worker thread and decodes the textures in parallel on the job system.
 //
 // Tangents: taken from the file when present. Otherwise generated with MikkTSpace
 // (mikktspace.c, the reference implementation glTF names) on the unwelded triangles,
@@ -18,7 +18,9 @@
 // (every texture uses trilinear + anisotropic repeat), and the extensions beyond those
 // above (transmission, clearcoat, ...), which render as plain metallic-roughness.
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -26,7 +28,7 @@
 
 #include <glm/glm.hpp>
 
-#include "rendering/TextureLoader.h"
+#include "assets/TextureLoader.h"
 
 namespace engine {
 
@@ -78,12 +80,12 @@ struct ModelMesh {
     glm::mat4 node_world{1.0f};      // that node's world transform (baked into its vertices)
 };
 
-enum class LightType : std::uint8_t { Directional, Point, Spot };
+enum class ModelLightType : std::uint8_t { Directional, Point, Spot };
 
 // KHR_lights_punctual light in world space. Intensity units as in the extension:
 // candela for point and spot lights, lux for directional lights.
 struct ModelLight {
-    LightType type = LightType::Point;
+    ModelLightType type = ModelLightType::Point;
     glm::vec3 position{0.0f};
     glm::vec3 direction{0.0f, 0.0f, -1.0f};  // the direction the light travels
     glm::vec3 color{1.0f};
@@ -110,6 +112,16 @@ struct GltfLoadOptions {
     TranscodeTarget transcode_target = TranscodeTarget::RGBA8;  // for KTX2 / Basis textures
     bool force_generate_tangents = false;  // ignore file tangents (tests compare both paths)
     bool load_textures = true;
+    // Runs body(i) for i in [0, count), possibly in parallel, and returns when all are
+    // done (the asset pipeline passes JobSystem::parallel_for). Null = serial.
+    std::function<void(std::uint32_t count, const std::function<void(std::uint32_t)>& body)> parallel_for;
+    // Progress for loading screens: `steps_total` is set once the file is parsed
+    // (1 + textures to decode), `steps_done` counts finished steps. Optional.
+    std::atomic<std::uint32_t>* steps_total = nullptr;
+    std::atomic<std::uint32_t>* steps_done = nullptr;
+    // Set to stop early (the remaining textures are skipped and load_gltf_model fails
+    // with "cancelled"). Optional.
+    const std::atomic<bool>* cancel = nullptr;
 };
 
 // Loads a .gltf or .glb file. Returns false and sets `error` on failure. Unsupported

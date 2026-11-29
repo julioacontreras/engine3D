@@ -20,7 +20,7 @@ struct Fixture {
         ScriptContext ctx;
         ctx.game_folder = game.path();
         ctx.time = &time;
-        ctx.request_scene_load = [this](const std::string& p) { requested_scene = p; };
+        ctx.request_scene_load = [this](const std::string& p, PropertyValue) { requested_scene = p; };
         ctx.instruction_budget = 5'000'000;
         return host.init(*scene, std::move(ctx));
     }

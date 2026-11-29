@@ -3,7 +3,7 @@
 
 #include <cmath>
 
-#include "rendering/Environment.h"
+#include "assets/EnvironmentImage.h"
 
 using namespace engine;
 

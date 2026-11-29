@@ -2,9 +2,14 @@
 # adds its sources to this list. engine-systems: add new .cpp files here.
 add_library(engine STATIC
     assets/AssetManager.cpp
+    assets/EnvironmentImage.cpp
+    assets/GltfLoader.cpp
+    assets/Image.cpp
+    assets/TextureLoader.cpp
     core/Application.cpp
     core/CommandLine.cpp
     core/GameConfig.cpp
+    core/JobSystem.cpp
     core/JsonUtil.cpp
     core/Log.cpp
     core/Time.cpp
@@ -19,13 +24,10 @@ add_library(engine STATIC
     rendering/Camera.cpp
     rendering/DebugOverlay.cpp
     rendering/Environment.cpp
-    rendering/GltfLoader.cpp
-    rendering/Image.cpp
     rendering/Renderer.cpp
     rendering/ShaderHotReload.cpp
     rendering/ShadowCascades.cpp
     rendering/TemporalJitter.cpp
-    rendering/TextureLoader.cpp
     rendering/UniformRing.cpp
     rendering/rhi/Device.cpp
     rendering/rhi/Types.cpp

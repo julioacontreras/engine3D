@@ -1,9 +1,63 @@
 #include "assets/AssetManager.h"
 
+#include <chrono>
 #include <format>
 #include <system_error>
+#include <thread>
+
+#include "assets/EnvironmentImage.h"
+#include "assets/GltfLoader.h"
+#include "core/JobSystem.h"
+#include "core/Log.h"
+#include "core/Profiler.h"
+#include "core/Time.h"
 
 namespace engine {
+namespace {
+
+std::size_t model_bytes(const ModelData& m) {
+    std::size_t n = m.vertices.size() * sizeof(MeshVertex) + m.indices.size() * sizeof(std::uint32_t);
+    for (const TextureData& t : m.textures) n += t.byte_size();
+    return n;
+}
+
+// Runs on a worker thread. Touches only `task`.
+void run_load(AssetKind kind, AssetLoadTask& task) {
+    task.start_ns = Clock::now_ns();
+    if (kind == AssetKind::Model) {
+        ENGINE_PROFILE_SCOPE("Load model");
+        GltfLoadOptions options;
+        options.transcode_target = task.transcode_target;
+        options.steps_total = &task.steps_total;
+        options.steps_done = &task.steps_done;
+        options.cancel = &task.cancel;
+        if (JobSystem* js = task.jobs; js != nullptr && js->running()) {
+            options.parallel_for = [js](std::uint32_t count, const std::function<void(std::uint32_t)>& body) {
+                js->parallel_for(count, body, JobPriority::Background);
+            };
+        }
+        auto data = std::make_shared<ModelData>();
+        task.ok = load_gltf_model(task.absolute, options, *data, task.error);
+        if (task.ok) task.model = std::move(data);
+    } else {
+        ENGINE_PROFILE_SCOPE("Load environment");
+        auto data = std::make_shared<EnvironmentData>();
+        prepare_environment(task.absolute, task.rotation_degrees, *data, task.warning);
+        task.steps_done.store(1, std::memory_order_relaxed);
+        task.ok = true;
+        task.environment = std::move(data);
+    }
+    task.end_ns = Clock::now_ns();
+    task.done.store(true, std::memory_order_release);
+}
+
+}  // namespace
+
+float AssetLoadTask::progress() const {
+    const std::uint32_t total = std::max<std::uint32_t>(steps_total.load(std::memory_order_relaxed), 1);
+    const std::uint32_t d = steps_done.load(std::memory_order_relaxed);
+    return std::min(1.0f, static_cast<float>(d) / static_cast<float>(total));
+}
 
 std::string normalize_game_path(std::string_view relative) {
     return std::filesystem::path(relative).lexically_normal().generic_string();
@@ -37,11 +91,103 @@ bool resolve_game_path(const std::filesystem::path& game_folder, std::string_vie
     return true;
 }
 
+AssetManager::~AssetManager() {
+    // Workers own their tasks; ask them to stop early. Nothing waits here.
+    for (AssetSlot& s : slots_) {
+        if (s.task) s.task->cancel.store(true, std::memory_order_relaxed);
+    }
+}
+
+// A free slot is a default AssetSlot: kind Model with no path (every model has one).
+static bool is_free(const AssetSlot& s) { return s.kind == AssetKind::Model && s.path.empty() && !s.task; }
+
+std::uint32_t AssetManager::find_slot(AssetKind kind, std::string_view key, float rotation) const {
+    for (std::uint32_t i = 0; i < slots_.size(); ++i) {
+        const AssetSlot& s = slots_[i];
+        if (is_free(s) || s.kind != kind || s.path != key) continue;
+        if (kind == AssetKind::Environment && s.rotation_degrees != rotation) continue;
+        return i;
+    }
+    return ~0u;
+}
+
+std::uint32_t AssetManager::new_slot() {
+    for (std::uint32_t i = 0; i < slots_.size(); ++i) {
+        if (is_free(slots_[i])) return i;
+    }
+    slots_.emplace_back();
+    return static_cast<std::uint32_t>(slots_.size() - 1);
+}
+
+void AssetManager::start_load(std::uint32_t index) {
+    AssetSlot& s = slots_[index];
+    if (s.task) {
+        s.reload_after_task = true;
+        return;
+    }
+    auto task = std::make_shared<AssetLoadTask>();
+    task->absolute = s.absolute;
+    task->rotation_degrees = s.rotation_degrees;
+    task->transcode_target = transcode_target_;
+    task->jobs = jobs_;
+    s.task = task;
+    const AssetKind kind = s.kind;
+    if (jobs_ != nullptr) {
+        jobs_->submit([task, kind] { run_load(kind, *task); }, JobPriority::Background);
+    } else {
+        run_load(kind, *task);  // no job system (tests, tools): inline, finished right away
+        finish_load(index);
+    }
+}
+
+void AssetManager::finish_load(std::uint32_t index) {
+    AssetSlot& s = slots_[index];
+    std::shared_ptr<AssetLoadTask> task = std::move(s.task);
+    s.task.reset();
+    const double ms = ns_to_ms(task->end_ns - task->start_ns);
+    s.last_load_ms = ms;
+    if (!task->warning.empty()) ENGINE_LOG_WARN("{}", task->warning);
+    const bool cancelled = !task->ok && task->cancel.load(std::memory_order_relaxed);
+    if (s.references == 0) {
+        // Nobody wants it any more (cancelled or not): free the slot.
+        s = AssetSlot{};
+        return;
+    }
+    if (cancelled) {
+        start_load(index);  // released and acquired again while loading
+        return;
+    }
+    if (task->ok) {
+        ++s.version;
+        s.failed = false;
+        s.error.clear();
+        if (s.kind == AssetKind::Model) {
+            ENGINE_LOG_INFO("Asset {} loaded in {:.1f} ms on the job system ({:.1f} MB decoded){}", s.path, ms,
+                            static_cast<double>(model_bytes(*task->model)) / (1024.0 * 1024.0),
+                            s.version > 1 ? std::format(", version {}", s.version) : std::string());
+            s.model = std::move(task->model);
+        } else {
+            ENGINE_LOG_INFO("Environment {} (rotation {}) prepared in {:.1f} ms on the job system",
+                            s.path.empty() ? "built-in sky" : s.path, s.rotation_degrees, ms);
+            s.environment = std::move(task->environment);
+        }
+    } else {
+        s.failed = true;
+        s.error = task->error;
+        ENGINE_LOG_ERROR("Asset {} failed to load: {}{}", s.path, task->error,
+                         s.version > 0 ? "; the previous version stays" : "; its instances are not drawn");
+    }
+    if (s.reload_after_task) {
+        s.reload_after_task = false;
+        start_load(index);
+    }
+}
+
 ModelHandle AssetManager::acquire_model(std::string_view relative, std::string& error) {
     const std::string key = normalize_game_path(relative);
-    if (ModelHandle h = find_model(key); h.valid()) {
-        ++models_[h.index].references;
-        return h;
+    if (const std::uint32_t i = find_slot(AssetKind::Model, key, 0.0f); i != ~0u) {
+        ++slots_[i].references;
+        return ModelHandle{i};
     }
     std::filesystem::path absolute;
     if (!resolve_game_path(game_folder_, relative, absolute, error)) return {};
@@ -50,47 +196,173 @@ ModelHandle AssetManager::acquire_model(std::string_view relative, std::string& 
         error = std::format("\"{}\" is not a glTF file (.gltf or .glb)", relative);
         return {};
     }
-    ModelAsset asset{key, absolute, 1};
-    for (std::uint32_t i = 0; i < models_.size(); ++i) {
-        if (models_[i].path.empty()) {
-            models_[i] = std::move(asset);
-            return ModelHandle{i};
-        }
-    }
-    models_.push_back(std::move(asset));
-    return ModelHandle{static_cast<std::uint32_t>(models_.size() - 1)};
+    const std::uint32_t i = new_slot();
+    AssetSlot& s = slots_[i];
+    s = AssetSlot{};
+    s.kind = AssetKind::Model;
+    s.path = key;
+    s.absolute = absolute;
+    s.references = 1;
+    start_load(i);
+    return ModelHandle{i};
 }
 
 void AssetManager::add_reference(ModelHandle h) {
-    if (h.valid() && h.index < models_.size() && !models_[h.index].path.empty()) ++models_[h.index].references;
+    if (const AssetSlot* s = model(h)) const_cast<AssetSlot*>(s)->references++;
 }
 
 void AssetManager::release_model(ModelHandle h) {
-    if (h.valid() && h.index < models_.size() && models_[h.index].references > 0) --models_[h.index].references;
+    if (h.valid() && h.index < slots_.size() && slots_[h.index].references > 0) --slots_[h.index].references;
 }
 
 ModelHandle AssetManager::find_model(std::string_view relative) const {
-    const std::string key = normalize_game_path(relative);
-    for (std::uint32_t i = 0; i < models_.size(); ++i) {
-        if (!models_[i].path.empty() && models_[i].path == key) return ModelHandle{i};
-    }
-    return {};
+    const std::uint32_t i = find_slot(AssetKind::Model, normalize_game_path(relative), 0.0f);
+    return i == ~0u ? ModelHandle{} : ModelHandle{i};
 }
 
-const ModelAsset* AssetManager::model(ModelHandle h) const {
-    if (!h.valid() || h.index >= models_.size() || models_[h.index].path.empty()) return nullptr;
-    return &models_[h.index];
+const AssetSlot* AssetManager::model(ModelHandle h) const {
+    if (!h.valid() || h.index >= slots_.size()) return nullptr;
+    const AssetSlot& s = slots_[h.index];
+    if (s.kind != AssetKind::Model || s.path.empty()) return nullptr;
+    return &s;
+}
+
+EnvironmentHandle AssetManager::acquire_environment(std::string_view relative, float rotation_degrees,
+                                                    std::string& error) {
+    const std::string key = relative.empty() ? std::string() : normalize_game_path(relative);
+    if (const std::uint32_t i = find_slot(AssetKind::Environment, key, rotation_degrees); i != ~0u) {
+        ++slots_[i].references;
+        return EnvironmentHandle{i};
+    }
+    std::filesystem::path absolute;
+    if (!key.empty() && !resolve_game_path(game_folder_, key, absolute, error)) return {};
+    const std::uint32_t i = new_slot();
+    AssetSlot& s = slots_[i];
+    s = AssetSlot{};
+    s.kind = AssetKind::Environment;
+    s.path = key;
+    s.absolute = absolute;
+    s.rotation_degrees = rotation_degrees;
+    s.references = 1;
+    start_load(i);
+    return EnvironmentHandle{i};
+}
+
+void AssetManager::release_environment(EnvironmentHandle h) {
+    if (h.valid() && h.index < slots_.size() && slots_[h.index].references > 0) --slots_[h.index].references;
+}
+
+const AssetSlot* AssetManager::environment(EnvironmentHandle h) const {
+    if (!h.valid() || h.index >= slots_.size()) return nullptr;
+    const AssetSlot& s = slots_[h.index];
+    return s.kind == AssetKind::Environment ? &s : nullptr;
+}
+
+std::size_t AssetManager::update() {
+    std::size_t finished = 0;
+    for (std::uint32_t i = 0; i < slots_.size(); ++i) {
+        const AssetSlot& s = slots_[i];
+        if (s.task && s.task->done.load(std::memory_order_acquire)) {
+            finish_load(i);
+            ++finished;
+        }
+    }
+    return finished;
+}
+
+bool AssetManager::reload(std::string_view relative) {
+    const std::string key = normalize_game_path(relative);
+    bool any = false;
+    for (std::uint32_t i = 0; i < slots_.size(); ++i) {
+        if (slots_[i].path == key && !key.empty() && slots_[i].references > 0) {
+            start_load(i);
+            any = true;
+        }
+    }
+    return any;
+}
+
+void AssetManager::find_in_folder(std::string_view folder, std::vector<std::string>& out) const {
+    for (const AssetSlot& s : slots_) {
+        if (s.path.empty() || s.references == 0) continue;
+        const std::string parent = std::filesystem::path(s.path).parent_path().generic_string();
+        if (parent == folder) out.push_back(s.path);
+    }
+}
+
+std::size_t AssetManager::loads_in_flight() const {
+    std::size_t n = 0;
+    for (const AssetSlot& s : slots_) n += s.task ? 1 : 0;
+    return n;
+}
+
+void AssetManager::wait_all() {
+    while (loads_in_flight() > 0) {
+        if (update() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+float AssetManager::progress(std::span<const ModelHandle> models,
+                             std::span<const EnvironmentHandle> environments) const {
+    float sum = 0.0f;
+    std::size_t count = 0;
+    auto add = [&](std::uint32_t index) {
+        if (index >= slots_.size()) return;
+        const AssetSlot& s = slots_[index];
+        ++count;
+        sum += s.settled() ? 1.0f : s.task->progress();
+    };
+    for (ModelHandle h : models) add(h.index);
+    for (EnvironmentHandle h : environments) add(h.index);
+    return count == 0 ? 1.0f : sum / static_cast<float>(count);
+}
+
+bool AssetManager::settled(std::span<const ModelHandle> models,
+                           std::span<const EnvironmentHandle> environments) const {
+    for (ModelHandle h : models) {
+        if (h.index < slots_.size() && !slots_[h.index].settled()) return false;
+    }
+    for (EnvironmentHandle h : environments) {
+        if (h.index < slots_.size() && !slots_[h.index].settled()) return false;
+    }
+    return true;
+}
+
+void AssetManager::release_cpu_data(std::uint32_t slot_index) {
+    if (slot_index >= slots_.size()) return;
+    slots_[slot_index].model.reset();
+    slots_[slot_index].environment.reset();
 }
 
 std::size_t AssetManager::live_model_count() const {
     std::size_t n = 0;
-    for (const auto& m : models_) n += m.references > 0 ? 1 : 0;
+    for (const AssetSlot& s : slots_) n += s.kind == AssetKind::Model && s.references > 0 ? 1 : 0;
+    return n;
+}
+
+std::size_t AssetManager::live_count() const {
+    std::size_t n = 0;
+    for (const AssetSlot& s : slots_) n += s.references > 0 ? 1 : 0;
+    return n;
+}
+
+std::size_t AssetManager::cpu_bytes() const {
+    std::size_t n = 0;
+    for (const AssetSlot& s : slots_) {
+        if (s.model) n += model_bytes(*s.model);
+        if (s.environment) n += s.environment->image.pixels.size() * sizeof(float);
+    }
     return n;
 }
 
 void AssetManager::collect_unused() {
-    for (auto& m : models_) {
-        if (m.references == 0) m = ModelAsset{};
+    for (AssetSlot& s : slots_) {
+        if (s.references > 0) continue;
+        if (s.task) {
+            s.task->cancel.store(true, std::memory_order_relaxed);  // slot freed when it stops (update)
+        } else {
+            s = AssetSlot{};
+        }
     }
 }
 

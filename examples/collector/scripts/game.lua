@@ -17,7 +17,9 @@ function on_message(self, name, payload)
       self.won = true
       self.final_time = time.elapsed()
       log.info("all collected, final time", self.final_time)
-      timer.after(self.win_message_seconds, function() scene.load("scenes/win.json") end)
+      -- The win scene shows the result: scene.load hands it a copy of this table (scene.data()).
+      local result = { final_time = self.final_time, bottles = self.total }
+      timer.after(self.win_message_seconds, function() scene.load("scenes/win.json", result) end)
     end
   end
 end

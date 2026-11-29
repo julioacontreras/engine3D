@@ -32,6 +32,7 @@ bool Window::create(const WindowDesc& desc) {
     destroy();
     SDL_WindowFlags flags = SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (desc.resizable) flags |= SDL_WINDOW_RESIZABLE;
+    if (desc.hidden) flags |= SDL_WINDOW_HIDDEN;
 #if defined(__APPLE__)
     flags |= SDL_WINDOW_METAL;
 #endif
@@ -84,6 +85,16 @@ float Window::refresh_rate() const {
 
 bool Window::is_minimized() const {
     return handle_ != nullptr && (SDL_GetWindowFlags(sdl(handle_)) & SDL_WINDOW_MINIMIZED) != 0;
+}
+
+bool Window::is_visible() const {
+    return handle_ != nullptr && (SDL_GetWindowFlags(sdl(handle_)) & SDL_WINDOW_HIDDEN) == 0;
+}
+
+void Window::show() {
+    if (handle_ == nullptr) return;
+    SDL_ShowWindow(sdl(handle_));
+    SDL_RaiseWindow(sdl(handle_));
 }
 
 bool Window::has_focus() const {

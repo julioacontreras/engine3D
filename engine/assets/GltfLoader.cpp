@@ -1,4 +1,4 @@
-#include "rendering/GltfLoader.h"
+#include "assets/GltfLoader.h"
 
 #include <algorithm>
 #include <atomic>
@@ -6,7 +6,6 @@
 #include <limits>
 #include <map>
 #include <span>
-#include <thread>
 #include <unordered_map>
 #include <variant>
 
@@ -239,29 +238,35 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
     out.materials.push_back(ModelMaterial{});
     out.materials.back().name = "default";
 
-    // Decode in parallel (load time; Phase 5 moves this onto the job system).
+    // Decode in parallel (on the job system when the caller provides parallel_for).
+    if (options.steps_total != nullptr) options.steps_total->store(static_cast<std::uint32_t>(jobs.size()) + 1);
+    auto cancelled = [&] { return options.cancel != nullptr && options.cancel->load(std::memory_order_relaxed); };
     {
         ENGINE_PROFILE_SCOPE("Decode textures");
         out.textures.resize(jobs.size());
         std::vector<std::string> errors(jobs.size());
-        std::atomic<std::size_t> next{0};
-        auto worker = [&] {
-            for (std::size_t i = next++; i < jobs.size(); i = next++) {
+        const std::function<void(std::uint32_t)> decode_one = [&](std::uint32_t i) {
+            if (!cancelled()) {
                 const auto bytes = image_bytes(asset, asset.images[jobs[i].image]);
                 if (bytes.empty()) {
                     errors[i] = "no data that can be decoded";
-                    continue;
-                }
-                if (!decode_texture(bytes, jobs[i].srgb, options.transcode_target, out.textures[i], errors[i])) {
+                } else if (!decode_texture(bytes, jobs[i].srgb, options.transcode_target, out.textures[i], errors[i])) {
                     out.textures[i] = TextureData{};
                 }
             }
+            if (options.steps_done != nullptr) options.steps_done->fetch_add(1, std::memory_order_relaxed);
         };
-        const unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
-        std::vector<std::thread> pool;
-        for (unsigned t = 1; t < threads && t < jobs.size(); ++t) pool.emplace_back(worker);
-        worker();
-        for (std::thread& t : pool) t.join();
+        const auto count = static_cast<std::uint32_t>(jobs.size());
+        if (options.parallel_for) {
+            options.parallel_for(count, decode_one);
+        } else {
+            for (std::uint32_t i = 0; i < count; ++i) decode_one(i);
+        }
+        if (cancelled()) {
+            error = "cancelled";
+            out = ModelData{};
+            return false;
+        }
         for (std::size_t i = 0; i < jobs.size(); ++i) {
             if (!errors[i].empty()) {
                 ENGINE_LOG_WARN("glTF {}: image {} could not be decoded: {}", path.string(), jobs[i].image, errors[i]);
@@ -287,9 +292,9 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
         if (node.lightIndex && *node.lightIndex < asset.lights.size()) {
             const fastgltf::Light& l = asset.lights[*node.lightIndex];
             ModelLight light;
-            light.type = l.type == fastgltf::LightType::Directional ? LightType::Directional
-                         : l.type == fastgltf::LightType::Spot      ? LightType::Spot
-                                                                    : LightType::Point;
+            light.type = l.type == fastgltf::LightType::Directional ? ModelLightType::Directional
+                         : l.type == fastgltf::LightType::Spot      ? ModelLightType::Spot
+                                                                    : ModelLightType::Point;
             light.position = glm::vec3(world[3]);
             light.direction = glm::normalize(glm::vec3(world * glm::vec4(0.0f, 0.0f, -1.0f, 0.0f)));
             light.color = glm::vec3(l.color[0], l.color[1], l.color[2]);
@@ -408,6 +413,7 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
                     path.filename().string(), out.vertices.size(), out.indices.size() / 3, out.primitives.size(),
                     out.materials.size() - 1, out.textures.size(), static_cast<double>(texture_bytes) / (1024.0 * 1024.0),
                     out.lights.size(), out.generated_tangent_primitives);
+    if (options.steps_done != nullptr) options.steps_done->fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 

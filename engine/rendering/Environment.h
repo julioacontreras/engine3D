@@ -20,36 +20,10 @@
 
 #include <glm/glm.hpp>
 
-#include "rendering/Image.h"
+#include "assets/EnvironmentImage.h"
 #include "rendering/rhi/Device.h"
 
 namespace engine {
-
-// Direction for equirectangular coordinates (u, v in [0, 1], v = 0 is +Y): u = 0.5 looks
-// toward -Z, u = 0.75 toward +X. Must match directionToEquirect() in common.slang.
-glm::vec3 equirect_direction(float u, float v);
-
-struct SunEstimate {
-    bool found = false;
-    glm::vec3 direction{0.0f, -1.0f, 0.0f};  // the direction sunlight travels (normalized)
-    glm::vec3 illuminance{0.0f};             // RGB illuminance on a surface facing the sun
-    float peak_luminance = 0.0f;
-    float clamp_luminance = 0.0f;  // sun pixels were clamped to this luminance
-    float sky_luminance = 0.0f;    // solid-angle-weighted mean luminance after extraction
-};
-
-// Rotates an equirectangular image about +Y by `degrees` (a direction's azimuth
-// atan2(x, z) grows by `degrees`), to the nearest whole column.
-void rotate_environment(ImageRgbF& image, float degrees);
-
-// Finds a sun (a small region much brighter than the sky), removes its energy from
-// `image` and returns it as a directional light. Leaves the image unchanged when the
-// brightest region is not distinct enough to count as a sun (overcast skies, studios).
-SunEstimate extract_sun(ImageRgbF& image);
-
-// A neutral built-in sky (blue-gray gradient over a dark ground) for games without an
-// environment map.
-ImageRgbF make_default_sky(std::uint32_t width = 256, std::uint32_t height = 128);
 
 class Environment {
 public:

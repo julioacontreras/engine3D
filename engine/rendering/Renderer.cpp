@@ -15,8 +15,8 @@
 #include "platform/FileSystem.h"
 #include "platform/Input.h"
 #include "platform/Window.h"
-#include "rendering/GltfLoader.h"
-#include "rendering/Image.h"
+#include "assets/GltfLoader.h"
+#include "assets/Image.h"
 #include "rendering/TemporalJitter.h"
 
 namespace engine {
@@ -613,26 +613,30 @@ bool Renderer::create_pipelines() {
     return ok;
 }
 
-bool Renderer::load_environment(const std::filesystem::path& path, float rotation_degrees) {
-    ENGINE_PROFILE_FUNCTION();
-    ImageRgbF image;
-    if (!path.empty()) {
-        std::string error;
-        auto bytes = fs::read_text_file(path, error);  // reads in binary mode
-        if (bytes && decode_image_hdr(std::span(reinterpret_cast<const std::byte*>(bytes->data()), bytes->size()),
-                                      image, error)) {
-            environment_label_ = path.filename().string();
-        } else {
-            ENGINE_LOG_WARN("Environment {}: {}; using the built-in sky", path.string(), error);
-        }
-    }
-    if (image.pixels.empty()) {
-        image = make_default_sky();
-        environment_label_ = "built-in sky";
-    }
+TranscodeTarget Renderer::texture_transcode_target() const {
+    if (!device_) return TranscodeTarget::RGBA8;
+    return choose_transcode_target(device_->supports_format(rhi::Format::ASTC4x4Srgb),
+                                   device_->supports_format(rhi::Format::BC7Srgb));
+}
 
-    rotate_environment(image, rotation_degrees);
-    const SunEstimate sun = extract_sun(image);
+bool Renderer::load_environment(const RenderEnvironment& env) {
+    ENGINE_PROFILE_FUNCTION();
+    // The asset pipeline decoded, rotated and sun-extracted the image on a worker thread.
+    // Without data (renderer init before any scene, or a missing file): the built-in sky,
+    // which is small enough to prepare here.
+    EnvironmentData fallback;
+    const EnvironmentData* data = env.data.get();
+    if (data == nullptr) {
+        if (!env.hdri.empty()) {
+            ENGINE_LOG_WARN("Environment {}: no decoded data; using the built-in sky", env.hdri.string());
+        }
+        std::string warning;
+        prepare_environment({}, env.rotation_degrees, fallback, warning);
+        data = &fallback;
+    }
+    environment_label_ = data->label;
+    const ImageRgbF& image = data->image;
+    const SunEstimate& sun = data->sun;
     if (sun.found) {
         sun_direction_ = sun.direction;
         sun_illuminance_ = sun.illuminance;
@@ -659,17 +663,17 @@ bool Renderer::load_environment(const std::filesystem::path& path, float rotatio
 
 bool Renderer::load_model(const RenderModelAsset& asset, GpuModel& out) {
     ENGINE_PROFILE_FUNCTION();
-    GltfLoadOptions options;
-    options.transcode_target = choose_transcode_target(device_->supports_format(rhi::Format::ASTC4x4Srgb),
-                                                       device_->supports_format(rhi::Format::BC7Srgb));
-    ModelData model;
-    std::string error;
-    if (!load_gltf_model(asset.path, options, model, error)) {
-        ENGINE_LOG_ERROR("Model {}: {}; its instances are not drawn", asset.path.string(), error);
+    if (!asset.data) {
+        if (asset.version == 0) return false;  // the asset failed to load; the asset manager logged why
+        ENGINE_LOG_ERROR("Model {}: no decoded data for version {}; its instances are not drawn",
+                         asset.path.string(), asset.version);
         return false;
     }
+    const ModelData& model = *asset.data;
+    const TranscodeTarget transcode_target = texture_transcode_target();
     out.id = asset.id;
     out.path = asset.path;
+    out.version = asset.version;
     out.label = asset.path.filename().string();
 
     rhi::BufferDesc vb;
@@ -707,12 +711,12 @@ bool Renderer::load_model(const RenderModelAsset& asset, GpuModel& out) {
     }
     const auto total = static_cast<std::uint32_t>(model.textures.size());
     if (compressed == total && total > 0) {
-        out.texture_label = transcode_name(options.transcode_target);
+        out.texture_label = transcode_name(transcode_target);
     } else if (compressed == 0) {
         out.texture_label = "PNG/JPEG -> RGBA8";
     } else {
         out.texture_label = std::to_string(compressed) + " of " + std::to_string(total) + " " +
-                            transcode_name(options.transcode_target);
+                            transcode_name(transcode_target);
     }
 
     // Materials: uniform data in one GPU buffer, 256-byte aligned slots.
@@ -800,7 +804,7 @@ bool Renderer::load_model(const RenderModelAsset& asset, GpuModel& out) {
     // Lights: the first directional light can replace the environment's sun; point and
     // spot lights follow each instance.
     for (const ModelLight& l : model.lights) {
-        if (l.type == LightType::Directional) {
+        if (l.type == ModelLightType::Directional) {
             if (!out.has_sun) {
                 out.has_sun = true;
                 out.sun_direction = l.direction;
@@ -811,7 +815,7 @@ bool Renderer::load_model(const RenderModelAsset& asset, GpuModel& out) {
         ModelPointLight pl;
         pl.position = l.position;
         pl.direction = l.direction;
-        pl.light = make_gpu_light(l.position, l.direction, l.color * l.intensity, l.range, l.type == LightType::Spot,
+        pl.light = make_gpu_light(l.position, l.direction, l.color * l.intensity, l.range, l.type == ModelLightType::Spot,
                                   l.inner_cone, l.outer_cone);
         out.lights.push_back(pl);
     }
@@ -882,12 +886,14 @@ bool Renderer::load_scene_assets(const SceneRenderAssets& assets) {
     device_->wait_idle();  // scene load: nothing may still use the resources we replace
 
     const RenderEnvironment& env = assets.environment;
-    if (!environment_loaded_ || env.hdri != environment_path_ || env.rotation_degrees != environment_rotation_) {
+    if (!environment_loaded_ || env.hdri != environment_path_ || env.rotation_degrees != environment_rotation_ ||
+        env.version != environment_version_) {
         environment_.shutdown(*device_);
-        if (!load_environment(env.hdri, env.rotation_degrees)) return false;
+        if (!load_environment(env)) return false;
         environment_loaded_ = true;
         environment_path_ = env.hdri;
         environment_rotation_ = env.rotation_degrees;
+        environment_version_ = env.version;
     }
 
     // Models: keep those whose file is unchanged, load new ones, release the rest.
@@ -895,7 +901,7 @@ bool Renderer::load_scene_assets(const SceneRenderAssets& assets) {
     next.reserve(assets.models.size());
     for (const RenderModelAsset& a : assets.models) {
         auto kept = std::find_if(models_.begin(), models_.end(), [&](const GpuModel& m) {
-            return m.vertex_buffer.valid() && m.path == a.path;
+            return m.vertex_buffer.valid() && m.path == a.path && m.version == a.version;
         });
         if (kept != models_.end()) {
             kept->id = a.id;
