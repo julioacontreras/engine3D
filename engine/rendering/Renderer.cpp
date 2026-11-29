@@ -137,6 +137,18 @@ void apply_environment_overrides(RenderSettings& rs, StartupSettings& s) {
         s.show_debug_overlay = overlay[0] != '0';
         ENGINE_LOG_INFO("ENGINE_DEBUG_OVERLAY={} (development override)", s.show_debug_overlay ? 1 : 0);
     }
+    if (const char* ssr = std::getenv("ENGINE_SSR"); ssr != nullptr) {
+        rs.ssr = ssr[0] != '0';
+        ENGINE_LOG_INFO("ENGINE_SSR={} (development override)", rs.ssr ? 1 : 0);
+    }
+    if (const char* r = std::getenv("ENGINE_SSR_MAX_ROUGHNESS"); r != nullptr) {
+        rs.ssr_max_roughness = std::clamp(std::strtof(r, nullptr), 0.05f, 1.0f);
+        ENGINE_LOG_INFO("ENGINE_SSR_MAX_ROUGHNESS={:.2f} (development override)", rs.ssr_max_roughness);
+    }
+    if (const char* fog = std::getenv("ENGINE_FOG"); fog != nullptr) {
+        rs.fog = fog[0] != '0';
+        ENGINE_LOG_INFO("ENGINE_FOG={} (development override)", rs.fog ? 1 : 0);
+    }
     if (const char* alias = std::getenv("ENGINE_RG_ALIAS"); alias != nullptr) {
         rs.alias_transients = alias[0] != '0';
         ENGINE_LOG_INFO("ENGINE_RG_ALIAS={} (development override)", rs.alias_transients ? 1 : 0);
@@ -213,6 +225,7 @@ bool Renderer::init(Window& window, const RendererDesc& desc) {
     if (!create_pipelines()) return false;
     if (!atmosphere_.init(*device_, pipelines_, hdr_format_, motion_format_, depth_format_)) return false;
     if (!fog_volume_.init(*device_, pipelines_)) return false;
+    if (!ssr_.init(*device_, pipelines_, hdr_format_)) return false;
     if (!create_default_textures()) return false;
     if (!uploads_.init(*device_, kStagingRingBytes)) return false;
     if (!ibl_.create(*device_)) return false;
@@ -268,6 +281,7 @@ void Renderer::shutdown() {
     environment_.shutdown(*device_);
     atmosphere_.shutdown(*device_);
     fog_volume_.shutdown(*device_);
+    ssr_.shutdown(*device_);
     ibl_.destroy(*device_);
     for (GpuModel& m : models_) unload_model(m);
     models_.clear();
@@ -403,6 +417,8 @@ bool Renderer::create_render_targets(std::uint32_t output_width, std::uint32_t o
         bloom_height_[i] = std::max(1u, bh >> i);
     }
     ok = ok && fog_volume_.resize(*device_, render_width_, render_height_);
+    ok = ok && ssr_.resize(*device_, render_width_, render_height_);
+    ssr_history_valid_ = false;
     fog_history_valid_ = false;
     ok = ok && build_frame_graph();
     history_valid_ = false;
@@ -542,6 +558,17 @@ bool Renderer::create_pipelines() {
         p.color_formats[1] = motion_format_;
         p.depth_format = depth_format_;
         ok = r.add(*device_, p, pbr_pipelines_[k]) && ok;
+
+        // With screen-space reflections: two more targets (normal, specular weight + roughness).
+        static constexpr std::array<std::string_view, 4> kSsrNames = {
+            "PBR opaque (SSR)", "PBR opaque double-sided (SSR)", "PBR masked (SSR)", "PBR masked double-sided (SSR)"};
+        rhi::GraphicsPipelineDesc ps = p;
+        ps.debug_name = kSsrNames[k];
+        ps.fragment = {pbr, "fragmentForwardSsr"};
+        ps.color_count = 4;
+        ps.color_formats[2] = ScreenSpaceReflections::kNormalFormat;
+        ps.color_formats[3] = ScreenSpaceReflections::kReflectionFormat;
+        ok = r.add(*device_, ps, pbr_ssr_pipelines_[k]) && ok;
     }
 
     // Shadows: no culling (thin and single-sided geometry still casts), dynamic bias.
@@ -576,6 +603,13 @@ bool Renderer::create_pipelines() {
     skyp.color_formats[1] = motion_format_;
     skyp.depth_format = depth_format_;
     ok = r.add(*device_, skyp, sky_pipeline_) && ok;
+    rhi::GraphicsPipelineDesc skys = skyp;
+    skys.debug_name = "Sky (SSR targets)";
+    skys.fragment = {sky, "fragmentMainSsr"};
+    skys.color_count = 4;
+    skys.color_formats[2] = ScreenSpaceReflections::kNormalFormat;
+    skys.color_formats[3] = ScreenSpaceReflections::kReflectionFormat;
+    ok = r.add(*device_, skys, sky_ssr_pipeline_) && ok;
 
     // Fullscreen passes: no vertex input, no depth.
     auto fullscreen = [&](rhi::ShaderLibraryHandle lib, std::string_view fragment, rhi::Format format,
@@ -1354,6 +1388,9 @@ void Renderer::calibrate_scene(const RenderWorld& world) {
     settings_.ssao_radius = std::clamp(scene_size * 0.02f, 0.005f, 1.0f);
     // Volumetric fog: the scene's medium; the volume covers the scene (or the given range).
     settings_.fog_density = fog_.density;
+    if (const char* d = std::getenv("ENGINE_FOG_DENSITY"); d != nullptr) {
+        settings_.fog_density = std::strtof(d, nullptr);  // development override (any scene)
+    }
     settings_.fog_anisotropy = fog_.anisotropy;
     settings_.fog_range = fog_.range > 0.0f ? fog_.range : std::clamp(scene_size, 16.0f, 150.0f);
     fog_history_valid_ = false;
@@ -1458,11 +1495,12 @@ void Renderer::update_pass_timings() {
         }
     }
     const std::array<double, kPassGroups> groups = {
-        shadows_valid ? shadows : -1.0, ms[kTimingDepth],  ms[kTimingSsao],  ms[kTimingForward],
-        ms[kTimingResolve],             ms[kTimingBloom], ms[kTimingOutput]};
+        shadows_valid ? shadows : -1.0, ms[kTimingDepth],  ms[kTimingSsao],         ms[kTimingForward],
+        ms[kTimingResolve],             ms[kTimingBloom], ms[kTimingOutput], ms[kTimingVolumetrics],
+        ms[kTimingSsr]};
     const char* resolve = aa_mode_ == AaMode::Taa ? "TAA" : aa_mode_ == AaMode::Upscaler ? "upscale" : "resolve";
-    const std::array<const char*, kPassGroups> names = {"shadows", "depth", "SSAO", "forward",
-                                                        resolve,   "bloom", "output"};
+    const std::array<const char*, kPassGroups> names = {"shadows", "depth", "SSAO", "forward", resolve,
+                                                        "bloom",   "output", "volumetrics", "SSR"};
     // The overlay shows a moving average (single frames vary with the GPU's clock). A
     // negative value means the pass was not measured: Metal samples stage boundaries, so a
     // render pass without draws (an empty scene's depth prepass, empty shadow cascades)
@@ -1490,10 +1528,10 @@ GpuTimeSummary Renderer::take_gpu_summary() {
     if (pass_frames_ > 0) {
         const double n = pass_frames_;
         ENGINE_LOG_DEBUG("GPU passes (avg of {} frames): shadows {:.2f}, depth {:.2f}, SSAO {:.2f}, forward {:.2f}, "
-                         "{} {:.2f}, bloom {:.2f}, output {:.2f} ms",
+                         "{} {:.2f}, bloom {:.2f}, output {:.2f}, volumetrics {:.2f}, SSR {:.2f} ms",
                          pass_frames_, pass_sum_ms_[0] / n, pass_sum_ms_[1] / n, pass_sum_ms_[2] / n,
                          pass_sum_ms_[3] / n, overlay_info_.pass_names[4], pass_sum_ms_[4] / n, pass_sum_ms_[5] / n,
-                         pass_sum_ms_[6] / n);
+                         pass_sum_ms_[6] / n, pass_sum_ms_[7] / n, pass_sum_ms_[8] / n);
     }
     pass_sum_ms_ = {};
     pass_frames_ = 0;

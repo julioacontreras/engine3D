@@ -96,6 +96,8 @@ public:
     rhi::TextureHandle multi_scattering_lut() const { return multi_scattering_; }
     rhi::ComputePipelineHandle sky_view_pipeline() const { return sky_view_pipeline_; }
     rhi::GraphicsPipelineHandle sky_pipeline() const { return sky_pipeline_; }
+    // Variant for a forward pass with the screen-space reflection targets.
+    rhi::GraphicsPipelineHandle sky_ssr_pipeline() const { return sky_ssr_pipeline_; }
 
     // Records the sky-view LUT into `target` (a compute pass).
     void record_sky_view(rhi::CommandList& cmd, const UniformRing::Allocation& data, rhi::TextureHandle target,
@@ -126,7 +128,7 @@ private:
     atmosphere::Parameters params_;
     rhi::TextureHandle transmittance_, multi_scattering_;
     rhi::ComputePipelineHandle transmittance_pipeline_, multi_scattering_pipeline_, sky_view_pipeline_;
-    rhi::GraphicsPipelineHandle sky_pipeline_;
+    rhi::GraphicsPipelineHandle sky_pipeline_, sky_ssr_pipeline_;
 
     std::array<Environment, 2> ibl_;
     int active_ = -1, building_ = -1;

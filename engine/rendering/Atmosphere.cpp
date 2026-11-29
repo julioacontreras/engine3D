@@ -175,6 +175,13 @@ bool Atmosphere::init(rhi::Device& device, PipelineRegistry& pipelines, rhi::For
     sky.color_formats[1] = motion_format;
     sky.depth_format = depth_format;
     ok = pipelines.add(device, sky, sky_pipeline_) && ok;
+    GraphicsPipelineDesc sky_ssr = sky;
+    sky_ssr.debug_name = "Sky (atmosphere, SSR targets)";
+    sky_ssr.fragment = {lib_sky, "fragmentMainSsr"};
+    sky_ssr.color_count = 4;
+    sky_ssr.color_formats[2] = Format::RG16Float;
+    sky_ssr.color_formats[3] = Format::RGBA8Unorm;
+    ok = pipelines.add(device, sky_ssr, sky_ssr_pipeline_) && ok;
     if (!ok) return false;
 
     auto lut = [&](std::uint32_t w, std::uint32_t h, std::string_view name) {

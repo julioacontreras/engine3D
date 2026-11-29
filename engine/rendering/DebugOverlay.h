@@ -64,7 +64,7 @@ struct OverlayInfo {
     double gpu_memory_mb = 0.0;       // Device::allocated_memory_bytes()
     double texture_memory_mb = 0.0;   // material textures
     // GPU time per pass group, moving average over ~0.5 s (ms, < 0 = not measured).
-    static constexpr std::size_t kMaxPassGroups = 8;
+    static constexpr std::size_t kMaxPassGroups = 10;
     std::array<const char*, kMaxPassGroups> pass_names{};
     std::array<float, kMaxPassGroups> pass_ms{};
     std::size_t pass_count = 0;
@@ -105,7 +105,7 @@ struct RenderSettings {
     float slope_bias = -2.0f;       // raster slope-scaled bias
     float cascade_blend = 0.1f;     // fraction of a cascade blended into the next
     int debug_view = 0;  // 0 lit, 1 base color, 2 normals, 3 rough/metal, 4 material AO, 5 shadow,
-                         // 6 SSAO, 7 combined AO, 8 motion vectors
+                         // 6 SSAO, 7 combined AO, 8 motion vectors, 9 screen-space reflections
     bool nan_check = false;         // tone mapper paints NaN/Inf pixels magenta
     bool frustum_culling = true;
     bool alias_transients = true;   // render graph: transient targets share memory where lifetimes allow
@@ -114,6 +114,11 @@ struct RenderSettings {
     float fog_density = 0.0f;       // 1/m
     float fog_anisotropy = 0.6f;
     float fog_range = 40.0f;        // m covered by the froxel volume (from the scene size at load)
+    // Screen-space reflections (needs TAA or the temporal upscaler).
+    bool ssr = true;
+    float ssr_max_roughness = 0.8f;  // rougher surfaces keep the IBL only (Sponza's floor is ~0.7)
+    float ssr_intensity = 1.0f;
+    float ssr_thickness = 0.25f;     // m assumed behind a depth sample
     // Physics view (F3) lines: on top of everything (default), or depth-tested against the
     // scene with hidden parts faded.
     bool physics_lines_depth_tested = false;

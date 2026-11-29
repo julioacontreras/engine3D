@@ -38,6 +38,8 @@ Renderer::GraphKey Renderer::graph_key() const {
     k.lines_depth = settings_.physics_lines_depth_tested;
     k.atmosphere = atmosphere_mode_;
     k.fog = settings_.fog && settings_.fog_density > 0.0f;
+    // SSR reflects last frame's resolved image: needs TAA or the upscaler.
+    k.ssr = settings_.ssr && aa_mode_ != AaMode::Off && !models_.empty();
     return k;
 }
 
@@ -78,7 +80,8 @@ bool Renderer::build_frame_graph() {
         resolved = rg_taa_out_;
     } else if (key.aa == AaMode::Upscaler) {
         exposure = g.import_texture("Exposure", S::Undefined, S::ShaderRead);
-        upscaled = g.import_texture("Upscaled HDR color", S::Undefined, S::ShaderRead);
+        // Left in ShaderRead: SSR reads last frame's before the upscaler overwrites it.
+        upscaled = g.import_texture("Upscaled HDR color", S::ShaderRead, S::ShaderRead);
         resolved = upscaled;
     }
     std::array<Id, kMaxBloomLevels> bloom{};
@@ -94,6 +97,31 @@ bool Renderer::build_frame_graph() {
         }
     }
     rg_backbuffer_ = g.import_texture("Swapchain image", S::Undefined, S::Undefined);  // the renderer presents it
+    Id ssr_normals = RenderGraph::kInvalid, ssr_reflection = RenderGraph::kInvalid, ssr_trace = RenderGraph::kInvalid;
+    Id ssr_hiz = RenderGraph::kInvalid;
+    std::array<Id, ScreenSpaceReflections::kMaxHizMips> hiz_mips{};
+    rg_ssr_out_ = rg_ssr_prev_ = RenderGraph::kInvalid;
+    if (key.ssr) {
+        ssr_normals = g.create_texture("SSR normals", texture_2d(render_width_, render_height_,
+                                                                 ScreenSpaceReflections::kNormalFormat,
+                                                                 U::RenderTarget | U::Sampled));
+        ssr_reflection = g.create_texture("SSR reflection inputs", texture_2d(render_width_, render_height_,
+                                                                              ScreenSpaceReflections::kReflectionFormat,
+                                                                              U::RenderTarget | U::Sampled));
+        ssr_hiz = g.create_texture("SSR Hi-Z", texture_2d(ssr_.width(), ssr_.height(), rhi::Format::R32Float,
+                                                          U::Storage | U::Sampled, ssr_.hiz_mips()));
+        static constexpr std::array<std::string_view, ScreenSpaceReflections::kMaxHizMips> kHizNames = {
+            "Hi-Z mip 0", "Hi-Z mip 1", "Hi-Z mip 2", "Hi-Z mip 3", "Hi-Z mip 4", "Hi-Z mip 5", "Hi-Z mip 6", "Hi-Z mip 7"};
+        for (std::uint32_t m = 0; m < ssr_.hiz_mips(); ++m) {
+            rhi::TextureViewDesc v;
+            v.base_mip = m;
+            hiz_mips[m] = g.create_view(kHizNames[m], ssr_hiz, v);
+        }
+        ssr_trace = g.create_texture("SSR trace", texture_2d(ssr_.width(), ssr_.height(), rhi::Format::RGBA16Float,
+                                                             U::Storage | U::Sampled));
+        rg_ssr_out_ = g.import_texture("SSR history (out)", S::Undefined, S::ShaderRead);
+        rg_ssr_prev_ = g.import_texture("SSR history (previous)", S::ShaderRead, S::ShaderRead);
+    }
     Id fog_integrated = RenderGraph::kInvalid;
     rg_fog_out_ = rg_fog_prev_ = RenderGraph::kInvalid;
     if (key.fog) {
@@ -133,7 +161,7 @@ bool Renderer::build_frame_graph() {
         g.read(p, rg_fog_prev_, S::ShaderRead);
         g.write(p, rg_fog_out_, S::ShaderWrite);
         p = g.add_pass("Fog integrate", [this](rhi::CommandList& cmd) {
-            fog_volume_.record_integrate(cmd, fog_integrated_);
+            fog_volume_.record_integrate(cmd, fog_integrated_, kTimingVolumetrics);
         });
         g.read(p, rg_fog_out_, S::ShaderRead);
         g.write(p, fog_integrated, S::ShaderWrite);
@@ -162,6 +190,53 @@ bool Renderer::build_frame_graph() {
             g.read(p, ssao_blurred, S::ShaderRead);
             g.read(p, ssao_depth, S::ShaderRead);
         }
+        if (key.ssr) {
+            g.write(p, ssr_normals, S::RenderTarget);
+            g.write(p, ssr_reflection, S::RenderTarget);
+        }
+    }
+    if (key.ssr) {
+        for (std::uint32_t m = 0; m < ssr_.hiz_mips(); ++m) {
+            const P p = g.add_pass("SSR Hi-Z", [this, m](rhi::CommandList& cmd) {
+                ssr_.record_hiz(cmd, m, m == 0 ? depth_ : ssr_hiz_mips_[m - 1], ssr_hiz_mips_[m]);
+            });
+            if (m == 0) {
+                g.read(p, depth, S::DepthRead);
+            } else {
+                g.read(p, hiz_mips[m - 1], S::ShaderRead);
+            }
+            g.write(p, hiz_mips[m], S::ShaderWrite);
+        }
+        const Id previous_color = key.aa == AaMode::Taa ? rg_taa_prev_ : upscaled;
+        P p = g.add_pass("SSR trace", [this](rhi::CommandList& cmd) {
+            ssr_.record_trace(cmd, frame_alloc_, depth_, ssr_normals_, ssr_reflection_, ssr_hiz_, motion_,
+                              ssr_previous_color_, ssr_trace_, linear_clamp_, rhi::kNoTiming);
+        });
+        g.read(p, depth, S::DepthRead);
+        g.read(p, ssr_normals, S::ShaderRead);
+        g.read(p, ssr_reflection, S::ShaderRead);
+        for (std::uint32_t m = 0; m < ssr_.hiz_mips(); ++m) g.read(p, hiz_mips[m], S::ShaderRead);  // binds all mips
+        g.read(p, motion, S::ShaderRead);
+        g.read(p, previous_color, S::ShaderRead);
+        g.write(p, ssr_trace, S::ShaderWrite);
+        p = g.add_pass("SSR temporal", [this](rhi::CommandList& cmd) {
+            ssr_.record_temporal(cmd, ssr_trace_, motion_, linear_clamp_);
+        });
+        g.read(p, ssr_trace, S::ShaderRead);
+        g.read(p, rg_ssr_prev_, S::ShaderRead);
+        g.read(p, motion, S::ShaderRead);
+        g.write(p, rg_ssr_out_, S::ShaderWrite);
+        p = g.add_pass("SSR composite", [this](rhi::CommandList& cmd) {
+            ssr_.record_composite(cmd, frame_alloc_, hdr_color_, ssr_normals_, ssr_reflection_, depth_,
+                                  lighting_environment().prefiltered_cube(), fog_volume_texture(), linear_clamp_,
+                                  kTimingSsr);
+        });
+        g.read(p, rg_ssr_out_, S::ShaderRead);
+        g.read(p, ssr_normals, S::ShaderRead);
+        g.read(p, ssr_reflection, S::ShaderRead);
+        g.read(p, depth, S::DepthRead);
+        if (key.fog) g.read(p, fog_integrated, S::ShaderRead);
+        g.write(p, hdr, S::RenderTarget);  // blends onto (loads) the forward result
     }
     if (key.aa == AaMode::Taa) {
         const P p = g.add_pass("TAA", [this](rhi::CommandList& cmd) { record_taa(cmd); });
@@ -214,6 +289,13 @@ bool Renderer::build_frame_graph() {
     motion_ = g.texture(motion);
     sky_view_lut_ = key.atmosphere ? g.texture(sky_view) : rhi::TextureHandle{};
     fog_integrated_ = key.fog ? g.texture(fog_integrated) : rhi::TextureHandle{};
+    ssr_normals_ = key.ssr ? g.texture(ssr_normals) : rhi::TextureHandle{};
+    ssr_reflection_ = key.ssr ? g.texture(ssr_reflection) : rhi::TextureHandle{};
+    ssr_hiz_ = key.ssr ? g.texture(ssr_hiz) : rhi::TextureHandle{};
+    ssr_trace_ = key.ssr ? g.texture(ssr_trace) : rhi::TextureHandle{};
+    ssr_hiz_mips_ = {};
+    for (std::uint32_t m = 0; key.ssr && m < ssr_.hiz_mips(); ++m) ssr_hiz_mips_[m] = g.texture(hiz_mips[m]);
+    ssr_history_valid_ = false;
     fog_history_valid_ = false;
     ssao_depth_ = key.ssao ? g.texture(ssao_depth) : rhi::TextureHandle{};
     ssao_raw_ = key.ssao ? g.texture(ssao_raw) : rhi::TextureHandle{};
@@ -241,6 +323,11 @@ void Renderer::bind_frame_graph(rhi::TextureHandle backbuffer) {
         graph_.bind(rg_fog_out_, fog_volume_.current());
         graph_.bind(rg_fog_prev_, fog_volume_.previous());
     }
+    if (graph_built_.ssr) {
+        graph_.bind(rg_ssr_out_, ssr_.current());
+        graph_.bind(rg_ssr_prev_, ssr_.previous());
+        ssr_previous_color_ = graph_built_.aa == AaMode::Taa ? taa_history_[1 - taa_index_] : upscaled_;
+    }
     switch (graph_built_.aa) {
         case AaMode::Taa:
             graph_.bind(rg_taa_out_, taa_history_[taa_index_]);
@@ -256,7 +343,12 @@ void Renderer::record_scene(rhi::CommandList& cmd) {
     bind_frame_graph({});
     overlay_info_.shadow_draws = 0;
     prepare_fog();
+    prepare_ssr();
     graph_.execute(cmd, 0, output_pass_);
+    if (graph_built_.ssr) {
+        ssr_.swap();
+        ssr_history_valid_ = true;
+    }
     if (graph_built_.fog) {
         fog_volume_.swap();
         fog_history_valid_ = true;
@@ -421,6 +513,12 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
     pass.colors[0] = {hdr_color_, settings_.nan_check ? rhi::LoadOp::Clear : rhi::LoadOp::DontCare,
                       rhi::StoreOp::Store, {inf, inf, inf, 1.0f}};
     pass.colors[1] = {motion_, rhi::LoadOp::DontCare, rhi::StoreOp::Store, {}};
+    const bool ssr_targets = graph_built_.ssr;
+    if (ssr_targets) {
+        pass.color_count = 4;
+        pass.colors[2] = {ssr_normals_, rhi::LoadOp::DontCare, rhi::StoreOp::Store, {}};
+        pass.colors[3] = {ssr_reflection_, rhi::LoadOp::DontCare, rhi::StoreOp::Store, {}};
+    }
     pass.depth = {depth_, rhi::LoadOp::Load, rhi::StoreOp::Store, 0.0f};
     cmd.begin_render_pass(pass);
 
@@ -440,7 +538,8 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
             if (d.kind != bound) {
                 bound = d.kind;
                 bound_model = bound_instance = last_material = ~0u;
-                cmd.set_pipeline(pbr_pipelines_[static_cast<std::size_t>(d.kind)]);
+                cmd.set_pipeline(ssr_targets ? pbr_ssr_pipelines_[static_cast<std::size_t>(d.kind)]
+                                             : pbr_pipelines_[static_cast<std::size_t>(d.kind)]);
                 cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
                 cmd.set_texture(5, env.irradiance_cube());
                 cmd.set_texture(6, env.prefiltered_cube());
@@ -477,7 +576,7 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
     // Background after opaque geometry: only pixels still at the far plane.
     cmd.push_debug_group("Sky");
     if (graph_built_.atmosphere && atmosphere_alloc_) {
-        cmd.set_pipeline(atmosphere_.sky_pipeline());
+        cmd.set_pipeline(ssr_targets ? atmosphere_.sky_ssr_pipeline() : atmosphere_.sky_pipeline());
         cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
         cmd.set_uniform_buffer(1, atmosphere_alloc_.buffer, atmosphere_alloc_.offset);
         cmd.set_texture(0, sky_view_lut_);
@@ -485,7 +584,7 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
         cmd.set_texture(2, environment_.environment_cube());
         cmd.set_texture(3, fog_volume_texture());
     } else {
-        cmd.set_pipeline(sky_pipeline_);
+        cmd.set_pipeline(ssr_targets ? sky_ssr_pipeline_ : sky_pipeline_);
         cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
         cmd.set_texture(0, environment_.environment_cube());
         cmd.set_texture(1, fog_volume_texture());
@@ -494,7 +593,7 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
     cmd.draw(3);
     cmd.pop_debug_group();
 
-    if (models_.empty() && triangle_buffer_.valid()) {
+    if (models_.empty() && triangle_buffer_.valid() && !ssr_targets) {
         cmd.set_pipeline(triangle_pipeline_);
         cmd.set_vertex_buffer(0, triangle_buffer_);
         cmd.draw(3);
@@ -678,6 +777,26 @@ void Renderer::prepare_fog() {
         d.atmosphere = glm::vec4(p.rayleigh_scattering * 1e-3f, p.mie_scattering * 1e-3f);  // 1/km -> 1/m
     }
     fog_volume_.prepare(uniforms_, d);
+}
+
+}  // namespace engine
+
+namespace engine {
+
+void Renderer::prepare_ssr() {
+    if (!graph_built_.ssr) return;
+    gpu::SsrParams p{};
+    const float w = static_cast<float>(ssr_.width()), h = static_cast<float>(ssr_.height());
+    p.size = glm::vec4(w, h, 1.0f / w, 1.0f / h);
+    // Max distance: the scene's size (a ray longer than that leaves it anyway).
+    p.params = glm::vec4(settings_.ssr_max_roughness, settings_.ssr_thickness,
+                         std::max(settings_.shadow_distance, 5.0f), settings_.ssr_intensity);
+    // History weight: 15% of the new frame (the clamp handles motion).
+    p.frame = glm::vec4(static_cast<float>(frame_counter_ % 1024), ssr_history_valid_ ? 1.0f : 0.0f,
+                        view_.near_plane, 0.15f);
+    p.hiz = glm::vec4(static_cast<float>(ssr_.hiz_mips()), 64.0f, static_cast<float>(render_width_),
+                      static_cast<float>(render_height_));
+    ssr_.prepare(uniforms_, p);
 }
 
 }  // namespace engine

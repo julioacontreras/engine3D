@@ -42,6 +42,7 @@
 #include "assets/TextureLoader.h"
 #include "rendering/Environment.h"
 #include "rendering/RenderGraph.h"
+#include "rendering/ScreenSpaceReflections.h"
 #include "rendering/RenderWorld.h"
 #include "rendering/ShaderTypes.h"
 #include "rendering/ShaderHotReload.h"
@@ -300,6 +301,7 @@ private:
         bool ssao = true, bloom = true, alias = true;
         bool atmosphere = false;
         bool fog = false;
+        bool ssr = false;
         bool lines_depth = false;  // the output pass samples scene depth (depth-tested physics lines)
         friend bool operator==(const GraphKey&, const GraphKey&) = default;
     };
@@ -483,6 +485,16 @@ private:
     // The integrated fog volume to bind (a dummy when fog is off).
     rhi::TextureHandle fog_volume_texture() const;
     void prepare_fog();
+    // ---- Screen-space reflections (README "Screen-space reflections") ---------------------
+    ScreenSpaceReflections ssr_;
+    std::array<rhi::GraphicsPipelineHandle, static_cast<std::size_t>(PassKind::Count)> pbr_ssr_pipelines_{};
+    rhi::GraphicsPipelineHandle sky_ssr_pipeline_;
+    rhi::TextureHandle ssr_normals_, ssr_reflection_, ssr_hiz_, ssr_trace_;
+    std::array<rhi::TextureHandle, ScreenSpaceReflections::kMaxHizMips> ssr_hiz_mips_{};
+    RenderGraph::ResourceId rg_ssr_out_ = RenderGraph::kInvalid, rg_ssr_prev_ = RenderGraph::kInvalid;
+    bool ssr_history_valid_ = false;
+    rhi::TextureHandle ssr_previous_color_;  // last frame's resolved image (bound per frame)
+    void prepare_ssr();
     std::uint64_t frames_rendered_ = 0;
     glm::vec3 atmosphere_sun_color_{0.0f};  // sun illuminance at the camera this frame
     // The environment image's own sun and sky (apply_environment_lighting), kept so a scene
@@ -521,7 +533,10 @@ private:
     static constexpr std::uint32_t kTimingResolve = kShadowCascades + 3;
     static constexpr std::uint32_t kTimingBloom = kShadowCascades + 4;
     static constexpr std::uint32_t kTimingOutput = kShadowCascades + 5;
-    static constexpr std::size_t kPassGroups = 7;  // shadows, depth, SSAO, forward, resolve, bloom, output
+    static constexpr std::uint32_t kTimingVolumetrics = kShadowCascades + 6;
+    static constexpr std::uint32_t kTimingSsr = kShadowCascades + 7;
+    // shadows, depth, SSAO, forward, resolve, bloom, output, volumetrics (sky-view LUT + fog), SSR
+    static constexpr std::size_t kPassGroups = 9;
     std::array<double, kPassGroups> pass_sum_ms_{};
     std::uint32_t pass_frames_ = 0;
     std::array<float, kPassGroups> pass_smoothed_ms_{};  // overlay: moving average (~0.5 s)

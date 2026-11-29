@@ -34,6 +34,7 @@ add_library(engine STATIC
     rendering/Renderer.cpp
     rendering/RendererAtmosphere.cpp
     rendering/RendererPasses.cpp
+    rendering/ScreenSpaceReflections.cpp
     rendering/ShaderHotReload.cpp
     rendering/ShadowCascades.cpp
     rendering/TemporalJitter.cpp
@@ -204,6 +205,10 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/sky.slang
     rendering/shaders/sky_atmosphere.slang
     rendering/shaders/ssao_blur.slang
+    rendering/shaders/ssr_composite.slang
+    rendering/shaders/ssr_hiz.slang
+    rendering/shaders/ssr_temporal.slang
+    rendering/shaders/ssr_trace.slang
     rendering/shaders/ssao_depth.slang
     rendering/shaders/ssao_gtao.slang
     rendering/shaders/taa.slang
@@ -217,7 +222,8 @@ set(ENGINE_SHADER_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/atmosphere.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/fog_apply.slang
-    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ssao_common.slang)
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ssao_common.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ssr_common.slang)
 foreach(_shader IN LISTS ENGINE_SHADER_SOURCES)
     cmake_path(GET _shader STEM _stem)
     set(_outputs "${CMAKE_CURRENT_BINARY_DIR}/shaders/${_stem}.spv")
