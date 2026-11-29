@@ -1,0 +1,200 @@
+#include "physics/JoltCommon.h"
+
+#include <cstdarg>
+#include <cstdio>
+#include <format>
+#include <mutex>
+
+#include <Jolt/Core/IssueReporting.h>
+#include <Jolt/Core/Memory.h>
+#include <Jolt/Geometry/IndexedTriangle.h>
+#include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
+#include <Jolt/Physics/Collision/Shape/ScaledShape.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/RegisterTypes.h>
+
+#include "core/Log.h"
+
+namespace engine {
+namespace jolt {
+namespace {
+
+void trace(const char* fmt, ...) {
+    char buffer[1024];
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(buffer, sizeof(buffer), fmt, args);
+    va_end(args);
+    ENGINE_LOG_WARN("Jolt: {}", buffer);
+}
+
+#ifdef JPH_ENABLE_ASSERTS
+bool assert_failed(const char* expression, const char* message, const char* file, JPH::uint line) {
+    ENGINE_LOG_ERROR("Jolt assert: {} ({}) at {}:{}", expression, message != nullptr ? message : "", file, line);
+    return false;  // do not break into the debugger
+}
+#endif
+
+bool positive(float v) { return v > 0.0f && v < 1e6f; }
+
+}  // namespace
+
+void ensure_initialized() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        JPH::RegisterDefaultAllocator();
+        JPH::Trace = trace;
+#ifdef JPH_ENABLE_ASSERTS
+        JPH::AssertFailed = assert_failed;
+#endif
+        // Never deleted: shapes cooked on workers may outlive any one world, and the
+        // process ends soon after the last world anyway.
+        JPH::Factory::sInstance = new JPH::Factory();
+        JPH::RegisterTypes();
+    });
+}
+
+JPH::RefConst<JPH::Shape> build_shape(const ShapeDesc& desc, std::string& error) {
+    ensure_initialized();
+    JPH::RefConst<JPH::Shape> shape;
+    switch (desc.type) {
+        case ShapeType::Box: {
+            const glm::vec3 h = desc.half_extents;
+            if (!positive(h.x) || !positive(h.y) || !positive(h.z)) {
+                error = std::format("box half extents must be positive, got [{}, {}, {}]", h.x, h.y, h.z);
+                return nullptr;
+            }
+            const float convex_radius = std::min(JPH::cDefaultConvexRadius, 0.5f * std::min({h.x, h.y, h.z}));
+            JPH::BoxShapeSettings s(to_jolt(h), convex_radius);
+            auto r = s.Create();
+            if (r.HasError()) {
+                error = r.GetError().c_str();
+                return nullptr;
+            }
+            shape = r.Get();
+            break;
+        }
+        case ShapeType::Sphere:
+            if (!positive(desc.radius)) {
+                error = std::format("sphere radius must be positive, got {}", desc.radius);
+                return nullptr;
+            }
+            shape = new JPH::SphereShape(desc.radius);
+            break;
+        case ShapeType::Capsule:
+            if (!positive(desc.radius) || desc.half_height < 0.0f) {
+                error = std::format("capsule needs a positive radius and a height of at least twice the radius, got "
+                                    "radius {} and cylinder half height {}",
+                                    desc.radius, desc.half_height);
+                return nullptr;
+            }
+            if (desc.half_height < 1e-4f) {
+                shape = new JPH::SphereShape(desc.radius);
+            } else {
+                shape = new JPH::CapsuleShape(desc.half_height, desc.radius);
+            }
+            break;
+        case ShapeType::ConvexHull: {
+            if (desc.points.size() < 4) {
+                error = std::format("a convex hull needs at least 4 points, got {}", desc.points.size());
+                return nullptr;
+            }
+            JPH::Array<JPH::Vec3> points;
+            points.reserve(desc.points.size());
+            for (const glm::vec3& p : desc.points) points.push_back(to_jolt(p));
+            JPH::ConvexHullShapeSettings s(points);
+            auto r = s.Create();
+            if (r.HasError()) {
+                error = std::format("convex hull: {}", r.GetError().c_str());
+                return nullptr;
+            }
+            shape = r.Get();
+            break;
+        }
+        case ShapeType::Cooked:
+            if (!desc.cooked || desc.cooked->shape == nullptr) {
+                error = "the cooked shape is missing";
+                return nullptr;
+            }
+            shape = desc.cooked->shape;
+            break;
+    }
+
+    const bool moved = desc.offset != glm::vec3(0.0f) || desc.rotation != glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+    if (moved) shape = new JPH::RotatedTranslatedShape(to_jolt(desc.offset), to_jolt(desc.rotation), shape);
+    if (desc.scale != glm::vec3(1.0f)) {
+        const glm::vec3 s = desc.scale;
+        if (std::abs(s.x) < 1e-6f || std::abs(s.y) < 1e-6f || std::abs(s.z) < 1e-6f) {
+            error = std::format("the entity's scale [{}, {}, {}] has a zero component", s.x, s.y, s.z);
+            return nullptr;
+        }
+        // Spheres and capsules cannot be scaled non-uniformly: Jolt picks the closest valid scale.
+        const JPH::Vec3 valid = shape->MakeScaleValid(to_jolt(s));
+        shape = new JPH::ScaledShape(shape, valid);
+    }
+    return shape;
+}
+
+}  // namespace jolt
+
+CookedShapeRef cook_triangle_mesh(std::span<const glm::vec3> vertices, std::span<const std::uint32_t> indices,
+                                  std::string& error) {
+    jolt::ensure_initialized();
+    if (indices.size() < 3 || indices.size() % 3 != 0) {
+        error = std::format("a triangle mesh needs a multiple of 3 indices (at least 3), got {}", indices.size());
+        return nullptr;
+    }
+    JPH::VertexList verts;
+    verts.reserve(vertices.size());
+    for (const glm::vec3& v : vertices) verts.push_back(JPH::Float3(v.x, v.y, v.z));
+    JPH::IndexedTriangleList tris;
+    tris.reserve(indices.size() / 3);
+    for (std::size_t i = 0; i < indices.size(); i += 3) {
+        const std::uint32_t a = indices[i], b = indices[i + 1], c = indices[i + 2];
+        if (a >= vertices.size() || b >= vertices.size() || c >= vertices.size()) {
+            error = std::format("triangle {} uses vertex {} of {}", i / 3, std::max({a, b, c}), vertices.size());
+            return nullptr;
+        }
+        if (a == b || b == c || a == c) continue;  // degenerate
+        tris.push_back(JPH::IndexedTriangle(a, b, c, 0));
+    }
+    if (tris.empty()) {
+        error = "the mesh has no triangles";
+        return nullptr;
+    }
+    JPH::MeshShapeSettings settings(std::move(verts), std::move(tris));
+    settings.mPerTriangleUserData = false;
+    auto r = settings.Create();
+    if (r.HasError()) {
+        error = std::format("triangle mesh: {}", r.GetError().c_str());
+        return nullptr;
+    }
+    auto out = std::make_shared<CookedShape>();
+    out->shape = r.Get();
+    out->triangles = static_cast<std::uint32_t>(settings.mIndexedTriangles.size());
+    return out;
+}
+
+CookedShapeRef cook_convex_hull(std::span<const glm::vec3> points, std::string& error) {
+    ShapeDesc d;
+    d.type = ShapeType::ConvexHull;
+    d.points.assign(points.begin(), points.end());
+    JPH::RefConst<JPH::Shape> s = jolt::build_shape(d, error);
+    if (s == nullptr) return nullptr;
+    auto out = std::make_shared<CookedShape>();
+    out->shape = s;
+    return out;
+}
+
+std::uint32_t cooked_triangle_count(const CookedShape& shape) { return shape.triangles; }
+
+bool cooked_shape_in_use(const CookedShape& shape) {
+    // The CookedShape itself holds one reference.
+    return shape.shape != nullptr && shape.shape->GetRefCount() > 1;
+}
+
+}  // namespace engine

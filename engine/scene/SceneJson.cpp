@@ -308,6 +308,278 @@ void read_script(const Value& v, std::string_view path, Diagnostics& diag, Scene
     scene.registry().emplace<Script>(e, std::move(s));
 }
 
+
+// ---- Physics components -----------------------------------------------------------------
+
+std::string layer_list() {
+    std::string out;
+    for (std::uint8_t i = 0; i < kPhysicsLayerCount; ++i) {
+        out += std::format("{}\"{}\"", i == 0 ? "" : ", ", kPhysicsLayerNames[i]);
+    }
+    return out;
+}
+
+bool layer_from_value(const Value& v, std::uint8_t& out) {
+    if (v.is_number_integer() && v.get<std::int64_t>() >= 0 && v.get<std::int64_t>() < kPhysicsLayerCount) {
+        out = static_cast<std::uint8_t>(v.get<std::int64_t>());
+        return true;
+    }
+    if (v.is_string()) {
+        for (std::uint8_t i = 0; i < kPhysicsLayerCount; ++i) {
+            if (v.get_ref<const std::string&>() == kPhysicsLayerNames[i]) {
+                out = i;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void read_layer(const Value& v, std::string_view path, Diagnostics& diag, std::uint8_t& out) {
+    if (!layer_from_value(v, out)) {
+        diag.error(path, std::format("expected a layer name ({}) or a number 0 to {}, got {}; using the default",
+                                     layer_list(), kPhysicsLayerCount - 1, got(v)));
+    }
+}
+
+void read_layer_mask(const Value& v, std::string_view path, Diagnostics& diag, std::uint8_t& out) {
+    if (v.is_string() && v.get_ref<const std::string&>() == "all") {
+        out = kPhysicsAllLayers;
+        return;
+    }
+    if (!v.is_array()) {
+        diag.error(path, std::format("expected a list of layers such as [\"default\", \"static\"] or \"all\", got {}; "
+                                     "using all layers",
+                                     got(v)));
+        return;
+    }
+    std::uint8_t mask = 0;
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        std::uint8_t layer = 0;
+        if (!layer_from_value(v[i], layer)) {
+            diag.error(std::format("{}[{}]", path, i),
+                       std::format("expected a layer name ({}) or a number 0 to {}, got {}; skipped", layer_list(),
+                                   kPhysicsLayerCount - 1, got(v[i])));
+            continue;
+        }
+        mask = static_cast<std::uint8_t>(mask | (1u << layer));
+    }
+    out = mask;
+}
+
+// ["x", "z"] -> (true, false, true)
+void read_axes(const Value& v, std::string_view path, Diagnostics& diag, glm::bvec3& out) {
+    if (!v.is_array()) {
+        diag.error(path, std::format("expected a list of axes such as [\"x\", \"z\"], got {}; nothing locked", got(v)));
+        return;
+    }
+    glm::bvec3 axes(false);
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        const std::string a = v[i].is_string() ? v[i].get<std::string>() : std::string();
+        if (a == "x") {
+            axes.x = true;
+        } else if (a == "y") {
+            axes.y = true;
+        } else if (a == "z") {
+            axes.z = true;
+        } else {
+            diag.error(std::format("{}[{}]", path, i),
+                       std::format("expected \"x\", \"y\" or \"z\", got {}; skipped", got(v[i])));
+        }
+    }
+    out = axes;
+}
+
+void read_rigid_body(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
+    if (!expect_object(v, path, diag)) return;
+    RigidBody rb;
+    each_field(v, path,
+               {"type", "mass", "velocity", "angular_velocity", "linear_damping", "angular_damping", "gravity_scale",
+                "lock_position", "lock_rotation", "continuous"},
+               diag, [&](const std::string& key, const Value& f, const std::string& p) {
+                   if (key == "type") {
+                       const std::string t = f.is_string() ? f.get<std::string>() : std::string();
+                       if (t == "dynamic") {
+                           rb.type = RigidBodyType::Dynamic;
+                       } else if (t == "kinematic") {
+                           rb.type = RigidBodyType::Kinematic;
+                       } else if (t == "static") {
+                           rb.type = RigidBodyType::Static;
+                       } else {
+                           diag.error(p, std::format("expected \"dynamic\", \"kinematic\" or \"static\", got {}; using "
+                                                     "\"dynamic\"",
+                                                     got(f)));
+                       }
+                   }
+                   if (key == "mass") read_number(f, p, diag, rb.mass, 1e-6f, 1e9f, " of kilograms (more than 0)");
+                   if (key == "velocity") read_vec3(f, p, diag, rb.velocity);
+                   if (key == "angular_velocity") read_vec3(f, p, diag, rb.angular_velocity);
+                   if (key == "linear_damping") read_number(f, p, diag, rb.linear_damping, 0.0f, 1e3f);
+                   if (key == "angular_damping") read_number(f, p, diag, rb.angular_damping, 0.0f, 1e3f);
+                   if (key == "gravity_scale") read_number(f, p, diag, rb.gravity_scale, -1e3f, 1e3f);
+                   if (key == "lock_position") read_axes(f, p, diag, rb.lock_position);
+                   if (key == "lock_rotation") read_axes(f, p, diag, rb.lock_rotation);
+                   if (key == "continuous") read_bool(f, p, diag, rb.continuous);
+               });
+    if (rb.type == RigidBodyType::Dynamic && glm::all(rb.lock_position) && glm::all(rb.lock_rotation)) {
+        diag.error(json::join(path, "lock_rotation"), "every axis is locked; a body that cannot move should be "
+                                                      "\"static\" or \"kinematic\"; nothing locked");
+        rb.lock_position = rb.lock_rotation = glm::bvec3(false);
+    }
+    scene.registry().emplace<RigidBody>(e, rb);
+}
+
+void read_collider(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
+    if (!expect_object(v, path, diag)) return;
+    Collider c;
+    bool have_shape = false;
+    each_field(v, path,
+               {"shape", "size", "radius", "height", "points", "mesh", "offset", "rotation", "is_trigger", "material",
+                "layer", "collides_with"},
+               diag, [&](const std::string& key, const Value& f, const std::string& p) {
+                   if (key == "shape") {
+                       const std::string t = f.is_string() ? f.get<std::string>() : std::string();
+                       have_shape = true;
+                       if (t == "box") {
+                           c.shape = ColliderShape::Box;
+                       } else if (t == "sphere") {
+                           c.shape = ColliderShape::Sphere;
+                       } else if (t == "capsule") {
+                           c.shape = ColliderShape::Capsule;
+                       } else if (t == "convex_hull") {
+                           c.shape = ColliderShape::ConvexHull;
+                       } else if (t == "mesh") {
+                           c.shape = ColliderShape::Mesh;
+                           c.from_model = true;
+                       } else {
+                           have_shape = false;
+                           diag.error(p, std::format("expected \"box\", \"sphere\", \"capsule\", \"convex_hull\" or "
+                                                     "\"mesh\", got {}; using \"box\"",
+                                                     got(f)));
+                       }
+                   }
+                   if (key == "size") {
+                       glm::vec3 size;
+                       if (read_vec3(f, p, diag, size)) {
+                           if (size.x > 0.0f && size.y > 0.0f && size.z > 0.0f) {
+                               c.size = size;
+                           } else {
+                               diag.error(p, "every size must be more than 0; using [1, 1, 1]");
+                           }
+                       }
+                   }
+                   if (key == "radius") read_number(f, p, diag, c.radius, 1e-4f, 1e5f, " of metres (more than 0)");
+                   if (key == "height") read_number(f, p, diag, c.height, 1e-4f, 1e5f, " of metres (more than 0)");
+                   if (key == "points") {
+                       if (!f.is_array()) {
+                           diag.error(p, std::format("expected a list of points such as [[0, 0, 0], [1, 0, 0], ...], "
+                                                     "got {}",
+                                                     got(f)));
+                       } else {
+                           for (std::size_t i = 0; i < f.size(); ++i) {
+                               glm::vec3 pt;
+                               if (read_vec3(f[i], std::format("{}[{}]", p, i), diag, pt)) c.points.push_back(pt);
+                           }
+                       }
+                   }
+                   if (key == "mesh") read_bool(f, p, diag, c.from_model);
+                   if (key == "offset") read_vec3(f, p, diag, c.offset);
+                   if (key == "rotation") read_vec3(f, p, diag, c.rotation);
+                   if (key == "is_trigger") read_bool(f, p, diag, c.is_trigger);
+                   if (key == "material") {
+                       if (!f.is_object()) {
+                           diag.error(p, std::format("expected an object such as {{ \"friction\": 0.5, \"restitution\": "
+                                                     "0 }}, got {}; using the defaults",
+                                                     got(f)));
+                       } else {
+                           each_field(f, p, {"friction", "restitution"}, diag,
+                                      [&](const std::string& k, const Value& m, const std::string& mp) {
+                                          if (k == "friction") read_number(m, mp, diag, c.friction, 0.0f, 100.0f);
+                                          if (k == "restitution") read_number(m, mp, diag, c.restitution, 0.0f, 1.0f);
+                                      });
+                       }
+                   }
+                   if (key == "layer") read_layer(f, p, diag, c.layer);
+                   if (key == "collides_with") read_layer_mask(f, p, diag, c.collides_with);
+               });
+    if (c.from_model) {
+        if (!have_shape) c.shape = ColliderShape::Mesh;
+        if (c.shape != ColliderShape::Mesh && c.shape != ColliderShape::ConvexHull) {
+            diag.error(json::join(path, "mesh"), "a model collider is a triangle mesh (\"shape\": \"mesh\") or its "
+                                                 "convex hull (\"shape\": \"convex_hull\"); using the triangle mesh");
+            c.shape = ColliderShape::Mesh;
+        }
+    } else if (c.shape == ColliderShape::ConvexHull && c.points.size() < 4) {
+        diag.error(json::join(path, "points"),
+                   std::format("a convex hull needs \"points\" (at least 4, not all in one plane) or \"mesh\": true for "
+                               "the hull of the entity's model, got {} points; component skipped",
+                               c.points.size()));
+        return;
+    }
+    if (c.shape == ColliderShape::Capsule && c.height < 2.0f * c.radius) {
+        diag.error(json::join(path, "height"),
+                   std::format("a capsule's height ({}) includes both caps and must be at least twice the radius ({}); "
+                               "using {}",
+                               json::tidy(c.height), json::tidy(c.radius), json::tidy(2.0f * c.radius)));
+        c.height = 2.0f * c.radius;
+    }
+    scene.registry().emplace<Collider>(e, std::move(c));
+}
+
+void read_character(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
+    if (!expect_object(v, path, diag)) return;
+    CharacterController c;
+    each_field(v, path, {"radius", "height", "step_height", "max_slope", "mass", "layer", "collides_with"}, diag,
+               [&](const std::string& key, const Value& f, const std::string& p) {
+                   if (key == "radius") read_number(f, p, diag, c.radius, 0.01f, 100.0f, " of metres");
+                   if (key == "height") read_number(f, p, diag, c.height, 0.02f, 200.0f, " of metres");
+                   if (key == "step_height") read_number(f, p, diag, c.step_height, 0.0f, 10.0f, " of metres");
+                   if (key == "max_slope") read_number(f, p, diag, c.max_slope, 0.0f, 89.0f, " of degrees");
+                   if (key == "mass") read_number(f, p, diag, c.mass, 1e-3f, 1e6f, " of kilograms");
+                   if (key == "layer") read_layer(f, p, diag, c.layer);
+                   if (key == "collides_with") read_layer_mask(f, p, diag, c.collides_with);
+               });
+    if (c.height < 2.0f * c.radius) {
+        diag.error(json::join(path, "height"),
+                   std::format("the height ({}) includes both caps and must be at least twice the radius ({}); using {}",
+                               json::tidy(c.height), json::tidy(c.radius), json::tidy(2.0f * c.radius)));
+        c.height = 2.0f * c.radius;
+    }
+    scene.registry().emplace<CharacterController>(e, c);
+}
+
+// Rules between the physics components of one entity (after all of its keys are read).
+void check_physics(std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
+    auto& reg = scene.registry();
+    if (reg.all_of<CharacterController>(e) && reg.any_of<RigidBody, Collider>(e)) {
+        diag.error(json::join(path, "character"), "an entity with a character cannot also have a rigid_body or a "
+                                                  "collider (the character is its collider); they are ignored");
+        reg.remove<RigidBody>(e);
+        reg.remove<Collider>(e);
+    }
+    if (reg.all_of<RigidBody>(e) && !reg.all_of<Collider>(e)) {
+        diag.error(json::join(path, "rigid_body"), "a rigid_body needs a collider (its shape); the rigid_body is "
+                                                   "ignored");
+        reg.remove<RigidBody>(e);
+    }
+    Collider* c = reg.try_get<Collider>(e);
+    if (c == nullptr || !c->from_model) return;
+    if (!reg.all_of<MeshRenderer>(e)) {
+        diag.error(json::join(path, "collider.mesh"), "a model collider uses the entity's mesh_renderer model, and the "
+                                                      "entity has none; the collider is ignored");
+        reg.remove<RigidBody>(e);
+        reg.remove<Collider>(e);
+        return;
+    }
+    const RigidBody* rb = reg.try_get<RigidBody>(e);
+    if (c->shape == ColliderShape::Mesh && rb != nullptr && rb->type == RigidBodyType::Dynamic) {
+        diag.error(json::join(path, "collider.shape"), "a triangle mesh cannot be dynamic (it would not collide with "
+                                                       "other meshes); using its convex hull (\"shape\": "
+                                                       "\"convex_hull\")");
+        c->shape = ColliderShape::ConvexHull;
+    }
+}
+
 }  // namespace
 
 PropertyValue to_property(const Value& v) {
@@ -386,7 +658,8 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
     auto& reg = scene.registry();
 
     each_field(v, path,
-               {"id", "name", "parent", "transform", "mesh_renderer", "camera", "light", "environment", "script", "tags"},
+               {"id", "name", "parent", "transform", "mesh_renderer", "camera", "light", "environment", "script", "tags",
+                "rigid_body", "collider", "character"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "tags") {
                        read_tags(f, p, diag, scene, e);
@@ -412,8 +685,15 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
                        read_environment(f, p, diag, scene, e);
                    } else if (key == "script") {
                        read_script(f, p, diag, scene, e);
+                   } else if (key == "rigid_body") {
+                       read_rigid_body(f, p, diag, scene, e);
+                   } else if (key == "collider") {
+                       read_collider(f, p, diag, scene, e);
+                   } else if (key == "character") {
+                       read_character(f, p, diag, scene, e);
                    }
                });
+    check_physics(path, diag, scene, e);
     return e;
 }
 
@@ -435,6 +715,95 @@ void resolve_parents(Scene& scene, const std::vector<PendingParent>& parents, Di
 namespace {
 
 Value vec3_json(const glm::vec3& v) { return Value::array({json::tidy(v.x), json::tidy(v.y), json::tidy(v.z)}); }
+
+Value axes_json(const glm::bvec3& a) {
+    Value out = Value::array();
+    if (a.x) out.push_back("x");
+    if (a.y) out.push_back("y");
+    if (a.z) out.push_back("z");
+    return out;
+}
+
+Value layer_mask_json(std::uint8_t mask) {
+    Value out = Value::array();
+    for (std::uint8_t i = 0; i < kPhysicsLayerCount; ++i) {
+        if ((mask & (1u << i)) != 0) out.push_back(kPhysicsLayerNames[i]);
+    }
+    return out;
+}
+
+// Physics components; values at their defaults are left out (except the shape's own sizes).
+void write_physics(const entt::registry& reg, entt::entity e, Value& out) {
+    if (const RigidBody* rb = reg.try_get<RigidBody>(e)) {
+        const RigidBody d;
+        Value j = Value::object();
+        j["type"] = rb->type == RigidBodyType::Static ? "static" : rb->type == RigidBodyType::Kinematic ? "kinematic"
+                                                                                                         : "dynamic";
+        if (rb->mass != d.mass) j["mass"] = json::tidy(rb->mass);
+        if (rb->velocity != d.velocity) j["velocity"] = vec3_json(rb->velocity);
+        if (rb->angular_velocity != d.angular_velocity) j["angular_velocity"] = vec3_json(rb->angular_velocity);
+        if (rb->linear_damping != d.linear_damping) j["linear_damping"] = json::tidy(rb->linear_damping);
+        if (rb->angular_damping != d.angular_damping) j["angular_damping"] = json::tidy(rb->angular_damping);
+        if (rb->gravity_scale != d.gravity_scale) j["gravity_scale"] = json::tidy(rb->gravity_scale);
+        if (glm::any(rb->lock_position)) j["lock_position"] = axes_json(rb->lock_position);
+        if (glm::any(rb->lock_rotation)) j["lock_rotation"] = axes_json(rb->lock_rotation);
+        if (rb->continuous) j["continuous"] = true;
+        out["rigid_body"] = std::move(j);
+    }
+    if (const Collider* c = reg.try_get<Collider>(e)) {
+        const Collider d;
+        Value j = Value::object();
+        if (c->from_model) {
+            if (c->shape == ColliderShape::ConvexHull) j["shape"] = "convex_hull";
+            j["mesh"] = true;
+        } else {
+            switch (c->shape) {
+                case ColliderShape::Box:
+                    j["shape"] = "box";
+                    j["size"] = vec3_json(c->size);
+                    break;
+                case ColliderShape::Sphere:
+                    j["shape"] = "sphere";
+                    j["radius"] = json::tidy(c->radius);
+                    break;
+                case ColliderShape::Capsule:
+                    j["shape"] = "capsule";
+                    j["radius"] = json::tidy(c->radius);
+                    j["height"] = json::tidy(c->height);
+                    break;
+                case ColliderShape::ConvexHull:
+                case ColliderShape::Mesh: {
+                    j["shape"] = "convex_hull";
+                    Value pts = Value::array();
+                    for (const glm::vec3& p : c->points) pts.push_back(vec3_json(p));
+                    j["points"] = std::move(pts);
+                    break;
+                }
+            }
+        }
+        if (c->offset != d.offset) j["offset"] = vec3_json(c->offset);
+        if (c->rotation != d.rotation) j["rotation"] = vec3_json(c->rotation);
+        if (c->is_trigger) j["is_trigger"] = true;
+        if (c->friction != d.friction || c->restitution != d.restitution) {
+            j["material"] = Value::object({{"friction", json::tidy(c->friction)},
+                                           {"restitution", json::tidy(c->restitution)}});
+        }
+        if (c->layer != kLayerUnset) j["layer"] = kPhysicsLayerNames[c->layer];
+        if (c->collides_with != kPhysicsAllLayers) j["collides_with"] = layer_mask_json(c->collides_with);
+        out["collider"] = std::move(j);
+    }
+    if (const CharacterController* c = reg.try_get<CharacterController>(e)) {
+        const CharacterController d;
+        Value j = Value::object({{"radius", json::tidy(c->radius)},
+                                 {"height", json::tidy(c->height)},
+                                 {"step_height", json::tidy(c->step_height)},
+                                 {"max_slope", json::tidy(c->max_slope)}});
+        if (c->mass != d.mass) j["mass"] = json::tidy(c->mass);
+        if (c->layer != d.layer) j["layer"] = kPhysicsLayerNames[c->layer];
+        if (c->collides_with != kPhysicsAllLayers) j["collides_with"] = layer_mask_json(c->collides_with);
+        out["character"] = std::move(j);
+    }
+}
 
 }  // namespace
 
@@ -513,6 +882,7 @@ Value write_entity(const Scene& scene, entt::entity e) {
         if (props != nullptr && !props->empty()) sj["properties"] = to_json(sc->properties);
         out["script"] = std::move(sj);
     }
+    write_physics(reg, e, out);
     return out;
 }
 

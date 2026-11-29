@@ -24,6 +24,7 @@ dependencies) are not yet audited; this is tracked by the SBOM/license-check wor
 | nlohmann/json | 3.12.0 | MIT | game.json and scene files (Phase 4); header-only, used only in `.cpp` files and the internal `core/JsonUtil.h` |
 | Lua | 5.4.8 | MIT | Gameplay scripting runtime (Phase 4); built from source by Conan as a static C library. `sol2/3.5.0` pins Lua 5.4.6; `conanfile.py` forces 5.4.8 (same 5.4 API, bug fixes) |
 | sol2 | 3.5.0 | MIT | C++ binding for Lua (Phase 4); header-only, used only inside `engine/scripting/` |
+| Jolt Physics | 5.6.0 | MIT | Rigid bodies, collision, raycasts and characters (Phase 7); static library built by Conan without RTTI and exceptions, used only inside `engine/physics/` (no Jolt type in any other folder) |
 
 Each library's full license text and copyright notice is available from its upstream
 repository and in the Conan package metadata (`conan inspect` / the package's `licenses` folder).

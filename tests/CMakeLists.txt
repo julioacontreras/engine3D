@@ -15,12 +15,15 @@ add_executable(engine_tests
     core/LogTests.cpp
     core/TimeTests.cpp
     ecs/TransformTests.cpp
+    physics/PhysicsWorldTests.cpp
     platform/InputTests.cpp
     rendering/CameraTests.cpp
     rendering/ShadowCascadesTests.cpp
     rendering/TemporalJitterTests.cpp
     runtime/GameSessionTests.cpp
+    scene/PhysicsComponentTests.cpp
     scene/SceneSerializerTests.cpp
+    scripting/PhysicsScriptTests.cpp
     scripting/ScriptApiTests.cpp
     scripting/ScriptHostTests.cpp
 )

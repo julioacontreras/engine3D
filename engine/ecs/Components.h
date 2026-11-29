@@ -158,6 +158,76 @@ struct Script {
     std::uint32_t instance = kNoInstance;
 };
 
+// ---- Physics (Phase 7) ------------------------------------------------------------------
+// Plain data from the scene file ("rigid_body", "collider", "character"). The physics
+// module (engine/physics/ScenePhysics.h) creates the bodies from them when the scene
+// starts or an entity is spawned; changing these fields later has no effect (use the
+// scripting API). Sizes are in the entity's local units: the entity's world scale at
+// creation applies. Angles are degrees.
+
+// Collision layers: 8 per world. A body is on one layer and collides with the layers
+// in its mask; two bodies collide only if each one's mask has the other's layer.
+inline constexpr std::uint8_t kPhysicsLayerCount = 8;
+inline constexpr std::uint8_t kPhysicsAllLayers = 0xFF;
+inline constexpr const char* kPhysicsLayerNames[kPhysicsLayerCount] = {
+    "default", "static", "character", "trigger", "debris", "projectile", "custom1", "custom2"};
+inline constexpr std::uint8_t kLayerDefault = 0, kLayerStatic = 1, kLayerCharacter = 2, kLayerTrigger = 3;
+inline constexpr std::uint8_t kLayerUnset = 0xFF;  // "use the default for the body type"
+
+enum class RigidBodyType : std::uint8_t { Static, Dynamic, Kinematic };
+
+// How the entity moves. Without a rigid_body, an entity with a collider is static.
+// Dynamic: simulated (gravity, forces, collisions); the engine writes its transform.
+// Kinematic: moved by its transform (scripts); pushes dynamic bodies, is not pushed.
+// Static: does not move (a script that moves it teleports it).
+struct RigidBody {
+    RigidBodyType type = RigidBodyType::Dynamic;
+    float mass = 1.0f;                       // kg (dynamic)
+    glm::vec3 velocity{0.0f};                // initial linear velocity, m/s
+    glm::vec3 angular_velocity{0.0f};        // initial angular velocity, degrees/s
+    float linear_damping = 0.05f;
+    float angular_damping = 0.05f;
+    float gravity_scale = 1.0f;
+    glm::bvec3 lock_position{false};         // per world axis: no translation along it
+    glm::bvec3 lock_rotation{false};         // per world axis: no rotation about it
+    bool continuous = false;                 // swept collision for fast bodies (no tunnelling)
+};
+
+enum class ColliderShape : std::uint8_t { Box, Sphere, Capsule, ConvexHull, Mesh };
+
+// The collision shape. `from_model` ("mesh": true) takes the geometry of the entity's
+// mesh_renderer model: a triangle mesh (static and kinematic bodies; level geometry) or,
+// with shape ConvexHull, the convex hull of the model's vertices.
+struct Collider {
+    ColliderShape shape = ColliderShape::Box;
+    glm::vec3 size{1.0f};      // box: full size along x, y, z
+    float radius = 0.5f;       // sphere, capsule
+    float height = 2.0f;       // capsule: total height along local Y, caps included
+    std::vector<glm::vec3> points;  // convex_hull without from_model
+    bool from_model = false;
+    glm::vec3 offset{0.0f};    // shape position relative to the entity
+    glm::vec3 rotation{0.0f};  // shape rotation relative to the entity, Euler degrees
+    bool is_trigger = false;   // a sensor: reports enter/exit, does not collide
+    float friction = 0.5f;
+    float restitution = 0.0f;
+    std::uint8_t layer = kLayerUnset;  // kLayerUnset: "static" for static bodies, "trigger" for triggers, else "default"
+    std::uint8_t collides_with = kPhysicsAllLayers;  // bit mask of layers
+};
+
+// A walking character (player, NPC): a capsule moved by collision checks, not by the
+// solver (Jolt CharacterVirtual). It walks along floors, climbs steps up to step_height,
+// slides on slopes steeper than max_slope, falls with gravity and jumps. The entity's
+// position is the bottom of the capsule (the feet). Not with rigid_body or collider.
+struct CharacterController {
+    float radius = 0.3f;        // m
+    float height = 1.8f;        // m, total, caps included
+    float step_height = 0.35f;  // m
+    float max_slope = 50.0f;    // degrees
+    float mass = 70.0f;         // kg, for pushing dynamic bodies
+    std::uint8_t layer = kLayerCharacter;
+    std::uint8_t collides_with = kPhysicsAllLayers;
+};
+
 // Tag: destroyed at the end of the frame (Scene::destroy is deferred).
 struct PendingDestroy {};
 
