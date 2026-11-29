@@ -3,9 +3,27 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <string_view>
+
+#if defined(__APPLE__)
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
+#if !defined(NDEBUG) && defined(__APPLE__)
+#include <dlfcn.h>
+#include <mach/mach.h>
+#include <pthread.h>
+
+#include <chrono>
+#include <cstring>
+#include <thread>
+#endif
 
 #include "core/EventDispatcher.h"
 #include "core/Log.h"
+#include "core/Time.h"
 #include "platform/Events.h"
 #include "platform/Input.h"
 #include "platform/Window.h"
@@ -148,6 +166,216 @@ void deliver(const E& e, Input& input, EventDispatcher& events) {
 
 Platform::~Platform() { shutdown(); }
 
+#ifndef NDEBUG
+namespace {
+// Debug builds: timing of each pump_events call, to find which OS input path stalls. SDL
+// turns each OS event into SDL events while it pumps; an event watch timestamps every SDL
+// event as it is produced, so a slow pump shows the gap before each event. No allocation.
+struct PushRecord {
+    std::int64_t ns;
+    std::uint32_t type;
+};
+constexpr int kMaxPushes = 24;
+PushRecord g_pushes[kMaxPushes];
+std::atomic<int> g_push_count{0};
+
+bool SDLCALL record_push(void*, SDL_Event* e) {
+    const int i = g_push_count.fetch_add(1, std::memory_order_relaxed);
+    if (i < kMaxPushes) g_pushes[i] = {Clock::now_ns(), e->type};
+    return true;
+}
+
+#if defined(__APPLE__)
+// A watchdog thread samples the main thread's call stack when a pump has been running for
+// more than kSampleAfterNs: it suspends the thread, walks its frame pointers (Apple's
+// libraries keep them) and resumes it. The stack is symbolized and logged after the pump.
+// No allocation and no locks while the main thread is suspended.
+constexpr std::int64_t kSampleEveryNs = 25'000'000;  // samples at 25, 50 and 75 ms into a pump
+constexpr int kMaxSamples = 3;
+constexpr int kMaxFrames = 40;
+mach_port_t g_main_thread = MACH_PORT_NULL;
+std::uintptr_t g_stack_lo = 0, g_stack_hi = 0;  // the main thread's stack: frame pointers must lie inside
+std::atomic<std::int64_t> g_pump_start{0};  // 0: not pumping
+struct StackSample {
+    std::uintptr_t frames[kMaxFrames];
+    int count;
+    std::int64_t at_ns;  // into the pump
+};
+StackSample g_samples[kMaxSamples];
+std::atomic<int> g_sample_count{0};  // samples of the current pump (written by the watchdog only)
+std::atomic<bool> g_watchdog_stop{false};
+std::thread g_watchdog;
+
+std::uintptr_t strip(std::uint64_t p) { return static_cast<std::uintptr_t>(p & 0x0000'000F'FFFF'FFFFull); }
+
+void sample_main_thread(StackSample& out) {
+    out.count = 0;
+    if (thread_suspend(g_main_thread) != KERN_SUCCESS) return;
+    std::uintptr_t* frames = out.frames;
+    arm_thread_state64_t st{};
+    mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
+    int count = 0;
+    if (thread_get_state(g_main_thread, ARM_THREAD_STATE64, reinterpret_cast<thread_state_t>(&st), &n) ==
+        KERN_SUCCESS) {
+        frames[count++] = strip(arm_thread_state64_get_pc(st));
+        frames[count++] = strip(arm_thread_state64_get_lr(st));
+        std::uintptr_t fp = strip(arm_thread_state64_get_fp(st));
+        while (fp >= g_stack_lo && fp + 16 <= g_stack_hi && (fp & 7u) == 0 && count < kMaxFrames) {
+            const auto* frame = reinterpret_cast<const std::uint64_t*>(fp);
+            const std::uintptr_t next = strip(frame[0]);
+            const std::uintptr_t ret = strip(frame[1]);
+            if (ret == 0) break;
+            frames[count++] = ret;
+            if (next <= fp) break;  // the stack grows down: caller frames are higher
+            fp = next;
+        }
+    }
+    thread_resume(g_main_thread);
+    out.count = count;
+}
+
+void watchdog_loop() {
+    while (!g_watchdog_stop.load(std::memory_order_relaxed)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        const std::int64_t start = g_pump_start.load(std::memory_order_acquire);
+        if (start == 0) continue;
+        const int taken = g_sample_count.load(std::memory_order_relaxed);
+        const std::int64_t now = Clock::now_ns();
+        if (taken >= kMaxSamples || now - start < kSampleEveryNs * (taken + 1)) continue;
+        StackSample& sample = g_samples[taken];
+        sample_main_thread(sample);
+        sample.at_ns = now - start;
+        // Published only if the pump that was sampled is still the current one.
+        std::int64_t expected = start;
+        if (g_pump_start.compare_exchange_strong(expected, start, std::memory_order_acq_rel)) {
+            g_sample_count.store(taken + 1, std::memory_order_release);
+        }
+    }
+}
+
+void log_samples(int samples) {
+    for (int k = 0; k < samples; ++k) {
+        const StackSample& sample = g_samples[k];
+        ENGINE_LOG_DEBUG("Event pump: main thread stack {:.1f} ms into the pump:", ns_to_ms(sample.at_ns));
+        for (int i = 0; i < sample.count; ++i) {
+            const std::uintptr_t pc = sample.frames[i];
+            Dl_info info{};
+            const bool found = dladdr(reinterpret_cast<const void*>(pc), &info) != 0;
+            const char* lib = found && info.dli_fname ? std::strrchr(info.dli_fname, '/') : nullptr;
+            ENGINE_LOG_DEBUG("  #{:<2} {} + {} ({})", i, found && info.dli_sname ? info.dli_sname : "?",
+                             found && info.dli_saddr ? pc - reinterpret_cast<std::uintptr_t>(info.dli_saddr) : 0,
+                             lib ? lib + 1 : "?");
+        }
+    }
+}
+#endif
+
+struct PumpTrace {
+    static constexpr std::int64_t kReportNs = 4'000'000;
+    std::int64_t start = 0;
+
+    void begin() {
+        g_push_count.store(0, std::memory_order_relaxed);
+        start = Clock::now_ns();
+#if defined(__APPLE__)
+        g_sample_count.store(0, std::memory_order_relaxed);
+        g_pump_start.store(start, std::memory_order_release);
+#endif
+    }
+    void end() const {
+#if defined(__APPLE__)
+        // The watchdog only publishes a sample while this pump is current; after this store
+        // it may still be walking the stack into a slot, but never publishes it.
+        g_pump_start.store(0, std::memory_order_release);
+        const int samples = g_sample_count.load(std::memory_order_acquire);
+#endif
+        const std::int64_t total = Clock::now_ns() - start;
+        if (total < kReportNs) return;
+        // "+gap>0xTYPE": milliseconds since the previous event (or the pump's start), then the
+        // SDL event type; the OS work that produced an event happens in the gap before it.
+        char list[kMaxPushes * 20 + 8] = {};
+        int n = 0;
+        const int count = g_push_count.load(std::memory_order_relaxed);
+        std::int64_t prev = start;
+        for (int i = 0; i < count && i < kMaxPushes; ++i) {
+            n += std::snprintf(list + n, sizeof(list) - static_cast<std::size_t>(n), "%s+%.2f>0x%x", i ? " " : "",
+                               ns_to_ms(g_pushes[i].ns - prev), static_cast<unsigned>(g_pushes[i].type));
+            prev = g_pushes[i].ns;
+        }
+        ENGINE_LOG_DEBUG("Event pump took {:.2f} ms ({:.2f} ms after the last event): {} events: {}{}", ns_to_ms(total),
+                         ns_to_ms(Clock::now_ns() - prev), count, std::string_view(list, static_cast<std::size_t>(n)),
+                         count > kMaxPushes ? " ..." : "");
+#if defined(__APPLE__)
+        log_samples(samples);
+#endif
+    }
+};
+}  // namespace
+#endif
+
+#if defined(__APPLE__)
+namespace {
+// AppKit fills parts of the menu bar lazily, on the first key press of the session: to look
+// for a key equivalent, -[NSApplication sendEvent:] populates the menus SDL created. Two
+// of them are slow, and the work happens inside the event pump: the Services submenu waits
+// for the pasteboard server's list of services (about 40 ms measured), and the Window menu,
+// registered with -setWindowsMenu:, gets the "Move & Resize" items whose symbol images
+// load from the system asset catalog (60-100 ms). A synthetic key event does not trigger
+// the population, so it cannot be done ahead of time; a game needs neither menu, so they
+// are detached: the Services item is removed and the Window menu stays as a plain menu
+// (Minimize, Zoom, Full Screen and their shortcuts still work) that AppKit does not manage.
+void detach_lazy_menus() {
+    using Id = id;
+    const auto sel = [](const char* name) { return sel_registerName(name); };
+    const auto send = reinterpret_cast<Id (*)(Id, SEL)>(objc_msgSend);
+    const auto send_obj = reinterpret_cast<void (*)(Id, SEL, Id)>(objc_msgSend);
+    Id app = send(reinterpret_cast<Id>(objc_getClass("NSApplication")), sel("sharedApplication"));
+    if (app == nullptr) return;
+    if (Id services = send(app, sel("servicesMenu")); services != nullptr) {
+        Id main_menu = send(app, sel("mainMenu"));
+        Id items = main_menu != nullptr ? send(main_menu, sel("itemArray")) : nullptr;
+        const auto count = items != nullptr ? reinterpret_cast<unsigned long (*)(Id, SEL)>(objc_msgSend)(items, sel("count")) : 0ul;
+        const auto at = reinterpret_cast<Id (*)(Id, SEL, unsigned long)>(objc_msgSend);
+        for (unsigned long i = 0; i < count; ++i) {  // the item that holds the Services menu, in any top menu
+            Id submenu = send(at(items, sel("objectAtIndex:"), i), sel("submenu"));
+            if (submenu == nullptr) continue;
+            const long index = reinterpret_cast<long (*)(Id, SEL, Id)>(objc_msgSend)(submenu, sel("indexOfItemWithSubmenu:"), services);
+            if (index >= 0) {
+                reinterpret_cast<void (*)(Id, SEL, long)>(objc_msgSend)(submenu, sel("removeItemAtIndex:"), index);
+                break;
+            }
+        }
+        send_obj(app, sel("setServicesMenu:"), nullptr);
+    }
+    // The Window menu: its items move to a new menu that was never registered with
+    // -setWindowsMenu: (the registration attaches the lazy updater to the menu object).
+    if (Id windows = send(app, sel("windowsMenu")); windows != nullptr) {
+        send_obj(app, sel("setWindowsMenu:"), nullptr);
+        Id main_menu = send(app, sel("mainMenu"));
+        const long index = main_menu != nullptr
+                               ? reinterpret_cast<long (*)(Id, SEL, Id)>(objc_msgSend)(main_menu, sel("indexOfItemWithSubmenu:"), windows)
+                               : -1;
+        if (index >= 0) {
+            Id top = reinterpret_cast<Id (*)(Id, SEL, long)>(objc_msgSend)(main_menu, sel("itemAtIndex:"), index);
+            Id title = send(windows, sel("title"));
+            Id plain = reinterpret_cast<Id (*)(Id, SEL, Id)>(objc_msgSend)(
+                send(reinterpret_cast<Id>(objc_getClass("NSMenu")), sel("alloc")), sel("initWithTitle:"), title);
+            const auto count = reinterpret_cast<long (*)(Id, SEL)>(objc_msgSend);
+            while (count(windows, sel("numberOfItems")) > 0) {
+                Id item = reinterpret_cast<Id (*)(Id, SEL, long)>(objc_msgSend)(windows, sel("itemAtIndex:"), 0l);
+                send(item, sel("retain"));
+                reinterpret_cast<void (*)(Id, SEL, long)>(objc_msgSend)(windows, sel("removeItemAtIndex:"), 0l);
+                send_obj(plain, sel("addItem:"), item);
+                send(item, sel("release"));
+            }
+            send_obj(top, sel("setSubmenu:"), plain);
+            send(plain, sel("release"));  // the menu item keeps it
+        }
+    }
+}
+}  // namespace
+#endif
+
 bool Platform::init() {
     if (initialized_) return true;
     SDL_SetAppMetadata("Engine", nullptr, nullptr);
@@ -156,6 +384,19 @@ bool Platform::init() {
         return false;
     }
     initialized_ = true;
+#if defined(__APPLE__)
+    detach_lazy_menus();  // SDL created them in SDL_Init
+#endif
+#ifndef NDEBUG
+    SDL_AddEventWatch(record_push, nullptr);  // pump timing (Debug builds only)
+#if defined(__APPLE__)
+    g_main_thread = mach_thread_self();
+    g_stack_hi = reinterpret_cast<std::uintptr_t>(pthread_get_stackaddr_np(pthread_self()));
+    g_stack_lo = g_stack_hi - pthread_get_stacksize_np(pthread_self());
+    g_watchdog_stop.store(false);
+    g_watchdog = std::thread(watchdog_loop);
+#endif
+#endif
     const int v = SDL_GetVersion();
     ENGINE_LOG_INFO("Platform: SDL {}.{}.{}, video driver '{}'", SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v),
                     SDL_VERSIONNUM_MICRO(v), SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "none");
@@ -168,6 +409,13 @@ void Platform::shutdown() {
         if (slot.handle != nullptr) SDL_CloseGamepad(static_cast<SDL_Gamepad*>(slot.handle));
         slot = GamepadSlot{};
     }
+#ifndef NDEBUG
+    SDL_RemoveEventWatch(record_push, nullptr);
+#if defined(__APPLE__)
+    g_watchdog_stop.store(true);
+    if (g_watchdog.joinable()) g_watchdog.join();
+#endif
+#endif
     SDL_Quit();
     initialized_ = false;
 }
@@ -215,13 +463,22 @@ void Platform::sleep_precise(std::int64_t ns) {
     if (ns > 0) SDL_DelayPrecise(static_cast<Uint64>(ns));
 }
 
+
 void Platform::pump_events(const Window& window, Input& input, EventDispatcher& events) {
     const SDL_WindowID window_id = window.id();
     bool resized = false;
     bool scale_changed = false;
 
     SDL_Event e;
+#ifndef NDEBUG
+    // Debug builds: a slow pump is logged with the events it delivered, to find which OS
+    // input path stalls (the OS work happens inside the poll that returns the next event).
+    PumpTrace trace;
+    trace.begin();
     while (SDL_PollEvent(&e)) {
+#else
+    while (SDL_PollEvent(&e)) {
+#endif
         // Window events carry a window id; drop those meant for other windows.
         if (e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST && e.window.windowID != window_id) {
             continue;
@@ -234,8 +491,14 @@ void Platform::pump_events(const Window& window, Input& input, EventDispatcher& 
             case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED: scale_changed = true; break;
             case SDL_EVENT_WINDOW_EXPOSED: window_exposed_ = true; break;
             case SDL_EVENT_WINDOW_HIDDEN: window_exposed_ = false; break;
-            case SDL_EVENT_WINDOW_FOCUS_GAINED: deliver(WindowFocusChangedEvent{true}, input, events); break;
-            case SDL_EVENT_WINDOW_FOCUS_LOST: deliver(WindowFocusChangedEvent{false}, input, events); break;
+            case SDL_EVENT_WINDOW_FOCUS_GAINED:
+                relative_motion_seen_ = false;
+                deliver(WindowFocusChangedEvent{true}, input, events);
+                break;
+            case SDL_EVENT_WINDOW_FOCUS_LOST:
+                relative_motion_seen_ = false;
+                deliver(WindowFocusChangedEvent{false}, input, events);
+                break;
             case SDL_EVENT_WINDOW_MINIMIZED:
                 if (!minimized_) {
                     minimized_ = true;
@@ -261,9 +524,18 @@ void Platform::pump_events(const Window& window, Input& input, EventDispatcher& 
                 break;
             }
 
-            case SDL_EVENT_MOUSE_MOTION:
-                deliver(MouseMoveEvent{e.motion.x, e.motion.y, e.motion.xrel, e.motion.yrel}, input, events);
+            case SDL_EVENT_MOUSE_MOTION: {
+                // The first relative motion after relative mode turns on (it is re-applied on
+                // every focus gain) is not a real movement: SDL warps the cursor to the window
+                // centre and, on macOS, adds the warp to the first delta (measured: -640, -360
+                // in a 1280x720 window), which would snap a mouse-look camera. Drop that delta.
+                float dx = e.motion.xrel, dy = e.motion.yrel;
+                const bool relative = SDL_GetWindowRelativeMouseMode(SDL_GetWindowFromID(window_id));
+                if (relative && !relative_motion_seen_) dx = dy = 0.0f;
+                relative_motion_seen_ = relative;
+                deliver(MouseMoveEvent{e.motion.x, e.motion.y, dx, dy}, input, events);
                 break;
+            }
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
             case SDL_EVENT_MOUSE_BUTTON_UP: {
                 MouseButtonEvent m;
@@ -309,6 +581,9 @@ void Platform::pump_events(const Window& window, Input& input, EventDispatcher& 
         }
     }
 
+#ifndef NDEBUG
+    trace.end();
+#endif
     if (resized) {
         const Extent2D s = window.size();
         const Extent2D p = window.pixel_size();
