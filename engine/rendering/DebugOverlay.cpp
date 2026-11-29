@@ -388,6 +388,7 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::SameLine();
         ImGui::Checkbox("NaN check", &s.nan_check);
         ImGui::Checkbox("Physics lines depth-tested", &s.physics_lines_depth_tested);
+        ImGui::Checkbox("Alias transient targets", &s.alias_transients);
         ImGui::SliderFloat("Physics line width", &s.physics_line_width, 1.0f, 4.0f, "%.1f px");
         ImGui::PopItemWidth();
     }

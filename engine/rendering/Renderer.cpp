@@ -135,6 +135,10 @@ void apply_environment_overrides(RenderSettings& rs, StartupSettings& s) {
         s.show_debug_overlay = overlay[0] != '0';
         ENGINE_LOG_INFO("ENGINE_DEBUG_OVERLAY={} (development override)", s.show_debug_overlay ? 1 : 0);
     }
+    if (const char* alias = std::getenv("ENGINE_RG_ALIAS"); alias != nullptr) {
+        rs.alias_transients = alias[0] != '0';
+        ENGINE_LOG_INFO("ENGINE_RG_ALIAS={} (development override)", rs.alias_transients ? 1 : 0);
+    }
     if (const char* motion = std::getenv("ENGINE_CAMERA_MOTION"); motion != nullptr && motion[0] == '1') {
         rs.camera_motion_test = true;
         ENGINE_LOG_INFO("ENGINE_CAMERA_MOTION=1 (development override): camera orbits slowly");
@@ -143,7 +147,6 @@ void apply_environment_overrides(RenderSettings& rs, StartupSettings& s) {
 
 constexpr float kMinRenderScale = 0.34f;  // MetalFX supports up to 3x per axis
 
-std::uint32_t groups_for(std::uint32_t size, std::uint32_t group) { return (size + group - 1) / group; }
 
 }  // namespace
 
@@ -295,14 +298,9 @@ void Renderer::destroy_render_targets() {
         if (h.valid()) device_->destroy(h);
         h = {};
     };
-    for (auto& v : bloom_levels_) destroy(v);
-    destroy(bloom_);
-    destroy(hdr_color_);
-    destroy(motion_);
-    destroy(depth_);
-    destroy(ssao_depth_);
-    destroy(ssao_raw_);
-    destroy(ssao_blurred_);
+    graph_.reset(device_.get());  // transients (scene color, depth, motion, SSAO, bloom)
+    bloom_levels_ = {};
+    hdr_color_ = motion_ = depth_ = ssao_depth_ = ssao_raw_ = ssao_blurred_ = {};
     for (auto& t : taa_history_) destroy(t);
     destroy(upscaled_);
     destroy(upscaler_);
@@ -359,17 +357,9 @@ bool Renderer::create_render_targets(std::uint32_t output_width, std::uint32_t o
         return device_->create_texture(td);
     };
     using U = rhi::TextureUsage;
-    hdr_color_ = make(render_width_, render_height_, hdr_format_, U::RenderTarget | U::Sampled, "HDR scene color");
-    motion_ = make(render_width_, render_height_, motion_format_, U::RenderTarget | U::Sampled, "Motion vectors");
-    // Sampled: SSAO, TAA and the upscaler read scene depth.
-    depth_ = make(render_width_, render_height_, depth_format_, U::DepthStencil | U::Sampled, "Scene depth");
     ssao_width_ = std::max(1u, (render_width_ + 1) / 2);
     ssao_height_ = std::max(1u, (render_height_ + 1) / 2);
-    ssao_depth_ = make(ssao_width_, ssao_height_, rhi::Format::R32Float, U::Storage | U::Sampled, "SSAO linear depth");
-    ssao_raw_ = make(ssao_width_, ssao_height_, rhi::Format::R16Float, U::Storage | U::Sampled, "SSAO raw");
-    ssao_blurred_ = make(ssao_width_, ssao_height_, rhi::Format::R16Float, U::Storage | U::Sampled, "SSAO");
-    bool ok = hdr_color_.valid() && motion_.valid() && depth_.valid() && ssao_depth_.valid() && ssao_raw_.valid() &&
-              ssao_blurred_.valid();
+    bool ok = true;
     if (aa_mode_ == AaMode::Taa) {
         for (auto& t : taa_history_) {
             t = make(render_width_, render_height_, hdr_format_, U::RenderTarget | U::Sampled, "TAA history");
@@ -388,25 +378,16 @@ bool Renderer::create_render_targets(std::uint32_t output_width, std::uint32_t o
     resolved_width_ = aa_mode_ == AaMode::Upscaler ? output_width_ : render_width_;
     resolved_height_ = aa_mode_ == AaMode::Upscaler ? output_height_ : render_height_;
 
-    // Bloom chain from half the resolved resolution down to ~1/64.
+    // Bloom chain from half the resolved resolution down to ~1/64 (a graph transient).
     const std::uint32_t bw = std::max(1u, resolved_width_ / 2), bh = std::max(1u, resolved_height_ / 2);
     std::uint32_t levels = 1;
     while (levels < kMaxBloomLevels && (bw >> levels) >= 8 && (bh >> levels) >= 8) ++levels;
-    bloom_ = make(bw, bh, bloom_format_, U::RenderTarget | U::Sampled, "Bloom chain", levels);
-    ok = ok && bloom_.valid();
-    if (bloom_.valid()) {
-        bloom_level_count_ = levels;
-        for (std::uint32_t i = 0; i < levels; ++i) {
-            rhi::TextureViewDesc v;
-            v.texture = bloom_;
-            v.base_mip = i;
-            v.debug_name = "Bloom level";
-            bloom_levels_[i] = device_->create_texture_view(v);
-            bloom_width_[i] = std::max(1u, bw >> i);
-            bloom_height_[i] = std::max(1u, bh >> i);
-            ok = ok && bloom_levels_[i].valid();
-        }
+    bloom_level_count_ = levels;
+    for (std::uint32_t i = 0; i < levels; ++i) {
+        bloom_width_[i] = std::max(1u, bw >> i);
+        bloom_height_[i] = std::max(1u, bh >> i);
     }
+    ok = ok && build_frame_graph();
     history_valid_ = false;
 
     char label[64];
@@ -1677,418 +1658,6 @@ void Renderer::bind_material(rhi::CommandList& cmd, const GpuModel& model, const
     cmd.set_texture(4, m.emissive);
 }
 
-void Renderer::record_shadows(rhi::CommandList& cmd) {
-    ENGINE_PROFILE_SCOPE("Record shadows");
-    std::uint32_t draws = 0;
-    for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
-        cmd.barrier(shadow_layers_[c], rhi::ResourceState::Undefined, rhi::ResourceState::DepthWrite);
-        rhi::RenderPassDesc pass;
-        pass.label = "Shadow cascade";
-        pass.timing_slot = kTimingShadowFirst + c;
-        pass.depth = {shadow_layers_[c], rhi::LoadOp::Clear, rhi::StoreOp::Store, 0.0f};
-        cmd.begin_render_pass(pass);
-        const std::vector<DrawRef>& list = shadow_draws_[c];
-        if (!list.empty() && shadow_allocs_[c]) {
-            bool masked_bound = false;
-            cmd.set_pipeline(shadow_pipeline_);
-            cmd.set_depth_bias(settings_.depth_bias, settings_.slope_bias, 0.0f);
-            cmd.set_uniform_buffer(0, shadow_allocs_[c].buffer, shadow_allocs_[c].offset);
-            std::uint32_t bound_model = ~0u, bound_instance = ~0u, last_material = ~0u;
-            for (const DrawRef& r : list) {
-                const FrameInstance& fi = instances_[r.instance];
-                const GpuModel& model = models_[fi.model];
-                const DrawItem& d = model.items[r.item];
-                const bool masked = is_masked(static_cast<std::uint32_t>(d.kind));
-                if (masked && !masked_bound) {
-                    cmd.set_pipeline(shadow_masked_pipeline_);
-                    cmd.set_depth_bias(settings_.depth_bias, settings_.slope_bias, 0.0f);
-                    cmd.set_uniform_buffer(0, shadow_allocs_[c].buffer, shadow_allocs_[c].offset);
-                    cmd.set_sampler(0, material_sampler_);
-                    masked_bound = true;
-                    bound_model = bound_instance = last_material = ~0u;
-                }
-                if (fi.model != bound_model) {
-                    cmd.set_vertex_buffer(0, model.vertex_buffer);
-                    cmd.set_index_buffer(model.index_buffer, rhi::IndexType::Uint32);
-                    bound_model = fi.model;
-                    last_material = ~0u;
-                }
-                if (r.instance != bound_instance) {
-                    cmd.set_uniform_buffer(2, fi.data.buffer, fi.data.offset);
-                    bound_instance = r.instance;
-                }
-                if (masked && d.material != last_material) {
-                    bind_material(cmd, model, model.materials[d.material], false);
-                    last_material = d.material;
-                }
-                cmd.draw_indexed(d.index_count, 1, d.first_index, 0, 0);
-                ++draws;
-            }
-        }
-        cmd.end_render_pass();
-    }
-    cmd.barrier(shadow_map_, rhi::ResourceState::DepthWrite, rhi::ResourceState::ShaderRead);
-    overlay_info_.shadow_draws = draws;
-}
-
-void Renderer::record_scene(rhi::CommandList& cmd) {
-    record_shadows(cmd);
-    record_depth_prepass(cmd);
-    record_ssao(cmd);
-    record_forward(cmd);
-    record_resolve(cmd);
-    record_bloom(cmd);
-}
-
-void Renderer::record_depth_prepass(rhi::CommandList& cmd) {
-    ENGINE_PROFILE_SCOPE("Record depth prepass");
-    cmd.barrier(depth_, rhi::ResourceState::Undefined, rhi::ResourceState::DepthWrite);
-    rhi::RenderPassDesc pass;
-    pass.label = "Depth prepass";
-    pass.timing_slot = kTimingDepth;
-    pass.depth = {depth_, rhi::LoadOp::Clear, rhi::StoreOp::Store, 0.0f};
-    cmd.begin_render_pass(pass);
-    PassKind bound = PassKind::Count;
-    std::uint32_t bound_model = ~0u, bound_instance = ~0u, last_material = ~0u;
-    for (const DrawRef& r : main_draws_) {
-        const FrameInstance& fi = instances_[r.instance];
-        const GpuModel& model = models_[fi.model];
-        const DrawItem& d = model.items[r.item];
-        const bool masked = is_masked(static_cast<std::uint32_t>(d.kind));
-        if (d.kind != bound) {
-            bound = d.kind;
-            bound_model = bound_instance = last_material = ~0u;
-            cmd.set_pipeline(prepass_pipelines_[static_cast<std::size_t>(d.kind)]);
-            cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
-            if (masked) cmd.set_sampler(0, material_sampler_);
-        }
-        if (fi.model != bound_model) {
-            cmd.set_vertex_buffer(0, model.vertex_buffer);
-            cmd.set_index_buffer(model.index_buffer, rhi::IndexType::Uint32);
-            bound_model = fi.model;
-            last_material = ~0u;
-        }
-        if (r.instance != bound_instance) {
-            cmd.set_uniform_buffer(2, fi.data.buffer, fi.data.offset);
-            bound_instance = r.instance;
-        }
-        if (masked && d.material != last_material) {
-            bind_material(cmd, model, model.materials[d.material], false);
-            last_material = d.material;
-        }
-        cmd.draw_indexed(d.index_count, 1, d.first_index, 0, 0);
-    }
-    cmd.end_render_pass();
-}
-
-void Renderer::record_ssao(rhi::CommandList& cmd) {
-    ENGINE_PROFILE_SCOPE("Record SSAO");
-    using S = rhi::ResourceState;
-    if (!settings_.ssao) {
-        cmd.barrier(depth_, S::DepthWrite, S::DepthRead);
-        return;
-    }
-    gpu::SsaoParams p;
-    p.proj = glm::vec4(1.0f / unjittered_proj_[0][0], 1.0f / unjittered_proj_[1][1], view_.near_plane,
-                       settings_.ssao_radius);
-    p.depth = glm::vec4(view_.far_plane > 0.0f ? view_.near_plane / view_.far_plane : 0.0f, 0.0f, 0.0f, 0.0f);
-    const float w = static_cast<float>(ssao_width_), h = static_cast<float>(ssao_height_);
-    p.size = glm::vec4(w, h, 1.0f / w, 1.0f / h);
-    // Falloff over the outer 60% of the radius; at most 64 AO texels of screen radius (close
-    // to the camera the world radius spans hundreds of pixels, and widely scattered reads
-    // thrash the texture cache); 2 slices x 6 steps per side (x 16 noise phases in the blur).
-    p.params = glm::vec4(0.6f, 64.0f, 2.0f, 6.0f);
-    p.frame = glm::uvec4(static_cast<std::uint32_t>(frame_counter_), 0u, 0u, 0u);
-    const UniformRing::Allocation params = uniforms_.push(p);
-    if (!params) {
-        cmd.barrier(depth_, S::DepthWrite, S::DepthRead);
-        return;
-    }
-    const std::uint32_t gx = groups_for(ssao_width_, 8), gy = groups_for(ssao_height_, 8);
-
-    cmd.barrier(depth_, S::DepthWrite, S::ShaderRead);
-    cmd.barrier(ssao_depth_, S::Undefined, S::ShaderWrite);
-    cmd.begin_compute_pass("SSAO linear depth");
-    cmd.set_compute_pipeline(ssao_depth_pipeline_);
-    cmd.set_uniform_buffer(0, params.buffer, params.offset);
-    cmd.set_texture(0, depth_);
-    cmd.set_storage_texture(1, ssao_depth_);
-    cmd.dispatch(gx, gy);
-    cmd.end_compute_pass();
-
-    cmd.barrier(ssao_depth_, S::ShaderWrite, S::ShaderRead);
-    cmd.barrier(ssao_raw_, S::Undefined, S::ShaderWrite);
-    cmd.begin_compute_pass("GTAO");
-    cmd.set_compute_pipeline(ssao_gtao_pipeline_);
-    cmd.set_uniform_buffer(0, params.buffer, params.offset);
-    cmd.set_texture(0, ssao_depth_);
-    cmd.set_storage_texture(1, ssao_raw_);
-    cmd.dispatch(gx, gy);
-    cmd.end_compute_pass();
-
-    cmd.barrier(ssao_raw_, S::ShaderWrite, S::ShaderRead);
-    cmd.barrier(ssao_blurred_, S::Undefined, S::ShaderWrite);
-    cmd.begin_compute_pass("SSAO blur", kTimingSsao);
-    cmd.set_compute_pipeline(ssao_blur_pipeline_);
-    cmd.set_uniform_buffer(0, params.buffer, params.offset);
-    cmd.set_texture(0, ssao_raw_);
-    cmd.set_texture(1, ssao_depth_);
-    cmd.set_storage_texture(2, ssao_blurred_);
-    cmd.dispatch(gx, gy);
-    cmd.end_compute_pass();
-    cmd.barrier(ssao_blurred_, S::ShaderWrite, S::ShaderRead);
-    cmd.barrier(depth_, S::ShaderRead, S::DepthRead);  // read-only attachment for the forward pass
-}
-
-void Renderer::record_forward(rhi::CommandList& cmd) {
-    ENGINE_PROFILE_SCOPE("Record forward");
-    cmd.barrier(hdr_color_, rhi::ResourceState::Undefined, rhi::ResourceState::RenderTarget);
-    cmd.barrier(motion_, rhi::ResourceState::Undefined, rhi::ResourceState::RenderTarget);
-    rhi::RenderPassDesc pass;
-    pass.label = "Forward (HDR)";
-    pass.timing_slot = kTimingForward;
-    pass.color_count = 2;
-    // Every pixel is covered by geometry or the sky. With the NaN check on, the target is
-    // cleared to infinity instead, so uncovered pixels show up magenta too.
-    const float inf = std::numeric_limits<float>::infinity();
-    pass.colors[0] = {hdr_color_, settings_.nan_check ? rhi::LoadOp::Clear : rhi::LoadOp::DontCare,
-                      rhi::StoreOp::Store, {inf, inf, inf, 1.0f}};
-    pass.colors[1] = {motion_, rhi::LoadOp::DontCare, rhi::StoreOp::Store, {}};
-    pass.depth = {depth_, rhi::LoadOp::Load, rhi::StoreOp::Store, 0.0f};
-    cmd.begin_render_pass(pass);
-
-    std::uint32_t draws = 0;
-    const rhi::TextureHandle ao = settings_.ssao ? ssao_blurred_ : white_linear_;
-    const rhi::TextureHandle ao_depth = settings_.ssao ? ssao_depth_ : white_linear_;
-    if (!main_draws_.empty()) {
-        cmd.push_debug_group("Scene");
-        PassKind bound = PassKind::Count;
-        std::uint32_t bound_model = ~0u, bound_instance = ~0u, last_material = ~0u;
-        for (const DrawRef& r : main_draws_) {
-            const FrameInstance& fi = instances_[r.instance];
-            const GpuModel& model = models_[fi.model];
-            const DrawItem& d = model.items[r.item];
-            if (d.kind != bound) {
-                bound = d.kind;
-                bound_model = bound_instance = last_material = ~0u;
-                cmd.set_pipeline(pbr_pipelines_[static_cast<std::size_t>(d.kind)]);
-                cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
-                cmd.set_texture(5, environment_.irradiance_cube());
-                cmd.set_texture(6, environment_.prefiltered_cube());
-                cmd.set_texture(7, environment_.brdf_lut());
-                cmd.set_texture(8, shadow_map_);
-                cmd.set_texture(9, ao);
-                cmd.set_texture(10, ao_depth);
-                cmd.set_sampler(0, material_sampler_);
-                cmd.set_sampler(1, linear_clamp_);
-                cmd.set_sampler(2, shadow_sampler_);
-                cmd.set_sampler(3, data_sampler_);
-            }
-            if (fi.model != bound_model) {
-                cmd.set_vertex_buffer(0, model.vertex_buffer);
-                cmd.set_index_buffer(model.index_buffer, rhi::IndexType::Uint32);
-                bound_model = fi.model;
-                last_material = ~0u;
-            }
-            if (r.instance != bound_instance) {
-                cmd.set_uniform_buffer(2, fi.data.buffer, fi.data.offset);
-                bound_instance = r.instance;
-            }
-            if (d.material != last_material) {
-                bind_material(cmd, model, model.materials[d.material], true);
-                last_material = d.material;
-            }
-            cmd.draw_indexed(d.index_count, 1, d.first_index, 0, 0);
-            ++draws;
-        }
-        cmd.pop_debug_group();
-    }
-
-    // Background after opaque geometry: only pixels still at the far plane.
-    cmd.push_debug_group("Sky");
-    cmd.set_pipeline(sky_pipeline_);
-    cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
-    cmd.set_texture(0, environment_.environment_cube());
-    cmd.set_sampler(0, linear_clamp_);
-    cmd.draw(3);
-    cmd.pop_debug_group();
-
-    if (models_.empty() && triangle_buffer_.valid()) {
-        cmd.set_pipeline(triangle_pipeline_);
-        cmd.set_vertex_buffer(0, triangle_buffer_);
-        cmd.draw(3);
-    }
-    cmd.end_render_pass();
-    cmd.barrier(hdr_color_, rhi::ResourceState::RenderTarget, rhi::ResourceState::ShaderRead);
-    cmd.barrier(motion_, rhi::ResourceState::RenderTarget, rhi::ResourceState::ShaderRead);
-    overlay_info_.draws = draws;
-    overlay_info_.triangles = triangles_drawn_;
-}
-
-void Renderer::fullscreen_pass(rhi::CommandList& cmd, rhi::TextureHandle target, rhi::LoadOp load,
-                               std::string_view label, std::uint32_t timing_slot) {
-    rhi::RenderPassDesc pass;
-    pass.label = label;
-    pass.timing_slot = timing_slot;
-    pass.color_count = 1;
-    pass.colors[0] = {target, load, rhi::StoreOp::Store, {}};
-    cmd.begin_render_pass(pass);
-}
-
-void Renderer::record_resolve(rhi::CommandList& cmd) {
-    ENGINE_PROFILE_SCOPE("Record resolve");
-    using S = rhi::ResourceState;
-    const float exposure = std::exp2(base_exposure_ev_ + settings_.exposure_ev);
-    if (aa_mode_ == AaMode::Off) {
-        resolved_ = hdr_color_;
-        return;
-    }
-    if (aa_mode_ == AaMode::Taa) {
-        const rhi::TextureHandle out = taa_history_[taa_index_];
-        // Before the first frame the other history texture holds nothing: bind the
-        // current color in its place (the shader ignores history then).
-        const rhi::TextureHandle previous = history_valid_ ? taa_history_[1 - taa_index_] : hdr_color_;
-        gpu::TaaParams tp;
-        tp.jitter = glm::vec4(jitter_pixels_, history_valid_ ? 1.0f : 0.0f, settings_.taa_min_weight);
-        const float w = static_cast<float>(render_width_), h = static_cast<float>(render_height_);
-        tp.size = glm::vec4(w, h, 1.0f / w, 1.0f / h);
-        tp.params = glm::vec4(settings_.taa_max_weight, settings_.taa_clip_gamma, settings_.taa_anti_flicker, exposure);
-        const UniformRing::Allocation params = uniforms_.push(tp);
-        cmd.barrier(out, S::Undefined, S::RenderTarget);
-        fullscreen_pass(cmd, out, rhi::LoadOp::DontCare, "TAA", kTimingResolve);
-        if (params) {
-            cmd.set_pipeline(taa_pipeline_);
-            cmd.set_uniform_buffer(0, params.buffer, params.offset);
-            cmd.set_texture(0, hdr_color_);
-            cmd.set_texture(1, previous);
-            cmd.set_texture(2, motion_);
-            cmd.set_texture(3, depth_);
-            cmd.set_sampler(0, linear_clamp_);
-            cmd.draw(3);
-        }
-        cmd.end_render_pass();
-        cmd.barrier(out, S::RenderTarget, S::ShaderRead);
-        resolved_ = out;
-        taa_index_ ^= 1u;
-        history_valid_ = true;
-        return;
-    }
-
-    // Temporal upscaler. Its exposure input is the tone mapper's exposure (1x1 texture,
-    // written on the GPU so it never needs a CPU upload in the frame loop).
-    gpu::TonemapParams ep{};
-    ep.values = glm::vec4(exposure, 0.0f, 0.0f, 0.0f);
-    const UniformRing::Allocation params = uniforms_.push(ep);
-    cmd.barrier(exposure_texture_, S::Undefined, S::RenderTarget);
-    fullscreen_pass(cmd, exposure_texture_, rhi::LoadOp::DontCare, "Exposure", rhi::kNoTiming);
-    if (params) {
-        cmd.set_pipeline(exposure_pipeline_);
-        cmd.set_uniform_buffer(0, params.buffer, params.offset);
-        cmd.draw(3);
-    }
-    cmd.end_render_pass();
-    cmd.barrier(exposure_texture_, S::RenderTarget, S::ShaderRead);
-
-    cmd.barrier(upscaled_, S::Undefined, S::ShaderWrite);
-    rhi::UpscaleParams up;
-    up.color = hdr_color_;
-    up.depth = depth_;
-    up.motion = motion_;
-    up.exposure = exposure_texture_;
-    up.output = upscaled_;
-    up.jitter_x = jitter_pixels_.x;
-    up.jitter_y = jitter_pixels_.y;
-    up.motion_scale_x = static_cast<float>(render_width_);  // motion is in UV units
-    up.motion_scale_y = static_cast<float>(render_height_);
-    up.reset = !history_valid_;
-    cmd.upscale(upscaler_, up);
-    cmd.barrier(upscaled_, S::ShaderWrite, S::ShaderRead);
-    resolved_ = upscaled_;
-    history_valid_ = true;
-}
-
-void Renderer::record_bloom(rhi::CommandList& cmd) {
-    ENGINE_PROFILE_SCOPE("Record bloom");
-    using S = rhi::ResourceState;
-    if (!settings_.bloom || bloom_level_count_ == 0) return;
-    const std::uint32_t levels = bloom_level_count_;
-    for (std::uint32_t i = 0; i < levels; ++i) {
-        const bool first = i == 0;
-        const rhi::TextureHandle src = first ? resolved_ : bloom_levels_[i - 1];
-        const float sw = static_cast<float>(first ? resolved_width_ : bloom_width_[i - 1]);
-        const float sh = static_cast<float>(first ? resolved_height_ : bloom_height_[i - 1]);
-        const UniformRing::Allocation params =
-            uniforms_.push(gpu::BloomParams{glm::vec4(1.0f / sw, 1.0f / sh, 1.0f, first ? 1.0f : 0.0f)});
-        cmd.barrier(bloom_levels_[i], S::Undefined, S::RenderTarget);
-        // The upscaler's work cannot be timed itself (see rhi::UpscaleParams): the first pass
-        // that reads its output carries the resolve slot, so "upscale" = MetalFX + this pass.
-        std::uint32_t slot = levels == 1 ? kTimingBloom : rhi::kNoTiming;
-        if (first && aa_mode_ == AaMode::Upscaler) slot = kTimingResolve;
-        fullscreen_pass(cmd, bloom_levels_[i], rhi::LoadOp::DontCare, "Bloom downsample", slot);
-        if (params) {
-            cmd.set_pipeline(bloom_down_pipeline_);
-            cmd.set_uniform_buffer(0, params.buffer, params.offset);
-            cmd.set_texture(0, src);
-            cmd.set_sampler(0, linear_clamp_);
-            cmd.draw(3);
-        }
-        cmd.end_render_pass();
-        cmd.barrier(bloom_levels_[i], S::RenderTarget, S::ShaderRead);
-    }
-    for (std::uint32_t i = levels - 1; i-- > 0;) {
-        const float sw = static_cast<float>(bloom_width_[i + 1]), sh = static_cast<float>(bloom_height_[i + 1]);
-        const UniformRing::Allocation params =
-            uniforms_.push(gpu::BloomParams{glm::vec4(1.0f / sw, 1.0f / sh, 1.0f, 0.0f)});
-        cmd.barrier(bloom_levels_[i], S::ShaderRead, S::RenderTarget);
-        fullscreen_pass(cmd, bloom_levels_[i], rhi::LoadOp::Load, "Bloom upsample",
-                        i == 0 ? kTimingBloom : rhi::kNoTiming);
-        if (params) {
-            cmd.set_pipeline(bloom_up_pipeline_);
-            cmd.set_uniform_buffer(0, params.buffer, params.offset);
-            cmd.set_texture(0, bloom_levels_[i + 1]);
-            cmd.set_sampler(0, linear_clamp_);
-            cmd.draw(3);
-        }
-        cmd.end_render_pass();
-        cmd.barrier(bloom_levels_[i], S::RenderTarget, S::ShaderRead);
-    }
-}
-
-void Renderer::record_output(rhi::CommandList& cmd, rhi::TextureHandle backbuffer) {
-    ENGINE_PROFILE_SCOPE("Record output");
-    cmd.barrier(backbuffer, rhi::ResourceState::Undefined, rhi::ResourceState::RenderTarget);
-    rhi::RenderPassDesc pass;
-    pass.label = "Tone mapping + overlay";
-    pass.timing_slot = kTimingOutput;
-    pass.color_count = 1;
-    pass.colors[0] = {backbuffer, rhi::LoadOp::DontCare, rhi::StoreOp::Store, {}};
-    cmd.begin_render_pass(pass);
-    const bool bloom = settings_.bloom && bloom_level_count_ > 0;
-    gpu::TonemapParams tp;
-    tp.values = glm::vec4(std::exp2(base_exposure_ev_ + settings_.exposure_ev), settings_.punchy_look ? 1.0f : 0.0f,
-                          settings_.nan_check ? 1.0f : 0.0f, aa_mode_ != AaMode::Off ? settings_.sharpen : 0.0f);
-    tp.bloom = glm::vec4(settings_.bloom_intensity, bloom ? 1.0f / static_cast<float>(bloom_level_count_) : 0.0f,
-                         bloom ? 1.0f : 0.0f, 0.0f);
-    tp.texel = glm::vec4(1.0f / static_cast<float>(resolved_width_), 1.0f / static_cast<float>(resolved_height_),
-                         1.0f / static_cast<float>(output_width_), 1.0f / static_cast<float>(output_height_));
-    const UniformRing::Allocation params = uniforms_.push(tp);
-    if (params && resolved_.valid()) {
-        cmd.set_pipeline(tonemap_pipeline_);
-        cmd.set_uniform_buffer(0, params.buffer, params.offset);
-        cmd.set_texture(0, resolved_);
-        cmd.set_texture(1, bloom ? bloom_levels_[0] : white_linear_);
-        cmd.set_sampler(0, linear_clamp_);
-        cmd.draw(3);
-    }
-    // Physics view lines over the tone-mapped image, under the overlay. The resolved image is
-    // unjittered, so the lines use the unjittered view-projection.
-    debug_lines_.record(cmd, uniforms_, frame_.unjittered_view_proj, output_width_, output_height_, depth_,
-                        render_width_, render_height_, settings_.physics_lines_depth_tested,
-                        settings_.physics_line_width * content_scale_);
-    overlay_.record(cmd);
-    cmd.end_render_pass();
-}
-
 void Renderer::render(const RenderWorld& world, const Input& input, float dt, float cpu_frame_ms) {
     ENGINE_PROFILE_SCOPE("Renderer::render");
     if (!device_) return;
@@ -2146,6 +1715,10 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
         // Window resized or anti-aliasing changed in the overlay: not steady state, so
         // recreating targets and the upscaler (allocating) here is acceptable.
         create_render_targets(width, height);
+    } else if (graph_key() != graph_built_) {
+        // A setting that adds or removes passes changed in the overlay: recompile the graph
+        // (creates its transients; not steady state).
+        if (!build_frame_graph()) ENGINE_LOG_ERROR("Render graph: rebuild failed");
     }
 
     {

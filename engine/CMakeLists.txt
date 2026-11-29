@@ -29,7 +29,9 @@ add_library(engine STATIC
     rendering/DebugLineRenderer.cpp
     rendering/DebugOverlay.cpp
     rendering/Environment.cpp
+    rendering/RenderGraph.cpp
     rendering/Renderer.cpp
+    rendering/RendererPasses.cpp
     rendering/ShaderHotReload.cpp
     rendering/ShadowCascades.cpp
     rendering/TemporalJitter.cpp

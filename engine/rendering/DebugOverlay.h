@@ -108,6 +108,7 @@ struct RenderSettings {
                          // 6 SSAO, 7 combined AO, 8 motion vectors
     bool nan_check = false;         // tone mapper paints NaN/Inf pixels magenta
     bool frustum_culling = true;
+    bool alias_transients = true;   // render graph: transient targets share memory where lifetimes allow
     // Physics view (F3) lines: on top of everything (default), or depth-tested against the
     // scene with hidden parts faded.
     bool physics_lines_depth_tested = false;

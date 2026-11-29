@@ -75,6 +75,54 @@ Uniforms come from the per-frame `UniformRing`; per-material data lives in one G
 created at load time. GPU timing slots: 0..3 shadow cascades, 4 depth prepass, 5 SSAO (last
 of its three dispatches), 6 forward, 7 resolve, 8 bloom (last upsample), 9 output.
 
+## Render graph (Phase 6)
+
+`RenderGraph.h/.cpp`; the frame's declaration and pass bodies are in `RendererPasses.cpp`.
+The frame is declared as passes with the textures each reads and writes and the
+`ResourceState` it needs them in. `build_frame_graph()` declares and compiles it at load, on a
+resize, and when an overlay setting adds or removes passes (anti-aliasing mode, SSAO, bloom,
+aliasing, depth-tested physics lines, and the Phase 6 features); never per frame. Compiling:
+
+1. **Culls** passes nothing uses (kept: side effects, writes to imported textures, writes a
+   kept pass reads).
+2. **Lifetimes** of transient textures: first and last kept pass that touches the texture or
+   one of its views.
+3. **Placement** (aliasing on): transients go into one heap, largest first, each at the lowest
+   offset that does not overlap a texture alive at the same time. Off (or a backend without
+   placed resources): one allocation each.
+4. **Barriers**: before each pass every texture moves from where it was left to the declared
+   state; transients start `Undefined`, imported textures at their declared initial state and
+   end at their final state. A storage write after a storage write gets a barrier too.
+
+`execute(cmd, first, last)` then only walks arrays: barriers, then each pass's callback (a
+`std::function` made at declaration time), which records its own render or compute pass with
+`texture(id)`. The frame runs passes up to the output pass, acquires the swapchain image,
+binds it and runs the rest. Imported textures: the shadow map (contents rebuilt each frame,
+so its initial state is `Undefined`), the TAA histories (bound per frame: this frame's output
+and last frame's, ping-pong), the upscaler's output and exposure texture, the swapchain image
+(final state left to the renderer, which presents it or copies it for a screenshot).
+
+Transient: scene depth, HDR color, motion vectors, the three SSAO targets, the bloom chain
+(and its per-mip views). Sponza at 2560x1440, TAA: 63.2 MB of transients in a 63.2 MB heap
+instead of 70.3 MB (the bloom chain reuses the SSAO targets' memory; depth, color and motion
+are alive across most of the frame). The planning half takes a memory-requirements function,
+so `tests/rendering/RenderGraphTests.cpp` checks barriers, culling, aliasing (textures alive at
+the same time never overlap; each aliased texture starts from `Undefined`) and views without
+a device. `--log-level debug` prints the compiled graph (passes, accesses, barriers, offsets).
+
+Metal: the heap is a placement `MTLHeap` with `hazardTrackingMode = Tracked`, so Metal orders
+accesses to its resources itself (at heap granularity) and barriers stay no-ops. Vulkan: one
+`VkDeviceMemory`, `vkBindImageMemory` at each offset; a barrier from `Undefined` waits for all
+earlier work on that memory (`ALL_COMMANDS` / `MEMORY_WRITE`), which covers the aliasing
+hazard; the other transitions map to layouts as listed under "Resource states".
+`ENGINE_RG_ALIAS=0` (or the overlay's "Alias transient targets") turns aliasing off.
+
+Port check (Release, Sponza, 90 frames, overlay off): anti-aliasing off gives a bit-identical
+image to the hand-written frame; TAA differs in at most a few pixels by 3 levels (the first
+frame binds the empty history instead of the scene color; the shader ignores it); MetalFX
+0.08 levels mean (MetalFX itself is not bit-reproducible run to run). Cost: see
+"Reference measurements (Phase 6a)".
+
 ## RHI design
 
 The RHI is a thin, explicit layer shaped so that both Metal and Vulkan map onto it without

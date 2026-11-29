@@ -31,6 +31,7 @@ using ShaderLibraryHandle = Handle<struct ShaderLibraryTag>;
 using GraphicsPipelineHandle = Handle<struct GraphicsPipelineTag>;
 using ComputePipelineHandle = Handle<struct ComputePipelineTag>;
 using UpscalerHandle = Handle<struct UpscalerTag>;
+using HeapHandle = Handle<struct HeapTag>;
 
 // ---- Limits and binding slots ---------------------------------------------------------
 // Resources are bound to numbered slots per kind, visible to every stage of the current
@@ -61,7 +62,7 @@ inline constexpr std::uint32_t kMaxColorTargets = 4;
 inline constexpr std::uint32_t kMaxFramesInFlight = 3;
 // GPU pass timing: passes may carry a timing slot (RenderPassDesc::timing_slot,
 // begin_compute_pass); Device::read_pass_timings() returns each slot's GPU time.
-inline constexpr std::uint32_t kMaxTimedPasses = 16;
+inline constexpr std::uint32_t kMaxTimedPasses = 24;
 inline constexpr std::uint32_t kNoTiming = ~0u;
 
 // ---- Formats -----------------------------------------------------------------------------
@@ -163,17 +164,38 @@ constexpr bool has_flag(TextureUsage set, TextureUsage flag) {
 // Texture2DArray: `array_layers` layers (cascaded shadow maps). TextureCube: six faces,
 // array_layers must be 6; faces are ordered +X, -X, +Y, -Y, +Z, -Z with the same face
 // orientation on Metal and Vulkan. Vulkan creates cubes with CUBE_COMPATIBLE so that
-// they can also be viewed as 2D arrays (compute writes).
-enum class TextureType : std::uint8_t { Texture2D, Texture2DArray, TextureCube };
+// they can also be viewed as 2D arrays (compute writes). Texture3D: `depth` slices, one
+// layer (froxel volumes, 3D LUTs); sampled with trilinear filtering, written by compute.
+enum class TextureType : std::uint8_t { Texture2D, Texture2DArray, TextureCube, Texture3D };
 
 struct TextureDesc {
     std::uint32_t width = 1;
     std::uint32_t height = 1;
+    std::uint32_t depth = 1;  // Texture3D only
     std::uint32_t mip_levels = 1;
     std::uint32_t array_layers = 1;
     TextureType type = TextureType::Texture2D;
     Format format = Format::RGBA8Unorm;
     TextureUsage usage = TextureUsage::Sampled;
+    // Placed resource: created in `heap` at `heap_offset` (a multiple of the alignment from
+    // Device::texture_memory_requirements()) instead of in its own allocation. Textures
+    // whose ranges overlap alias the same memory: only one of them may hold live data at a
+    // time, and the first use of each must start from ResourceState::Undefined (render
+    // graph transients; see Device::create_heap()). No initial data.
+    HeapHandle heap;
+    std::uint64_t heap_offset = 0;
+    std::string_view debug_name;
+};
+
+// Size and alignment a texture needs when placed in a heap.
+struct MemoryRequirements {
+    std::uint64_t size = 0;
+    std::uint64_t alignment = 1;
+};
+
+// A block of device memory for placed (aliasable) resources. GpuOnly memory.
+struct HeapDesc {
+    std::uint64_t size = 0;
     std::string_view debug_name;
 };
 
