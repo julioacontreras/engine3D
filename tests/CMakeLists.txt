@@ -19,6 +19,7 @@ add_executable(engine_tests
     rendering/TemporalJitterTests.cpp
     runtime/GameSessionTests.cpp
     scene/SceneSerializerTests.cpp
+    scripting/ScriptApiTests.cpp
     scripting/ScriptHostTests.cpp
 )
 target_include_directories(engine_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

@@ -1,5 +1,6 @@
 #include "scene/SceneJson.h"
 
+#include <algorithm>
 #include <cmath>
 #include <format>
 
@@ -193,7 +194,7 @@ void read_camera(const Value& v, std::string_view path, Diagnostics& diag, Scene
 void read_light(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
     if (!expect_object(v, path, diag)) return;
     Light l;
-    each_field(v, path, {"type", "color", "intensity", "range", "inner_cone", "outer_cone", "casts_shadows"}, diag,
+    each_field(v, path, {"type", "color", "intensity", "range", "inner_cone", "outer_cone", "casts_shadows", "enabled"}, diag,
                [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "type") {
                        const std::string t = f.is_string() ? f.get<std::string>() : std::string();
@@ -224,6 +225,7 @@ void read_light(const Value& v, std::string_view path, Diagnostics& diag, Scene&
                    if (key == "inner_cone") read_number(f, p, diag, l.inner_cone_degrees, 0.0f, 90.0f, " of degrees");
                    if (key == "outer_cone") read_number(f, p, diag, l.outer_cone_degrees, 0.0f, 90.0f, " of degrees");
                    if (key == "casts_shadows") read_bool(f, p, diag, l.casts_shadows);
+                   if (key == "enabled") read_bool(f, p, diag, l.enabled);
                });
     if (!v.contains("type")) {
         diag.warn(json::join(path, "type"), "missing; assuming \"point\" (\"directional\", \"point\" or \"spot\")");
@@ -253,6 +255,25 @@ void read_environment(const Value& v, std::string_view path, Diagnostics& diag, 
         return;
     }
     scene.registry().emplace<EnvironmentSettings>(e, std::move(env));
+}
+
+void read_tags(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
+    if (!v.is_array()) {
+        diag.error(path, std::format("expected an array of strings such as [\"collectible\"], got {}; no tags",
+                                     got(v)));
+        return;
+    }
+    Tags tags;
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        const std::string p = std::format("{}[{}]", path, i);
+        if (!v[i].is_string() || v[i].get_ref<const std::string&>().empty()) {
+            diag.error(p, std::format("expected a non-empty string, got {}; tag skipped", got(v[i])));
+            continue;
+        }
+        const std::string& tag = v[i].get_ref<const std::string&>();
+        if (std::find(tags.values.begin(), tags.values.end(), tag) == tags.values.end()) tags.values.push_back(tag);
+    }
+    if (!tags.values.empty()) scene.registry().emplace<Tags>(e, std::move(tags));
 }
 
 void read_script(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
@@ -365,9 +386,11 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
     auto& reg = scene.registry();
 
     each_field(v, path,
-               {"id", "name", "parent", "transform", "mesh_renderer", "camera", "light", "environment", "script"},
+               {"id", "name", "parent", "transform", "mesh_renderer", "camera", "light", "environment", "script", "tags"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
-                   if (key == "name") {
+                   if (key == "tags") {
+                       read_tags(f, p, diag, scene, e);
+                   } else if (key == "name") {
                        std::string name;
                        if (read_string(f, p, diag, name, "Player")) reg.emplace<Name>(e, std::move(name));
                    } else if (key == "parent") {
@@ -421,6 +444,11 @@ Value write_entity(const Scene& scene, entt::entity e) {
     out["id"] = reg.get<EntityId>(e).value;
     if (const Name* n = reg.try_get<Name>(e)) out["name"] = n->value;
     if (const entt::entity parent = scene.parent(e); parent != entt::null) out["parent"] = scene.id_of(parent);
+    if (const Tags* tags = reg.try_get<Tags>(e); tags != nullptr && !tags->values.empty()) {
+        Value tj = Value::array();
+        for (const std::string& t : tags->values) tj.push_back(t);
+        out["tags"] = std::move(tj);
+    }
 
     const Transform& t = reg.get<Transform>(e);
     Value tj = Value::object();
@@ -468,6 +496,7 @@ Value write_entity(const Scene& scene, entt::entity e) {
             lj["outer_cone"] = json::tidy(l->outer_cone_degrees);
         }
         lj["casts_shadows"] = l->casts_shadows;
+        if (!l->enabled) lj["enabled"] = false;
         out["light"] = std::move(lj);
     }
     if (const EnvironmentSettings* env = reg.try_get<EnvironmentSettings>(e)) {

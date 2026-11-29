@@ -14,7 +14,7 @@ namespace engine {
 //     "name": "Hello",
 //     "start_scene": "scenes/main.json",
 //     "window": { "title": "Hello", "width": 1280, "height": 720 },
-//     "render": { "anti_aliasing": "taa", "render_scale": 0.67, "vsync": true }
+//     "render": { "anti_aliasing": "taa", "render_scale": 0.67, "vsync": true, "show_debug_overlay": true }
 //   }
 //
 // - "name": the game's name; also the window title when "window.title" is missing.
@@ -23,11 +23,13 @@ namespace engine {
 // - "window": initial window title and size in points (width and height together).
 // - "render": "anti_aliasing" is "taa" (default), "upscaler" (temporal upscaling, MetalFX
 //   on macOS) or "off"; "render_scale" is the internal resolution fraction used with the
-//   upscaler, in [0.34, 1] (default 0.67); "vsync" (default true).
+//   upscaler, in [0.34, 1] (default 0.67); "vsync" (default true); "show_debug_overlay" (default true)
+//   is whether the debug overlay (stats windows) is visible at start; F1 toggles it, and the
+//   game HUD (hud.text) is drawn either way.
 //
 // Every key is optional. Bad values and unknown keys produce warnings and fall back to
 // the defaults; only a document that is not valid JSON (or not an object) is an error.
-// The ENGINE_AA, ENGINE_RENDER_SCALE and ENGINE_VSYNC environment variables still
+// The ENGINE_AA, ENGINE_RENDER_SCALE, ENGINE_VSYNC and ENGINE_DEBUG_OVERLAY environment variables still
 // override the render settings during development (see engine/rendering/README.md).
 //
 // The Phase 2-3 keys "preview_model", "environment", "environment_rotation" and "camera"
@@ -49,6 +51,7 @@ struct GameConfig {
     AntiAliasing anti_aliasing = AntiAliasing::Default;  // Default = the renderer's choice
     std::optional<float> render_scale;                    // empty = the renderer's default
     bool vsync = true;
+    bool show_debug_overlay = true;
 };
 
 struct GameConfigResult {

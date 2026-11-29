@@ -11,9 +11,14 @@
 //       accepted where the file has [x, y, z] arrays and ids. A mesh_renderer model must
 //       already be used by the scene: models are loaded at scene load only (Phase 4).
 //       The new entity's world transform is computed at the end of the frame.
+//   scene.entities([filter]) -> list of entities, in creation order (destroyed ones are left out)
+//       filter: { id_prefix = "bottle_", name_prefix = "Bottle", tag = "collectible" }; every key is
+//       optional and the keys combine (all must match). No filter = every entity.
 //   scene.destroy(entity)                    same as entity:destroy()
 //   scene.load(path)                         switches to another scene file after this frame
 
+#include <algorithm>
+#include <cmath>
 #include <format>
 
 #include "core/JsonUtil.h"
@@ -25,7 +30,13 @@ namespace engine::bindings {
 
 sol::object to_lua(sol::state_view lua, const PropertyValue& value) {
     if (const bool* b = value.as_bool()) return sol::make_object(lua, *b);
-    if (const double* d = value.as_number()) return sol::make_object(lua, *d);
+    if (const double* d = value.as_number()) {
+        // Whole numbers become Lua integers, so that "total": 10 prints as 10 (not 10.0) in text.
+        if (*d == std::floor(*d) && std::fabs(*d) < 9007199254740992.0) {
+            return sol::make_object(lua, static_cast<lua_Integer>(*d));
+        }
+        return sol::make_object(lua, *d);
+    }
     if (const std::string* s = value.as_string()) return sol::make_object(lua, *s);
     if (const auto* a = value.as_array()) {
         sol::table t = lua.create_table(static_cast<int>(a->size()), 0);
@@ -94,6 +105,42 @@ void bind_scene(ScriptHost::Impl& host) {
         const entt::entity e = s->find_by_name(name);
         if (e == entt::null) return sol::lua_nil;
         return sol::make_object(ts, LuaEntity{s, e});
+    };
+    scene["entities"] = [s](sol::this_state ts, sol::optional<sol::table> filter) {
+        std::string id_prefix, name_prefix, tag;
+        if (filter) {
+            for (const auto& [k, v] : *filter) {
+                const std::string key = k.get_type() == sol::type::string ? k.as<std::string>() : std::string();
+                if (key != "id_prefix" && key != "name_prefix" && key != "tag") {
+                    throw sol::error(std::format("scene.entities(filter): unknown filter key '{}'; expected "
+                                                 "id_prefix, name_prefix or tag",
+                                                 key));
+                }
+                if (v.get_type() != sol::type::string) {
+                    throw sol::error(std::format("scene.entities(filter): '{}' must be a string", key));
+                }
+                (key == "id_prefix" ? id_prefix : key == "name_prefix" ? name_prefix : tag) = v.as<std::string>();
+            }
+        }
+        const auto& reg = s->registry();
+        std::vector<std::pair<std::uint64_t, entt::entity>> found;
+        for (auto [e, id] : reg.view<const EntityId>().each()) {
+            if (reg.all_of<PendingDestroy>(e)) continue;
+            if (!id_prefix.empty() && !id.value.starts_with(id_prefix)) continue;
+            if (!name_prefix.empty()) {
+                const Name* n = reg.try_get<Name>(e);
+                if (n == nullptr || !n->value.starts_with(name_prefix)) continue;
+            }
+            if (!tag.empty()) {
+                const Tags* t = reg.try_get<Tags>(e);
+                if (t == nullptr || std::find(t->values.begin(), t->values.end(), tag) == t->values.end()) continue;
+            }
+            found.emplace_back(id.order, e);
+        }
+        std::sort(found.begin(), found.end());
+        sol::table out = sol::state_view(ts).create_table(static_cast<int>(found.size()), 0);
+        for (std::size_t i = 0; i < found.size(); ++i) out[i + 1] = LuaEntity{s, found[i].second};
+        return out;
     };
     scene["destroy"] = [](const LuaEntity& e) {
         if (e.alive()) e.scene->destroy(e.e);

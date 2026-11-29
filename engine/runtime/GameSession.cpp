@@ -202,6 +202,7 @@ void GameSession::build_render_world(RenderWorld& out) const {
         RenderMeshInstance& r = out.meshes.emplace_back();
         r.model = m.handle.index;
         r.mesh_index = m.mesh_index;
+        r.mesh_name = m.mesh_name;
         r.world = t.world();
         r.previous_world = t.previous_world();
         r.entity = static_cast<std::uint32_t>(entt::to_integral(e));
@@ -209,6 +210,7 @@ void GameSession::build_render_world(RenderWorld& out) const {
     }
     for (auto [e, l, t] : reg.view<const Light, const Transform>().each()) {
         (void)e;
+        if (!l.enabled) continue;
         RenderLight& r = out.lights.emplace_back();
         r.type = l.type == LightType::Directional ? RenderLightType::Directional
                  : l.type == LightType::Spot      ? RenderLightType::Spot

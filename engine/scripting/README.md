@@ -8,7 +8,7 @@ Gameplay scripting in Lua 5.4, with sol2 bindings. The Lua and sol2 types stay i
 | `ScriptHost.h/.cpp` | One sandboxed Lua state per scene: lifecycle, error policy, `require`, hot reload. |
 | `ScriptHostImpl.h` | Internal state that the binding files share (sol2 types). |
 | `bindings/Bindings.h` | Internal: the `bind_*` functions, `LuaEntity`, and the conversions between Lua values and `PropertyValue`. |
-| `bindings/<Area>.cpp` | One file for each API area: `Log`, `Math`, `Time`, `Input`, `Entity`, `Scene`, `Hud`. |
+| `bindings/<Area>.cpp` | One file for each API area: `Log`, `Math`, `Time`, `Input`, `Entity`, `Components` (components and tags), `Scene`, `Messages` (`entity:script()`, `scene.send`), `Timer`, `Random`, `Hud`. |
 
 The `GameSession` (`engine/runtime/`) owns the host. A new host is created for each scene.
 
@@ -39,14 +39,16 @@ its own globals and its own `self`.
 
 | Callback | When |
 |---|---|
-| `on_start(self)` | Once, before the first step or update of the instance. It also runs for entities spawned during play, and again after a hot reload of the script. |
+| `on_start(self)` | Once, before the first step or update of the instance. It also runs for entities spawned during play, and again after a hot reload of the script. When several scripts start in the same frame (the scene load), every one of them is built first and then `on_start` runs for each in scene-file order, so `other:script()` already works in `on_start` (the other script's `on_start` may not have run yet). |
 | `on_fixed_update(self, dt)` | For every fixed simulation step (60 Hz, `FixedTimestep`). A frame can have 0 to 8 steps. `dt` is the step length. Use it for simulation, and later for physics. |
 | `on_update(self, dt)` | Once per frame. `dt` is the frame time in seconds, limited to 100 ms after a hitch. |
+| `on_message(self, name, payload, sender)` | When another script calls `scene.send` or `scene.broadcast` for this entity (see "Messages"). |
 | `on_destroy(self)` | When the entity is destroyed or the scene unloads (scene switch, reload, quit). |
 
 The order of one frame: hot reload and scene switch, then `on_start` for new instances,
-then the fixed steps, then `on_update`, then the end-of-frame destruction, then the world
-transforms, then rendering.
+then the fixed steps, then the timers, then `on_update` (every instance, in scene-file order),
+then the queued messages (`on_message`), then the end-of-frame destruction (`on_destroy`), then
+the world transforms, then rendering.
 
 A script can also return a table of callbacks (`return { on_update = function(self, dt) ... end }`).
 The engine then uses that table instead of the script's globals.
@@ -55,46 +57,288 @@ The engine then uses that table instead of the script's globals.
 
 - `self.entity`: the entity (see below). `self.id`: its id string.
 - Each key in `properties` in the scene file: arrays become Lua sequences (`self.axis[1]`),
-  objects become tables.
+  objects become tables. Whole numbers become Lua integers (`"total": 10` gives `10`, which
+  prints as `10` and not `10.0`); other numbers are floats. `vec3(self.axis)` turns a
+  3-element array into a vector.
 - Your own state: `self.score = 0`. It lasts until the script reloads.
 
 `entity` and `id` are reserved names. Do not use them as property names.
 
-## API
+## API reference
 
-### Entities: `scene.find(id)`, `self.entity`, ...
+Everything a script can use is here. Names are `snake_case`. Methods on entities use `:`
+(`e:position()`), functions in tables use `.` (`scene.find("x")`). `[x]` marks an optional
+argument. "Error" means a Lua error that names the problem; see "Errors never stop the engine".
 
-| Function | Meaning |
+Units: metres, right-handed, +Y up, an entity faces its local -Z. Angles are degrees.
+Rotation is `vec3(pitch, yaw, roll)`: yaw turns about +Y (positive turns left: -Z toward -X),
+pitch about X (positive looks up). Time is in seconds.
+
+### Modules at a glance
+
+| Module | Functions |
 |---|---|
-| `e:id()`, `e:name()`, `e:valid()` | Id, display name (or nil), and false once the entity is destroyed. |
-| `e:position()`, `e:set_position(v)` | Local position (relative to the parent), as a `vec3`. |
-| `e:rotation()`, `e:set_rotation(v)` | Local rotation as Euler degrees `vec3(pitch, yaw, roll)`, the same as in scene files. |
-| `e:scale()`, `e:set_scale(v or s)` | Local scale. |
-| `e:translate(v)` | Moves by `v` in the parent's space. |
-| `e:rotate(axis, degrees)` | Rotates about a local axis. |
-| `e:world_position()`, `e:forward()`, `e:right()`, `e:up()` | World values at the start of the frame (the transforms update once per frame, after `on_update`). `forward()` is world -Z. |
-| `e:parent()`, `e:set_parent(p or nil)` | Hierarchy. The local transform is kept. A cycle is an error. |
-| `e:destroy()` | Destroys the entity and its children at the end of the frame. |
+| `entity` values | transform, hierarchy, components, tags, `script()` |
+| `scene` | `name`, `find`, `find_by_name`, `entities`, `spawn`, `destroy`, `load`, `send`, `broadcast` |
+| `vec3`, `math` | vectors and math helpers |
+| `random` | `seed`, `range`, `int`, `chance`, `pick` |
+| `input` | keyboard, mouse, gamepad |
+| `time` | `delta`, `fixed_delta`, `elapsed`, `frame` |
+| `timer` | `after`, `every` |
+| `hud` | `text` |
+| `log`, `print` | logging |
+| `require` | modules from `scripts/` |
 
-Calling a method other than `valid()` or `id()` on a destroyed entity is a Lua error.
-`e1 == e2` compares entities, and `tostring(e)` gives `entity("id")`.
+### Entities
+
+An entity value comes from `self.entity`, `scene.find`, `scene.spawn`, `scene.entities`,
+`e:parent()` and so on. It stays safe after the entity is destroyed: `e:valid()` tells, and any
+other method (except `id()`) is then an error. `e1 == e2` compares entities, and `tostring(e)`
+gives `entity("id")`.
+
+#### Identity
+
+| Method | Returns | Notes |
+|---|---|---|
+| `e:id()` | string | The scene file's `"id"`. Works on destroyed entities too. |
+| `e:name()` | string or nil | The scene file's `"name"`. |
+| `e:valid()` | boolean | False once the entity is destroyed (or marked for destruction this frame). |
+
+```lua
+log.info(self.entity:id(), self.entity:name(), self.entity:valid())
+```
+
+#### Transform
+
+Local values are relative to the parent. World values are as of the start of the frame: the
+transforms are recomputed once per frame, after `on_update`, so a `set_position` in this frame
+shows in `world_position()` only in the next frame.
+
+| Method | Returns | Notes |
+|---|---|---|
+| `e:position()` | vec3 | Local position. |
+| `e:set_position(v)` | | `v`: vec3. |
+| `e:rotation()` | vec3 | Local Euler degrees `(pitch, yaw, roll)`. |
+| `e:set_rotation(v)` | | `v`: vec3 of degrees. Applied as yaw, then pitch, then roll. |
+| `e:scale()` | vec3 | Local scale. |
+| `e:set_scale(v)` | | `v`: vec3 or a number (uniform). |
+| `e:translate(v)` | | Adds `v` to the position (in the parent's space). |
+| `e:rotate(axis, degrees)` | | Rotates about a local axis (a non-zero vec3, for example `vec3.up`). |
+| `e:world_position()` | vec3 | World position. |
+| `e:forward()`, `e:right()`, `e:up()` | vec3 | Unit vectors in world space (`forward()` is world -Z of the entity). |
+| `e:parent()` | entity or nil | |
+| `e:set_parent(p)` | | `p`: entity or nil (top level). The local transform is kept. Error if it makes a cycle. |
+| `e:destroy()` | | Destroys the entity and its children at the end of the frame. Harmless if already destroyed. |
+
+```lua
+self.entity:set_position(self.entity:position() + vec3.up * 2 * dt)
+self.entity:rotate(vec3.up, 90 * dt)
+```
+
+#### Components
+
+Which components an entity has (an entity always has a transform):
+
+| Method | Returns |
+|---|---|
+| `e:has_mesh_renderer()`, `e:has_camera()`, `e:has_light()`, `e:has_script()`, `e:has_environment()` | boolean |
+| `e:has_component(name)` | boolean. `name`: `"mesh_renderer"`, `"camera"`, `"light"`, `"script"`, `"environment"`. Error for another name. |
+
+Mesh renderer (error if the entity has none; check with `has_mesh_renderer()`):
+
+| Method | Notes |
+|---|---|
+| `e:visible()` / `e:set_visible(b)` | `mesh_renderer.visible`. A hidden entity is not drawn; its model stays loaded. |
+| `e:casts_shadows()` / `e:set_casts_shadows(b)` | `mesh_renderer.casts_shadows`. |
+
+Light (error if the entity has no light):
+
+| Method | Notes |
+|---|---|
+| `e:light_color()` / `e:set_light_color(c)` | `c`: vec3 of linear r, g, b, each 0 or more. Error otherwise. |
+| `e:light_intensity()` / `e:set_light_intensity(n)` | `n >= 0`. Lux for directional lights, candela for point and spot. |
+| `e:light_range()` / `e:set_light_range(n)` | Metres, `n >= 0` (0 = infinite). |
+| `e:light_enabled()` / `e:set_light_enabled(b)` | `light.enabled` (default true). A disabled light is not used. |
+
+Changing the sun's intensity during play makes the scene brighter or darker against the
+exposure that was set when the scene loaded (`docs/scene-format.md`, "Light units and exposure").
+
+Camera (error if the entity has no camera):
+
+| Method | Notes |
+|---|---|
+| `e:fov()` / `e:set_fov(degrees)` | Vertical field of view, in [1, 179]. Error otherwise. |
+| `e:camera_active()` / `e:set_camera_active(b)` | `camera.active`. The active camera that is first in the scene file is the view. |
+
+```lua
+local lamp = scene.find("lamp")
+if lamp:has_light() then lamp:set_light_color(vec3(1, 0.2, 0.2)) end
+scene.find("camera"):set_fov(math.lerp(60, 90, speed_fraction))
+self.entity:set_visible(false)
+```
+
+Not available from Lua: changing the model of a mesh renderer, adding or removing components
+(`scene.spawn` creates entities with components from a table).
+
+#### Tags
+
+Tags are strings in the entity's `"tags"` list in the scene file (`docs/scene-format.md`).
+
+| Method | Returns | Notes |
+|---|---|---|
+| `e:tags()` | list of strings | A new table each call. |
+| `e:has_tag(tag)` | boolean | |
+| `e:add_tag(tag)` | | Not empty; adding a tag twice does nothing. |
+| `e:remove_tag(tag)` | | Harmless if the entity does not have it. |
+
+#### Other scripts: `e:script()`
+
+`e:script()` returns the `self` table of the entity's script, or `nil` if the entity has no script
+or the script has not been built yet. You can read and write its fields (`e:script().score`) and
+call functions stored in it. It works on the entity's own script too (`self.entity:script() == self`).
+
+```lua
+local player = scene.find("player"):script()
+if player and player.health < 10 then ... end
+```
 
 ### Scene: `scene.*`
 
-| Function | Meaning |
+| Function | Returns | Notes |
+|---|---|---|
+| `scene.name()` | string | The scene file's `"name"` (may be empty). |
+| `scene.find(id)` | entity or nil | By `"id"`. |
+| `scene.find_by_name(name)` | entity or nil | The first entity (in creation order) with that `"name"`. |
+| `scene.entities([filter])` | list of entities | In scene-file order; entities marked for destruction are left out. `filter` is a table whose keys are all optional and must all match: `id_prefix` (the id starts with it), `name_prefix`, `tag`. An unknown key or a non-string value is an error. A new table is built on every call: call it once in `on_start` and keep the list (check `e:valid()` when you use it later). |
+| `scene.spawn(desc)` | entity, or `nil, message` | Creates an entity from a table in the same form as an entity in a scene file (see `docs/scene-format.md`; `tags` and `light.enabled` work too). `vec3` values and entities are accepted where the file has `[x, y, z]` and ids. `"id"` is optional (one is generated). A `mesh_renderer.model` must already be used by an entity in the scene file: models load only at scene load. Add a hidden entity (`"visible": false`) to the scene to preload a model you spawn later. The new entity's world transform is ready at the end of the frame, and its script starts at the beginning of the next update. |
+| `scene.destroy(e)` | | The same as `e:destroy()`. |
+| `scene.load(path)` | | Switches to the scene file `path` (relative to the game folder) after this frame. If it does not load, the current scene keeps running. A new scene gets new script instances: all `self` state, timers and queued messages of the old one are gone. |
+| `scene.send(target, name, [payload])` | boolean | See "Messages". |
+| `scene.broadcast(name, [payload])` | | See "Messages". |
+
+```lua
+local coins = scene.entities{ tag = "coin" }
+local bullet, err = scene.spawn{
+  id = "bullet_" .. n, tags = { "bullet" },
+  transform = { position = self.entity:world_position(), scale = 0.2 },
+  mesh_renderer = { model = "assets/Ball/Ball.glb" },
+  script = { path = "scripts/bullet.lua", properties = { speed = 20 } },
+}
+if not bullet then log.error("spawn failed:", err) end
+```
+
+### Messages
+
+Scripts talk to each other with messages, or by reading each other's `self` (`e:script()`).
+
+- `scene.send(target, name, [payload])`: `target` is an entity or an id string; `name` a string;
+  `payload` any value. Returns `true` if the target exists, `false` if it does not (nothing
+  happens then). The target script's `on_message(self, name, payload, sender)` runs.
+- `scene.broadcast(name, [payload])`: the same for every script in the scene, the sender's included.
+- `sender` is the entity whose script sent the message (or nil). It may have destroyed itself
+  right after sending (a collected coin): then `sender:valid()` is false and only `sender:id()`
+  works.
+
+Messages are not delivered inside the call. They are queued and delivered after every
+`on_update` of the frame, in the order they were sent. A message sent while delivering is
+delivered in the same pass (at most 1000 per frame, so a message loop cannot hang the game;
+the log warns and the rest waits for the next frame). A message for an entity that is gone, or
+for a script without `on_message`, is dropped without an error. Table payloads are passed by
+reference, not copied.
+
+```lua
+-- scripts/coin.lua
+function on_update(self, dt)
+  local d = self.entity:world_position():distance(scene.find("player"):world_position())
+  if d < 1 then
+    scene.send("game", "coin_collected", { value = self.value })
+    self.entity:destroy()
+  end
+end
+
+-- scripts/game.lua
+function on_message(self, name, payload, sender)
+  if name == "coin_collected" then self.score = self.score + payload.value end
+end
+```
+
+### Timers: `timer.*`
+
+| Function | Returns | Notes |
+|---|---|---|
+| `timer.after(seconds, fn)` | handle | Calls `fn()` once after `seconds` (0 or more). |
+| `timer.every(seconds, fn)` | handle | Calls `fn()` every `seconds` (more than 0), at most once per frame. |
+| `handle:cancel()` | | Stops the timer. Harmless if it already ended or was cancelled. |
+| `handle:active()` | boolean | True until a one-shot timer ran or the timer was cancelled. |
+
+Timers are owned by the script instance that made them (call them from `on_start`, `on_update`,
+another callback, or the script's top level). They are cancelled when the entity is destroyed,
+when the script reloads and when an error disables the instance. Calling `timer.*` outside a script
+is an error. `fn` gets no arguments (keep `self` as an upvalue). Timers run at the start of the
+frame's update, before `on_update`. Time is game time (`time.elapsed()`): it advances with the
+frames. A timer made inside a timer callback with `seconds = 0` runs in the next frame. An error in
+`fn` disables the instance, like an error in `on_update`.
+
+```lua
+function on_start(self)
+  self.blink = timer.every(0.5, function() self.entity:set_visible(not self.entity:visible()) end)
+  timer.after(10, function() self.blink:cancel(); scene.load("scenes/win.json") end)
+end
+```
+
+### Math: `vec3`, `math`
+
+`vec3` is a value type (a 3D vector). Operations make new values.
+
+| Expression | Meaning |
 |---|---|
-| `scene.name()` | The scene's `"name"`. |
-| `scene.find(id)` / `scene.find_by_name(name)` | An entity, or nil. |
-| `scene.spawn(desc)` | Creates an entity from a table in the same form as an entity in a scene file (see `docs/scene-format.md`). `vec3` values and entities are accepted where the file has `[x, y, z]` and ids. `"id"` is optional. Returns the entity, or `nil, message` on error. A `mesh_renderer.model` must already be used by the scene file: models load only at scene load in Phase 4. A hidden entity (`"visible": false`) preloads a model. The world transform of the new entity is ready at the end of the frame. |
-| `scene.destroy(e)` | The same as `e:destroy()`. |
-| `scene.load(path)` | Switches to another scene file (relative to the game folder) after this frame. If the scene does not load, the current scene keeps running. |
+| `vec3(x, y, z)`, `vec3(s)`, `vec3()` | Vector; `vec3(s)` has all components `s`; `vec3()` is zero. |
+| `vec3({x, y, z})`, `vec3({x = 1, y = 2, z = 3})` | From a table (also from a scene property array: `vec3(self.axis)`). Error if a component is missing. |
+| `vec3.zero`, `vec3.one`, `vec3.up`, `vec3.forward`, `vec3.right` | Constants (0,0,0), (1,1,1), (0,1,0), (0,0,-1), (1,0,0). Each read gives a new value; the constants cannot be changed. |
+| `v.x`, `v.y`, `v.z` | Fields, read and write. |
+| `a + b`, `a - b`, `-a`, `a * s`, `s * a`, `a / s`, `a * b` (component-wise), `a == b`, `tostring(a)` | Arithmetic; `s` is a number. |
+| `v:length()`, `v:normalized()` | Length; unit vector (zero stays zero). |
+| `v:dot(w)`, `v:cross(w)` | Dot and cross product. |
+| `v:lerp(w, t)`, `vec3.lerp(a, b, t)` | Linear interpolation (`t` is not limited to 0..1). |
+| `v:distance(w)`, `vec3.distance(a, b)` | Distance. |
+| `vec3.direction(yaw, pitch)` | Unit vector that an entity with rotation `vec3(pitch, yaw, 0)` faces. `direction(0, 0)` is -Z; yaw 90 gives -X. |
+| `vec3.yaw_pitch(dir)` | `yaw, pitch` in degrees of a direction (the reverse of `direction`). |
 
-### Math: `vec3`
+Additions to Lua's `math` (the rest of `math` is available as in Lua):
 
-`vec3(x, y, z)`, `vec3(s)`, `vec3()`; fields `x`, `y`, `z`; `+ - * /` (with numbers or,
-for `*`, component-wise with another vec3), unary `-`, `==`, `tostring`; methods
-`length()`, `normalized()`, `dot(w)`, `cross(w)`, `lerp(w, t)`, `distance(w)`.
-Lua's `math` library is available as well.
+| Function | Returns |
+|---|---|
+| `math.clamp(x, lo, hi)` | `x` limited to `[lo, hi]`. Error if `lo > hi`. |
+| `math.lerp(a, b, t)` | `a + (b - a) * t`. |
+| `math.sign(x)` | -1, 0 or 1. |
+| `math.round(x)` | The nearest whole number (halves round up), as an integer. |
+
+```lua
+local forward = vec3.direction(self.yaw, 0)             -- horizontal heading
+local right   = vec3.direction(self.yaw - 90, 0)
+self.entity:translate(forward * speed * dt)
+```
+
+### Random: `random.*`
+
+One generator per scene. It starts with a random seed; `random.seed(n)` restarts it from `n`, so
+a game plays the same each time (the same seed gives the same numbers on every platform). Use
+these and not `math.random`.
+
+| Function | Returns |
+|---|---|
+| `random.seed(n)` | Restarts the generator from the number `n`. Call it before anything else random (for example in the first script's `on_start`). |
+| `random.range(a, b)` | A float in `[a, b)` (`a` and `b` in either order). |
+| `random.int(a, b)` | A whole number in `[a, b]`, both ends included. Error if there is no whole number between them. |
+| `random.chance(p)` | True with probability `p` (0 to 1). |
+| `random.pick(list)` | A random element of a sequence, or nil if it is empty. |
+
+```lua
+random.seed(1234)
+for _, bottle in ipairs(scene.entities{ tag = "collectible" }) do
+  bottle:set_position(vec3(random.range(-20, 20), random.range(0.5, 2), random.range(-8, 8)))
+end
+```
 
 ### Input: `input.*`
 
@@ -105,72 +349,146 @@ The state of the current frame. Keys are physical positions on a US layout.
 | `input.key_down(k)`, `key_pressed(k)`, `key_released(k)` | Held, went down this frame, went up this frame. |
 | `input.mouse_down(b)`, `mouse_pressed(b)`, `mouse_released(b)` | `b`: `"left"`, `"middle"`, `"right"`, `"x1"`, `"x2"`. |
 | `input.mouse_position()` | `x, y` in window points. |
-| `input.mouse_delta()`, `input.mouse_wheel()` | `dx, dy` and the wheel movement this frame. |
+| `input.mouse_delta()`, `input.mouse_wheel()` | `dx, dy` moved this frame (+x right, +y down) and the wheel movement. |
 | `input.set_mouse_captured(on)` | Hides the cursor and keeps it in the window. Mouse motion then arrives only through `mouse_delta()` (mouse look). Returns true if it worked. `input.mouse_captured()` returns the current state. |
 | `input.gamepad_connected([slot])` | `slot` 0-3, default 0. |
 | `input.gamepad_down(b, [slot])`, `gamepad_pressed`, `gamepad_released` | `b`: `"south"` (also `"a"`), `"east"` (`"b"`), `"west"` (`"x"`), `"north"` (`"y"`), `"back"`, `"guide"`, `"start"`, `"left_stick"`, `"right_stick"`, `"left_shoulder"`, `"right_shoulder"`, `"dpad_up"`, `"dpad_down"`, `"dpad_left"`, `"dpad_right"`. |
-| `input.gamepad_axis(a, [slot])` | `a`: `"left_x"`, `"left_y"`, `"right_x"`, `"right_y"` in [-1, 1] (+Y is down), `"left_trigger"`, `"right_trigger"` in [0, 1]. No dead zone. |
+| `input.gamepad_axis(a, [slot])` | `a`: `"left_x"`, `"left_y"`, `"right_x"`, `"right_y"` in [-1, 1] (+x right, +y down), `"left_trigger"`, `"right_trigger"` in [0, 1]. No dead zone: ignore small values yourself. |
 
 Names ignore case, `_` and spaces. Key names: `"a"`-`"z"`, `"0"`-`"9"`, `"f1"`-`"f12"`,
 `"space"`, `"enter"` (`"return"`), `"escape"` (`"esc"`), `"tab"`, `"backspace"`, `"left"`,
-`"right"`, `"up"`, `"down"`, `"left_shift"` (`"shift"`), `"left_ctrl"` (`"ctrl"`),
-`"left_alt"` (`"alt"`), `"right_shift"`, and the other names in
+`"right"`, `"up"`, `"down"` (the arrow keys), `"left_shift"` (`"shift"`), `"left_ctrl"`
+(`"ctrl"`), `"left_alt"` (`"alt"`), `"right_shift"`, and the other names in
 `engine/platform/InputTypes.cpp`. An unknown name is a Lua error that names it.
+A headless or unattended run (`--frames N`) has no input, so scripts must also work when nothing is pressed.
 
-The development build quits on Escape (`ApplicationConfig::exit_on_escape`).
+The development build quits on Escape (`ApplicationConfig::exit_on_escape`), and F1 and F2 are
+used by the engine (see "HUD and debug overlay"), so do not bind them.
+
+```lua
+-- First-person look and move (the camera entity has this script)
+function on_start(self)
+  self.yaw, self.pitch = 0, 0
+  input.set_mouse_captured(true)
+end
+function on_update(self, dt)
+  local dx, dy = input.mouse_delta()
+  local rx, ry = input.gamepad_axis("right_x"), input.gamepad_axis("right_y")
+  self.yaw   = self.yaw   - dx * 0.1 - rx * 120 * dt       -- mouse right turns right: yaw decreases
+  self.pitch = math.clamp(self.pitch - dy * 0.1 - ry * 90 * dt, -89, 89)
+  self.entity:set_rotation(vec3(self.pitch, self.yaw, 0))
+
+  local move = 0
+  local f = (input.key_down("w") and 1 or 0) - (input.key_down("s") and 1 or 0) - input.gamepad_axis("left_y")
+  local r = (input.key_down("d") and 1 or 0) - (input.key_down("a") and 1 or 0) + input.gamepad_axis("left_x")
+  local dir = vec3.direction(self.yaw, 0) * f + vec3.direction(self.yaw - 90, 0) * r
+  if dir:length() > 1 then dir = dir:normalized() end
+  self.entity:translate(dir * 4 * dt)
+end
+```
 
 ### Time: `time.*`
 
-`time.delta()` (this frame), `time.fixed_delta()` (step length), `time.elapsed()` (seconds
-since the scene started), `time.frame()` (frames since the scene started).
+| Function | Returns |
+|---|---|
+| `time.delta()` | This frame's time in seconds (at most 0.1 after a hitch). The same value as `dt` in `on_update`. |
+| `time.fixed_delta()` | The fixed step length (1/60 s). |
+| `time.elapsed()` | Seconds since the scene started (the sum of the frame times). |
+| `time.frame()` | Frames since the scene started (an integer). |
 
 ### Text on screen: `hud.text(...)`
 
-`hud.text("Bottles: ", n, "/", total)` shows a line at the top centre of the window for
-the current frame. Call it every frame in `on_update`. The arguments are joined like
-`print`, and the text is limited to 4 KB per frame. This is a temporary solution until
-there is in-game UI: the debug overlay draws it with its own font.
+`hud.text("Bottles: ", n, "/", total)` shows text for the current frame. Call it every frame in
+`on_update`. The arguments are joined with a space between them, like `print`. Numbers print
+without a decimal point when they are whole (`50`, not `50.0`) and with up to 14 digits otherwise.
+Each call is a new line; the text is limited to 4 KB per frame. See "HUD and debug overlay".
+
+Beware of Lua's own formatting when you build a string with `..`: `"Score: " .. 10 / 2` gives
+`"Score: 5.0"`, because `/` always gives a float. Pass numbers as separate arguments
+(`hud.text("Score: ", score / 2)`), use `//` for whole division, `math.floor(x)`, or
+`string.format("%d", x)` / `string.format("%.1f", x)`.
 
 ### Log: `log.info(...)`, `log.warn(...)`, `log.error(...)`, `print(...)`
 
-Lines go to the engine log, prefixed with the script and entity:
-`[scripts/rotate.lua (bottle)] message`.
+Arguments are joined like `hud.text` (the same number formatting). Lines go to the engine log,
+prefixed with the script and entity: `[scripts/rotate.lua (bottle)] message`. `print` is
+`log.info`.
 
 ### Modules: `require(name)`
 
-`require("util.math")` loads `scripts/util/math.lua` once per scene and returns the value
-that the module returns. Names may contain only letters, digits, `_`, `-` and `.` (which
-separates folders). A file outside `scripts/` cannot be loaded. When a module file
-changes, every script instance reloads.
+`require("util.math")` loads `scripts/util/math.lua` once per scene and returns the value that
+the module returns. Names may contain only letters, digits, `_`, `-` and `.` (which separates
+folders). A file outside `scripts/` cannot be loaded. The module is shared by all scripts of the
+scene (module-level tables are shared state). When a module file changes, every script instance
+reloads.
+
+## Script lifecycle in one place
+
+1. The scene loads. Every entity with a `script` gets an instance: its own environment (its
+   own globals) and its own `self`. Instances are built in scene-file order; the top level of the
+   script runs; then `on_start(self)` runs for each.
+2. Every frame: timers, then `on_update(self, dt)` (and `on_fixed_update(self, dt)` for each
+   fixed step before it), then messages, then destruction.
+3. `on_destroy(self)` runs when the entity is destroyed (end of that frame) or the scene
+   unloads. Timers of the instance are cancelled.
+4. An error in a callback disables that instance (it stops receiving callbacks, timers and
+   messages) until its script file changes.
+
+## HUD and debug overlay
+
+- `hud.text` is the game HUD: large text centred at the top of the window on a subtle panel,
+  drawn every frame that a script calls it (the text is cleared at the start of each frame).
+  There are no fonts, positions or styles yet; it is a stopgap until there is in-game UI.
+- **F1** toggles the engine's debug overlay (frame statistics and a "Rendering" window). The start
+  state is `render.show_debug_overlay` in `game.json` (default true); the environment variable
+  `ENGINE_DEBUG_OVERLAY=0|1` overrides it. The HUD is drawn either way. A screenshot shows what
+  is on screen, so a game that wants clean screenshots sets `"show_debug_overlay": false`.
+- **F2** (debug builds) switches between the scene camera and the engine's debug orbit camera
+  (which starts from the scene camera's view). The scene camera always drives the view otherwise;
+  the engine never moves it, so scripts can use the mouse and keys freely. Without a camera in
+  the scene, the orbit camera is used.
 
 ## Sandbox
 
 These are not available: `io`, `os.execute` and the rest of `os` except `os.clock`,
 `os.time`, `os.date` and `os.difftime`, `loadfile`, `dofile`, `load`, `string.dump`
 (bytecode), `debug`, `package` and `collectgarbage`. The engine replaces `require` with
-the version above. Lua runs with the generational garbage collector, which has short
-pauses for per-frame garbage.
+the version above. Scripts cannot read or write files, start processes or reach outside the
+game folder. Lua runs with the generational garbage collector, which has short pauses for
+per-frame garbage. Each script instance has its own global environment; global variables are not
+shared between scripts (use `e:script()`, messages or `require`d modules).
 
 ## Errors never stop the engine
 
-A syntax error, a runtime error, a bad call into the engine API (wrong argument type,
-destroyed entity, unknown key name) or a missing file is logged once with file:line,
-entity and callback. That one instance is then disabled. The other scripts keep running:
+A syntax error, a runtime error, a bad call into the engine API (wrong argument type or value,
+destroyed entity, a component the entity does not have, unknown key name) or a missing file is
+logged once with file:line, entity and callback. That one instance is then disabled. The other
+scripts keep running:
 
     Script error: scripts/rotate.lua (entity "bottle") in on_update: scripts/rotate.lua:7: attempt to index a nil value (local 'axis'); this script instance is disabled until the script is reloaded
 
 When an error is raised inside an engine function, the engine adds the first Lua frame of
-the traceback: `... (at scripts/player.lua:12)`. An endless loop is stopped by an
-instruction budget: 200 million instructions per callback, checked every 10,000
-instructions (`ScriptContext::instruction_budget`). The instance is then disabled in the
-same way.
+the traceback: `... (at scripts/player.lua:12)`. Typical messages:
+
+    entity:set_fov(degrees): expected a vertical field of view in [1, 179]
+    entity:fov(): entity "plain" has no camera component
+    entity:position() called on an entity that was destroyed
+    unknown key name "spacebar" (see engine/scripting/README.md for the names)
+
+An endless loop is stopped by an instruction budget: 200 million instructions per callback,
+checked every 10,000 instructions (`ScriptContext::instruction_budget`). The instance is then
+disabled in the same way. Functions that report failure as a value, not an error:
+`scene.spawn` (`nil, message`), `scene.send` (`false`). Look for `Script error:` in the log when
+a game does not behave.
 
 ## Hot reload
 
 When a script file changes, every instance that uses it is rebuilt with the new code and
 a new `self`, and `on_start` runs again. The state of the entity (transform and
-components) is kept. Instances that an error disabled run again, so fixing the file is
-enough. Scene files reload as described in `docs/scene-format.md`.
+components) is kept; the instance's timers are cancelled (the new `on_start` can make them
+again). Instances that an error disabled run again, so fixing the file is enough. When a
+`require`d module changes, every instance reloads. Scene files reload as described in
+`docs/scene-format.md` (all instances start again from the scene file).
 
 ## Performance
 

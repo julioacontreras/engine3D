@@ -15,14 +15,14 @@ constexpr const char* kFullScene = R"({
   "entities": [
     { "id": "sky", "environment": { "hdri": "assets/sky.hdr", "rotation": 90, "exposure": -0.5 } },
     { "id": "child", "parent": "table", "transform": { "position": [0, 1, 0] } },
-    { "id": "table", "name": "Table",
+    { "id": "table", "name": "Table", "tags": ["furniture", "solid", "solid"],
       "transform": { "position": [1, 2, 3], "rotation": [10, 20, 30], "scale": 2 },
       "mesh_renderer": { "model": "assets/Table/Table.glb", "mesh": 1, "casts_shadows": false } },
     { "id": "cam", "transform": { "position": [0, 1, 5] }, "camera": { "fov": 60, "near": 0.1, "far": 500, "active": true } },
     { "id": "sun", "transform": { "rotation": [-45, 30, 0] },
       "light": { "type": "directional", "color": [1, 0.9, 0.8], "intensity": 5 } },
     { "id": "lamp", "transform": { "position": [0, 3, 0], "scale": [1, 2, 3] },
-      "light": { "type": "spot", "intensity": 100, "range": 10, "inner_cone": 10, "outer_cone": 30, "casts_shadows": false } },
+      "light": { "type": "spot", "intensity": 100, "range": 10, "inner_cone": 10, "outer_cone": 30, "casts_shadows": false, "enabled": false } },
     { "id": 42, "name": "Spinner",
       "script": { "path": "scripts/spin.lua", "properties": { "speed": 1.5, "axis": [0, 1, 0], "label": "x", "on": true, "nested": { "a": 1 } } } }
   ]
@@ -61,6 +61,10 @@ void require_same(const Scene& a, const Scene& b) {
             REQUIRE(ma->mesh_index == mb->mesh_index);
             REQUIRE(ma->casts_shadows == mb->casts_shadows);
         }
+        const auto* ga = a.registry().try_get<Tags>(e);
+        const auto* gb = b.registry().try_get<Tags>(f);
+        REQUIRE((ga == nullptr) == (gb == nullptr));
+        if (ga) REQUIRE(ga->values == gb->values);
         const auto* ca = a.registry().try_get<Camera>(e);
         const auto* cb = b.registry().try_get<Camera>(f);
         REQUIRE((ca == nullptr) == (cb == nullptr));
@@ -74,6 +78,7 @@ void require_same(const Scene& a, const Scene& b) {
             REQUIRE(la->intensity == lb->intensity);
             REQUIRE(la->outer_cone_degrees == lb->outer_cone_degrees);
             REQUIRE(la->casts_shadows == lb->casts_shadows);
+            REQUIRE(la->enabled == lb->enabled);
         }
         const auto* ea = a.registry().try_get<EnvironmentSettings>(e);
         const auto* eb = b.registry().try_get<EnvironmentSettings>(f);
@@ -108,6 +113,11 @@ TEST_CASE("A full scene loads every component", "[scene][json]") {
     REQUIRE_FALSE(m.casts_shadows);
     REQUIRE(s.registry().get<Name>(table).value == "Table");
     REQUIRE(s.registry().get<Camera>(s.find("cam")).fov_y_degrees == 60.0f);
+    const auto& tags = s.registry().get<Tags>(table).values;
+    REQUIRE(tags == std::vector<std::string>{"furniture", "solid"});  // duplicates removed
+    REQUIRE_FALSE(s.registry().all_of<Tags>(child));
+    REQUIRE_FALSE(s.registry().get<Light>(s.find("lamp")).enabled);
+    REQUIRE(s.registry().get<Light>(s.find("sun")).enabled);
     REQUIRE(s.registry().get<Light>(s.find("lamp")).type == LightType::Spot);
     REQUIRE(s.registry().get<EnvironmentSettings>(s.find("sky")).exposure_ev == -0.5f);
     const auto& script = s.registry().get<Script>(s.find("42"));  // integer id
@@ -130,6 +140,7 @@ TEST_CASE("Load -> save -> load gives the same scene; save is stable", "[scene][
     // Readable output: tidy floats, ids, parents, Euler degrees.
     REQUIRE(saved.find("\"format_version\": 1") != std::string::npos);
     REQUIRE(saved.find("\"parent\": \"table\"") != std::string::npos);
+    REQUIRE(saved.find("\"tags\": [") != std::string::npos);
     REQUIRE(saved.find("0.9,") != std::string::npos);
     REQUIRE(saved.find("0.899999") == std::string::npos);
 }
@@ -216,4 +227,18 @@ TEST_CASE("Parent cycles are reported, not followed", "[scene][json]") {
                               "s.json");
     REQUIRE(r.ok());
     REQUIRE(has_message(r.errors, "cycle"));
+}
+
+TEST_CASE("Bad tags are reported and skipped", "[scene][json]") {
+    const auto r = parse_scene(R"({ "format_version": 1, "entities": [
+        { "id": "a", "tags": "coin" },
+        { "id": "b", "tags": ["ok", 3, ""] }
+    ] })",
+                              "scenes/main.json");
+    REQUIRE(r.ok());
+    REQUIRE(has_message(r.errors, "entities[0] (id \"a\").tags: expected an array of strings"));
+    REQUIRE(has_message(r.errors, "entities[1] (id \"b\").tags[1]: expected a non-empty string"));
+    REQUIRE(has_message(r.errors, "entities[1] (id \"b\").tags[2]: expected a non-empty string"));
+    REQUIRE_FALSE(r.scene->registry().all_of<Tags>(r.scene->find("a")));
+    REQUIRE(r.scene->registry().get<Tags>(r.scene->find("b")).values == std::vector<std::string>{"ok"});
 }

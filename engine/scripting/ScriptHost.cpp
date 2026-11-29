@@ -1,5 +1,6 @@
 #include "scripting/ScriptHost.h"
 
+#include <algorithm>
 #include <format>
 #include <limits>
 
@@ -45,7 +46,9 @@ int traceback_handler(lua_State* L) {
 // "scripts/a.lua:5: boom\nstack traceback:\n\t[C]: ...\n\tscripts/a.lua:5: in ..." ->
 // "scripts/a.lua:5: boom". Errors raised by engine functions carry no position: the first
 // Lua frame of the traceback is appended ("... (at scripts/a.lua:5)").
-std::string summarize_error(std::string_view text) {
+}  // namespace
+
+std::string ScriptHost::Impl::summarize_error(std::string_view text) {
     const auto nl = text.find('\n');
     std::string first(text.substr(0, nl));
     if (first.find(".lua:") != std::string::npos || nl == std::string_view::npos) return first;
@@ -64,6 +67,8 @@ std::string summarize_error(std::string_view text) {
     }
     return first;
 }
+
+namespace {
 
 bool valid_module_name(std::string_view name) {
     if (name.empty() || name.front() == '.' || name.back() == '.' || name.find("..") != std::string_view::npos) {
@@ -95,29 +100,13 @@ void ScriptHost::Impl::report_error(std::string_view where, std::string_view mes
     ENGINE_LOG_ERROR("Script error: {}: {}", where, message);
 }
 
-template <typename... Args>
-bool ScriptHost::Impl::call(ScriptInstance& inst, sol::protected_function& fn, std::string_view name,
-                            Args&&... args) {
-    if (!fn.valid()) return true;
-    const ScriptInstance* previous = current;
-    current = &inst;
-    reset_budget();
-    sol::protected_function_result r = fn(std::forward<Args>(args)...);
-    current = previous;
-    if (r.valid()) return true;
-    sol::error err = r;
-    report_error(std::format("{} (entity \"{}\") in {}", inst.path, scene->id_of(inst.entity), name),
-                 std::format("{}; this script instance is disabled until the script is reloaded",
-                             summarize_error(err.what())));
-    inst.enabled = false;
-    return false;
-}
-
 bool ScriptHost::Impl::build_instance(ScriptInstance& inst) {
     inst.env = sol::environment();
     inst.self = sol::table();
-    inst.on_start = inst.on_update = inst.on_fixed_update = inst.on_destroy = sol::protected_function();
+    inst.on_start = inst.on_update = inst.on_fixed_update = inst.on_destroy = inst.on_message =
+        sol::protected_function();
     inst.enabled = inst.started = false;
+    bindings::cancel_timers(*this, static_cast<std::uint32_t>(&inst - instances.data()));  // a reload starts clean
 
     const std::string where = std::format("{} (entity \"{}\")", inst.path, scene->id_of(inst.entity));
     auto src = sources.find(inst.path);
@@ -176,6 +165,7 @@ bool ScriptHost::Impl::build_instance(ScriptInstance& inst) {
     inst.on_update = callback("on_update");
     inst.on_fixed_update = callback("on_fixed_update");
     inst.on_destroy = callback("on_destroy");
+    inst.on_message = callback("on_message");
 
     inst.self = lua.create_table();
     if (const Script* script = scene->registry().try_get<Script>(inst.entity)) {
@@ -193,6 +183,7 @@ void ScriptHost::Impl::destroy_instance(std::uint32_t slot, bool run_on_destroy)
     ScriptInstance& inst = instances[slot];
     if (!inst.live) return;
     if (run_on_destroy && inst.enabled && inst.started) call(inst, inst.on_destroy, "on_destroy", inst.self);
+    bindings::cancel_timers(*this, slot);
     if (Script* s = scene->registry().try_get<Script>(inst.entity)) s->instance = Script::kNoInstance;
     inst = ScriptInstance{};
     free_slots.push_back(slot);
@@ -285,11 +276,19 @@ bool ScriptHost::init(Scene& scene, ScriptContext context) {
     bindings::bind_entity(h);
     bindings::bind_scene(h);
     bindings::bind_hud(h);
+    bindings::bind_components(h);
+    bindings::bind_messages(h);
+    bindings::bind_timer(h);
+    bindings::bind_random(h);
 
     for (auto [e, s] : scene.registry().view<Script>().each()) {
         s.instance = Script::kNoInstance;
         h.pending_start.push_back(e);
     }
+    // Scripts start (and so update) in the order of the scene file, not in the registry's order.
+    std::sort(h.pending_start.begin(), h.pending_start.end(), [&](entt::entity a, entt::entity b) {
+        return scene.registry().get<EntityId>(a).order < scene.registry().get<EntityId>(b).order;
+    });
     return true;
 }
 
@@ -297,6 +296,8 @@ void ScriptHost::shutdown() {
     if (!impl_) return;
     Impl& h = *impl_;
     for (std::uint32_t i = 0; i < h.instances.size(); ++i) h.destroy_instance(i, /*run_on_destroy=*/true);
+    h.timers.clear();
+    h.messages.clear();
     h.instances.clear();
     h.modules.clear();
     h.traceback = sol::protected_function();
@@ -313,8 +314,10 @@ void ScriptHost::start_pending() {
     Impl& h = *impl_;
     // on_start may spawn entities, which queue more starts: loop until the queue is empty.
     for (std::size_t round = 0; round < 64 && !h.pending_start.empty(); ++round) {
-        std::vector<entt::entity> batch;
+        std::vector<entt::entity> batch, built_now;
         batch.swap(h.pending_start);
+        // Phase 1: build every instance of the batch (script top level runs), so that on_start
+        // can already reach the other new scripts through entity:script().
         for (entt::entity e : batch) {
             if (!h.scene->alive(e)) continue;
             Script* script = h.scene->registry().try_get<Script>(e);
@@ -333,7 +336,15 @@ void ScriptHost::start_pending() {
             inst.entity = e;
             inst.path = script->path;
             if (!h.build_instance(inst)) continue;  // stays live and disabled: a reload can fix it
-            ScriptInstance& built = h.instances[slot];
+            built_now.push_back(e);
+        }
+        // Phase 2: on_start, in the order of the batch.
+        for (entt::entity e : built_now) {
+            if (!h.scene->alive(e)) continue;
+            const Script* script = h.scene->registry().try_get<Script>(e);
+            if (script == nullptr || script->instance >= h.instances.size()) continue;
+            ScriptInstance& built = h.instances[script->instance];
+            if (!built.live || !built.enabled || built.started) continue;
             built.started = true;
             h.call(built, built.on_start, "on_start", built.self);
         }
@@ -358,12 +369,15 @@ void ScriptHost::update(double dt) {
     start_pending();
     ENGINE_PROFILE_SCOPE("Scripts: on_update");
     Impl& h = *impl_;
+    h.clock += dt;
+    bindings::run_timers(h);  // timers first, then on_update
     for (std::size_t i = 0, n = h.instances.size(); i < n; ++i) {
         ScriptInstance& inst = h.instances[i];
         if (!inst.live || !inst.enabled || !inst.started || !inst.on_update.valid()) continue;
         if (!h.scene->alive(inst.entity)) continue;
         h.call(inst, inst.on_update, "on_update", inst.self, dt);
     }
+    bindings::deliver_messages(h);  // after every on_update, so a message sent this frame arrives this frame
 }
 
 void ScriptHost::on_entity_destroyed(entt::entity e) {
@@ -419,7 +433,7 @@ bool ScriptHost::run_string(std::string_view code, std::string_view chunk_name, 
     sol::protected_function_result r = fn();
     if (!r.valid()) {
         sol::error err = r;
-        if (error) *error = summarize_error(err.what());
+        if (error) *error = Impl::summarize_error(err.what());
         return false;
     }
     return true;

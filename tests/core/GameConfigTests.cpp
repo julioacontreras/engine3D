@@ -25,6 +25,20 @@ TEST_CASE("Reads name, window title and size", "[gameconfig]") {
     REQUIRE(r.config.anti_aliasing == GameConfig::AntiAliasing::Upscaler);
     REQUIRE(r.config.render_scale == 0.5f);
     REQUIRE_FALSE(r.config.vsync);
+    REQUIRE(r.config.show_debug_overlay);
+}
+
+TEST_CASE("render.show_debug_overlay: default, value and bad value", "[gameconfig]") {
+    auto r = parse_game_config("{}");
+    REQUIRE(r.config.show_debug_overlay);
+    r = parse_game_config(R"({ "render": { "show_debug_overlay": false } })");
+    REQUIRE(r.ok());
+    REQUIRE(r.warnings.empty());
+    REQUIRE_FALSE(r.config.show_debug_overlay);
+    r = parse_game_config(R"({ "render": { "show_debug_overlay": "no" } })");
+    REQUIRE(r.warnings.size() == 1);
+    REQUIRE(r.warnings[0].starts_with("render.show_debug_overlay: "));
+    REQUIRE(r.config.show_debug_overlay);
 }
 
 TEST_CASE("Missing fields fall back to defaults; the title falls back to the name", "[gameconfig]") {

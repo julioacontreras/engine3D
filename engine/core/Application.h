@@ -25,7 +25,8 @@ struct ApplicationConfig {
     bool enable_renderer = true;   // false = window only (Phase 1 behaviour)
     bool exit_on_escape = true;    // development convenience; games will turn it off
     // Frame limiter target in Hz. 0 = the refresh rate of the window's display;
-    // negative = unlimited. Only used when no renderer paces frames: with the renderer
+    // negative = unlimited (--no-frame-limit; this also turns vsync off). Without a negative
+    // value the limiter is only used when no renderer paces frames: with the renderer
     // (vsync present), the limiter is turned off.
     double frame_rate_limit = 0.0;
 };

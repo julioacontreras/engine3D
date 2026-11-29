@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <vector>
 
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -34,6 +35,12 @@ struct EntityId {
 // Display name ("name"); optional and not necessarily unique.
 struct Name {
     std::string value;
+};
+
+// Free-form labels ("tags") that scripts use to group entities, for example "collectible".
+// No duplicates, no empty strings. Optional.
+struct Tags {
+    std::vector<std::string> values;
 };
 
 // Local position, rotation and scale relative to the parent (or the world for roots),
@@ -131,6 +138,7 @@ struct Light {
     float inner_cone_degrees = 0.0f;   // spot: full intensity inside this half-angle
     float outer_cone_degrees = 45.0f;  // spot: no light outside this half-angle
     bool casts_shadows = true;
+    bool enabled = true;               // false = the light is not used (scripts can switch lights)
 };
 
 // Image-based lighting and background for the whole scene. One per scene: if several

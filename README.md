@@ -25,15 +25,18 @@ For release use `Release` and the `release` preset. The `ci` preset also enables
 
 ## Run
 
-    engine [game-folder] [--frames N] [--log-level LEVEL] [--help]
+    engine [game-folder] [--frames N] [--screenshot PATH.png] [--log-level LEVEL] [--no-frame-limit] [--help]
 
 - `game-folder`: a folder with a `game.json`, `scenes/` (JSON), `scripts/` (Lua) and `assets/`
   (see "Game Project Structure" in `docs/plan.md`). `game.json` gives the name, the window,
   render settings and the `start_scene` (`engine/core/GameConfig.h`). The scene format is in
   [docs/scene-format.md](docs/scene-format.md) and the Lua API is in
-  [engine/scripting/README.md](engine/scripting/README.md). Scenes and scripts reload while the
+  [engine/scripting/README.md](engine/scripting/README.md). To make a game, start with
+  [docs/making-a-game.md](docs/making-a-game.md). Scenes and scripts reload while the
   game runs. Without a folder, or without a `game.json`, the engine runs with defaults (1280x720).
 - `--frames N`: run N frames, then exit with code 0 (for automated runs).
+- `--screenshot PATH.png`: with `--frames`, save the last frame as a PNG.
+- `--no-frame-limit`: for measurements: no frame limiter and no vsync.
 - `--log-level`: trace, debug, info (default), warn, error, critical or off. At debug level
   the engine also logs single frames that take more than twice the frame period.
 - Close the window or press Escape to quit.

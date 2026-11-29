@@ -2,7 +2,10 @@
 
 Sample game folders that the engine opens, for example `engine examples/hello/`.
 A game folder holds `game.json`, `scenes/`, `scripts/` and `assets/` and contains no C++
-(see "Game Project Structure" in `docs/plan.md`).
+(see "Game Project Structure" in `docs/plan.md`). **To make a game of your own, start with
+[docs/making-a-game.md](../docs/making-a-game.md)**: the folder layout, a complete minimal
+example, recipes (first-person camera, collectibles, score), how to run and screenshot a game,
+and common errors.
 
 - `hello/`: `game.json`, `scenes/main.json` (environment, camera, the WaterBottle) and
   `scripts/rotate.lua`, which spins the bottle. The smallest complete game: scene, script, assets.
@@ -32,7 +35,8 @@ built-in sky (with a warning), and a missing model falls back to the test triang
 
 ## Format
 
-Scenes: [docs/scene-format.md](../docs/scene-format.md). Scripts:
-[engine/scripting/README.md](../engine/scripting/README.md). `game.json`: `engine/core/GameConfig.h`.
+Guide: [docs/making-a-game.md](../docs/making-a-game.md). Scenes:
+[docs/scene-format.md](../docs/scene-format.md). Scripts (the Lua API reference):
+[engine/scripting/README.md](../engine/scripting/README.md). `game.json`: `engine/core/GameConfig.h` (also described in the guide).
 The Phase 2-3 keys `preview_model`, `environment`, `environment_rotation` and `camera` were
 removed; scenes provide models, the environment and the camera.

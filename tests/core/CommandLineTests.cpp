@@ -63,3 +63,13 @@ TEST_CASE("Screenshot option takes a path and needs --frames", "[cli]") {
     REQUIRE_FALSE(parse(std::array{"engine", "--screenshot", "out.png"}).ok());
     REQUIRE_FALSE(parse(std::array{"engine", "--frames", "3", "--screenshot"}).ok());
 }
+
+TEST_CASE("The no-frame-limit flag takes no value and is in the usage text", "[cli]") {
+    auto r = parse(std::array{"engine", "game", "--no-frame-limit", "--frames", "30"});
+    REQUIRE(r.ok());
+    REQUIRE(r.options.no_frame_limit);
+    REQUIRE(r.options.max_frames == 30);
+    REQUIRE_FALSE(parse(std::array{"engine", "game"}).options.no_frame_limit);
+    REQUIRE_FALSE(parse(std::array{"engine", "--no-frame-limit=1"}).ok());
+    REQUIRE(command_line_usage().find("--no-frame-limit") != std::string_view::npos);
+}
