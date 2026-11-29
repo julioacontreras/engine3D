@@ -1,13 +1,19 @@
--- A floating, spinning, bobbing bottle. Walking within collect_distance of the player collects it:
--- it shrinks quickly, tells "game" and is destroyed.
--- Properties: spin_degrees_per_second, bob_height, collect_distance.
+-- A floating, spinning, bobbing bottle with a trigger sphere (its collider). When the player
+-- walks into the trigger it is collected: it shrinks quickly, tells "game" and is destroyed.
+-- Properties: spin_degrees_per_second, bob_height.
 
 function on_start(self)
   self.base = self.entity:position()
   self.base_scale = self.entity:scale().x
   self.phase = random.range(0, 2 * math.pi)
-  self.player = scene.find("player")
   self.shrink = nil -- seconds left of the collect animation
+end
+
+function on_trigger_enter(self, other)
+  if self.shrink or other:id() ~= "player" then return end
+  self.shrink = 0.25
+  self.entity:remove_tag("collectible")
+  scene.send("game", "collected", { id = self.id })
 end
 
 function on_update(self, dt)
@@ -22,9 +28,4 @@ function on_update(self, dt)
   end
   self.entity:rotate(vec3.up, self.spin_degrees_per_second * dt)
   self.entity:set_position(vec3(self.base.x, self.base.y + self.bob_height * math.sin(time.elapsed() * 1.8 + self.phase), self.base.z))
-  if self.entity:world_position():distance(self.player:world_position()) < self.collect_distance then
-    self.shrink = 0.25
-    self.entity:remove_tag("collectible")
-    scene.send("game", "collected", { id = self.id })
-  end
 end

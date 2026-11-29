@@ -34,6 +34,7 @@ void bind_components(ScriptHost::Impl& host);  // entity: has_*, mesh_renderer, 
 void bind_messages(ScriptHost::Impl& host);    // entity:script(), scene.send, scene.broadcast
 void bind_timer(ScriptHost::Impl& host);       // timer.after, timer.every
 void bind_random(ScriptHost::Impl& host);      // random.*
+void bind_physics(ScriptHost::Impl& host);     // physics.*, entity: velocity, forces, character
 
 // Frame hooks of the timer and message areas (called by ScriptHost).
 void run_timers(ScriptHost::Impl& host);

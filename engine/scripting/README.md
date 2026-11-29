@@ -8,7 +8,7 @@ Gameplay scripting in Lua 5.4, with sol2 bindings. The Lua and sol2 types stay i
 | `ScriptHost.h/.cpp` | One sandboxed Lua state per scene: lifecycle, error policy, `require`, hot reload. |
 | `ScriptHostImpl.h` | Internal state that the binding files share (sol2 types). |
 | `bindings/Bindings.h` | Internal: the `bind_*` functions, `LuaEntity`, and the conversions between Lua values and `PropertyValue`. |
-| `bindings/<Area>.cpp` | One file for each API area: `Log`, `Math`, `Time`, `Input`, `Entity`, `Components` (components and tags), `Scene`, `Messages` (`entity:script()`, `scene.send`), `Timer`, `Random`, `Hud`. |
+| `bindings/<Area>.cpp` | One file for each API area: `Log`, `Math`, `Time`, `Input`, `Entity`, `Components` (components and tags), `Scene`, `Messages` (`entity:script()`, `scene.send`), `Timer`, `Random`, `Hud`, `Physics` (`physics.*`, entity physics methods). |
 
 The `GameSession` (`engine/runtime/`) owns the host. A new host is created for each scene.
 
@@ -44,9 +44,12 @@ its own globals and its own `self`.
 | `on_update(self, dt)` | Once per frame. `dt` is the frame time in seconds, limited to 100 ms after a hitch. |
 | `on_message(self, name, payload, sender)` | When another script calls `scene.send` or `scene.broadcast` for this entity (see "Messages"). |
 | `on_destroy(self)` | When the entity is destroyed or the scene unloads (scene switch, reload, quit). |
+| `on_collision(self, other, info)`, `on_collision_end(self, other)` | Physics: this entity started or stopped touching `other` (see "Physics"). |
+| `on_trigger_enter(self, other)`, `on_trigger_exit(self, other)` | Physics: a trigger and a body or character started or stopped overlapping (see "Physics"). |
 
 The order of one frame: hot reload and scene switch, then `on_start` for new instances,
-then the fixed steps, then the timers, then `on_update` (every instance, in scene-file order),
+then the fixed steps (each: `on_fixed_update`, the physics step, the physics callbacks), then
+the physics interpolation (bodies move to where they are drawn this frame), then the timers, then `on_update` (every instance, in scene-file order),
 then the queued messages (`on_message`), then the end-of-frame destruction (`on_destroy`), then
 the world transforms, then rendering.
 
@@ -87,6 +90,7 @@ pitch about X (positive looks up). Time is in seconds.
 | `timer` | `after`, `every` |
 | `hud` | `text` |
 | `log`, `print` | logging |
+| `physics` | `raycast`, `sphere_cast`, `gravity`, `set_gravity`, `layers`; entity methods for velocity, forces and characters |
 | `require` | modules from `scripts/` |
 
 ### Entities
@@ -371,7 +375,7 @@ Names ignore case, `_` and spaces. Key names: `"a"`-`"z"`, `"0"`-`"9"`, `"f1"`-`
 `engine/platform/InputTypes.cpp`. An unknown name is a Lua error that names it.
 A headless or unattended run (`--frames N`) has no input, so scripts must also work when nothing is pressed.
 
-The development build quits on Escape (`ApplicationConfig::exit_on_escape`), and F1 and F2 are
+The development build quits on Escape (`ApplicationConfig::exit_on_escape`), and F1, F2 and F3 are
 used by the engine (see "HUD and debug overlay"), so do not bind them.
 
 ```lua
@@ -417,6 +421,108 @@ Beware of Lua's own formatting when you build a string with `..`: `"Score: " .. 
 (`hud.text("Score: ", score / 2)`), use `//` for whole division, `math.floor(x)`, or
 `string.format("%d", x)` / `string.format("%.1f", x)`.
 
+### Physics: `physics.*` and entity methods
+
+Entities get physics from the scene file: `collider`, `rigid_body` and `character`
+(`docs/scene-format.md`, "Physics"). The simulation runs at a fixed 60 steps per second,
+after each `on_fixed_update`; bodies the simulation moves are drawn between steps
+(interpolated). Units: metres, seconds, kilograms; angles in degrees.
+
+#### Queries and world
+
+| Function | Returns | Notes |
+|---|---|---|
+| `physics.raycast(origin, dir, max_distance, [layers], [ignore])` | hit or nil | The closest body along the ray. `dir` need not be unit length (error if zero). `layers`: a list of layer names to hit, such as `{ "default", "static" }`; nil hits every layer. `ignore`: an entity whose body or character is skipped (the caster). Triggers are never hit. |
+| `physics.sphere_cast(origin, radius, dir, max_distance, [layers], [ignore])` | hit or nil | Sweeps a sphere along the ray: the first thing it would touch. `distance` is how far the sphere's centre travelled. |
+| `physics.gravity()` / `physics.set_gravity(v)` | vec3 | Default `vec3(0, -9.81, 0)`. Characters fall with it too. |
+| `physics.layers()` | list of strings | The 8 layer names; index 1 is layer 0 (`"default"`). |
+
+A hit is a table: `hit.entity` (the entity, or nil), `hit.point` (vec3, world), `hit.normal`
+(vec3, the surface normal facing the ray), `hit.distance` (metres from `origin`).
+
+```lua
+-- Is the player looking at something within 3 m (not at itself)?
+local eye = scene.find("eye")
+local hit = physics.raycast(eye:world_position(), eye:forward(), 3, nil, scene.find("player"))
+if hit and hit.entity and hit.entity:has_tag("door") then hud.text("Press E to open") end
+```
+
+#### Rigid bodies
+
+Errors: calling these on an entity without a physics body says so; the force functions need
+a dynamic body.
+
+| Method | Notes |
+|---|---|
+| `e:has_rigid_body()`, `e:has_collider()`, `e:has_character()` | booleans (also `e:has_component("rigid_body")` and so on). |
+| `e:velocity()` / `e:set_velocity(v)` | Linear velocity in m/s (vec3). Setting it: dynamic bodies and characters. |
+| `e:angular_velocity()` / `e:set_angular_velocity(v)` | Spin about the world axes in degrees/s. Setting it: dynamic bodies. |
+| `e:add_force(f, [point])` | Newtons, for the next fixed step only: call it in `on_fixed_update` every step it should push. With `point` (world space) it also spins the body. |
+| `e:add_impulse(i, [point])` | kg m/s, changes the velocity at once (a kick, an explosion, a jump pad). |
+| `e:add_torque(t)` | N m about the world axes, for the next fixed step only. |
+
+Moving bodies through the transform: `e:set_position` / `e:set_rotation` on a dynamic body
+teleports it at the next step (its velocity stays: set it too if needed); on a static body
+it teleports it; a kinematic body moves to its transform over the next step and pushes
+dynamic bodies on its way, so animate kinematic platforms and doors with `set_position`.
+The transform of a dynamic body is written by the engine every frame: read it, do not
+animate it.
+
+```lua
+-- scripts/ball.lua: kick the ball when the player touches it
+function on_collision(self, other, info)
+  if other:id() == "player" then self.entity:add_impulse(info.normal * -3 + vec3(0, 2, 0)) end
+end
+```
+
+#### Characters
+
+| Method | Notes |
+|---|---|
+| `e:set_walk_velocity(v)` (alias `e:move(v)`) | The horizontal velocity (m/s) to walk at from the next step on; `v.y` is ignored. It stays until changed, so set it every frame from the input (zero to stop). The character slides along walls, climbs steps up to its `step_height` and follows slopes up to `max_slope`. |
+| `e:walk_velocity()` | vec3. |
+| `e:is_grounded()` | true while it stands on walkable ground (after the last step). |
+| `e:ground_normal()` | vec3, the normal of the ground under it, or `vec3(0, 0, 0)` in the air. |
+| `e:jump(speed)` | Jumps at the next step with this upward speed (m/s; `4.5` is about 1 m high) if it stands on the ground. Returns whether it does. |
+| `e:velocity()` / `e:set_velocity(v)` | The character's actual velocity; setting it gives a push (the walk velocity applies again from the next step). |
+
+The character's position is its feet; put the camera on a child entity at eye height.
+Turning (`set_rotation`) is up to the script; the capsule never tips over.
+
+```lua
+-- scripts/player.lua (on the entity with the "character"; its child "eye" has the camera)
+function on_update(self, dt)
+  local f = (input.key_down("w") and 1 or 0) - (input.key_down("s") and 1 or 0)
+  local r = (input.key_down("d") and 1 or 0) - (input.key_down("a") and 1 or 0)
+  local dir = vec3.direction(self.yaw, 0) * f + vec3.direction(self.yaw - 90, 0) * r
+  if dir:length() > 1 then dir = dir:normalized() end
+  self.entity:set_walk_velocity(dir * 4)
+  if input.key_pressed("space") then self.entity:jump(4.5) end
+end
+```
+
+#### Physics callbacks
+
+| Callback | When |
+|---|---|
+| `on_collision(self, other, info)` | This entity's body or character started touching `other` (a solid body or character). `info.point` (vec3, world), `info.normal` (vec3, from self toward other), `info.speed` (how fast they approached, m/s: use it for impact sounds and damage). Once per pair of entities until they separate, not every step. |
+| `on_collision_end(self, other)` | They stopped touching. |
+| `on_trigger_enter(self, other)` | A trigger and a body or character started to overlap. Both scripts get it: the trigger's (`other` is what entered) and the other's (`other` is the trigger). A trigger detects dynamic and kinematic bodies and characters; a kinematic trigger also detects static bodies (the level). |
+| `on_trigger_exit(self, other)` | They stopped overlapping. Not called when one of them is destroyed. |
+
+The callbacks run after the fixed step that produced them, before the frame's `on_update`.
+`other` may be destroyed in the same frame by another callback: check `other:valid()` if you
+destroy things in callbacks.
+
+```lua
+-- scripts/coin.lua (the coin has "collider": { "shape": "sphere", "radius": 0.5, "is_trigger": true })
+function on_trigger_enter(self, other)
+  if other:id() ~= "player" then return end
+  scene.send("game", "coin_collected", { value = 1 })
+  self.entity:destroy()
+end
+```
+
 ### Log: `log.info(...)`, `log.warn(...)`, `log.error(...)`, `print(...)`
 
 Arguments are joined like `hud.text` (the same number formatting). Lines go to the engine log,
@@ -436,8 +542,8 @@ reloads.
 1. The scene loads. Every entity with a `script` gets an instance: its own environment (its
    own globals) and its own `self`. Instances are built in scene-file order; the top level of the
    script runs; then `on_start(self)` runs for each.
-2. Every frame: timers, then `on_update(self, dt)` (and `on_fixed_update(self, dt)` for each
-   fixed step before it), then messages, then destruction.
+2. Every frame: for each fixed step `on_fixed_update(self, dt)`, the physics step and the physics
+   callbacks; then timers, then `on_update(self, dt)`, then messages, then destruction.
 3. `on_destroy(self)` runs when the entity is destroyed (end of that frame) or the scene
    unloads. Timers of the instance are cancelled.
 4. An error in a callback disables that instance (it stops receiving callbacks, timers and
@@ -456,6 +562,9 @@ reloads.
   (which starts from the scene camera's view). The scene camera always drives the view otherwise;
   the engine never moves it, so scripts can use the mouse and keys freely. Without a camera in
   the scene, the orbit camera is used.
+- **F3** toggles the physics debug view: wireframes of the colliders within 25 m of the camera
+  (static green, dynamic orange, sleeping blue, kinematic purple, triggers yellow, characters cyan).
+  The engine builds the lines; drawing them in the overlay is still to come in the renderer.
 
 ## Sandbox
 
