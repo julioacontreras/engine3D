@@ -37,8 +37,7 @@ struct SkyOutput
     float2 motion : SV_Target1;
 };
 
-[shader("fragment")]
-SkyOutput fragmentMain(VSOutput input)
+SkyOutput shadeSky(VSOutput input)
 {
     // Unproject a point on the near plane (depth 1 in reverse Z) to get the view ray.
     float4 world = mul(frame.invViewProj, float4(input.ndc, 1.0, 1.0));
@@ -48,5 +47,33 @@ SkyOutput fragmentMain(VSOutput input)
     output.color = float4(applyFogAtInfinity(frame, fogVolume, linearClamp, input.position.xy, color), 1.0);
     output.motion = motionVector(mul(frame.unjitteredViewProj, float4(dir, 0.0)),
                                  mul(frame.prevUnjitteredViewProj, float4(dir, 0.0)));
+    return output;
+}
+
+// With screen-space reflections on, the forward pass has two more targets: nothing to
+// reflect on the sky (specular weight 0).
+[shader("fragment")]
+SkyOutput fragmentMain(VSOutput input)
+{
+    return shadeSky(input);
+}
+
+struct SkySsrOutput
+{
+    float4 color      : SV_Target0;
+    float2 motion     : SV_Target1;
+    float2 normal     : SV_Target2;
+    float4 reflection : SV_Target3;
+};
+
+[shader("fragment")]
+SkySsrOutput fragmentMainSsr(VSOutput input)
+{
+    SkyOutput s = shadeSky(input);
+    SkySsrOutput output;
+    output.color = s.color;
+    output.motion = s.motion;
+    output.normal = float2(0.5, 0.5);
+    output.reflection = float4(0.0, 0.0, 0.0, 1.0);
     return output;
 }

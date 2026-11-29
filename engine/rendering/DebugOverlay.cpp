@@ -364,6 +364,15 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::SameLine();
         ImGui::SliderFloat("SSAO strength", &s.ssao_strength, 0.0f, 3.0f, "%.2f");
         ImGui::SliderFloat("SSAO radius", &s.ssao_radius, 0.005f, 3.0f, "%.3f", ImGuiSliderFlags_Logarithmic);
+        ImGui::SeparatorText("Phase 6");
+        ImGui::Checkbox("Volumetric fog", &s.fog);
+        ImGui::SliderFloat("Fog density", &s.fog_density, 0.0f, 0.1f, "%.4f /m", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("Fog anisotropy", &s.fog_anisotropy, -0.9f, 0.9f, "%.2f");
+        ImGui::SliderFloat("Fog range", &s.fog_range, 8.0f, 200.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+        ImGui::Checkbox("Screen-space reflections", &s.ssr);
+        ImGui::SliderFloat("SSR max roughness", &s.ssr_max_roughness, 0.05f, 1.0f, "%.2f");
+        ImGui::SliderFloat("SSR intensity", &s.ssr_intensity, 0.0f, 1.0f, "%.2f");
+        ImGui::SliderFloat("SSR thickness", &s.ssr_thickness, 0.01f, 2.0f, "%.2f m", ImGuiSliderFlags_Logarithmic);
         ImGui::SeparatorText("Lighting");
         ImGui::SliderFloat("IBL intensity", &s.ibl_intensity, 0.0f, 4.0f, "%.2f");
         ImGui::SliderFloat("Sun intensity", &s.sun_intensity, 0.0f, 4.0f, "%.2f");
@@ -382,7 +391,7 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::SeparatorText("Debug");
         static const char* kViews[] = {"Lit",        "Base color", "Normals",     "Roughness / metallic",
                                        "Material AO", "Sun shadow", "SSAO",       "Combined AO",
-                                       "Motion vectors"};
+                                       "Motion vectors", "Screen-space reflections"};
         ImGui::Combo("View", &s.debug_view, kViews, IM_ARRAYSIZE(kViews));
         ImGui::Checkbox("Frustum culling", &s.frustum_culling);
         ImGui::SameLine();

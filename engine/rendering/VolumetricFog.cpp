@@ -92,9 +92,9 @@ void VolumetricFog::record_inject(rhi::CommandList& cmd, const UniformRing::Allo
     cmd.end_compute_pass();
 }
 
-void VolumetricFog::record_integrate(rhi::CommandList& cmd, rhi::TextureHandle integrated) {
+void VolumetricFog::record_integrate(rhi::CommandList& cmd, rhi::TextureHandle integrated, std::uint32_t timing_slot) {
     if (!data_) return;
-    cmd.begin_compute_pass("Fog integrate");
+    cmd.begin_compute_pass("Fog integrate", timing_slot);
     cmd.set_compute_pipeline(integrate_pipeline_);
     cmd.set_uniform_buffer(1, data_.buffer, data_.offset);
     cmd.set_texture(0, current());

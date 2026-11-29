@@ -45,7 +45,7 @@ public:
     UniformRing::Allocation prepare(UniformRing& uniforms, const gpu::FogData& data);
     void record_inject(rhi::CommandList& cmd, const UniformRing::Allocation& frame, rhi::TextureHandle shadow_map,
                        rhi::TextureHandle irradiance, rhi::SamplerHandle linear_clamp, rhi::SamplerHandle shadow_sampler);
-    void record_integrate(rhi::CommandList& cmd, rhi::TextureHandle integrated);
+    void record_integrate(rhi::CommandList& cmd, rhi::TextureHandle integrated, std::uint32_t timing_slot);
     // After the frame's passes: the current volume becomes next frame's history.
     void swap() { index_ ^= 1u; }
 
