@@ -1,0 +1,132 @@
+#pragma once
+
+// The physics of one scene: the bridge between the ECS (RigidBody, Collider and
+// CharacterController components, Transform) and a PhysicsWorld. GameSession owns one
+// per active scene.
+//
+//   init(scene)        creates a body for every entity with a collider and a character
+//                      for every entity with a character, in scene-file order (so the
+//                      world is built the same way every time: deterministic steps)
+//   add_entity(e)      the same for an entity spawned during play
+//   remove_entity(e)   before an entity is destroyed
+//   fixed_step(dt)     once per fixed step, after on_fixed_update:
+//                        1. transforms that scripts changed go to the physics world:
+//                           static bodies are teleported, kinematic bodies move to their
+//                           entity's transform over the step, dynamic bodies and
+//                           characters whose transform a script set are teleported
+//                        2. the world steps
+//                        3. the poses of dynamic bodies and characters are recorded
+//                        4. events (collision begin/end, trigger enter/exit) are
+//                           translated to entities: events()
+//   interpolate(alpha) once per frame, before on_update: dynamic bodies and characters
+//                      are drawn between their last two steps, at `alpha` (the fixed
+//                      timestep's remainder, 0..1), so motion is smooth at any frame rate
+//                      (the rendered state is up to one step, 16.7 ms, behind the
+//                      simulation). Only the position is written for characters: their
+//                      rotation belongs to the scripts.
+//
+// The runtime state of an entity is the PhysicsBody component (added here).
+
+#include <cstdint>
+#include <span>
+#include <vector>
+
+#include <entt/entity/fwd.hpp>
+
+#include "physics/PhysicsWorld.h"
+
+namespace engine {
+
+class AssetManager;
+class CollisionMeshCache;
+class JobSystem;
+class Scene;
+
+// Added by ScenePhysics to every entity that has a body or a character.
+struct PhysicsBody {
+    BodyId body;
+    CharacterId character;
+    RigidBodyType type = RigidBodyType::Static;
+    // World poses after the last two steps (dynamic bodies and characters).
+    glm::vec3 previous_position{0.0f}, current_position{0.0f};
+    glm::quat previous_rotation{1.0f, 0.0f, 0.0f, 0.0f}, current_rotation{1.0f, 0.0f, 0.0f, 0.0f};
+    // The local transform interpolate() last wrote: a different value means a script moved it.
+    glm::vec3 written_position{0.0f};
+    glm::quat written_rotation{1.0f, 0.0f, 0.0f, 0.0f};
+    // Static and kinematic: the entity's world matrix last given to the physics world.
+    glm::mat4 synced_world{1.0f};
+    bool kinematic_moving = false;
+};
+
+struct SceneContactEvent {
+    PhysicsEventType type = PhysicsEventType::CollisionBegin;
+    entt::entity a{};  // for triggers: the trigger
+    entt::entity b{};
+    glm::vec3 point{0.0f};
+    glm::vec3 normal{0.0f};  // from a to b
+    float speed = 0.0f;
+};
+
+struct SceneRayHit {
+    entt::entity entity{};  // entt::null if the body belongs to no entity
+    glm::vec3 point{0.0f};
+    glm::vec3 normal{0.0f};
+    float distance = 0.0f;
+};
+
+class ScenePhysics {
+public:
+    ScenePhysics() = default;
+    ~ScenePhysics();
+    ScenePhysics(const ScenePhysics&) = delete;
+    ScenePhysics& operator=(const ScenePhysics&) = delete;
+
+    // `meshes` and `assets` (optional) provide model colliders; `jobs` (optional) runs
+    // Jolt's parallel work. All must outlive this object. Errors in components are logged
+    // with the entity id; such entities get no body.
+    bool init(Scene& scene, const CollisionMeshCache* meshes, const AssetManager* assets, JobSystem* jobs,
+              const PhysicsWorldDesc& desc = {});
+    void shutdown();
+
+    void add_entity(entt::entity e);
+    void remove_entity(entt::entity e);
+
+    void fixed_step(float dt);
+    void interpolate(float alpha);
+    std::span<const SceneContactEvent> events() const { return events_; }
+
+    PhysicsWorld& world() { return world_; }
+    const PhysicsWorld& world() const { return world_; }
+    const PhysicsBody* find(entt::entity e) const;
+
+    // Closest hit; `ignore` (optional) skips that entity's body or character.
+    bool raycast(const glm::vec3& origin, const glm::vec3& direction, float max_distance, std::uint8_t layers,
+                 entt::entity ignore, SceneRayHit& hit) const;
+    bool sphere_cast(const glm::vec3& origin, float radius, const glm::vec3& direction, float max_distance,
+                     std::uint8_t layers, entt::entity ignore, SceneRayHit& hit) const;
+
+    void collect_debug_lines(DebugLineList& out, const glm::vec3& center, float radius) const;
+
+    std::size_t error_count() const { return errors_; }
+
+private:
+    void create(entt::entity e);
+    // World matrix from the local transform and the parent's world matrix (valid even
+    // before the end-of-frame transform update).
+    glm::mat4 world_matrix(entt::entity e) const;
+    void write_pose(entt::entity e, PhysicsBody& pb, const glm::vec3& position, const glm::quat* rotation);
+    entt::entity entity_of(std::uint64_t user) const;
+    QueryFilter filter_for(std::uint8_t layers, entt::entity ignore) const;
+
+    Scene* scene_ = nullptr;
+    const CollisionMeshCache* meshes_ = nullptr;
+    const AssetManager* assets_ = nullptr;
+    PhysicsWorld world_;
+    std::vector<SceneContactEvent> events_;
+    std::size_t errors_ = 0;
+};
+
+// Decomposes an affine matrix into position, rotation and scale (no shear).
+void decompose_transform(const glm::mat4& m, glm::vec3& position, glm::quat& rotation, glm::vec3& scale);
+
+}  // namespace engine

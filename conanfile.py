@@ -34,6 +34,9 @@ class EngineConan(ConanFile):
         self.requires("sol2/3.5.0")            # MIT (Lua binding; engine/scripting only)
         # sol2/3.5.0 pins lua/5.4.6; force the newest 5.4 release (same API, bug fixes).
         self.requires("lua/5.4.8", force=True)  # MIT
+        # Phase 7: physics
+        # Debug engine builds: install it optimized, -s "joltphysics/*:build_type=Release" (README.md).
+        self.requires("joltphysics/5.6.0")     # MIT (engine/physics only)
 
     def layout(self):
         # Produces build/<BuildType>/ with generators in build/<BuildType>/generators.
