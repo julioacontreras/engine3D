@@ -235,6 +235,28 @@ void DebugOverlay::build_hud(std::string_view text, bool debug_windows) {
     ImGui::PopFont();
 }
 
+void DebugOverlay::build_physics_label(std::size_t lines, std::size_t drawn, bool truncated) {
+    const ImGuiIO& io = ImGui::GetIO();
+    ImGui::SetNextWindowPos(ImVec2(10.0f, io.DisplaySize.y - 10.0f), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+    ImGui::SetNextWindowBgAlpha(0.45f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                                   ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoInputs;
+    if (ImGui::Begin("Physics view", nullptr, flags)) {
+        if (drawn < lines) {
+            ImGui::Text("Physics view (F3): %zu of %zu%s lines", drawn, lines, truncated ? "+" : "");
+        } else if (truncated) {
+            ImGui::Text("Physics view (F3): %zu lines (capped)", lines);
+        } else {
+            ImGui::Text("Physics view (F3): %zu lines", lines);
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+}
+
 void DebugOverlay::build_stats_window(const FrameHistory& history, const OverlayInfo& info) {
     ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
     ImGui::SetNextWindowBgAlpha(0.65f);
@@ -365,6 +387,8 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::Checkbox("Frustum culling", &s.frustum_culling);
         ImGui::SameLine();
         ImGui::Checkbox("NaN check", &s.nan_check);
+        ImGui::Checkbox("Physics lines depth-tested", &s.physics_lines_depth_tested);
+        ImGui::SliderFloat("Physics line width", &s.physics_line_width, 1.0f, 4.0f, "%.1f px");
         ImGui::PopItemWidth();
     }
     ImGui::End();

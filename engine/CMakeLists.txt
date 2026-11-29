@@ -26,6 +26,7 @@ add_library(engine STATIC
     physics/ScenePhysics.cpp
     platform/Window.cpp
     rendering/Camera.cpp
+    rendering/DebugLineRenderer.cpp
     rendering/DebugOverlay.cpp
     rendering/Environment.cpp
     rendering/Renderer.cpp
@@ -182,6 +183,7 @@ endif()
 # Outputs land in <build>/engine/shaders/, next to the `engine` binary.
 set(ENGINE_SHADER_SOURCES
     rendering/shaders/bloom.slang
+    rendering/shaders/debug_lines.slang
     rendering/shaders/ibl_brdf_lut.slang
     rendering/shaders/ibl_convolve.slang
     rendering/shaders/ibl_equirect.slang

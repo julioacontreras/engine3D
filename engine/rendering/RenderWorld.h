@@ -19,10 +19,13 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string_view>
 #include <vector>
 
 #include <glm/glm.hpp>
+
+#include "physics/DebugLines.h"  // plain data (no physics-library types)
 
 namespace engine {
 
@@ -100,12 +103,22 @@ struct RenderWorld {
     // Text that scripts put on screen this frame (hud.text); lines separated by '\n'.
     // Points into the scene runtime's buffer; valid until the next frame is built.
     std::string_view overlay_text;
+    // Physics debug view (F3): world-space line segments drawn over the scene after tone
+    // mapping, colors 0xAABBGGRR display sRGB. Points into the scene runtime's list; valid
+    // until the next frame is built. `physics_debug_view` shows the "Physics view (F3)"
+    // label even when there are no lines; `debug_lines_truncated`: the producer dropped lines.
+    std::span<const DebugLine> debug_lines;
+    bool physics_debug_view = false;
+    bool debug_lines_truncated = false;
 
     void clear() {  // keeps capacity
         meshes.clear();
         lights.clear();
         has_camera = false;
         overlay_text = {};
+        debug_lines = {};
+        physics_debug_view = false;
+        debug_lines_truncated = false;
     }
 };
 

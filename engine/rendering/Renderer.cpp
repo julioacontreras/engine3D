@@ -205,6 +205,8 @@ bool Renderer::init(Window& window, const RendererDesc& desc) {
         ENGINE_LOG_ERROR("Debug overlay initialization failed");
         return false;
     }
+    if (!debug_lines_.init(*device_, pipelines_, output_format_)) return false;
+    content_scale_ = scale;
 
     const rhi::DeviceInfo info = device_->info();
     overlay_info_.backend = info.backend.data();
@@ -240,6 +242,7 @@ void Renderer::shutdown() {
     device_->wait_idle();
     hot_reload_.stop();
     overlay_.shutdown();
+    debug_lines_.shutdown(*device_);
     uniforms_.shutdown(*device_);
     instance_ring_.shutdown(*device_);
     uploads_.shutdown();  // waits for background work
@@ -2077,6 +2080,11 @@ void Renderer::record_output(rhi::CommandList& cmd, rhi::TextureHandle backbuffe
         cmd.set_sampler(0, linear_clamp_);
         cmd.draw(3);
     }
+    // Physics view lines over the tone-mapped image, under the overlay. The resolved image is
+    // unjittered, so the lines use the unjittered view-projection.
+    debug_lines_.record(cmd, uniforms_, frame_.unjittered_view_proj, output_width_, output_height_, depth_,
+                        render_width_, render_height_, settings_.physics_lines_depth_tested,
+                        settings_.physics_line_width * content_scale_);
     overlay_.record(cmd);
     cmd.end_render_pass();
 }
@@ -2104,6 +2112,11 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
             overlay_.build_settings_window(settings_);
         }
         overlay_.build_hud(world.overlay_text, show_debug_overlay_);
+        if (world.physics_debug_view) {
+            const std::size_t lines = world.debug_lines.size();
+            overlay_.build_physics_label(lines, std::min<std::size_t>(lines, DebugLineRenderer::kMaxLines),
+                                         world.debug_lines_truncated);
+        }
     }
     ensure_instance_capacity(instances_.size());
 
@@ -2125,6 +2138,7 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
     uniforms_.begin_frame(device_->frame_index());
     instance_ring_.begin_frame(device_->frame_index());
     overlay_.prepare(device_->frame_index(), uniforms_);
+    debug_lines_.prepare(*device_, device_->frame_index(), world.debug_lines);
 
     const std::uint32_t width = device_->swapchain_width(), height = device_->swapchain_height();
     if (width != output_width_ || height != output_height_ || settings_.anti_aliasing != applied_aa_ ||
