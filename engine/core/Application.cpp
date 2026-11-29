@@ -285,7 +285,7 @@ int Application::run() {
             if (session_->apply_pending()) upload_scene_assets();
             const std::uint32_t steps = fixed_.advance(timer_.delta_ns());
             for (std::uint32_t i = 0; i < steps; ++i) session_->fixed_update(fixed_.step_seconds());
-            session_->update(timer_.delta_seconds());
+            session_->update(timer_.delta_seconds(), fixed_.alpha());  // alpha: physics interpolation
             session_->build_render_world(render_world_);
         }
 

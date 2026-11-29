@@ -6,6 +6,8 @@
 #include "core/Log.h"
 #include "core/Profiler.h"
 #include "core/Time.h"
+#include "physics/ScenePhysics.h"
+#include "platform/Input.h"
 #include "scene/SceneSerializer.h"
 
 namespace engine {
@@ -24,17 +26,22 @@ bool GameSession::init(const GameSessionDesc& desc) {
 
     if (desc.start_scene.empty()) {
         ENGINE_LOG_INFO("No start_scene in game.json; running an empty scene");
+        start_physics();
         start_scripts();
         started_ = true;
     } else if (!begin_load(desc.start_scene, {})) {
         ENGINE_LOG_ERROR("The start scene {} did not load; running an empty scene. Fix the file and it reloads.",
                          desc.start_scene);
         scene_path_ = normalize_game_path(desc.start_scene);  // so a fixed file hot-reloads
+        start_physics();
         start_scripts();
         started_ = true;
     } else {
         assets_.update();
-        if (assets_.settled(pending_models(), std::span(&pending_->environment, 1))) activate_pending();
+        if (assets_.settled(pending_models(), std::span(&pending_->environment, 1)) &&
+            collision_meshes_.prepare(*pending_->scene, assets_, desc_.jobs)) {
+            activate_pending();
+        }
     }
 
     if (desc.hot_reload && !desc.game_folder.empty()) {
@@ -58,6 +65,7 @@ void GameSession::shutdown() {
     asset_watcher_.stop();
     drop_pending();
     scripts_.shutdown();
+    physics_.reset();
     if (scene_) release_assets(*scene_);
     assets_.release_environment(environment_);
     environment_ = {};
@@ -78,8 +86,56 @@ void GameSession::start_scripts() {
     ctx.scene_load_progress = [this] { return load_progress(); };
     ctx.set_mouse_captured = desc_.set_mouse_captured;
     ctx.overlay_text = &overlay_text_;
-    ctx.on_spawned = [this](entt::entity e) { acquire_assets(*scene_, e, "scene.spawn"); };
+    ctx.on_spawned = [this](entt::entity e) {
+        acquire_assets(*scene_, e, "scene.spawn");
+        if (physics_) physics_->add_entity(e);
+    };
+    ctx.physics = physics_.get();
     scripts_.init(*scene_, std::move(ctx));
+}
+
+void GameSession::start_physics() {
+    physics_ = std::make_unique<ScenePhysics>();
+    physics_->init(*scene_, &collision_meshes_, &assets_, desc_.jobs);
+    collision_meshes_.collect_unused();  // shapes only the previous scene used
+}
+
+void GameSession::dispatch_physics_events() {
+    for (const SceneContactEvent& ev : physics_->events()) {
+        switch (ev.type) {
+            case PhysicsEventType::CollisionBegin:
+                scripts_.on_collision(ev.a, ev.b, {ev.point, ev.normal, ev.speed});
+                scripts_.on_collision(ev.b, ev.a, {ev.point, -ev.normal, ev.speed});
+                break;
+            case PhysicsEventType::CollisionEnd:
+                scripts_.on_collision_end(ev.a, ev.b);
+                scripts_.on_collision_end(ev.b, ev.a);
+                break;
+            case PhysicsEventType::TriggerEnter:
+            case PhysicsEventType::TriggerExit: {
+                const bool enter = ev.type == PhysicsEventType::TriggerEnter;
+                scripts_.on_trigger(ev.a, ev.b, enter);
+                scripts_.on_trigger(ev.b, ev.a, enter);
+                break;
+            }
+        }
+    }
+}
+
+void GameSession::update_physics_debug_lines() {
+    physics_debug_lines_.clear();
+    if (!physics_debug_view_ || !physics_) return;
+    // Around the active camera (the lowest creation order), else the origin.
+    glm::vec3 center(0.0f);
+    std::uint64_t best = ~0ull;
+    for (auto [e, c, t, id] : scene_->registry().view<const Camera, const Transform, const EntityId>().each()) {
+        (void)e;
+        if (c.active && id.order < best) {
+            best = id.order;
+            center = t.world_position();
+        }
+    }
+    physics_->collect_debug_lines(physics_debug_lines_, center, 25.0f);
 }
 
 void GameSession::acquire_assets(Scene& scene, entt::entity e, std::string_view file) {
@@ -191,6 +247,7 @@ void GameSession::activate_pending() {
     ENGINE_PROFILE_FUNCTION();
     std::unique_ptr<Pending> p = std::move(pending_);
     scripts_.shutdown();  // on_destroy for the old scene's instances
+    physics_.reset();
     release_assets(*scene_);
     assets_.release_environment(environment_);
     assets_.collect_unused();
@@ -201,6 +258,7 @@ void GameSession::activate_pending() {
     scene_data_ = std::move(p->data);
     time_.elapsed = 0.0;
     time_.frame = 0;
+    start_physics();
     start_scripts();
     started_ = true;
     ENGINE_LOG_INFO("Scene {} active {:.1f} ms after the request: {} entities, {} models ({} assets alive, {:.1f} MB "
@@ -215,6 +273,7 @@ void GameSession::activate_pending() {
 bool GameSession::load_scene(const std::string& path, PropertyValue data) {
     if (!begin_load(path, std::move(data))) return false;
     assets_.wait_all();
+    while (!collision_meshes_.prepare(*pending_->scene, assets_, desc_.jobs)) collision_meshes_.wait();
     activate_pending();
     return true;
 }
@@ -295,7 +354,8 @@ bool GameSession::apply_pending() {
     }
     if (pending_) {
         assets_.update();  // inline loads (no job system) finished in begin_load
-        if (assets_.settled(pending_models(), std::span(&pending_->environment, 1))) {
+        if (assets_.settled(pending_models(), std::span(&pending_->environment, 1)) &&
+            collision_meshes_.prepare(*pending_->scene, assets_, desc_.jobs)) {
             activate_pending();
             return true;
         }
@@ -306,10 +366,19 @@ bool GameSession::apply_pending() {
 void GameSession::fixed_update(double step_seconds) {
     time_.fixed_delta = step_seconds;
     scripts_.fixed_update(step_seconds);
+    if (physics_) {
+        physics_->fixed_step(static_cast<float>(step_seconds));
+        dispatch_physics_events();
+    }
 }
 
-void GameSession::update(double dt) {
+void GameSession::update(double dt, double alpha) {
     ENGINE_PROFILE_SCOPE("Game update");
+    if (desc_.input != nullptr && desc_.input->key_pressed(Key::F3)) {
+        physics_debug_view_ = !physics_debug_view_;
+        ENGINE_LOG_INFO("Physics debug view {}", physics_debug_view_ ? "on (F3)" : "off (F3)");
+    }
+    if (physics_) physics_->interpolate(static_cast<float>(alpha));
     time_.delta = dt;
     time_.elapsed += dt;
     ++time_.frame;
@@ -318,6 +387,7 @@ void GameSession::update(double dt) {
     if (scene_->has_pending_destroy()) {
         scene_->flush_destroyed([this](entt::entity e) {
             scripts_.on_entity_destroyed(e);
+            if (physics_) physics_->remove_entity(e);
             if (MeshRenderer* m = scene_->registry().try_get<MeshRenderer>(e)) {
                 assets_.release_model(m->handle);
                 m->handle = {};
@@ -325,6 +395,7 @@ void GameSession::update(double dt) {
         });
     }
     scene_->update_transforms();
+    update_physics_debug_lines();
 }
 
 void GameSession::build_render_world(RenderWorld& out) const {
