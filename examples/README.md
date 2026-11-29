@@ -14,8 +14,9 @@ and common errors.
 - `sponza/`: the rendering reference scene (Phase 3): Sponza with a sky HDRI, sun shadows
   and KTX2 textures. `game.json` and `scenes/main.json` are in the repository; the assets are
   downloaded (below).
-- `collector/`: a first-person collector game (Phase 4): walk through Sponza and collect 12 floating
-  water bottles against the clock, then a win scene. Only JSON scenes and Lua scripts. **Needs
+- `collector/`: a first-person collector game (Phase 4, physics in Phase 7): walk through Sponza
+  (a solid level mesh; Space jumps) and collect 12 floating water bottles (triggers) against the
+  clock, then a win scene. Only JSON scenes and Lua scripts. **Needs
   `python3 -I tools/fetch_test_assets.py` first** (it copies Sponza, the sky and the bottle into
   the gitignored `collector/assets/`; run it after `--ktx` to get the KTX2 Sponza).
 
