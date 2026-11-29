@@ -134,17 +134,21 @@ void GameSession::dispatch_physics_events() {
 void GameSession::update_physics_debug_lines() {
     physics_debug_lines_.clear();
     if (!physics_debug_view_ || !physics_) return;
-    // Around the active camera (the lowest creation order), else the origin.
-    glm::vec3 center(0.0f);
+    ENGINE_PROFILE_SCOPE("Physics view lines");
+    // Seen from the active camera (the lowest creation order), else from the origin.
+    DebugViewParams params;
     std::uint64_t best = ~0ull;
     for (auto [e, c, t, id] : scene_->registry().view<const Camera, const Transform, const EntityId>().each()) {
         (void)e;
         if (c.active && id.order < best) {
             best = id.order;
-            center = t.world_position();
+            const glm::mat4& w = t.world();
+            params.eye = glm::vec3(w[3]);
+            params.forward = -glm::vec3(w[2]);  // cameras look along -Z
+            params.fov_y_radians = glm::radians(c.fov_y_degrees);
         }
     }
-    physics_->collect_debug_lines(physics_debug_lines_, center, 25.0f);
+    physics_->collect_debug_lines(physics_debug_lines_, params);
 }
 
 void GameSession::acquire_assets(Scene& scene, entt::entity e, std::string_view file) {

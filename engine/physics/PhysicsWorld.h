@@ -127,9 +127,15 @@ public:
     bool shape_cast(const ShapeDesc& shape, const glm::vec3& position, const glm::quat& rotation,
                     const glm::vec3& direction, float max_distance, RayHit& hit, const QueryFilter& filter = {}) const;
 
-    // Appends wireframes of every body and character to `out` (triangle edges; level
-    // meshes only within `radius` of `center`).
-    void collect_debug_lines(DebugLineList& out, const glm::vec3& center, float radius) const;
+    // Appends the physics view to `out` (see DebugLines.h): triggers, characters, dynamic
+    // and kinematic bodies, recent contacts and character ground normals always and whole;
+    // then static bodies near `params.eye` with what is left of out.max_lines (minus
+    // params.reserve_lines), static triangle meshes nearest first within the budget. The
+    // priority lines come last in the list. Keeps its buffers between calls (the first call
+    // allocates about 13 MB and gathers the level's triangles around the eye at once; later
+    // gathers, when the eye has moved, and the selection are spread over frames: see
+    // README.md, "Physics view"). Fills out.stats.
+    void collect_debug_lines(DebugLineList& out, const DebugViewParams& params) const;
 
     PhysicsStats stats() const;
 
