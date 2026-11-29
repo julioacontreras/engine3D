@@ -34,17 +34,22 @@
 #include <string>
 #include <vector>
 
+#include "rendering/Atmosphere.h"
 #include "rendering/Camera.h"
+#include "rendering/DebugLineRenderer.h"
 #include "rendering/DebugOverlay.h"
 #include "rendering/DrawCulling.h"
 #include "assets/TextureLoader.h"
 #include "rendering/Environment.h"
+#include "rendering/RenderGraph.h"
+#include "rendering/ScreenSpaceReflections.h"
 #include "rendering/RenderWorld.h"
 #include "rendering/ShaderTypes.h"
 #include "rendering/ShaderHotReload.h"
 #include "rendering/ShadowCascades.h"
 #include "rendering/UniformRing.h"
 #include "rendering/UploadQueue.h"
+#include "rendering/VolumetricFog.h"
 #include "rendering/rhi/Device.h"
 
 namespace engine {
@@ -263,6 +268,18 @@ private:
     // Starts the staged environment's precomputation (upload_.env).
     bool begin_environment(const RenderEnvironment& env);
     void apply_environment_lighting();
+    // ---- Atmosphere (Phase 6; README "Atmosphere and procedural sky") ------------------------
+    // Environment whose IBL lights the scene: the procedural sky's when the scene's sky is
+    // the atmosphere and its first IBL is ready, else the image's.
+    const Environment& lighting_environment() const;
+    // Sun direction the atmosphere starts from for an upload request.
+    glm::vec3 initial_sun_direction(const RenderEnvironment& env) const;
+    // Calibration of the procedural sky at commit (environment sun and sky luminance).
+    void apply_atmosphere_lighting(const glm::vec3& sun_direction);
+    // Per frame: this frame's AtmosphereData, the sun's color at the camera, and IBL rebuilds
+    // on the background queue when the sun moved.
+    void update_atmosphere(const glm::vec3& sun_direction);
+    gpu::AtmosphereData atmosphere_data(const glm::vec3& sun_direction) const;
     bool create_triangle();
     AaMode resolve_aa_mode(AntiAliasing requested) const;
     void start_hot_reload();
@@ -272,15 +289,41 @@ private:
     // model drawn once, so that the first frames of the loop do not pay for first use of
     // render targets, textures and pipelines on the GPU.
     void warm_up();
-    // Every pass up to (not including) the swapchain output.
+
+    // ---- Frame graph (RendererPasses.cpp; README "Render graph") ------------------------------
+    // Declares the frame's passes and resources for the current targets and settings and
+    // compiles the graph (transient targets, aliasing, barriers). Load, resize, or a setting
+    // that changes the set of passes; never in steady state.
+    bool build_frame_graph();
+    // Settings the compiled graph depends on (rebuilt when one changes).
+    struct GraphKey {
+        AaMode aa = AaMode::Taa;
+        bool ssao = true, bloom = true, alias = true;
+        bool atmosphere = false;
+        bool fog = false;
+        bool ssr = false;
+        bool lines_depth = false;  // the output pass samples scene depth (depth-tested physics lines)
+        friend bool operator==(const GraphKey&, const GraphKey&) = default;
+    };
+    GraphKey graph_key() const;
+    // Binds this frame's imported textures (histories, swapchain image).
+    void bind_frame_graph(rhi::TextureHandle backbuffer);
+    // Every pass up to (not including) the swapchain output, then the output pass.
     void record_scene(rhi::CommandList& cmd);
-    void record_shadows(rhi::CommandList& cmd);
-    void record_depth_prepass(rhi::CommandList& cmd);
-    void record_ssao(rhi::CommandList& cmd);
-    void record_forward(rhi::CommandList& cmd);
-    void record_resolve(rhi::CommandList& cmd);
-    void record_bloom(rhi::CommandList& cmd);
     void record_output(rhi::CommandList& cmd, rhi::TextureHandle backbuffer);
+    // Pass bodies (no barriers: the graph issues them).
+    void record_shadow_cascade(rhi::CommandList& cmd, std::uint32_t cascade);
+    void record_depth_prepass(rhi::CommandList& cmd);
+    void record_ssao_depth(rhi::CommandList& cmd);
+    void record_ssao_gtao(rhi::CommandList& cmd);
+    void record_ssao_blur(rhi::CommandList& cmd);
+    void record_forward(rhi::CommandList& cmd);
+    void record_taa(rhi::CommandList& cmd);
+    void record_exposure(rhi::CommandList& cmd);
+    void record_upscale(rhi::CommandList& cmd);
+    void record_bloom_down(rhi::CommandList& cmd, std::uint32_t level);
+    void record_bloom_up(rhi::CommandList& cmd, std::uint32_t level);
+    void record_output_pass(rhi::CommandList& cmd);
     void bind_material(rhi::CommandList& cmd, const GpuModel& model, const GpuMaterial& m, bool all_textures);
     void save_screenshot(rhi::CommandList& cmd, rhi::TextureHandle swapchain_texture);
     void fullscreen_pass(rhi::CommandList& cmd, rhi::TextureHandle target, rhi::LoadOp load, std::string_view label,
@@ -297,6 +340,8 @@ private:
 
     UniformRing uniforms_;
     DebugOverlay overlay_;
+    DebugLineRenderer debug_lines_;  // physics view (F3)
+    float content_scale_ = 1.0f;     // output pixels per window point
     FrameHistory history_;
     OrbitCamera camera_;
     OverlayInfo overlay_info_;
@@ -314,16 +359,23 @@ private:
     rhi::Format motion_format_ = rhi::Format::RG16Float;
     rhi::Format depth_format_ = rhi::Format::D32Float;
     rhi::Format bloom_format_ = rhi::Format::RG11B10Float;
+    // Frame-lifetime targets are render graph transients (handles valid while the graph is
+    // compiled); histories and the upscaler output persist across frames (imported).
+    RenderGraph graph_;
+    GraphKey graph_built_{};
+    RenderGraph::PassId output_pass_ = 0;  // first pass that needs the swapchain image
+    RenderGraph::ResourceId rg_backbuffer_ = RenderGraph::kInvalid, rg_taa_out_ = RenderGraph::kInvalid,
+                            rg_taa_prev_ = RenderGraph::kInvalid;
     rhi::TextureHandle hdr_color_;
     rhi::TextureHandle motion_;
     rhi::TextureHandle depth_;
     rhi::TextureHandle ssao_depth_, ssao_raw_, ssao_blurred_;
+    UniformRing::Allocation ssao_params_;  // this frame's SsaoParams (the three SSAO passes)
     std::array<rhi::TextureHandle, 2> taa_history_{};
     rhi::TextureHandle upscaled_;
     rhi::UpscalerHandle upscaler_;
     rhi::TextureHandle exposure_texture_;  // 1x1 R16F for the upscaler
     static constexpr std::uint32_t kMaxBloomLevels = 6;
-    rhi::TextureHandle bloom_;
     std::array<rhi::TextureHandle, kMaxBloomLevels> bloom_levels_{};  // one view per mip
     std::array<std::uint32_t, kMaxBloomLevels> bloom_width_{}, bloom_height_{};
     std::uint32_t bloom_level_count_ = 0;
@@ -415,6 +467,42 @@ private:
 
     // ---- Lighting -----------------------------------------------------------------------------
     Environment environment_;
+    Atmosphere atmosphere_;
+    bool atmosphere_mode_ = false;      // the committed scene's sky is the atmosphere
+    bool atmosphere_upload_ = false;    // the upload request's sky is the atmosphere (IBL built during it)
+    float hdri_blend_ = 0.0f;
+    float hdri_sky_luminance_ = 0.0f;   // the image's mean sky luminance (blend scale)
+    float atmosphere_sky_luminance_ = 0.0f;
+    RenderFog fog_;                      // the committed scene's fog
+    UniformRing::Allocation atmosphere_alloc_;  // this frame's AtmosphereData
+    rhi::TextureHandle sky_view_lut_;           // graph transient
+    // ---- Volumetric fog (README "Volumetric fog") ------------------------------------------
+    VolumetricFog fog_volume_;
+    rhi::TextureHandle fog_integrated_;         // graph transient
+    RenderGraph::ResourceId rg_fog_out_ = RenderGraph::kInvalid, rg_fog_prev_ = RenderGraph::kInvalid;
+    bool fog_history_valid_ = false;
+    glm::mat4 prev_view_{1.0f};
+    // The integrated fog volume to bind (a dummy when fog is off).
+    rhi::TextureHandle fog_volume_texture() const;
+    void prepare_fog();
+    // ---- Screen-space reflections (README "Screen-space reflections") ---------------------
+    ScreenSpaceReflections ssr_;
+    std::array<rhi::GraphicsPipelineHandle, static_cast<std::size_t>(PassKind::Count)> pbr_ssr_pipelines_{};
+    rhi::GraphicsPipelineHandle sky_ssr_pipeline_;
+    rhi::TextureHandle ssr_normals_, ssr_reflection_, ssr_hiz_, ssr_trace_;
+    std::array<rhi::TextureHandle, ScreenSpaceReflections::kMaxHizMips> ssr_hiz_mips_{};
+    RenderGraph::ResourceId rg_ssr_out_ = RenderGraph::kInvalid, rg_ssr_prev_ = RenderGraph::kInvalid;
+    bool ssr_history_valid_ = false;
+    rhi::TextureHandle ssr_previous_color_;  // last frame's resolved image (bound per frame)
+    void prepare_ssr();
+    std::uint64_t frames_rendered_ = 0;
+    glm::vec3 atmosphere_sun_color_{0.0f};  // sun illuminance at the camera this frame
+    // The environment image's own sun and sky (apply_environment_lighting), kept so a scene
+    // switch between sky modes can restore them without reloading the image.
+    bool image_sun_found_ = false;
+    glm::vec3 image_sun_direction_{0.0f, -1.0f, 0.0f};
+    glm::vec3 image_sun_illuminance_{0.0f};
+    float image_sky_luminance_ = 0.0f;
     glm::vec3 sun_direction_{0.0f, -1.0f, 0.0f};  // direction the light travels
     glm::vec3 sun_illuminance_{0.0f};
     bool sun_casts_shadows_ = true;
@@ -445,7 +533,10 @@ private:
     static constexpr std::uint32_t kTimingResolve = kShadowCascades + 3;
     static constexpr std::uint32_t kTimingBloom = kShadowCascades + 4;
     static constexpr std::uint32_t kTimingOutput = kShadowCascades + 5;
-    static constexpr std::size_t kPassGroups = 7;  // shadows, depth, SSAO, forward, resolve, bloom, output
+    static constexpr std::uint32_t kTimingVolumetrics = kShadowCascades + 6;
+    static constexpr std::uint32_t kTimingSsr = kShadowCascades + 7;
+    // shadows, depth, SSAO, forward, resolve, bloom, output, volumetrics (sky-view LUT + fog), SSR
+    static constexpr std::size_t kPassGroups = 9;
     std::array<double, kPassGroups> pass_sum_ms_{};
     std::uint32_t pass_frames_ = 0;
     std::array<float, kPassGroups> pass_smoothed_ms_{};  // overlay: moving average (~0.5 s)

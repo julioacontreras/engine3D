@@ -175,6 +175,7 @@ MTLTextureType to_mtl(TextureType t, std::uint32_t layers) {
         case TextureType::Texture2D: return MTLTextureType2D;
         case TextureType::Texture2DArray: return MTLTextureType2DArray;
         case TextureType::TextureCube: return layers > 6 ? MTLTextureTypeCubeArray : MTLTextureTypeCube;
+        case TextureType::Texture3D: return MTLTextureType3D;
     }
     return MTLTextureType2D;
 }
@@ -217,6 +218,10 @@ struct MetalPipeline {
 struct MetalComputePipeline {
     id<MTLComputePipelineState> state = nil;
     MTLSize thread_group_size = MTLSizeMake(1, 1, 1);
+};
+
+struct MetalHeap {
+    id<MTLHeap> heap = nil;
 };
 
 struct MetalUpscaler {
@@ -357,6 +362,10 @@ public:
         compute_pipelines_.remove(h, dead);
     }
     void destroy(UpscalerHandle h) override { remove(upscalers_, h); }
+    bool supports_placed_resources() const override { return true; }
+    MemoryRequirements texture_memory_requirements(const TextureDesc& desc) const override;
+    HeapHandle create_heap(const HeapDesc& desc) override;
+    void destroy(HeapHandle h) override { remove(heaps_, h); }
     UpscalerKind temporal_upscaler() const override { return upscaler_kind_; }
     UpscalerHandle create_upscaler(const UpscalerDesc& desc) override;
 
@@ -440,6 +449,9 @@ private:
     HandlePool<GraphicsPipelineHandle, MetalPipeline> pipelines_;
     HandlePool<ComputePipelineHandle, MetalComputePipeline> compute_pipelines_;
     HandlePool<UpscalerHandle, MetalUpscaler> upscalers_;
+    HandlePool<HeapHandle, MetalHeap> heaps_;
+    // Texture descriptor for create_texture and texture_memory_requirements (nil if invalid).
+    MTLTextureDescriptor* texture_descriptor(const TextureDesc& desc) const;
     std::mutex shader_mutex_;  // guards libraries_, pipelines_, compute_pipelines_
     UpscalerKind upscaler_kind_ = UpscalerKind::None;
 
@@ -917,6 +929,7 @@ MetalDevice::~MetalDevice() {
     libraries_.clear();
     samplers_.clear();
     textures_.clear();
+    heaps_.clear();
     buffers_.clear();
 }
 
@@ -1120,50 +1133,104 @@ BufferHandle MetalDevice::create_buffer(const BufferDesc& desc, const void* init
     }
 }
 
-TextureHandle MetalDevice::create_texture(const TextureDesc& desc, std::span<const TextureMipData> initial_data) {
+MTLTextureDescriptor* MetalDevice::texture_descriptor(const TextureDesc& desc) const {
+    const MTLPixelFormat pf = to_mtl_pixel(desc.format);
+    if (pf == MTLPixelFormatInvalid || desc.width == 0 || desc.height == 0 || desc.depth == 0 ||
+        desc.mip_levels == 0) {
+        ENGINE_LOG_ERROR("Metal: texture '{}' has an invalid description", desc.debug_name);
+        return nil;
+    }
+    if (desc.type == TextureType::TextureCube && (desc.array_layers % 6 != 0 || desc.width != desc.height)) {
+        ENGINE_LOG_ERROR("Metal: cube texture '{}' needs square faces and 6 layers", desc.debug_name);
+        return nil;
+    }
+    const bool single_layer = desc.type == TextureType::Texture2D || desc.type == TextureType::Texture3D;
+    if (desc.array_layers == 0 || (single_layer && desc.array_layers != 1) ||
+        (desc.type != TextureType::Texture3D && desc.depth != 1)) {
+        ENGINE_LOG_ERROR("Metal: texture '{}' has an invalid layer count or depth", desc.debug_name);
+        return nil;
+    }
+    if (!supports_format(desc.format)) {
+        ENGINE_LOG_ERROR("Metal: texture '{}': format {} is not supported on this GPU", desc.debug_name,
+                         format_name(desc.format));
+        return nil;
+    }
+    MTLTextureDescriptor* td = [MTLTextureDescriptor new];
+    td.pixelFormat = pf;
+    td.width = desc.width;
+    td.height = desc.height;
+    td.depth = desc.type == TextureType::Texture3D ? desc.depth : 1;
+    td.textureType = to_mtl(desc.type, desc.array_layers);
+    td.arrayLength = desc.type == TextureType::TextureCube ? desc.array_layers / 6 : desc.array_layers;
+    td.mipmapLevelCount = desc.mip_levels;
+    MTLTextureUsage usage = 0;
+    if (has_flag(desc.usage, TextureUsage::Sampled)) usage |= MTLTextureUsageShaderRead;
+    if (has_flag(desc.usage, TextureUsage::Storage)) usage |= MTLTextureUsageShaderWrite;
+    if (has_flag(desc.usage, TextureUsage::RenderTarget) || has_flag(desc.usage, TextureUsage::DepthStencil)) {
+        usage |= MTLTextureUsageRenderTarget;
+    }
+    td.usage = usage;
+    td.storageMode = has_flag(desc.usage, TextureUsage::Transient) ? MTLStorageModeMemoryless : MTLStorageModePrivate;
+    if (desc.heap.valid()) td.hazardTrackingMode = MTLHazardTrackingModeTracked;  // must match the heap
+    return td;
+}
+
+MemoryRequirements MetalDevice::texture_memory_requirements(const TextureDesc& desc) const {
     @autoreleasepool {
-        const MTLPixelFormat pf = to_mtl_pixel(desc.format);
-        if (pf == MTLPixelFormatInvalid || desc.width == 0 || desc.height == 0 || desc.mip_levels == 0) {
-            ENGINE_LOG_ERROR("Metal: texture '{}' has an invalid description", desc.debug_name);
+        MTLTextureDescriptor* td = texture_descriptor(desc);
+        if (td == nil) return {};
+        td.hazardTrackingMode = MTLHazardTrackingModeTracked;
+        const MTLSizeAndAlign sa = [device_ heapTextureSizeAndAlignWithDescriptor:td];
+        return {sa.size, std::max<std::uint64_t>(sa.align, 1)};
+    }
+}
+
+HeapHandle MetalDevice::create_heap(const HeapDesc& desc) {
+    @autoreleasepool {
+        if (desc.size == 0) {
+            ENGINE_LOG_ERROR("Metal: heap '{}' has size 0", desc.debug_name);
             return {};
         }
+        MTLHeapDescriptor* hd = [MTLHeapDescriptor new];
+        hd.type = MTLHeapTypePlacement;
+        hd.storageMode = MTLStorageModePrivate;
+        // Tracked: Metal orders accesses to the heap's resources (at heap granularity),
+        // which also protects aliased resources; the RHI's barriers stay no-ops.
+        hd.hazardTrackingMode = MTLHazardTrackingModeTracked;
+        hd.size = desc.size;
+        id<MTLHeap> heap = [device_ newHeapWithDescriptor:hd];
+        if (heap == nil) {
+            ENGINE_LOG_ERROR("Metal: heap '{}' ({} bytes) creation failed", desc.debug_name, desc.size);
+            return {};
+        }
+        if (!desc.debug_name.empty()) heap.label = to_ns(desc.debug_name);
+        return heaps_.insert(MetalHeap{heap});
+    }
+}
+
+TextureHandle MetalDevice::create_texture(const TextureDesc& desc, std::span<const TextureMipData> initial_data) {
+    @autoreleasepool {
         if (initial_data.size() > desc.mip_levels) {
             ENGINE_LOG_ERROR("Metal: texture '{}': more initial mips than mip levels", desc.debug_name);
             return {};
         }
-        if (desc.type == TextureType::TextureCube && (desc.array_layers % 6 != 0 || desc.width != desc.height)) {
-            ENGINE_LOG_ERROR("Metal: cube texture '{}' needs square faces and 6 layers", desc.debug_name);
-            return {};
+        MTLTextureDescriptor* td = texture_descriptor(desc);
+        if (td == nil) return {};
+        id<MTLTexture> tex = nil;
+        if (desc.heap.valid()) {
+            const MetalHeap* heap = heaps_.get(desc.heap);
+            if (heap == nullptr || !initial_data.empty() || has_flag(desc.usage, TextureUsage::Transient)) {
+                ENGINE_LOG_ERROR("Metal: placed texture '{}': invalid heap, initial data or memoryless usage",
+                                 desc.debug_name);
+                return {};
+            }
+            tex = [heap->heap newTextureWithDescriptor:td offset:desc.heap_offset];
+        } else {
+            tex = [device_ newTextureWithDescriptor:td];
         }
-        if (desc.array_layers == 0 || (desc.type == TextureType::Texture2D && desc.array_layers != 1)) {
-            ENGINE_LOG_ERROR("Metal: texture '{}' has an invalid layer count", desc.debug_name);
-            return {};
-        }
-        if (!supports_format(desc.format)) {
-            ENGINE_LOG_ERROR("Metal: texture '{}': format {} is not supported on this GPU", desc.debug_name,
-                             format_name(desc.format));
-            return {};
-        }
-        MTLTextureDescriptor* td = [MTLTextureDescriptor new];
-        td.pixelFormat = pf;
-        td.width = desc.width;
-        td.height = desc.height;
-        td.textureType = to_mtl(desc.type, desc.array_layers);
-        td.arrayLength = desc.type == TextureType::TextureCube ? desc.array_layers / 6 : desc.array_layers;
-        td.mipmapLevelCount = desc.mip_levels;
-        MTLTextureUsage usage = 0;
-        if (has_flag(desc.usage, TextureUsage::Sampled)) usage |= MTLTextureUsageShaderRead;
-        if (has_flag(desc.usage, TextureUsage::Storage)) usage |= MTLTextureUsageShaderWrite;
-        if (has_flag(desc.usage, TextureUsage::RenderTarget) || has_flag(desc.usage, TextureUsage::DepthStencil)) {
-            usage |= MTLTextureUsageRenderTarget;
-        }
-        td.usage = usage;
-        td.storageMode = has_flag(desc.usage, TextureUsage::Transient) ? MTLStorageModeMemoryless
-                                                                       : MTLStorageModePrivate;
-        id<MTLTexture> tex = [device_ newTextureWithDescriptor:td];
         if (tex == nil) {
-            ENGINE_LOG_ERROR("Metal: texture '{}' ({}x{} {}) creation failed", desc.debug_name, desc.width,
-                             desc.height, format_name(desc.format));
+            ENGINE_LOG_ERROR("Metal: texture '{}' ({}x{}x{} {}) creation failed", desc.debug_name, desc.width,
+                             desc.height, desc.depth, format_name(desc.format));
             return {};
         }
         if (!desc.debug_name.empty()) tex.label = to_ns(desc.debug_name);

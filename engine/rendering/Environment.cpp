@@ -46,6 +46,7 @@ bool IblShared::create(rhi::Device& device) {
     using namespace rhi;
     lib_equirect = device.load_shader_library("ibl_equirect");
     lib_convolve = device.load_shader_library("ibl_convolve");
+    lib_sky_capture = device.load_shader_library("ibl_sky_capture");
     const ShaderLibraryHandle lib_lut = device.load_shader_library("ibl_brdf_lut");
     auto pipeline = [&](ShaderLibraryHandle lib, std::string_view entry, std::string_view name) {
         ComputePipelineDesc d;
@@ -57,6 +58,7 @@ bool IblShared::create(rhi::Device& device) {
     equirect = pipeline(lib_equirect, "equirectToCubeMain", "IBL equirect to cube");
     irradiance = pipeline(lib_convolve, "irradianceMain", "IBL irradiance");
     prefilter = pipeline(lib_convolve, "prefilterMain", "IBL prefilter");
+    sky_capture = pipeline(lib_sky_capture, "computeMain", "IBL sky capture");
     const ComputePipelineHandle p_lut = pipeline(lib_lut, "brdfLutMain", "IBL BRDF LUT");
 
     SamplerDesc sd;
@@ -80,7 +82,8 @@ bool IblShared::create(rhi::Device& device) {
     const BufferHandle params = device.create_buffer(bd);
     void* mapped = device.mapped_data(params);
 
-    bool ok = equirect.valid() && irradiance.valid() && prefilter.valid() && p_lut.valid() && sampler.valid() &&
+    bool ok = equirect.valid() && irradiance.valid() && prefilter.valid() && sky_capture.valid() && p_lut.valid() &&
+              sampler.valid() &&
               brdf_lut.valid() && mapped != nullptr;
     double gpu_ms = 0.0;
     if (ok) {
@@ -117,8 +120,10 @@ void IblShared::destroy(rhi::Device& device) {
     d(equirect);
     d(irradiance);
     d(prefilter);
+    d(sky_capture);
     d(lib_equirect);
     d(lib_convolve);
+    d(lib_sky_capture);
     d(sampler);
     d(brdf_lut);
 }
@@ -149,6 +154,13 @@ Environment& Environment::operator=(Environment&& o) noexcept {
     env_mips_ = o.env_mips_;
     prefiltered_mips_ = std::exchange(o.prefiltered_mips_, 0);
     gpu_bytes_ = std::exchange(o.gpu_bytes_, 0);
+    procedural_ = o.procedural_;
+    atmosphere_ = o.atmosphere_;
+    transmittance_ = o.transmittance_;
+    multi_scattering_ = o.multi_scattering_;
+    hdri_cube_ = o.hdri_cube_;
+    irradiance_samples_ = o.irradiance_samples_;
+    prefilter_samples_ = o.prefilter_samples_;
     return *this;
 }
 
@@ -170,10 +182,26 @@ bool Environment::begin(rhi::Device& device, const IblShared& shared, const Imag
 
     // Cube faces match the source's resolution at the equator (width / 4).
     face_ = std::clamp(next_pow2(image.width / 4), 64u, 2048u);
-    env_mips_ = mip_count(face_);
+    procedural_ = false;
     const std::uint32_t prefilter_size = std::min(face_, 512u);
-    prefiltered_mips_ = std::min(kPrefilterMips, mip_count(prefilter_size));
+    bool ok = equirect_.valid();
+    create_cubes(device, prefilter_size, &ok);
+    if (!ok) {
+        ENGINE_LOG_ERROR("Environment: texture creation failed");
+        shutdown(device);
+        return false;
+    }
+    build_steps(prefilter_size, 1, kIrradianceSamples, kPrefilterSamples);
 
+    queue.enqueue_texture_rgb32f_as_rgba16f(owner, equirect_, image.width, image.height, image.pixels.data());
+    state_ = State::Uploading;
+    return true;
+}
+
+void Environment::create_cubes(rhi::Device& device, std::uint32_t prefilter_size, bool* ok) {
+    using namespace rhi;
+    env_mips_ = mip_count(face_);
+    prefiltered_mips_ = std::min(kPrefilterMips, mip_count(prefilter_size));
     auto cube = [&](std::uint32_t size, std::uint32_t mips, std::string_view name) {
         TextureDesc d;
         d.width = d.height = size;
@@ -200,36 +228,65 @@ bool Environment::begin(rhi::Device& device, const IblShared& shared, const Imag
         v.debug_name = "IBL storage view";
         return device.create_texture_view(v);
     };
-    bool ok = equirect_.valid() && environment_.valid() && irradiance_.valid() && prefiltered_.valid();
-    if (ok) {
+    *ok = *ok && environment_.valid() && irradiance_.valid() && prefiltered_.valid();
+    if (*ok) {
         env_view_ = array_view(environment_, 0);
         irradiance_view_ = array_view(irradiance_, 0);
         for (std::uint32_t m = 0; m < prefiltered_mips_; ++m) prefilter_views_.push_back(array_view(prefiltered_, m));
-        ok = env_view_.valid() && irradiance_view_.valid();
-        for (TextureHandle v : prefilter_views_) ok = ok && v.valid();
+        *ok = env_view_.valid() && irradiance_view_.valid();
+        for (TextureHandle v : prefilter_views_) *ok = *ok && v.valid();
     }
-    if (!ok) {
-        ENGINE_LOG_ERROR("Environment: texture creation failed");
-        shutdown(device);
-        return false;
-    }
+}
 
+void Environment::build_steps(std::uint32_t prefilter_size, std::uint32_t source_samples,
+                              std::uint32_t irradiance_samples, std::uint32_t prefilter_samples) {
     // The work, in GPU order. Each step runs one face; record() splits big ones into bands.
-    for (std::uint32_t f = 0; f < 6; ++f) steps_.push_back({Pass::Equirect, 0, f, face_, 1, 0.0f});
+    // clear() keeps the capacity: rebuilding a procedural environment allocates nothing.
+    irradiance_samples_ = irradiance_samples;
+    prefilter_samples_ = prefilter_samples;
+    steps_.clear();
+    next_step_ = 0;
+    next_row_ = 0;
+    for (std::uint32_t f = 0; f < 6; ++f) steps_.push_back({Pass::Equirect, 0, f, face_, source_samples, 0.0f});
     steps_.push_back({Pass::Mips, 0, 0, face_, 1, 0.0f});
     for (std::uint32_t f = 0; f < 6; ++f) {
-        steps_.push_back({Pass::Irradiance, 0, f, kIrradianceSize, kIrradianceSamples, 0.0f});
+        steps_.push_back({Pass::Irradiance, 0, f, kIrradianceSize, irradiance_samples, 0.0f});
     }
     for (std::uint32_t m = 0; m < prefiltered_mips_; ++m) {
         const std::uint32_t size = std::max(1u, prefilter_size >> m);
         const float roughness = static_cast<float>(m) / static_cast<float>(prefiltered_mips_ - 1);
         for (std::uint32_t f = 0; f < 6; ++f) {
-            steps_.push_back({Pass::Prefilter, m, f, size, m == 0 ? 1u : kPrefilterSamples, roughness});
+            steps_.push_back({Pass::Prefilter, m, f, size, m == 0 ? 1u : prefilter_samples, roughness});
         }
     }
+}
 
-    queue.enqueue_texture_rgb32f_as_rgba16f(owner, equirect_, image.width, image.height, image.pixels.data());
-    state_ = State::Uploading;
+bool Environment::begin_procedural(rhi::Device& device, const IblShared& shared, std::uint32_t face_size,
+                                   const gpu::AtmosphereData& data, rhi::TextureHandle transmittance,
+                                   rhi::TextureHandle multi_scattering, rhi::TextureHandle hdri_cube) {
+    brdf_lut_ = shared.brdf_lut;
+    if (!procedural_ || face_ != face_size || !environment_.valid()) {
+        shutdown(device);
+        face_ = face_size;
+        source_width_ = 0;
+        bool ok = true;
+        create_cubes(device, face_size, &ok);
+        if (!ok) {
+            ENGINE_LOG_ERROR("Environment: procedural sky texture creation failed");
+            shutdown(device);
+            return false;
+        }
+        procedural_ = true;
+        steps_.reserve(64);
+    }
+    atmosphere_ = data;
+    transmittance_ = transmittance;
+    multi_scattering_ = multi_scattering;
+    hdri_cube_ = hdri_cube;
+    // Cost weight of the capture: ~48 atmosphere steps per texel. A smooth sky needs far
+    // fewer convolution samples than a photographed one (filtered importance sampling).
+    build_steps(face_, 48, 128, 128);
+    state_ = State::Recording;
     return true;
 }
 
@@ -285,18 +342,18 @@ double Environment::record(UploadQueue& queue, const IblShared& shared, double m
         switch (s.pass) {
             case Pass::Equirect:
                 p = {{face_, source_width_, 0, 1}, {}, {s.face, next_row_, 0, 0}};
-                pipeline = shared.equirect;
+                pipeline = procedural_ ? shared.sky_capture : shared.equirect;
                 source = equirect_;
                 out = env_view_;
                 break;
             case Pass::Irradiance:
-                p = {{kIrradianceSize, face_, kIrradianceSamples, env_mips_}, {}, {s.face, next_row_, 0, 0}};
+                p = {{kIrradianceSize, face_, irradiance_samples_, env_mips_}, {}, {s.face, next_row_, 0, 0}};
                 pipeline = shared.irradiance;
                 source = environment_;
                 out = irradiance_view_;
                 break;
             case Pass::Prefilter:
-                p = {{s.size, face_, kPrefilterSamples, env_mips_},
+                p = {{s.size, face_, prefilter_samples_, env_mips_},
                      {s.roughness, 0.0f, 0.0f, 0.0f},
                      {s.face, next_row_, 0, 0}};
                 pipeline = shared.prefilter;
@@ -312,9 +369,22 @@ double Environment::record(UploadQueue& queue, const IblShared& shared, double m
         }
         cmd.set_compute_pipeline(pipeline);
         cmd.set_uniform_buffer(0, params.buffer, params.offset);
-        cmd.set_texture(0, source);
-        cmd.set_sampler(0, shared.sampler);
-        cmd.set_storage_texture(1, out);
+        if (procedural_ && s.pass == Pass::Equirect) {
+            // Sky capture: atmosphere parameters (b1), its LUTs and the optional HDRI.
+            UploadQueue::Span atmo;
+            if (!queue.allocate(sizeof(gpu::AtmosphereData), atmo)) break;
+            std::memcpy(atmo.data, &atmosphere_, sizeof(atmosphere_));
+            cmd.set_uniform_buffer(1, atmo.buffer, atmo.offset);
+            cmd.set_texture(0, transmittance_);
+            cmd.set_texture(1, multi_scattering_);
+            cmd.set_texture(2, hdri_cube_.valid() ? hdri_cube_ : transmittance_);
+            cmd.set_sampler(0, shared.sampler);
+            cmd.set_storage_texture(3, out);
+        } else {
+            cmd.set_texture(0, source);
+            cmd.set_sampler(0, shared.sampler);
+            cmd.set_storage_texture(1, out);
+        }
         cmd.dispatch(groups(s.size), groups(rows), 1);
         recorded += per_row * rows;
         next_row_ += rows;
@@ -349,6 +419,10 @@ void Environment::destroy_temporaries(rhi::Device& device) {
 
 void Environment::finish(rhi::Device& device) {
     if (state_ != State::Recorded) return;
+    if (procedural_) {  // keeps its views and step list for the next rebuild
+        state_ = State::Ready;
+        return;
+    }
     destroy_temporaries(device);
     state_ = State::Ready;
     ENGINE_LOG_INFO("Environment: {} source, cube {} ({} mips), irradiance {}, prefiltered {} mips; {:.1f} MB",

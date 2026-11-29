@@ -37,6 +37,9 @@ struct FrameData
     float4 renderSize;          // internal resolution: xy pixels, zw 1 / pixels
     float4 jitter;              // xy this frame's projection jitter in NDC units, zw previous frame's
     float4 aoParams;            // x SSAO enabled, y strength (power), z AO texture width, w height
+    float4 fogParams;           // x volumetric fog on, y first slice depth (m), z last (m), w 1 / log(z / y)
+    float4 fogGrid;             // xyz froxel grid size, w unused
+    float4 ssrParams;           // x SSR on (forward writes the SSR inputs), yzw unused
     Light lights[kMaxLights];
 };
 

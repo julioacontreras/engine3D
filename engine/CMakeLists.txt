@@ -25,14 +25,21 @@ add_library(engine STATIC
     physics/PhysicsWorld.cpp
     physics/ScenePhysics.cpp
     platform/Window.cpp
+    rendering/Atmosphere.cpp
     rendering/Camera.cpp
+    rendering/DebugLineRenderer.cpp
     rendering/DebugOverlay.cpp
     rendering/Environment.cpp
+    rendering/RenderGraph.cpp
     rendering/Renderer.cpp
+    rendering/RendererAtmosphere.cpp
+    rendering/RendererPasses.cpp
+    rendering/ScreenSpaceReflections.cpp
     rendering/ShaderHotReload.cpp
     rendering/ShadowCascades.cpp
     rendering/TemporalJitter.cpp
     rendering/UniformRing.cpp
+    rendering/VolumetricFog.cpp
     rendering/rhi/Device.cpp
     rendering/rhi/Types.cpp
     runtime/GameSession.cpp
@@ -181,15 +188,27 @@ endif()
 # ---- Shaders (Slang, compiled ahead of time) ---------------------------------------------
 # Outputs land in <build>/engine/shaders/, next to the `engine` binary.
 set(ENGINE_SHADER_SOURCES
+    rendering/shaders/atmosphere_multiscatter.slang
+    rendering/shaders/atmosphere_skyview.slang
+    rendering/shaders/atmosphere_transmittance.slang
     rendering/shaders/bloom.slang
+    rendering/shaders/debug_lines.slang
     rendering/shaders/ibl_brdf_lut.slang
     rendering/shaders/ibl_convolve.slang
+    rendering/shaders/fog_inject.slang
+    rendering/shaders/fog_integrate.slang
     rendering/shaders/ibl_equirect.slang
+    rendering/shaders/ibl_sky_capture.slang
     rendering/shaders/imgui.slang
     rendering/shaders/pbr.slang
     rendering/shaders/shadow.slang
     rendering/shaders/sky.slang
+    rendering/shaders/sky_atmosphere.slang
     rendering/shaders/ssao_blur.slang
+    rendering/shaders/ssr_composite.slang
+    rendering/shaders/ssr_hiz.slang
+    rendering/shaders/ssr_temporal.slang
+    rendering/shaders/ssr_trace.slang
     rendering/shaders/ssao_depth.slang
     rendering/shaders/ssao_gtao.slang
     rendering/shaders/taa.slang
@@ -200,8 +219,11 @@ engine_add_shaders(TARGET engine_runtime SOURCES ${ENGINE_SHADER_SOURCES})
 # Shared shader code (#include'd, not compiled on its own). engine_add_shaders() only
 # tracks each .slang file itself, so make every shader output depend on the includes too.
 set(ENGINE_SHADER_INCLUDES
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/atmosphere.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/common.slang
-    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ssao_common.slang)
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/fog_apply.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ssao_common.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ssr_common.slang)
 foreach(_shader IN LISTS ENGINE_SHADER_SOURCES)
     cmake_path(GET _shader STEM _stem)
     set(_outputs "${CMAKE_CURRENT_BINARY_DIR}/shaders/${_stem}.spv")

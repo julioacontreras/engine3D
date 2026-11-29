@@ -235,6 +235,28 @@ void DebugOverlay::build_hud(std::string_view text, bool debug_windows) {
     ImGui::PopFont();
 }
 
+void DebugOverlay::build_physics_label(std::size_t lines, std::size_t drawn, bool truncated) {
+    const ImGuiIO& io = ImGui::GetIO();
+    ImGui::SetNextWindowPos(ImVec2(10.0f, io.DisplaySize.y - 10.0f), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+    ImGui::SetNextWindowBgAlpha(0.45f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                                   ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoInputs;
+    if (ImGui::Begin("Physics view", nullptr, flags)) {
+        if (drawn < lines) {
+            ImGui::Text("Physics view (F3): %zu of %zu%s lines", drawn, lines, truncated ? "+" : "");
+        } else if (truncated) {
+            ImGui::Text("Physics view (F3): %zu lines (capped)", lines);
+        } else {
+            ImGui::Text("Physics view (F3): %zu lines", lines);
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+}
+
 void DebugOverlay::build_stats_window(const FrameHistory& history, const OverlayInfo& info) {
     ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
     ImGui::SetNextWindowBgAlpha(0.65f);
@@ -342,6 +364,15 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::SameLine();
         ImGui::SliderFloat("SSAO strength", &s.ssao_strength, 0.0f, 3.0f, "%.2f");
         ImGui::SliderFloat("SSAO radius", &s.ssao_radius, 0.005f, 3.0f, "%.3f", ImGuiSliderFlags_Logarithmic);
+        ImGui::SeparatorText("Phase 6");
+        ImGui::Checkbox("Volumetric fog", &s.fog);
+        ImGui::SliderFloat("Fog density", &s.fog_density, 0.0f, 0.1f, "%.4f /m", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("Fog anisotropy", &s.fog_anisotropy, -0.9f, 0.9f, "%.2f");
+        ImGui::SliderFloat("Fog range", &s.fog_range, 8.0f, 200.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+        ImGui::Checkbox("Screen-space reflections", &s.ssr);
+        ImGui::SliderFloat("SSR max roughness", &s.ssr_max_roughness, 0.05f, 1.0f, "%.2f");
+        ImGui::SliderFloat("SSR intensity", &s.ssr_intensity, 0.0f, 1.0f, "%.2f");
+        ImGui::SliderFloat("SSR thickness", &s.ssr_thickness, 0.01f, 2.0f, "%.2f m", ImGuiSliderFlags_Logarithmic);
         ImGui::SeparatorText("Lighting");
         ImGui::SliderFloat("IBL intensity", &s.ibl_intensity, 0.0f, 4.0f, "%.2f");
         ImGui::SliderFloat("Sun intensity", &s.sun_intensity, 0.0f, 4.0f, "%.2f");
@@ -360,11 +391,14 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::SeparatorText("Debug");
         static const char* kViews[] = {"Lit",        "Base color", "Normals",     "Roughness / metallic",
                                        "Material AO", "Sun shadow", "SSAO",       "Combined AO",
-                                       "Motion vectors"};
+                                       "Motion vectors", "Screen-space reflections"};
         ImGui::Combo("View", &s.debug_view, kViews, IM_ARRAYSIZE(kViews));
         ImGui::Checkbox("Frustum culling", &s.frustum_culling);
         ImGui::SameLine();
         ImGui::Checkbox("NaN check", &s.nan_check);
+        ImGui::Checkbox("Physics lines depth-tested", &s.physics_lines_depth_tested);
+        ImGui::Checkbox("Alias transient targets", &s.alias_transients);
+        ImGui::SliderFloat("Physics line width", &s.physics_line_width, 1.0f, 4.0f, "%.1f px");
         ImGui::PopItemWidth();
     }
     ImGui::End();
