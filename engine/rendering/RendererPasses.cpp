@@ -111,7 +111,7 @@ bool Renderer::build_frame_graph() {
         ssr_hiz = g.create_texture("SSR Hi-Z", texture_2d(ssr_.width(), ssr_.height(), rhi::Format::R32Float,
                                                           U::Storage | U::Sampled, ssr_.hiz_mips()));
         static constexpr std::array<std::string_view, ScreenSpaceReflections::kMaxHizMips> kHizNames = {
-            "Hi-Z mip 0", "Hi-Z mip 1", "Hi-Z mip 2", "Hi-Z mip 3", "Hi-Z mip 4", "Hi-Z mip 5", "Hi-Z mip 6", "Hi-Z mip 7"};
+            "Hi-Z mip 0", "Hi-Z mip 1", "Hi-Z mip 2", "Hi-Z mip 3", "Hi-Z mip 4"};
         for (std::uint32_t m = 0; m < ssr_.hiz_mips(); ++m) {
             rhi::TextureViewDesc v;
             v.base_mip = m;

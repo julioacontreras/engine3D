@@ -63,7 +63,10 @@ void computeMain(uint3 id : SV_DispatchThreadID)
     if (dot(R, N) <= 0.02) R = reflect(-V, N);
 
     // Ray in screen space: x, y in Hi-Z mip-0 pixels, z device depth (affine in screen space).
-    float maxDistance = ssr.params.z;
+    // Rough reflections are blurry and faint: shorter rays and fewer steps for them (most of
+    // the cost is in the rough surfaces that cover most of the screen).
+    float roughFraction = saturate(roughness / maxRoughness);
+    float maxDistance = ssr.params.z * lerp(1.0, 0.35, roughFraction);
     float4 c0 = mul(frame.viewProj, float4(world, 1.0));
     float4 cDir = mul(frame.viewProj, float4(R, 0.0));
     // Keep the end point in front of the camera (w = view depth).
@@ -88,7 +91,7 @@ void computeMain(uint3 id : SV_DispatchThreadID)
     float tCur = (1.0 + ign(float2(id.xy) + 3.0, ssr.frame.x)) / length(delta.xy);  // skip the own texel
     bool hit = false;
     float tHit = 0.0;
-    uint maxIterations = uint(ssr.hiz.y);
+    uint maxIterations = uint(lerp(ssr.hiz.y, ssr.hiz.y * 0.4, roughFraction));
     float2 dirSign = select(delta.xy >= 0.0, 1.0, 0.0);
     for (uint i = 0; i < maxIterations && tCur < tEnd; ++i)
     {

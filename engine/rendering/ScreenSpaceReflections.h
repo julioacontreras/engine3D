@@ -34,7 +34,9 @@ struct SsrParams {
 
 class ScreenSpaceReflections {
 public:
-    static constexpr std::uint32_t kMaxHizMips = 8;
+    // Five levels (1/2 .. 1/32 of the internal resolution): each mip is a compute pass with a
+    // fixed cost, and rays rarely skip more than 16 Hi-Z texels at once.
+    static constexpr std::uint32_t kMaxHizMips = 5;
     static constexpr rhi::Format kNormalFormat = rhi::Format::RG16Float;
     static constexpr rhi::Format kReflectionFormat = rhi::Format::RGBA8Unorm;
 
