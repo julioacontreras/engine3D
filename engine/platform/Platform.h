@@ -61,6 +61,7 @@ private:
     bool initialized_ = false;
     bool minimized_ = false;
     bool window_exposed_ = false;
+    bool relative_motion_seen_ = false;  // a relative-mode motion arrived since it turned on
 };
 
 }  // namespace engine
