@@ -1,5 +1,6 @@
-// SSAO pass 1: half-resolution linear view depth from the depth prepass (reverse Z,
-// infinite far plane: z = near / depth). Each output texel takes the same one of its 2x2
+// SSAO pass 1: half-resolution linear view depth from the depth prepass (reverse Z:
+// z = near / (depth * (1 - near / far) + near / far), which is near / depth for an
+// infinite far plane). Each output texel takes the same one of its 2x2
 // source texels (the top-left), so a sloped plane stays a plane. (A checkerboard of
 // nearest/farthest texels keeps both sides of silhouettes but turns sloped surfaces into
 // a sub-pixel zigzag that the horizon search reads as occlusion: flat floors went grey.)
@@ -14,7 +15,8 @@
 
 float linearize(float d)
 {
-    return d > 0.0 ? params.proj.z / d : kSkyDepth;
+    float k = params.depth.x;
+    return d > 0.0 ? params.proj.z / (d * (1.0 - k) + k) : kSkyDepth;
 }
 
 [shader("compute")]

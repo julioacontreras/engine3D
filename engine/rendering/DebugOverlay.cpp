@@ -77,6 +77,10 @@ bool DebugOverlay::init(rhi::Device& device, rhi::Format color_format, rhi::Form
     ImFontConfig font;
     font.SizePixels = std::round(13.0f * scale);
     io.Fonts->AddFontDefault(&font);
+    // HUD font: the same face baked at 26 points, so large game text stays crisp.
+    ImFontConfig hud;
+    hud.SizePixels = std::round(26.0f * scale);
+    hud_font_ = io.Fonts->AddFontDefault(&hud);
     ImGui::GetStyle().FontScaleMain = 1.0f / scale;
     ImGui::StyleColorsDark();
     ImGui::GetStyle().WindowRounding = 4.0f;
@@ -192,19 +196,43 @@ void DebugOverlay::begin_frame(const Input& input, float dt, float width_points,
 
 bool DebugOverlay::wants_mouse() const { return context_ != nullptr && ImGui::GetIO().WantCaptureMouse; }
 
-void DebugOverlay::build_text_window(std::string_view text) {
+void DebugOverlay::build_hud(std::string_view text, bool debug_windows) {
     if (text.empty()) return;
     const ImGuiIO& io = ImGui::GetIO();
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, 10.0f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
-    ImGui::SetNextWindowBgAlpha(0.55f);
+    auto* font = static_cast<ImFont*>(hud_font_);
+    ImGui::PushFont(font, font != nullptr ? font->LegacySize : 0.0f);
+    // Panel width from the text, to decide whether it clears the stats window.
+    const ImVec2 text_size = ImGui::CalcTextSize(text.data(), text.data() + text.size());
+    const ImVec2 padding(18.0f, 8.0f);
+    const float width = text_size.x + 2.0f * padding.x;
+    const float left = io.DisplaySize.x * 0.5f - width * 0.5f;
+    float top = 14.0f;
+    if (debug_windows && stats_visible_ && left < stats_right_ + 10.0f) top = stats_bottom_ + 10.0f;
+
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, top), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+    ImGui::SetNextWindowBgAlpha(0.35f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, padding);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
                                    ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoInputs;
-    if (ImGui::Begin("Script text", nullptr, flags)) {
-        ImGui::SetWindowFontScale(1.5f);
-        ImGui::TextUnformatted(text.data(), text.data() + text.size());
+    if (ImGui::Begin("Game HUD", nullptr, flags)) {
+        // Centre each line in the panel.
+        const char* begin = text.data();
+        const char* end = text.data() + text.size();
+        while (begin < end) {
+            const char* line_end = begin;
+            while (line_end < end && *line_end != '\n') ++line_end;
+            const float line_width = ImGui::CalcTextSize(begin, line_end).x;
+            ImGui::SetCursorPosX(padding.x + (text_size.x - line_width) * 0.5f);
+            ImGui::TextUnformatted(begin, line_end);
+            begin = line_end + 1;
+        }
     }
     ImGui::End();
+    ImGui::PopStyleVar(3);
+    ImGui::PopFont();
 }
 
 void DebugOverlay::build_stats_window(const FrameHistory& history, const OverlayInfo& info) {
@@ -213,12 +241,14 @@ void DebugOverlay::build_stats_window(const FrameHistory& history, const Overlay
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
                                    ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove;
+    stats_visible_ = false;
     if (ImGui::Begin("Frame stats", nullptr, flags)) {
         const float cpu_avg = history.cpu_average();
         ImGui::Text("%s | %s", info.backend, info.device);
         ImGui::Text("Output %u x %u px | render %u x %u px | %s", info.width, info.height, info.render_width,
                     info.render_height, info.anti_aliasing);
-        ImGui::Text("%u triangles | %u draws | %u shadow draws", info.triangles, info.draws, info.shadow_draws);
+        ImGui::Text("%u triangles | %u draws | %u shadow draws | %s", info.triangles, info.draws, info.shadow_draws,
+                    info.camera);
         if (info.model[0] != '\0') ImGui::Text("%s", info.model);
         if (info.environment[0] != '\0') ImGui::Text("Environment: %s", info.environment);
         ImGui::Text("GPU memory %.0f MB (material textures %.0f MB, %s)", info.gpu_memory_mb,
@@ -235,7 +265,11 @@ void DebugOverlay::build_stats_window(const FrameHistory& history, const Overlay
         if (info.pass_count > 0) {
             for (std::size_t i = 0; i < info.pass_count; ++i) {
                 if (i > 0) ImGui::SameLine();
-                ImGui::TextDisabled("%s %.2f", info.pass_names[i], info.pass_ms[i]);
+                if (info.pass_ms[i] >= 0.0f) {
+                    ImGui::TextDisabled("%s %.2f", info.pass_names[i], info.pass_ms[i]);
+                } else {
+                    ImGui::TextDisabled("%s -", info.pass_names[i]);  // not measured (no draws)
+                }
             }
         }
 
@@ -250,7 +284,12 @@ void DebugOverlay::build_stats_window(const FrameHistory& history, const Overlay
         const ImVec2 max = ImGui::GetItemRectMax();
         const float y = max.y - (max.y - min.y) * (16.6f / kMaxMs);
         ImGui::GetWindowDrawList()->AddLine(ImVec2(min.x, y), ImVec2(max.x, y), IM_COL32(255, 80, 80, 160));
-        ImGui::TextDisabled("red line: 16.6 ms   drag: orbit   wheel: zoom   F: frame");
+        ImGui::TextDisabled("red line: 16.6 ms   F1: hide overlay");
+        ImGui::TextDisabled("orbit camera: drag, wheel, WASDQE, F frame   F2: debug camera (debug builds)");
+        const ImVec2 pos = ImGui::GetWindowPos(), extent = ImGui::GetWindowSize();
+        stats_right_ = pos.x + extent.x;
+        stats_bottom_ = pos.y + extent.y;
+        stats_visible_ = true;
     }
     ImGui::End();
 }

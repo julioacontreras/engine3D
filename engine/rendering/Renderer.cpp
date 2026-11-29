@@ -48,24 +48,23 @@ glm::vec3 offset_direction(const glm::vec3& dir, float elevation_deg, float azim
     return -glm::normalize(s);
 }
 
-// Frustum planes (ax + by + cz + d >= 0 inside) from a reverse-Z, infinite-far
-// view-projection matrix: left, right, bottom, top, near.
-std::array<glm::vec4, 5> frustum_planes(const glm::mat4& m) {
-    const glm::vec4 r0(m[0][0], m[1][0], m[2][0], m[3][0]);
-    const glm::vec4 r1(m[0][1], m[1][1], m[2][1], m[3][1]);
-    const glm::vec4 r2(m[0][2], m[1][2], m[2][2], m[3][2]);
-    const glm::vec4 r3(m[0][3], m[1][3], m[2][3], m[3][3]);
-    std::array<glm::vec4, 5> p = {r3 + r0, r3 - r0, r3 + r1, r3 - r1, r3 - r2};  // near: z <= w
-    for (glm::vec4& plane : p) plane /= glm::length(glm::vec3(plane));
-    return p;
-}
+// Initial capacities of the per-frame lists. Growth past them is logged (it allocates in
+// the frame loop); scene load reserves more when the scene's models need it.
+constexpr std::size_t kInitialInstances = 512;
+constexpr std::size_t kInitialDraws = 2048;
 
-bool box_visible(const std::array<glm::vec4, 5>& planes, const glm::vec3& bmin, const glm::vec3& bmax) {
-    for (const glm::vec4& p : planes) {
-        const glm::vec3 v(p.x >= 0.0f ? bmax.x : bmin.x, p.y >= 0.0f ? bmax.y : bmin.y, p.z >= 0.0f ? bmax.z : bmin.z);
-        if (p.x * v.x + p.y * v.y + p.z * v.z + p.w < 0.0f) return false;
-    }
-    return true;
+float luminance(const glm::vec3& c) { return 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b; }
+
+gpu::Light make_gpu_light(const glm::vec3& position, const glm::vec3& direction, const glm::vec3& color_intensity,
+                          float range, bool spot, float inner_cone, float outer_cone) {
+    gpu::Light g{};
+    g.position_range = glm::vec4(position, range);
+    g.color = glm::vec4(color_intensity, 0.0f);
+    g.direction_type = glm::vec4(direction, spot ? 1.0f : 0.0f);
+    const float cos_outer = std::cos(outer_cone), cos_inner = std::cos(inner_cone);
+    const float scale = 1.0f / std::max(0.001f, cos_inner - cos_outer);
+    g.spot = glm::vec4(scale, -cos_outer * scale, 0.0f, 0.0f);
+    return g;
 }
 
 const char* transcode_name(TranscodeTarget t) {
@@ -87,34 +86,43 @@ namespace {
 // Development overrides read once at init (until game.json / command-line options exist
 // for them): ENGINE_AA = off | taa | upscaler (or metalfx), ENGINE_RENDER_SCALE = 0.34..1,
 // ENGINE_BLOOM = 0 | 1, ENGINE_SSAO = 0 | 1, ENGINE_DEBUG_VIEW = n (overlay debug view),
-// ENGINE_CAMERA_MOTION = 1 (slow automatic orbit, for judging TAA ghosting).
-void apply_environment_overrides(RenderSettings& s) {
+// ENGINE_CAMERA_MOTION = 1 (slow automatic orbit, for judging TAA ghosting),
+// ENGINE_DEBUG_OVERLAY = 0 | 1 (debug overlay visible at start).
+struct StartupSettings {
+    bool show_debug_overlay = true;
+};
+
+void apply_environment_overrides(RenderSettings& rs, StartupSettings& s) {
     if (const char* aa = std::getenv("ENGINE_AA"); aa != nullptr) {
         const std::string_view v(aa);
-        if (v == "off") s.anti_aliasing = AntiAliasing::Off;
-        if (v == "taa") s.anti_aliasing = AntiAliasing::Taa;
-        if (v == "upscaler" || v == "metalfx") s.anti_aliasing = AntiAliasing::TemporalUpscaler;
+        if (v == "off") rs.anti_aliasing = AntiAliasing::Off;
+        if (v == "taa") rs.anti_aliasing = AntiAliasing::Taa;
+        if (v == "upscaler" || v == "metalfx") rs.anti_aliasing = AntiAliasing::TemporalUpscaler;
         ENGINE_LOG_INFO("ENGINE_AA={} (development override)", v);
     }
     if (const char* scale = std::getenv("ENGINE_RENDER_SCALE"); scale != nullptr) {
         const float v = std::strtof(scale, nullptr);
-        if (v > 0.0f) s.render_scale = v;
-        ENGINE_LOG_INFO("ENGINE_RENDER_SCALE={:.3f} (development override)", s.render_scale);
+        if (v > 0.0f) rs.render_scale = v;
+        ENGINE_LOG_INFO("ENGINE_RENDER_SCALE={:.3f} (development override)", rs.render_scale);
     }
     if (const char* bloom = std::getenv("ENGINE_BLOOM"); bloom != nullptr) {
-        s.bloom = bloom[0] != '0';
-        ENGINE_LOG_INFO("ENGINE_BLOOM={} (development override)", s.bloom ? 1 : 0);
+        rs.bloom = bloom[0] != '0';
+        ENGINE_LOG_INFO("ENGINE_BLOOM={} (development override)", rs.bloom ? 1 : 0);
     }
     if (const char* ssao = std::getenv("ENGINE_SSAO"); ssao != nullptr) {
-        s.ssao = ssao[0] != '0';
-        ENGINE_LOG_INFO("ENGINE_SSAO={} (development override)", s.ssao ? 1 : 0);
+        rs.ssao = ssao[0] != '0';
+        ENGINE_LOG_INFO("ENGINE_SSAO={} (development override)", rs.ssao ? 1 : 0);
     }
     if (const char* view = std::getenv("ENGINE_DEBUG_VIEW"); view != nullptr) {
-        s.debug_view = std::atoi(view);
-        ENGINE_LOG_INFO("ENGINE_DEBUG_VIEW={} (development override)", s.debug_view);
+        rs.debug_view = std::atoi(view);
+        ENGINE_LOG_INFO("ENGINE_DEBUG_VIEW={} (development override)", rs.debug_view);
+    }
+    if (const char* overlay = std::getenv("ENGINE_DEBUG_OVERLAY"); overlay != nullptr) {
+        s.show_debug_overlay = overlay[0] != '0';
+        ENGINE_LOG_INFO("ENGINE_DEBUG_OVERLAY={} (development override)", s.show_debug_overlay ? 1 : 0);
     }
     if (const char* motion = std::getenv("ENGINE_CAMERA_MOTION"); motion != nullptr && motion[0] == '1') {
-        s.camera_motion_test = true;
+        rs.camera_motion_test = true;
         ENGINE_LOG_INFO("ENGINE_CAMERA_MOTION=1 (development override): camera orbits slowly");
     }
 }
@@ -139,7 +147,10 @@ bool Renderer::init(Window& window, const RendererDesc& desc) {
     allow_screenshots_ = desc.allow_screenshots;
     settings_.anti_aliasing = desc.anti_aliasing;
     settings_.render_scale = desc.render_scale;
-    apply_environment_overrides(settings_);
+    StartupSettings startup;
+    startup.show_debug_overlay = desc.show_debug_overlay;
+    apply_environment_overrides(settings_, startup);
+    show_debug_overlay_ = startup.show_debug_overlay;
 
     rhi::DeviceDesc dd;
     dd.shader_dir = fs::executable_directory() / "shaders";
@@ -164,6 +175,12 @@ bool Renderer::init(Window& window, const RendererDesc& desc) {
     if (!device_->create_swapchain(sd)) return false;
 
     if (!uniforms_.init(*device_, kUniformBytesPerFrame)) return false;
+    if (!instance_ring_.init(*device_, kInitialInstances * device_->uniform_buffer_alignment(), "Instance ring")) {
+        return false;
+    }
+    instances_.reserve(kInitialInstances);
+    main_draws_.reserve(kInitialDraws);
+    for (auto& list : shadow_draws_) list.reserve(kInitialDraws);
     if (!create_shadow_map()) return false;
     if (!create_pipelines()) return false;
     if (!create_default_textures()) return false;
@@ -208,11 +225,10 @@ void Renderer::shutdown() {
     hot_reload_.stop();
     overlay_.shutdown();
     uniforms_.shutdown(*device_);
+    instance_ring_.shutdown(*device_);
     environment_.shutdown(*device_);
-    for (rhi::TextureHandle t : textures_) device_->destroy(t);
-    textures_.clear();
-    materials_.clear();
-    draws_.clear();
+    for (GpuModel& m : models_) unload_model(m);
+    models_.clear();
     destroy_render_targets();
     pipelines_.destroy_all(*device_);
     auto destroy = [&](auto& h) {
@@ -220,9 +236,7 @@ void Renderer::shutdown() {
         h = {};
     };
     for (auto& v : shadow_layers_) destroy(v);
-    destroy(vertex_buffer_);
-    destroy(index_buffer_);
-    destroy(material_buffer_);
+    destroy(triangle_buffer_);
     destroy(white_srgb_);
     destroy(white_linear_);
     destroy(flat_normal_);
@@ -636,39 +650,41 @@ bool Renderer::load_environment(const std::filesystem::path& path, float rotatio
                         "light",
                         sun.peak_luminance, sun.sky_luminance);
     }
-    // Base exposure: a white Lambertian surface lit by the sun and the sky maps to ~1.
-    const float sun_lum = 0.2126f * sun_illuminance_.r + 0.7152f * sun_illuminance_.g + 0.0722f * sun_illuminance_.b;
-    const float white_radiance = (sun_lum + kPi * sun.sky_luminance) / kPi;
-    base_exposure_ev_ = white_radiance > 0.0f ? -std::log2(white_radiance) : 0.0f;
+    env_sun_direction_ = sun_direction_;
+    env_sun_illuminance_ = sun_illuminance_;
+    env_sky_luminance_ = sun.sky_luminance;
 
     return environment_.init(*device_, image);
 }
 
-bool Renderer::load_model(const std::filesystem::path& path) {
+bool Renderer::load_model(const RenderModelAsset& asset, GpuModel& out) {
     ENGINE_PROFILE_FUNCTION();
     GltfLoadOptions options;
     options.transcode_target = choose_transcode_target(device_->supports_format(rhi::Format::ASTC4x4Srgb),
                                                        device_->supports_format(rhi::Format::BC7Srgb));
     ModelData model;
     std::string error;
-    if (!load_gltf_model(path, options, model, error)) {
-        ENGINE_LOG_ERROR("Preview model {}: {}", path.string(), error);
+    if (!load_gltf_model(asset.path, options, model, error)) {
+        ENGINE_LOG_ERROR("Model {}: {}; its instances are not drawn", asset.path.string(), error);
         return false;
     }
+    out.id = asset.id;
+    out.path = asset.path;
+    out.label = asset.path.filename().string();
 
     rhi::BufferDesc vb;
     vb.size = model.vertices.size() * sizeof(MeshVertex);
     vb.usage = rhi::BufferUsage::Vertex;
     vb.debug_name = "Model vertices";
-    vertex_buffer_ = device_->create_buffer(vb, model.vertices.data());
+    out.vertex_buffer = device_->create_buffer(vb, model.vertices.data());
     rhi::BufferDesc ib;
     ib.size = model.indices.size() * sizeof(std::uint32_t);
     ib.usage = rhi::BufferUsage::Index;
     ib.debug_name = "Model indices";
-    index_buffer_ = device_->create_buffer(ib, model.indices.data());
-    if (!vertex_buffer_.valid() || !index_buffer_.valid()) return false;
+    out.index_buffer = device_->create_buffer(ib, model.indices.data());
+    if (!out.vertex_buffer.valid() || !out.index_buffer.valid()) return false;
 
-    textures_.reserve(model.textures.size());
+    out.textures.reserve(model.textures.size());
     std::uint32_t compressed = 0;
     for (const TextureData& t : model.textures) {
         if (rhi::format_is_compressed(t.format)) ++compressed;
@@ -685,28 +701,28 @@ bool Renderer::load_model(const std::filesystem::path& path) {
             mips.reserve(t.mips.size());
             for (const auto& mip : t.mips) mips.push_back({mip.data(), 0});
             h = device_->create_texture(td, mips);
-            if (h.valid()) texture_bytes_ += t.byte_size();
+            if (h.valid()) out.texture_bytes += t.byte_size();
         }
-        textures_.push_back(h);  // invalid = decode/upload failed: the default is used
+        out.textures.push_back(h);  // invalid = decode/upload failed: the default is used
     }
     const auto total = static_cast<std::uint32_t>(model.textures.size());
     if (compressed == total && total > 0) {
-        texture_label_ = transcode_name(options.transcode_target);
+        out.texture_label = transcode_name(options.transcode_target);
     } else if (compressed == 0) {
-        texture_label_ = "PNG/JPEG -> RGBA8";
+        out.texture_label = "PNG/JPEG -> RGBA8";
     } else {
-        texture_label_ = std::to_string(compressed) + " of " + std::to_string(total) + " " +
-                         transcode_name(options.transcode_target);
+        out.texture_label = std::to_string(compressed) + " of " + std::to_string(total) + " " +
+                            transcode_name(options.transcode_target);
     }
 
     // Materials: uniform data in one GPU buffer, 256-byte aligned slots.
     const std::size_t align = device_->uniform_buffer_alignment();
     std::vector<std::uint8_t> material_data(model.materials.size() * align, 0);
-    materials_.reserve(model.materials.size());
+    out.materials.reserve(model.materials.size());
     for (std::size_t i = 0; i < model.materials.size(); ++i) {
         const ModelMaterial& m = model.materials[i];
         auto pick = [&](const std::optional<std::uint32_t>& slot, rhi::TextureHandle fallback) {
-            return slot && textures_[*slot].valid() ? textures_[*slot] : fallback;
+            return slot && out.textures[*slot].valid() ? out.textures[*slot] : fallback;
         };
         GpuMaterial g;
         g.base_color = pick(m.base_color, white_srgb_);
@@ -721,16 +737,16 @@ bool Renderer::load_model(const std::filesystem::path& path) {
         d.emissive_factor = glm::vec4(m.emissive_factor, m.alpha_mode == AlphaMode::Mask ? m.alpha_cutoff : 0.5f);
         d.params = glm::vec4(m.metallic_factor, m.roughness_factor, m.normal_scale, m.occlusion_strength);
         std::memcpy(&material_data[i * align], &d, sizeof(d));
-        materials_.push_back(g);
+        out.materials.push_back(g);
     }
     rhi::BufferDesc mb;
     mb.size = material_data.size();
     mb.usage = rhi::BufferUsage::Uniform;
     mb.debug_name = "Materials";
-    material_buffer_ = device_->create_buffer(mb, material_data.data());
-    if (!material_buffer_.valid()) return false;
+    out.material_buffer = device_->create_buffer(mb, material_data.data());
+    if (!out.material_buffer.valid()) return false;
 
-    draws_.reserve(model.primitives.size());
+    out.items.reserve(model.primitives.size());
     for (const ModelPrimitive& p : model.primitives) {
         const ModelMaterial& m = model.materials[p.material];
         DrawItem d;
@@ -739,54 +755,75 @@ bool Renderer::load_model(const std::filesystem::path& path) {
         d.material = p.material;
         const bool masked = m.alpha_mode != AlphaMode::Opaque;
         d.kind = static_cast<PassKind>((masked ? 2 : 0) + (m.double_sided ? 1 : 0));
-        d.bounds_min = d.world_min = p.bounds_min;
-        d.bounds_max = d.world_max = p.bounds_max;
-        draws_.push_back(d);
+        d.mesh = p.mesh;
+        d.node = p.node;
+        d.bounds_min = p.bounds_min;
+        d.bounds_max = p.bounds_max;
+        out.items.push_back(d);
     }
-    std::sort(draws_.begin(), draws_.end(), [](const DrawItem& a, const DrawItem& b) {
+    std::sort(out.items.begin(), out.items.end(), [](const DrawItem& a, const DrawItem& b) {
         return a.kind != b.kind ? a.kind < b.kind : a.material < b.material;
     });
 
-    // Lights: the first directional light replaces the environment's sun; point and spot
-    // lights go into the frame's light list.
-    bool warned_lights = false;
-    light_count_ = 0;
-    model_has_sun_ = false;
+    // Meshes (mesh_renderer.mesh): the items of each mesh's first node, contiguous in
+    // mesh_items, drawn in the mesh's own space (the node transform removed again).
+    out.meshes.resize(model.meshes.size());
+    for (std::size_t k = 0; k < model.meshes.size(); ++k) {
+        const ModelMesh& src = model.meshes[k];
+        MeshInfo& mi = out.meshes[k];
+        mi.name = src.name;
+        mi.first_item = static_cast<std::uint32_t>(out.mesh_items.size());
+        if (src.first_node == ~0u) continue;
+        mi.bounds_min = glm::vec3(std::numeric_limits<float>::max());
+        mi.bounds_max = glm::vec3(std::numeric_limits<float>::lowest());
+        for (std::uint32_t i = 0; i < out.items.size(); ++i) {
+            const DrawItem& d = out.items[i];
+            if (d.mesh != k || d.node != src.first_node) continue;
+            out.mesh_items.push_back(i);
+            mi.bounds_min = glm::min(mi.bounds_min, d.bounds_min);
+            mi.bounds_max = glm::max(mi.bounds_max, d.bounds_max);
+        }
+        mi.item_count = static_cast<std::uint32_t>(out.mesh_items.size()) - mi.first_item;
+        const glm::mat4& node = src.node_world;
+        mi.valid = mi.item_count > 0 && std::abs(glm::determinant(glm::mat3(node))) > 1e-12f;
+        if (mi.valid) mi.unbake = glm::inverse(node);
+        if (mi.valid && glm::determinant(glm::mat3(node)) < 0.0f) {
+            // Its winding was flipped at load; unbaking the mirror would flip it back
+            // and back-face culling would show the inside. Keep the file placement.
+            mi.unbake = glm::mat4(1.0f);
+            ENGINE_LOG_WARN("Model {}: mesh {} ('{}') has a mirroring node transform; mesh_renderer.mesh draws it "
+                            "where the file places it",
+                            out.label, k, mi.name);
+        }
+    }
+
+    // Lights: the first directional light can replace the environment's sun; point and
+    // spot lights follow each instance.
     for (const ModelLight& l : model.lights) {
         if (l.type == LightType::Directional) {
-            if (!model_has_sun_) {
-                model_has_sun_ = true;
-                model_sun_direction_ = l.direction;
-                model_sun_illuminance_ = l.color * l.intensity;
+            if (!out.has_sun) {
+                out.has_sun = true;
+                out.sun_direction = l.direction;
+                out.sun_illuminance = l.color * l.intensity;
             }
             continue;
         }
-        if (light_count_ >= gpu::kMaxLights) {
-            if (!warned_lights) ENGINE_LOG_WARN("More than {} punctual lights; the rest are ignored", gpu::kMaxLights);
-            warned_lights = true;
-            continue;
-        }
-        gpu::Light& g = lights_[light_count_++];
-        g.position_range = glm::vec4(l.position, l.range);
-        g.color = glm::vec4(l.color * l.intensity, 0.0f);
-        const bool spot = l.type == LightType::Spot;
-        g.direction_type = glm::vec4(l.direction, spot ? 1.0f : 0.0f);
-        const float cos_outer = std::cos(l.outer_cone), cos_inner = std::cos(l.inner_cone);
-        const float scale = 1.0f / std::max(0.001f, cos_inner - cos_outer);
-        g.spot = glm::vec4(scale, -cos_outer * scale, 0.0f, 0.0f);
+        ModelPointLight pl;
+        pl.position = l.position;
+        pl.direction = l.direction;
+        pl.light = make_gpu_light(l.position, l.direction, l.color * l.intensity, l.range, l.type == LightType::Spot,
+                                  l.inner_cone, l.outer_cone);
+        out.lights.push_back(pl);
     }
 
-    model_light_count_ = light_count_;
-    triangle_count_ = static_cast<std::uint32_t>(model.indices.size() / 3);
-    model_min_ = scene_min_ = model.bounds_min;
-    model_max_ = scene_max_ = model.bounds_max;
-    bounds_world_ = glm::mat4(0.0f);  // world bounds recomputed on the next frame
-    camera_.frame_bounds(model.bounds_min, model.bounds_max);
-    model_label_ = path.filename().string();
+    out.triangles = static_cast<std::uint32_t>(model.indices.size() / 3);
+    out.bounds_min = model.bounds_min;
+    out.bounds_max = model.bounds_max;
     return true;
 }
 
 bool Renderer::create_triangle() {
+    if (triangle_buffer_.valid()) return true;
     const std::array<TriangleVertex, 3> verts = {{
         {{0.0f, 0.6f}, {1.0f, 0.2f, 0.2f}},
         {{-0.6f, -0.5f}, {0.2f, 1.0f, 0.2f}},
@@ -796,35 +833,47 @@ bool Renderer::create_triangle() {
     vb.size = sizeof(verts);
     vb.usage = rhi::BufferUsage::Vertex;
     vb.debug_name = "Triangle vertices";
-    vertex_buffer_ = device_->create_buffer(vb, verts.data());
-    triangle_count_ = 1;
-    model_label_ = "test triangle (the scene has no mesh_renderer)";
-    return vertex_buffer_.valid();
+    triangle_buffer_ = device_->create_buffer(vb, verts.data());
+    return triangle_buffer_.valid();
 }
 
-void Renderer::unload_model() {
+void Renderer::unload_model(GpuModel& model) {
     auto destroy = [&](auto& h) {
         if (h.valid()) device_->destroy(h);
         h = {};
     };
-    for (rhi::TextureHandle t : textures_) {
-        if (t.valid()) device_->destroy(t);
-    }
-    textures_.clear();
-    materials_.clear();
-    draws_.clear();
-    destroy(vertex_buffer_);
-    destroy(index_buffer_);
-    destroy(material_buffer_);
+    for (rhi::TextureHandle& t : model.textures) destroy(t);
+    destroy(model.vertex_buffer);
+    destroy(model.index_buffer);
+    destroy(model.material_buffer);
+    model = GpuModel{};
+}
+
+void Renderer::update_model_labels() {
     texture_bytes_ = 0;
-    triangle_count_ = 0;
-    light_count_ = model_light_count_ = 0;
-    model_has_sun_ = false;
-    has_model_ = false;
-    model_id_ = kInvalidRenderModel;
-    model_path_.clear();
-    scene_min_ = model_min_ = glm::vec3(-1.0f);
-    scene_max_ = model_max_ = glm::vec3(1.0f);
+    for (const GpuModel& m : models_) texture_bytes_ += m.texture_bytes;
+    if (models_.empty()) {
+        model_label_ = "test triangle (the scene has no mesh_renderer)";
+        texture_label_.clear();
+    } else if (models_.size() == 1) {
+        model_label_ = models_.front().label;
+        texture_label_ = models_.front().texture_label;
+    } else {
+        model_label_ = std::to_string(models_.size()) + " models: ";
+        for (std::size_t i = 0; i < models_.size(); ++i) {
+            if (i > 0) model_label_ += ", ";
+            if (i == 3) {
+                model_label_ += "...";
+                break;
+            }
+            model_label_ += models_[i].label;
+        }
+        texture_label_ = models_.front().texture_label;
+    }
+    overlay_info_.model = model_label_.c_str();
+    overlay_info_.environment = environment_label_.c_str();
+    overlay_info_.texture_format = texture_label_.c_str();
+    overlay_info_.texture_memory_mb = static_cast<double>(texture_bytes_) / (1024.0 * 1024.0);
 }
 
 bool Renderer::load_scene_assets(const SceneRenderAssets& assets) {
@@ -839,146 +888,274 @@ bool Renderer::load_scene_assets(const SceneRenderAssets& assets) {
         environment_loaded_ = true;
         environment_path_ = env.hdri;
         environment_rotation_ = env.rotation_degrees;
-        base_sun_direction_ = sun_direction_;
-        base_sun_illuminance_ = sun_illuminance_;
     }
 
-    // TODO(render-engineer): load every model in `assets.models` and draw every instance.
-    // Until then the first model is loaded and its first instance drawn.
-    const RenderModelAsset* first = assets.models.empty() ? nullptr : &assets.models.front();
-    if (assets.models.size() > 1) {
-        ENGINE_LOG_WARN("The scene uses {} models; the Phase 4 renderer draws only the first ({})",
-                        assets.models.size(), first->path.filename().string());
-    }
-    if (first == nullptr || first->path != model_path_ || !has_model_) {
-        unload_model();
-        if (first != nullptr) {
-            if (load_model(first->path)) {
-                has_model_ = true;
-                model_path_ = first->path;
-            } else {
-                unload_model();
-                ENGINE_LOG_WARN("Showing the test triangle instead of {}", first->path.filename().string());
-            }
+    // Models: keep those whose file is unchanged, load new ones, release the rest.
+    std::vector<GpuModel> next;
+    next.reserve(assets.models.size());
+    for (const RenderModelAsset& a : assets.models) {
+        auto kept = std::find_if(models_.begin(), models_.end(), [&](const GpuModel& m) {
+            return m.vertex_buffer.valid() && m.path == a.path;
+        });
+        if (kept != models_.end()) {
+            kept->id = a.id;
+            next.push_back(std::move(*kept));
+            models_.erase(kept);
+            continue;
         }
-        if (!has_model_ && !create_triangle()) return false;
+        GpuModel m;
+        if (load_model(a, m)) {
+            next.push_back(std::move(m));
+        } else {
+            unload_model(m);
+        }
     }
-    model_id_ = first != nullptr && has_model_ ? first->id : kInvalidRenderModel;
-    if (model_has_sun_) {
-        base_sun_direction_ = model_sun_direction_;
-        base_sun_illuminance_ = model_sun_illuminance_;
+    for (GpuModel& m : models_) unload_model(m);
+    models_ = std::move(next);
+
+    model_slot_.clear();
+    std::size_t total_items = 0;
+    for (std::uint32_t i = 0; i < models_.size(); ++i) {
+        const RenderModelId id = models_[i].id;
+        if (id >= model_slot_.size()) model_slot_.resize(std::size_t{id} + 1, ~0u);
+        model_slot_[id] = i;
+        total_items += models_[i].items.size();
     }
-    sun_direction_ = base_sun_direction_;
-    sun_illuminance_ = base_sun_illuminance_;
+    // Draw lists: room for every item of every model a few times over before any growth.
+    const std::size_t draws = std::max(kInitialDraws, total_items * 4);
+    main_draws_.reserve(draws);
+    for (auto& list : shadow_draws_) list.reserve(draws);
+    if (models_.empty() && !create_triangle()) return false;
+
+    // Base sun: the environment's, or the first model's glTF directional light.
+    base_sun_direction_ = env_sun_direction_;
+    base_sun_illuminance_ = env_sun_illuminance_;
+    for (const GpuModel& m : models_) {
+        if (!m.has_sun) continue;
+        base_sun_direction_ = m.sun_direction;
+        base_sun_illuminance_ = m.sun_illuminance;
+        break;
+    }
+    update_model_labels();
 
     settings_.exposure_ev = env.exposure_ev;
-    // Cascades cover the scene from anywhere inside it; constant so splits never move.
-    const float scene_size = glm::length(scene_max_ - scene_min_);
-    settings_.shadow_distance = std::clamp(scene_size, 1.0f, 200.0f);
-    // AO radius: contact-scale occlusion, ~2% of the scene (0.7 m in Sponza, 7 mm on a 35 cm bottle).
-    settings_.ssao_radius = std::clamp(scene_size * 0.02f, 0.005f, 1.0f);
     history_valid_ = false;
     have_prev_view_proj_ = false;
-    warned_instances_ = false;
-    scene_camera_driven_ = false;
+    scene_calibrated_ = false;
+    orbit_framed_ = false;
+    debug_camera_ = false;
+    warned_missing_model_ = 0;
+    warned_bad_mesh_ = false;
+    warned_lights_ = false;
 
-    overlay_info_.model = model_label_.c_str();
-    overlay_info_.environment = environment_label_.c_str();
-    overlay_info_.texture_format = texture_label_.c_str();
-    overlay_info_.triangles = triangle_count_;
-    overlay_info_.texture_memory_mb = static_cast<double>(texture_bytes_) / (1024.0 * 1024.0);
-    // Warm up with the model drawn at the origin, so its pipelines and textures see first use.
-    draw_model_ = has_model_;
-    model_world_ = prev_model_world_ = glm::mat4(1.0f);
-    bounds_world_ = glm::mat4(0.0f);
+    // Warm-up: every model drawn once at the origin, so its pipelines and textures see
+    // first use before the frame loop.
     warm_up();
-    draw_model_ = false;  // the first frame's RenderWorld decides
     return true;
 }
 
-void Renderer::apply_world(const RenderWorld& world) {
-    // The drawn instance: the first instance of the loaded model.
-    const RenderMeshInstance* instance = nullptr;
-    std::size_t instances = 0;
+template <typename T>
+void Renderer::push_logged(std::vector<T>& list, const T& value, const char* what) {
+    if (list.size() == list.capacity()) {
+        ENGINE_LOG_WARN("Renderer: more than {} {} this frame; the list grows to {} (allocates in the frame loop)",
+                        list.capacity(), what, list.capacity() * 2);
+        list.reserve(list.capacity() * 2);
+    }
+    list.push_back(value);
+}
+
+void Renderer::resolve_instances(const RenderWorld& world) {
+    instances_.clear();
+    bool have_bounds = false;
+    glm::vec3 bmin(0.0f), bmax(0.0f);
     for (const RenderMeshInstance& m : world.meshes) {
-        if (m.model != model_id_ || model_id_ == kInvalidRenderModel) continue;
-        if (instance == nullptr) instance = &m;
-        ++instances;
-    }
-    if (instances > 1 && !warned_instances_) {
-        ENGINE_LOG_WARN("{} instances of {}; the Phase 4 renderer draws only the first", instances, model_label_);
-        warned_instances_ = true;
-    }
-    draw_model_ = has_model_ && instance != nullptr;
-    if (draw_model_) {
-        model_world_ = instance->world;
-        prev_model_world_ = instance->previous_world;
-    }
-    if (draw_model_ && model_world_ != bounds_world_) {
-        // World-space bounds for culling and the shadow cascades (only when the transform changed).
-        auto transform_box = [&](const glm::vec3& mn, const glm::vec3& mx, glm::vec3& out_min, glm::vec3& out_max) {
-            const glm::vec3 center = glm::vec3(model_world_ * glm::vec4((mn + mx) * 0.5f, 1.0f));
-            const glm::vec3 half = (mx - mn) * 0.5f;
-            const glm::mat3 abs_m(glm::abs(glm::vec3(model_world_[0])), glm::abs(glm::vec3(model_world_[1])),
-                                  glm::abs(glm::vec3(model_world_[2])));
-            const glm::vec3 extent = abs_m * half;
-            out_min = center - extent;
-            out_max = center + extent;
-        };
-        for (DrawItem& d : draws_) transform_box(d.bounds_min, d.bounds_max, d.world_min, d.world_max);
-        transform_box(model_min_, model_max_, scene_min_, scene_max_);
-        bounds_world_ = model_world_;
-    }
-
-    // Scene camera: applied to the orbit camera when it changes (the orbit controls keep
-    // working while it stays put). TODO(render-engineer): far plane, a mode where the scene
-    // camera drives the view every frame without the orbit controls.
-    if (world.has_camera) {
-        const RenderCamera& c = world.camera;
-        const bool changed = !scene_camera_applied_ || c.world != applied_camera_.world ||
-                             c.fov_y_radians != applied_camera_.fov_y_radians ||
-                             c.near_plane != applied_camera_.near_plane;
-        if (changed) {
-            const glm::vec3 eye = glm::vec3(c.world[3]);
-            const glm::vec3 forward = glm::normalize(-glm::vec3(c.world[2]));
-            // Orbit around the point the camera looks at: the scene centre's depth along the view.
-            float distance = glm::dot((scene_min_ + scene_max_) * 0.5f - eye, forward);
-            if (!(distance > 0.05f)) distance = std::max(1.0f, glm::length(scene_max_ - scene_min_) * 0.25f);
-            if (scene_camera_applied_) {
-                scene_camera_driven_ = true;  // moved by a script: follow it exactly
-                distance = 1.0f;
+        const std::uint32_t slot = m.model < model_slot_.size() ? model_slot_[m.model] : ~0u;
+        if (slot == ~0u) {
+            if (warned_missing_model_ < 4) {
+                ++warned_missing_model_;
+                ENGINE_LOG_WARN("Renderer: instance of entity {} uses model id {}, which the scene's assets do not "
+                                "list (or which failed to load); it is not drawn",
+                                m.entity, m.model);
             }
-            camera_.look_at(eye, eye + forward * distance);
-            camera_.set_projection(c.fov_y_radians, c.near_plane);
-            applied_camera_ = c;
-            scene_camera_applied_ = true;
+            continue;
         }
+        const GpuModel& model = models_[slot];
+        FrameInstance fi;
+        fi.model = slot;
+        fi.casts_shadows = m.casts_shadows;
+        std::int32_t mesh = m.mesh_index;
+        if (mesh < 0 && !m.mesh_name.empty()) {
+            for (std::size_t k = 0; k < model.meshes.size(); ++k) {
+                if (model.meshes[k].name == m.mesh_name) {
+                    mesh = static_cast<std::int32_t>(k);
+                    break;
+                }
+            }
+            if (mesh < 0) mesh = std::numeric_limits<std::int32_t>::max();  // not found
+        }
+        glm::vec3 lmin = model.bounds_min, lmax = model.bounds_max;
+        glm::mat4 unbake(1.0f);
+        if (mesh >= 0) {
+            if (static_cast<std::size_t>(mesh) >= model.meshes.size() || !model.meshes[mesh].valid) {
+                if (!warned_bad_mesh_) {
+                    warned_bad_mesh_ = true;
+                    ENGINE_LOG_WARN("Renderer: entity {}: model {} has no drawable mesh {}{}{} ({} meshes); not drawn",
+                                    m.entity, model.label, m.mesh_name.empty() ? std::to_string(m.mesh_index) : "'",
+                                    m.mesh_name, m.mesh_name.empty() ? "" : "'", model.meshes.size());
+                }
+                continue;
+            }
+            const MeshInfo& mi = model.meshes[static_cast<std::size_t>(mesh)];
+            unbake = mi.unbake;
+            lmin = mi.bounds_min;
+            lmax = mi.bounds_max;
+        }
+        fi.mesh = mesh;
+        fi.world = m.world * unbake;
+        fi.previous_world = m.previous_world * unbake;
+        const Aabb box = transform_aabb(fi.world, lmin, lmax);
+        fi.bounds_min = box.min;
+        fi.bounds_max = box.max;
+        bmin = have_bounds ? glm::min(bmin, box.min) : box.min;
+        bmax = have_bounds ? glm::max(bmax, box.max) : box.max;
+        have_bounds = true;
+        push_logged(instances_, fi, "instances");
     }
+    if (have_bounds) {
+        scene_min_ = bmin;
+        scene_max_ = bmax;
+    } else {
+        scene_min_ = glm::vec3(-1.0f);
+        scene_max_ = glm::vec3(1.0f);
+    }
+}
 
-    // Lights: the first directional light replaces the environment's sun; point and spot
-    // lights follow the model's glTF lights in the light list.
+void Renderer::apply_lights(const RenderWorld& world) {
+    // The first directional light replaces the environment's sun; point and spot lights
+    // (scene lights first, then the models' glTF lights per instance) fill the light list.
     sun_direction_ = base_sun_direction_;
     sun_illuminance_ = base_sun_illuminance_;
+    sun_casts_shadows_ = true;
     bool have_sun = false;
-    light_count_ = model_light_count_;
+    light_count_ = 0;
+    std::uint32_t dropped = 0;
     for (const RenderLight& l : world.lights) {
         if (l.type == RenderLightType::Directional) {
             if (!have_sun) {
                 sun_direction_ = l.direction;
                 sun_illuminance_ = l.color * l.intensity;
+                sun_casts_shadows_ = l.casts_shadows;
                 have_sun = true;
             }
             continue;
         }
-        if (light_count_ >= gpu::kMaxLights) continue;
-        gpu::Light& g = lights_[light_count_++];
-        g.position_range = glm::vec4(l.position, l.range);
-        g.color = glm::vec4(l.color * l.intensity, 0.0f);
-        const bool spot = l.type == RenderLightType::Spot;
-        g.direction_type = glm::vec4(l.direction, spot ? 1.0f : 0.0f);
-        const float cos_outer = std::cos(l.outer_cone_radians), cos_inner = std::cos(l.inner_cone_radians);
-        const float scale = 1.0f / std::max(0.001f, cos_inner - cos_outer);
-        g.spot = glm::vec4(scale, -cos_outer * scale, 0.0f, 0.0f);
+        if (light_count_ >= gpu::kMaxLights) {
+            ++dropped;
+            continue;
+        }
+        lights_[light_count_++] = make_gpu_light(l.position, l.direction, l.color * l.intensity, l.range,
+                                                 l.type == RenderLightType::Spot, l.inner_cone_radians,
+                                                 l.outer_cone_radians);
+    }
+    for (const FrameInstance& fi : instances_) {
+        const GpuModel& model = models_[fi.model];
+        for (const ModelPointLight& pl : model.lights) {
+            if (light_count_ >= gpu::kMaxLights) {
+                ++dropped;
+                continue;
+            }
+            gpu::Light g = pl.light;
+            g.position_range = glm::vec4(glm::vec3(fi.world * glm::vec4(pl.position, 1.0f)), g.position_range.w);
+            const glm::vec3 d = glm::vec3(fi.world * glm::vec4(pl.direction, 0.0f));
+            const float len = glm::length(d);
+            g.direction_type = glm::vec4(len > 0.0f ? d / len : pl.direction, g.direction_type.w);
+            lights_[light_count_++] = g;
+        }
+    }
+    if (dropped > 0 && !warned_lights_) {
+        warned_lights_ = true;
+        ENGINE_LOG_WARN("Renderer: {} point and spot lights this frame; only the first {} are used",
+                        light_count_ + dropped, gpu::kMaxLights);
+    }
+}
+
+void Renderer::calibrate_scene(const RenderWorld& world) {
+    // Cascades cover the scene from anywhere inside it; fixed per scene so splits never move.
+    const float scene_size = glm::length(scene_max_ - scene_min_);
+    settings_.shadow_distance = std::clamp(scene_size, 1.0f, 200.0f);
+    // AO radius: contact-scale occlusion, ~2% of the scene (0.7 m in Sponza, 7 mm on a 35 cm bottle).
+    settings_.ssao_radius = std::clamp(scene_size * 0.02f, 0.005f, 1.0f);
+
+    // Exposure. The environment map is in relative units; the sun in use (a scene
+    // directional light in lux, else a glTF one, else the environment's own) sets the
+    // absolute scale: the environment counts as `environment_scale_` lux per unit, which
+    // keeps the photographed sun-to-sky ratio whatever the sun's lux value. Rendering
+    // stays in the environment's units (lights are divided by the scale), so radiance stays
+    // in the same range as without a scene sun and far from the RGBA16F limit (65504)
+    // even for a 100000 lux sun. The automatic base exposure maps a white Lambertian
+    // surface lit by that sun and the sky to ~1, so the image depends on the sun's
+    // direction and color, not its absolute value.
+    const float env_sun = luminance(env_sun_illuminance_);
+    const float sun = luminance(sun_illuminance_);
+    environment_scale_ = env_sun > 0.0f && sun > 0.0f ? sun / env_sun : 1.0f;
+    light_scale_ = 1.0f / environment_scale_;
+    const float white_radiance = (sun * light_scale_ + kPi * env_sky_luminance_) / kPi;
+    base_exposure_ev_ = white_radiance > 0.0f ? -std::log2(white_radiance) : 0.0f;
+    ENGINE_LOG_INFO("Scene calibration: {} instances, bounds {:.1f} m, shadow distance {:.1f} m; sun {:.4g} lux "
+                    "(environment sun {:.4g} units: {:.4g} lux per environment unit), base exposure {:.2f} EV",
+                    instances_.size(), scene_size, settings_.shadow_distance, sun, env_sun, environment_scale_,
+                    base_exposure_ev_);
+
+    if (!world.has_camera && !orbit_framed_) {
+        camera_.frame_bounds(scene_min_, scene_max_);
+        orbit_framed_ = true;
+    }
+    scene_calibrated_ = true;
+}
+
+void Renderer::apply_world(const RenderWorld& world, const Input& input, float dt) {
+    resolve_instances(world);
+    apply_lights(world);
+    if (!scene_calibrated_) calibrate_scene(world);
+
+    // Camera: the scene's active camera drives the view. The orbit camera is the fallback
+    // for scenes without one, and a debug tool (F2, debug builds) that starts from the
+    // scene camera's view.
+    scene_has_camera_ = world.has_camera;
+    if (world.has_camera) last_scene_camera_ = world.camera;
+#if !defined(NDEBUG)
+    if (input.key_pressed(Key::F2) && world.has_camera) {
+        debug_camera_ = !debug_camera_;
+        if (debug_camera_) {
+            const RenderCamera& c = world.camera;
+            const glm::vec3 eye = glm::vec3(c.world[3]);
+            const glm::vec3 forward = glm::normalize(-glm::vec3(c.world[2]));
+            float distance = glm::dot((scene_min_ + scene_max_) * 0.5f - eye, forward);
+            if (!(distance > 0.05f)) distance = std::max(1.0f, glm::length(scene_max_ - scene_min_) * 0.25f);
+            camera_.look_at(eye, eye + forward * distance);
+            camera_.set_projection(c.fov_y_radians, c.near_plane);
+        }
+        ENGINE_LOG_INFO("Debug orbit camera {}", debug_camera_ ? "on (F2 returns to the scene camera)" : "off");
+    }
+#endif
+    const bool use_scene_camera = world.has_camera && !debug_camera_;
+    if (use_scene_camera) {
+        const RenderCamera& c = world.camera;
+        view_.position = glm::vec3(c.world[3]);
+        view_.forward = glm::normalize(-glm::vec3(c.world[2]));
+        view_.view = glm::inverse(c.world);
+        view_.fov_y = c.fov_y_radians;
+        view_.near_plane = c.near_plane;
+        view_.far_plane = c.far_plane > c.near_plane ? c.far_plane : 0.0f;
+    } else {
+        camera_.update(input, dt, overlay_.wants_mouse());
+        if (settings_.camera_motion_test) camera_.yaw += 0.3f * dt;  // ~17 degrees per second
+        view_.position = camera_.position();
+        view_.forward = camera_.forward();
+        view_.view = camera_.view();
+        view_.fov_y = camera_.fov_y();
+        view_.near_plane = camera_.near_plane();
+        view_.far_plane = 0.0f;
     }
 }
 
@@ -1014,10 +1191,21 @@ void Renderer::update_pass_timings() {
     const char* resolve = aa_mode_ == AaMode::Taa ? "TAA" : aa_mode_ == AaMode::Upscaler ? "upscale" : "resolve";
     const std::array<const char*, kPassGroups> names = {"shadows", "depth", "SSAO", "forward",
                                                         resolve,   "bloom", "output"};
+    // The overlay shows a moving average (single frames vary with the GPU's clock). A
+    // negative value means the pass was not measured: Metal samples stage boundaries, so a
+    // render pass without draws (an empty scene's depth prepass, empty shadow cascades)
+    // has no timestamps, and its clear and store are charged to the next timed pass.
     overlay_info_.pass_count = kPassGroups;
     for (std::size_t i = 0; i < kPassGroups; ++i) {
         overlay_info_.pass_names[i] = names[i];
-        overlay_info_.pass_ms[i] = static_cast<float>(groups[i]);
+        float& smoothed = pass_smoothed_ms_[i];
+        if (groups[i] < 0.0) {
+            smoothed = -1.0f;
+        } else {
+            const auto ms = static_cast<float>(groups[i]);
+            smoothed = smoothed <= 0.0f ? ms : smoothed + (ms - smoothed) * (1.0f / 32.0f);
+        }
+        overlay_info_.pass_ms[i] = smoothed;
     }
     // Disabled passes (SSAO or bloom off, no anti-aliasing) count as 0.
     if (groups[3] >= 0.0 && groups[6] >= 0.0) {
@@ -1054,8 +1242,8 @@ GpuTimeSummary Renderer::take_gpu_summary() {
 void Renderer::update_frame_data(float aspect) {
     ENGINE_PROFILE_SCOPE("Frame data and cascades");
     gpu::FrameData& f = frame_;
-    f.view = camera_.view();
-    unjittered_proj_ = camera_.projection(aspect);
+    f.view = view_.view;
+    unjittered_proj_ = perspective_reverse_z(view_.fov_y, aspect, view_.near_plane, view_.far_plane);
     // Jitter: Halton (2, 3); longer cycles when upscaling so each output pixel sees enough
     // distinct sample positions.
     jitter_pixels_ = glm::vec2(0.0f);
@@ -1072,30 +1260,35 @@ void Renderer::update_frame_data(float aspect) {
     f.prev_unjittered_view_proj = have_prev_view_proj_ ? prev_unjittered_view_proj_ : unjittered_view_proj;
     prev_unjittered_view_proj_ = unjittered_view_proj;
     have_prev_view_proj_ = true;
-    f.camera_position = glm::vec4(camera_.position(), 1.0f);
+    f.camera_position = glm::vec4(view_.position, 1.0f);
     const glm::vec3 sun_dir =
         offset_direction(sun_direction_, settings_.sun_elevation_offset, settings_.sun_azimuth_offset);
     f.sun_direction = glm::vec4(sun_dir, 0.0f);
-    f.sun_color = glm::vec4(sun_illuminance_ * settings_.sun_intensity, 0.0f);
+    f.sun_color = glm::vec4(sun_illuminance_ * (light_scale_ * settings_.sun_intensity), 0.0f);
 
+    // Shadow casters' depth range: the scene bounds since load (only grows, so the
+    // cascades' depth mapping stays put while objects move inside it).
+    shadow_bounds_min_ = glm::min(shadow_bounds_min_, scene_min_);
+    shadow_bounds_max_ = glm::max(shadow_bounds_max_, scene_max_);
     CascadeSettings cs;
-    cs.max_distance = settings_.shadow_distance;
+    cs.max_distance = view_.far_plane > 0.0f ? std::min(settings_.shadow_distance, view_.far_plane)
+                                             : settings_.shadow_distance;
     cs.split_lambda = settings_.split_lambda;
-    cs.first_split_near = std::max(camera_.near_plane(), 0.05f);
+    cs.first_split_near = std::max(view_.near_plane, 0.05f);
     cs.resolution = shadow_resolution_;
     CascadeView cv;
-    cv.position = camera_.position();
-    cv.forward = camera_.forward();
-    cv.fov_y = camera_.fov_y();
+    cv.position = view_.position;
+    cv.forward = view_.forward;
+    cv.fov_y = view_.fov_y;
     cv.aspect = aspect;
-    cascades_ = compute_cascades(cv, sun_dir, scene_min_, scene_max_, cs);
+    cascades_ = compute_cascades(cv, sun_dir, shadow_bounds_min_, shadow_bounds_max_, cs);
     for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
         f.cascade_view_proj[c] = cascades_.view_proj[c];
         f.cascade_splits[static_cast<int>(c)] = cascades_.split_far[c];
         f.cascade_texel_size[static_cast<int>(c)] = cascades_.texel_world[c];
     }
-    // No shadows when the sun is below the horizon.
-    const bool shadows = settings_.shadows && sun_dir.y < 0.0f;
+    // No shadows when the sun is below the horizon or its light has casts_shadows off.
+    const bool shadows = settings_.shadows && sun_casts_shadows_ && sun_dir.y < 0.0f;
     f.shadow_params = glm::vec4(settings_.normal_offset, settings_.cascade_blend,
                                 static_cast<float>(shadow_resolution_), shadows ? 1.0f : 0.0f);
     f.ibl_params = glm::vec4(settings_.ibl_intensity, static_cast<float>(environment_.prefiltered_mip_count() - 1),
@@ -1107,16 +1300,80 @@ void Renderer::update_frame_data(float aspect) {
     f.jitter = glm::vec4(2.0f * jitter_pixels_.x / rw, -2.0f * jitter_pixels_.y / rh, 0.0f, 0.0f);
     f.ao_params = glm::vec4(settings_.ssao ? 1.0f : 0.0f, settings_.ssao_strength, static_cast<float>(ssao_width_),
                             static_cast<float>(ssao_height_));
-    f.model = model_world_;
-    f.prev_model = prev_model_world_;
-    f.normal_model = glm::transpose(glm::inverse(model_world_));
-    std::memcpy(f.lights, lights_.data(), sizeof(f.lights));
+    for (std::uint32_t i = 0; i < gpu::kMaxLights; ++i) {
+        f.lights[i] = lights_[i];
+        f.lights[i].color *= light_scale_;  // candela -> environment units (calibrate_scene)
+    }
     frustum_planes_ = frustum_planes(unjittered_view_proj);
 
     frame_alloc_ = uniforms_.push(f);
     for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
-        shadow_allocs_[c] = uniforms_.push(gpu::ShadowPassData{cascades_.view_proj[c] * model_world_});
+        shadow_allocs_[c] = uniforms_.push(gpu::ShadowPassData{cascades_.view_proj[c]});
     }
+    build_draw_lists();
+}
+
+void Renderer::ensure_instance_capacity(std::size_t count) {
+    const std::size_t slot = instance_ring_.alignment();
+    if (count * slot <= instance_ring_.capacity_per_frame()) return;
+    std::size_t bytes = instance_ring_.capacity_per_frame();
+    while (bytes < count * slot) bytes *= 2;
+    ENGINE_LOG_WARN("Renderer: {} instances; the instance ring grows to {} per frame in flight ({} KB each; "
+                    "allocates in the frame loop)",
+                    count, bytes / slot, bytes / 1024);
+    if (!instance_ring_.resize(*device_, bytes)) ENGINE_LOG_ERROR("Renderer: instance ring growth failed");
+}
+
+void Renderer::build_draw_lists() {
+    ENGINE_PROFILE_SCOPE("Culling and draw lists");
+    main_draws_.clear();
+    for (auto& list : shadow_draws_) list.clear();
+    const bool cull = settings_.frustum_culling && !warming_up_;
+    const bool shadows = frame_.shadow_params.w != 0.0f;
+    std::uint32_t triangles = 0;
+    for (std::uint32_t i = 0; i < instances_.size(); ++i) {
+        FrameInstance& fi = instances_[i];
+        fi.data = {};
+        const GpuModel& model = models_[fi.model];
+        const bool in_view = !cull || box_visible(frustum_planes_, fi.bounds_min, fi.bounds_max);
+        std::array<bool, kShadowCascades> in_cascade{};
+        bool any = in_view;
+        for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
+            in_cascade[c] = shadows && fi.casts_shadows &&
+                            (!cull || cascade_overlaps(cascades_, c, fi.bounds_min, fi.bounds_max));
+            any = any || in_cascade[c];
+        }
+        if (!any) continue;
+        fi.data = instance_ring_.push(pack_instance(fi.world, fi.previous_world));
+        if (!fi.data) continue;
+
+        const bool whole = fi.mesh < 0;
+        const MeshInfo* mesh = whole ? nullptr : &model.meshes[static_cast<std::size_t>(fi.mesh)];
+        const std::uint32_t count = whole ? static_cast<std::uint32_t>(model.items.size()) : mesh->item_count;
+        // Models made of many parts (Sponza) are culled per part as well.
+        const bool per_item = cull && count > 1;
+        for (std::uint32_t k = 0; k < count; ++k) {
+            const std::uint32_t item = whole ? k : model.mesh_items[mesh->first_item + k];
+            const DrawItem& d = model.items[item];
+            Aabb box{fi.bounds_min, fi.bounds_max};
+            if (per_item) box = transform_aabb(fi.world, d.bounds_min, d.bounds_max);
+            const DrawRef ref{draw_sort_key(static_cast<std::uint32_t>(d.kind), fi.model, d.material, i), i, item};
+            if (in_view && (!per_item || box_visible(frustum_planes_, box.min, box.max))) {
+                push_logged(main_draws_, ref, "main-view draws");
+                triangles += d.index_count / 3;
+            }
+            for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
+                if (in_cascade[c] && (!per_item || cascade_overlaps(cascades_, c, box.min, box.max))) {
+                    push_logged(shadow_draws_[c], ref, "shadow draws");
+                }
+            }
+        }
+    }
+    // Pipeline, then buffers, then material: fewest state changes.
+    auto by_key = [](const DrawRef& a, const DrawRef& b) { return a.key < b.key; };
+    std::sort(main_draws_.begin(), main_draws_.end(), by_key);
+    for (auto& list : shadow_draws_) std::sort(list.begin(), list.end(), by_key);
+    triangles_drawn_ = triangles;
 }
 
 void Renderer::warm_up() {
@@ -1129,21 +1386,54 @@ void Renderer::warm_up() {
     td.debug_name = "Warm-up output";
     const rhi::TextureHandle target = device_->create_texture(td);
     if (!target.valid()) return;
+
+    // Every model once, at the origin, unculled.
+    instances_.clear();
+    glm::vec3 bmin(-1.0f), bmax(1.0f);
+    for (std::uint32_t i = 0; i < models_.size(); ++i) {
+        FrameInstance fi;
+        fi.model = i;
+        fi.bounds_min = models_[i].bounds_min;
+        fi.bounds_max = models_[i].bounds_max;
+        bmin = i == 0 ? fi.bounds_min : glm::min(bmin, fi.bounds_min);
+        bmax = i == 0 ? fi.bounds_max : glm::max(bmax, fi.bounds_max);
+        instances_.push_back(fi);
+    }
+    scene_min_ = shadow_bounds_min_ = bmin;
+    scene_max_ = shadow_bounds_max_ = bmax;
+    if (!models_.empty()) {
+        // Look at the models so the GPU runs every pass with real coverage.
+        camera_.frame_bounds(bmin, bmax);
+        view_.position = camera_.position();
+        view_.forward = camera_.forward();
+        view_.view = camera_.view();
+        view_.fov_y = camera_.fov_y();
+        view_.near_plane = camera_.near_plane();
+        view_.far_plane = 0.0f;
+    }
+    ensure_instance_capacity(instances_.size());
     uniforms_.begin_frame(0);  // the GPU is idle: frame 0's region is free
+    instance_ring_.begin_frame(0);
+    warming_up_ = true;
     rhi::CommandList& cmd = device_->begin_immediate();
     update_frame_data(static_cast<float>(render_width_) / static_cast<float>(std::max(render_height_, 1u)));
     if (frame_alloc_) {
         record_scene(cmd);
         record_output(cmd, target);
     }
+    warming_up_ = false;
     double gpu_ms = 0.0;
     device_->submit_immediate(&gpu_ms);
     device_->destroy(target);
-    ENGINE_LOG_INFO("Renderer warm-up frame: {:.1f} ms GPU", gpu_ms);
+    instances_.clear();
+    // The warm-up image is not a history for the first real frame.
+    history_valid_ = false;
+    have_prev_view_proj_ = false;
+    ENGINE_LOG_INFO("Renderer warm-up frame: {} models, {:.1f} ms GPU", models_.size(), gpu_ms);
 }
 
-void Renderer::bind_material(rhi::CommandList& cmd, const GpuMaterial& m, bool all_textures) {
-    cmd.set_uniform_buffer(1, material_buffer_, m.uniform_offset);
+void Renderer::bind_material(rhi::CommandList& cmd, const GpuModel& model, const GpuMaterial& m, bool all_textures) {
+    cmd.set_uniform_buffer(1, model.material_buffer, m.uniform_offset);
     cmd.set_texture(0, m.base_color);
     if (!all_textures) return;
     cmd.set_texture(1, m.metallic_roughness);
@@ -1155,7 +1445,6 @@ void Renderer::bind_material(rhi::CommandList& cmd, const GpuMaterial& m, bool a
 void Renderer::record_shadows(rhi::CommandList& cmd) {
     ENGINE_PROFILE_SCOPE("Record shadows");
     std::uint32_t draws = 0;
-    const bool enabled = frame_.shadow_params.w != 0.0f && draw_model_;
     for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
         cmd.barrier(shadow_layers_[c], rhi::ResourceState::Undefined, rhi::ResourceState::DepthWrite);
         rhi::RenderPassDesc pass;
@@ -1163,28 +1452,39 @@ void Renderer::record_shadows(rhi::CommandList& cmd) {
         pass.timing_slot = kTimingShadowFirst + c;
         pass.depth = {shadow_layers_[c], rhi::LoadOp::Clear, rhi::StoreOp::Store, 0.0f};
         cmd.begin_render_pass(pass);
-        if (enabled && shadow_allocs_[c]) {
-            cmd.set_vertex_buffer(0, vertex_buffer_);
-            cmd.set_index_buffer(index_buffer_, rhi::IndexType::Uint32);
+        const std::vector<DrawRef>& list = shadow_draws_[c];
+        if (!list.empty() && shadow_allocs_[c]) {
             bool masked_bound = false;
             cmd.set_pipeline(shadow_pipeline_);
             cmd.set_depth_bias(settings_.depth_bias, settings_.slope_bias, 0.0f);
             cmd.set_uniform_buffer(0, shadow_allocs_[c].buffer, shadow_allocs_[c].offset);
-            std::uint32_t last_material = ~0u;
-            for (const DrawItem& d : draws_) {
-                if (settings_.frustum_culling && !cascade_overlaps(cascades_, c, d.world_min, d.world_max)) continue;
-                if (is_masked(static_cast<std::uint32_t>(d.kind))) {
-                    if (!masked_bound) {
-                        cmd.set_pipeline(shadow_masked_pipeline_);
-                        cmd.set_depth_bias(settings_.depth_bias, settings_.slope_bias, 0.0f);
-                        cmd.set_uniform_buffer(0, shadow_allocs_[c].buffer, shadow_allocs_[c].offset);
-                        cmd.set_sampler(0, material_sampler_);
-                        masked_bound = true;
-                    }
-                    if (d.material != last_material) {
-                        bind_material(cmd, materials_[d.material], false);
-                        last_material = d.material;
-                    }
+            std::uint32_t bound_model = ~0u, bound_instance = ~0u, last_material = ~0u;
+            for (const DrawRef& r : list) {
+                const FrameInstance& fi = instances_[r.instance];
+                const GpuModel& model = models_[fi.model];
+                const DrawItem& d = model.items[r.item];
+                const bool masked = is_masked(static_cast<std::uint32_t>(d.kind));
+                if (masked && !masked_bound) {
+                    cmd.set_pipeline(shadow_masked_pipeline_);
+                    cmd.set_depth_bias(settings_.depth_bias, settings_.slope_bias, 0.0f);
+                    cmd.set_uniform_buffer(0, shadow_allocs_[c].buffer, shadow_allocs_[c].offset);
+                    cmd.set_sampler(0, material_sampler_);
+                    masked_bound = true;
+                    bound_model = bound_instance = last_material = ~0u;
+                }
+                if (fi.model != bound_model) {
+                    cmd.set_vertex_buffer(0, model.vertex_buffer);
+                    cmd.set_index_buffer(model.index_buffer, rhi::IndexType::Uint32);
+                    bound_model = fi.model;
+                    last_material = ~0u;
+                }
+                if (r.instance != bound_instance) {
+                    cmd.set_uniform_buffer(2, fi.data.buffer, fi.data.offset);
+                    bound_instance = r.instance;
+                }
+                if (masked && d.material != last_material) {
+                    bind_material(cmd, model, model.materials[d.material], false);
+                    last_material = d.material;
                 }
                 cmd.draw_indexed(d.index_count, 1, d.first_index, 0, 0);
                 ++draws;
@@ -1213,27 +1513,35 @@ void Renderer::record_depth_prepass(rhi::CommandList& cmd) {
     pass.timing_slot = kTimingDepth;
     pass.depth = {depth_, rhi::LoadOp::Clear, rhi::StoreOp::Store, 0.0f};
     cmd.begin_render_pass(pass);
-    if (draw_model_) {
-        PassKind bound = PassKind::Count;
-        std::uint32_t last_material = ~0u;
-        for (const DrawItem& d : draws_) {
-            if (settings_.frustum_culling && !box_visible(frustum_planes_, d.world_min, d.world_max)) continue;
-            const bool masked = is_masked(static_cast<std::uint32_t>(d.kind));
-            if (d.kind != bound) {
-                bound = d.kind;
-                last_material = ~0u;
-                cmd.set_pipeline(prepass_pipelines_[static_cast<std::size_t>(d.kind)]);
-                cmd.set_vertex_buffer(0, vertex_buffer_);
-                cmd.set_index_buffer(index_buffer_, rhi::IndexType::Uint32);
-                cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
-                if (masked) cmd.set_sampler(0, material_sampler_);
-            }
-            if (masked && d.material != last_material) {
-                bind_material(cmd, materials_[d.material], false);
-                last_material = d.material;
-            }
-            cmd.draw_indexed(d.index_count, 1, d.first_index, 0, 0);
+    PassKind bound = PassKind::Count;
+    std::uint32_t bound_model = ~0u, bound_instance = ~0u, last_material = ~0u;
+    for (const DrawRef& r : main_draws_) {
+        const FrameInstance& fi = instances_[r.instance];
+        const GpuModel& model = models_[fi.model];
+        const DrawItem& d = model.items[r.item];
+        const bool masked = is_masked(static_cast<std::uint32_t>(d.kind));
+        if (d.kind != bound) {
+            bound = d.kind;
+            bound_model = bound_instance = last_material = ~0u;
+            cmd.set_pipeline(prepass_pipelines_[static_cast<std::size_t>(d.kind)]);
+            cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
+            if (masked) cmd.set_sampler(0, material_sampler_);
         }
+        if (fi.model != bound_model) {
+            cmd.set_vertex_buffer(0, model.vertex_buffer);
+            cmd.set_index_buffer(model.index_buffer, rhi::IndexType::Uint32);
+            bound_model = fi.model;
+            last_material = ~0u;
+        }
+        if (r.instance != bound_instance) {
+            cmd.set_uniform_buffer(2, fi.data.buffer, fi.data.offset);
+            bound_instance = r.instance;
+        }
+        if (masked && d.material != last_material) {
+            bind_material(cmd, model, model.materials[d.material], false);
+            last_material = d.material;
+        }
+        cmd.draw_indexed(d.index_count, 1, d.first_index, 0, 0);
     }
     cmd.end_render_pass();
 }
@@ -1246,8 +1554,9 @@ void Renderer::record_ssao(rhi::CommandList& cmd) {
         return;
     }
     gpu::SsaoParams p;
-    p.proj = glm::vec4(1.0f / unjittered_proj_[0][0], 1.0f / unjittered_proj_[1][1], camera_.near_plane(),
+    p.proj = glm::vec4(1.0f / unjittered_proj_[0][0], 1.0f / unjittered_proj_[1][1], view_.near_plane,
                        settings_.ssao_radius);
+    p.depth = glm::vec4(view_.far_plane > 0.0f ? view_.near_plane / view_.far_plane : 0.0f, 0.0f, 0.0f, 0.0f);
     const float w = static_cast<float>(ssao_width_), h = static_cast<float>(ssao_height_);
     p.size = glm::vec4(w, h, 1.0f / w, 1.0f / h);
     // Falloff over the outer 60% of the radius; at most 64 AO texels of screen radius (close
@@ -1316,18 +1625,18 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
     std::uint32_t draws = 0;
     const rhi::TextureHandle ao = settings_.ssao ? ssao_blurred_ : white_linear_;
     const rhi::TextureHandle ao_depth = settings_.ssao ? ssao_depth_ : white_linear_;
-    if (draw_model_) {
+    if (!main_draws_.empty()) {
         cmd.push_debug_group("Scene");
         PassKind bound = PassKind::Count;
-        std::uint32_t last_material = ~0u;
-        for (const DrawItem& d : draws_) {
-            if (settings_.frustum_culling && !box_visible(frustum_planes_, d.world_min, d.world_max)) continue;
+        std::uint32_t bound_model = ~0u, bound_instance = ~0u, last_material = ~0u;
+        for (const DrawRef& r : main_draws_) {
+            const FrameInstance& fi = instances_[r.instance];
+            const GpuModel& model = models_[fi.model];
+            const DrawItem& d = model.items[r.item];
             if (d.kind != bound) {
                 bound = d.kind;
-                last_material = ~0u;
+                bound_model = bound_instance = last_material = ~0u;
                 cmd.set_pipeline(pbr_pipelines_[static_cast<std::size_t>(d.kind)]);
-                cmd.set_vertex_buffer(0, vertex_buffer_);
-                cmd.set_index_buffer(index_buffer_, rhi::IndexType::Uint32);
                 cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
                 cmd.set_texture(5, environment_.irradiance_cube());
                 cmd.set_texture(6, environment_.prefiltered_cube());
@@ -1340,8 +1649,18 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
                 cmd.set_sampler(2, shadow_sampler_);
                 cmd.set_sampler(3, data_sampler_);
             }
+            if (fi.model != bound_model) {
+                cmd.set_vertex_buffer(0, model.vertex_buffer);
+                cmd.set_index_buffer(model.index_buffer, rhi::IndexType::Uint32);
+                bound_model = fi.model;
+                last_material = ~0u;
+            }
+            if (r.instance != bound_instance) {
+                cmd.set_uniform_buffer(2, fi.data.buffer, fi.data.offset);
+                bound_instance = r.instance;
+            }
             if (d.material != last_material) {
-                bind_material(cmd, materials_[d.material], true);
+                bind_material(cmd, model, model.materials[d.material], true);
                 last_material = d.material;
             }
             cmd.draw_indexed(d.index_count, 1, d.first_index, 0, 0);
@@ -1359,15 +1678,16 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
     cmd.draw(3);
     cmd.pop_debug_group();
 
-    if (!has_model_) {
+    if (models_.empty() && triangle_buffer_.valid()) {
         cmd.set_pipeline(triangle_pipeline_);
-        cmd.set_vertex_buffer(0, vertex_buffer_);
+        cmd.set_vertex_buffer(0, triangle_buffer_);
         cmd.draw(3);
     }
     cmd.end_render_pass();
     cmd.barrier(hdr_color_, rhi::ResourceState::RenderTarget, rhi::ResourceState::ShaderRead);
     cmd.barrier(motion_, rhi::ResourceState::RenderTarget, rhi::ResourceState::ShaderRead);
     overlay_info_.draws = draws;
+    overlay_info_.triangles = triangles_drawn_;
 }
 
 void Renderer::fullscreen_pass(rhi::CommandList& cmd, rhi::TextureHandle target, rhi::LoadOp load,
@@ -1540,16 +1860,20 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
         overlay_.begin_frame(input, dt, static_cast<float>(pt.width), static_cast<float>(pt.height),
                              static_cast<float>(device_->swapchain_width()),
                              static_cast<float>(device_->swapchain_height()));
-        apply_world(world);
-        if (!scene_camera_driven_) camera_.update(input, dt, overlay_.wants_mouse());
-        overlay_.build_text_window(world.overlay_text);
-        if (settings_.camera_motion_test) camera_.yaw += 0.3f * dt;  // ~17 degrees per second
+        if (input.key_pressed(Key::F1)) show_debug_overlay_ = !show_debug_overlay_;
+        apply_world(world, input, dt);
         overlay_info_.width = device_->swapchain_width();
         overlay_info_.height = device_->swapchain_height();
         overlay_info_.gpu_memory_mb = static_cast<double>(device_->allocated_memory_bytes()) / (1024.0 * 1024.0);
-        overlay_.build_stats_window(history_, overlay_info_);
-        overlay_.build_settings_window(settings_);
+        overlay_info_.camera = debug_camera_ ? "debug orbit camera (F2)" : scene_has_camera_ ? "scene camera"
+                                                                                              : "orbit camera";
+        if (show_debug_overlay_) {
+            overlay_.build_stats_window(history_, overlay_info_);
+            overlay_.build_settings_window(settings_);
+        }
+        overlay_.build_hud(world.overlay_text, show_debug_overlay_);
     }
+    ensure_instance_capacity(instances_.size());
 
     rhi::CommandList& cmd = device_->begin_frame();
     const double gpu_ms = device_->last_gpu_frame_ms();
@@ -1562,6 +1886,7 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
     ENGINE_PROFILE_PLOT("GPU frame ms", gpu_ms);
     update_pass_timings();
     uniforms_.begin_frame(device_->frame_index());
+    instance_ring_.begin_frame(device_->frame_index());
     overlay_.prepare(device_->frame_index(), uniforms_);
 
     const std::uint32_t width = device_->swapchain_width(), height = device_->swapchain_height();

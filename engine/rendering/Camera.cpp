@@ -9,13 +9,20 @@
 
 namespace engine {
 
-glm::mat4 perspective_reverse_z(float vertical_fov_radians, float aspect, float near_plane) {
+glm::mat4 perspective_reverse_z(float vertical_fov_radians, float aspect, float near_plane, float far_plane) {
     const float f = 1.0f / std::tan(vertical_fov_radians * 0.5f);
     glm::mat4 m(0.0f);  // glm is column-major: m[column][row]
     m[0][0] = f / aspect;
     m[1][1] = f;
-    m[2][3] = -1.0f;      // w_clip = -z_view
-    m[3][2] = near_plane;  // z_clip = near, so depth = near / -z_view
+    m[2][3] = -1.0f;  // w_clip = -z_view
+    if (far_plane > near_plane) {
+        // depth = near * (far - d) / (d * (far - near)) for view distance d: 1 at near, 0 at far.
+        const float k = near_plane / (far_plane - near_plane);
+        m[2][2] = k;
+        m[3][2] = far_plane * k;
+    } else {
+        m[3][2] = near_plane;  // z_clip = near, so depth = near / -z_view
+    }
     return m;
 }
 

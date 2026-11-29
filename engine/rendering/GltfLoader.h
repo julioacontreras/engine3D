@@ -65,6 +65,17 @@ struct ModelPrimitive {
     std::uint32_t material = 0;  // index into ModelData::materials
     glm::vec3 bounds_min{0.0f};  // world space
     glm::vec3 bounds_max{0.0f};
+    std::uint32_t mesh = 0;  // glTF mesh index
+    std::uint32_t node = 0;  // glTF node index that instanced the mesh (its transform is baked in)
+};
+
+// A glTF mesh: its name and the first node of the default scene that uses it. The renderer
+// draws a single mesh (mesh_renderer.mesh) from that node's primitives, with the node's
+// transform removed again (inverse(node_world)), so the mesh sits at the entity's origin.
+struct ModelMesh {
+    std::string name;
+    std::uint32_t first_node = ~0u;  // ~0u = no node of the default scene uses the mesh
+    glm::mat4 node_world{1.0f};      // that node's world transform (baked into its vertices)
 };
 
 enum class LightType : std::uint8_t { Directional, Point, Spot };
@@ -86,6 +97,7 @@ struct ModelData {
     std::vector<MeshVertex> vertices;
     std::vector<std::uint32_t> indices;  // already offset into `vertices`
     std::vector<ModelPrimitive> primitives;
+    std::vector<ModelMesh> meshes;  // one per glTF mesh, in file order
     std::vector<ModelMaterial> materials;  // always at least one (a default material)
     std::vector<TextureData> textures;     // decoded, ready to upload
     std::vector<ModelLight> lights;

@@ -8,6 +8,7 @@ struct SsaoParams
     float4 size;    // xy AO resolution (half the internal resolution), zw reciprocal
     float4 params;  // x falloff fraction of the radius, y max radius (AO texels), z slice count, w steps per side
     uint4 frame;    // x frame index, y unused
+    float4 depth;   // x near / far (0 = infinite far plane)
 };
 
 // Linear view depth written for sky pixels (nothing within any AO radius).

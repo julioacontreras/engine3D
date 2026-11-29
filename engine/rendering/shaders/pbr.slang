@@ -16,7 +16,7 @@
 //
 // Entry points: vertexMain, fragmentForward, fragmentDepthMasked (prepass alpha test).
 // Bindings (engine/rendering/README.md):
-//   b0 FrameData, b1 MaterialData
+//   b0 FrameData, b1 MaterialData, b2 InstanceData (the drawn instance's transforms)
 //   t0 base color (sRGB), t1 metallic-roughness (G roughness, B metallic), t2 normal,
 //   t3 occlusion (R), t4 emissive (sRGB), t5 irradiance cube, t6 prefiltered specular
 //   cube, t7 BRDF LUT, t8 cascaded shadow map (2D array, reverse-Z depth), t9 SSAO (half
@@ -37,6 +37,7 @@ struct MaterialData
 
 [[vk::binding(0)]] ConstantBuffer<FrameData> frame : register(b0);
 [[vk::binding(1)]] ConstantBuffer<MaterialData> material : register(b1);
+[[vk::binding(2)]] ConstantBuffer<InstanceData> instance : register(b2);
 [[vk::binding(16)]] Texture2D baseColorTexture : register(t0);
 [[vk::binding(17)]] Texture2D metallicRoughnessTexture : register(t1);
 [[vk::binding(18)]] Texture2D normalTexture : register(t2);
@@ -82,21 +83,21 @@ struct ForwardOutput
 [shader("vertex")]
 VSOutput vertexMain(VSInput input)
 {
-    // Node transforms of the glTF file are baked into the vertices at load time; frame.model
-    // places the instance in the world (Phase 4: one instance; see ShaderTypes.h).
+    // Node transforms of the glTF file are baked into the vertices at load time; the
+    // instance's model matrix places it in the world.
     VSOutput output;
     float4 local = float4(input.position, 1.0);
-    float4 world = mul(frame.model, local);
+    float4 world = mul(instance.model, local);
     output.position = mul(frame.viewProj, world);
     output.worldPosition = world.xyz;
-    output.normal = normalize(mul(frame.normalModel, float4(input.normal, 0.0)).xyz);
-    output.tangent = float4(normalize(mul(frame.model, float4(input.tangent.xyz, 0.0)).xyz), input.tangent.w);
+    output.normal = normalize(mul(instance.normalModel, float4(input.normal, 0.0)).xyz);
+    output.tangent = float4(normalize(mul(instance.model, float4(input.tangent.xyz, 0.0)).xyz), input.tangent.w);
     output.uv = input.uv;
     output.viewDepth = -mul(frame.view, world).z;
     // Motion vectors: this frame's position against the previous frame's transform seen by
     // the previous camera.
     output.currentClip = mul(frame.unjitteredViewProj, world);
-    output.previousClip = mul(frame.prevUnjitteredViewProj, mul(frame.prevModel, local));
+    output.previousClip = mul(frame.prevUnjitteredViewProj, mul(instance.prevModel, local));
     return output;
 }
 
