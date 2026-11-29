@@ -53,7 +53,9 @@ struct Parameters {
     float ozone_half_width = 15.0f;
     glm::vec3 ground_albedo{0.3f};
     float sun_angular_radius = 0.004675f;  // radians (0.2678 degrees)
-    float scene_altitude = 0.0002f;        // km above the ground of the scene's y = 0
+    // km above the ground for the scene's y = 0; at least a few metres, because float
+    // positions 6360 km from the planet centre resolve ~0.5 m.
+    float scene_altitude = 0.005f;
 };
 
 // Sun illuminance at the top of the atmosphere, in environment units: a white Lambertian
