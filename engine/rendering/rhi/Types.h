@@ -41,6 +41,8 @@ using HeapHandle = Handle<struct HeapTag>;
 //   texture slot N        : register(tN), [[vk::binding(16 + N)]]
 //   sampler slot N        : register(sN), [[vk::binding(32 + N)]]
 //   storage texture slot N: register(uN), [[vk::binding(48 + N)]]
+//   storage buffer slot N : register(tN, space1) read-only / register(uN, space1) read-write,
+//                           [[vk::binding(64 + N)]], N in [kFirstStorageBufferSlot, 16)
 // Metal uses the register index per kind; Vulkan uses one descriptor set (set 0) with the
 // offsets above (push descriptors).
 //
@@ -56,6 +58,13 @@ inline constexpr std::uint32_t kMaxSamplers = 8;
 inline constexpr std::uint32_t kVulkanTextureBindingOffset = 16;
 inline constexpr std::uint32_t kVulkanSamplerBindingOffset = 32;
 inline constexpr std::uint32_t kVulkanStorageTextureBindingOffset = 48;
+// Storage buffers (StructuredBuffer / RWStructuredBuffer) share MSL's buffer index space
+// with uniform buffers: Slang maps a buffer register tN / uN to [[buffer(N)]] whatever its
+// space. Uniform buffers use slots 0..7, storage buffers 8..15 (Metal [[buffer(N)]],
+// Vulkan binding 64 + N); vertex buffers count down from [[buffer(30)]].
+inline constexpr std::uint32_t kFirstStorageBufferSlot = 8;
+inline constexpr std::uint32_t kMaxStorageBufferSlots = 16;
+inline constexpr std::uint32_t kVulkanStorageBufferBindingOffset = 64;
 inline constexpr std::uint32_t kMaxVertexBuffers = 4;
 inline constexpr std::uint32_t kMaxVertexAttributes = 8;
 inline constexpr std::uint32_t kMaxColorTargets = 4;
@@ -118,6 +127,7 @@ enum class BufferUsage : std::uint32_t {
     Storage = 1u << 3,
     CopySrc = 1u << 4,
     CopyDst = 1u << 5,
+    Indirect = 1u << 6,  // draw arguments (CommandList::draw_indexed_indirect)
 };
 constexpr BufferUsage operator|(BufferUsage a, BufferUsage b) {
     return static_cast<BufferUsage>(static_cast<std::uint32_t>(a) | static_cast<std::uint32_t>(b));
@@ -390,6 +400,7 @@ enum class ResourceState : std::uint8_t {
     CopySrc,
     CopyDst,
     Present,       // swapchain image handed to the display
+    IndirectArgument,  // buffers only: read as draw arguments (CommandList::buffer_barrier)
 };
 
 // Origin top-left, y down, in pixels.

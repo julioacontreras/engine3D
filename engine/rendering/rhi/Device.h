@@ -58,6 +58,23 @@ public:
     virtual void draw_indexed(std::uint32_t index_count, std::uint32_t instance_count = 1,
                               std::uint32_t first_index = 0, std::int32_t vertex_offset = 0,
                               std::uint32_t first_instance = 0) = 0;
+    // Indexed draw whose arguments the GPU reads from `args` at `offset` (a multiple of 4):
+    // DrawIndexedIndirectArgs, written by the CPU or by a compute shader (GPU culling).
+    // `args` needs BufferUsage::Indirect and, when a shader wrote it, a buffer_barrier()
+    // ShaderWrite -> IndirectArgument first. first_index is relative to the bound index
+    // buffer's offset. Metal: drawIndexedPrimitives:...indirectBuffer:indirectBufferOffset:
+    // (MTLDrawIndexedPrimitivesIndirectArguments has the same layout). Vulkan:
+    // vkCmdDrawIndexedIndirect(drawCount 1); consecutive draws that share all bindings can
+    // become one vkCmdDrawIndexedIndirectCount (see engine/rendering/README.md).
+    virtual void draw_indexed_indirect(BufferHandle args, std::size_t offset) = 0;
+
+    // Binds a storage buffer (StructuredBuffer / RWStructuredBuffer) range at slot
+    // kFirstStorageBufferSlot..kMaxStorageBufferSlots-1, visible to every stage of render
+    // passes, or to the dispatches of compute passes. `offset` must be a multiple of
+    // Device::uniform_buffer_alignment(). The buffer needs BufferUsage::Storage.
+    // Metal: set{Vertex,Fragment,}Buffer at index `slot`. Vulkan: a push descriptor of type
+    // STORAGE_BUFFER at binding 64 + slot.
+    virtual void set_storage_buffer(std::uint32_t slot, BufferHandle buffer, std::size_t offset) = 0;
 
     // ---- Compute ------------------------------------------------------------------------
     // Metal: one MTLComputeCommandEncoder per pass. Vulkan: no pass object; bindings are
@@ -76,6 +93,11 @@ public:
 
     // Declares that `texture` moves from `before` to `after`. Outside passes only.
     virtual void barrier(TextureHandle texture, ResourceState before, ResourceState after) = 0;
+    // Buffer hazard between passes: ShaderWrite (compute writes, atomics), ShaderRead,
+    // IndirectArgument, CopyDst. Outside passes only. Metal tracks buffer hazards itself
+    // (no-op). Vulkan: vkCmdPipelineBarrier2 with a VkBufferMemoryBarrier2 (e.g. compute
+    // SHADER_WRITE -> DRAW_INDIRECT INDIRECT_COMMAND_READ | VERTEX_SHADER SHADER_READ).
+    virtual void buffer_barrier(BufferHandle buffer, ResourceState before, ResourceState after) = 0;
 
     // Copies mip 0 of a 2D texture into a Readback buffer, rows `row_pitch` bytes apart
     // (row_pitch must be a multiple of 256). The texture must be in CopySrc state and have
@@ -109,6 +131,17 @@ public:
     virtual void push_debug_group(std::string_view name) = 0;
     virtual void pop_debug_group() = 0;
 };
+
+// Arguments of draw_indexed_indirect (20 bytes, 4-byte aligned): the layout of both
+// MTLDrawIndexedPrimitivesIndirectArguments and VkDrawIndexedIndirectCommand.
+struct DrawIndexedIndirectArgs {
+    std::uint32_t index_count = 0;
+    std::uint32_t instance_count = 0;
+    std::uint32_t first_index = 0;
+    std::int32_t vertex_offset = 0;
+    std::uint32_t first_instance = 0;
+};
+static_assert(sizeof(DrawIndexedIndirectArgs) == 20);
 
 struct DeviceDesc {
     std::filesystem::path shader_dir;  // where <name>.metallib / <name>.spv live

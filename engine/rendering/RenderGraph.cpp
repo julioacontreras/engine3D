@@ -20,6 +20,7 @@ std::string_view state_name(rhi::ResourceState s) {
         case rhi::ResourceState::CopySrc: return "CopySrc";
         case rhi::ResourceState::CopyDst: return "CopyDst";
         case rhi::ResourceState::Present: return "Present";
+        case rhi::ResourceState::IndirectArgument: return "IndirectArgument";
     }
     return "?";
 }

@@ -38,6 +38,7 @@
 #include "rendering/Camera.h"
 #include "rendering/DebugLineRenderer.h"
 #include "rendering/DebugOverlay.h"
+#include "rendering/DrawBatching.h"
 #include "rendering/DrawCulling.h"
 #include "assets/TextureLoader.h"
 #include "rendering/Environment.h"
@@ -143,9 +144,19 @@ private:
     enum class PassKind : std::uint8_t { Opaque, OpaqueDoubleSided, Masked, MaskedDoubleSided, Count };
 
     // One glTF primitive of a loaded model.
-    struct DrawItem {
+    struct LodRange {
         std::uint32_t first_index = 0;
         std::uint32_t index_count = 0;
+        float error = 0.0f;  // model-space geometric error (0 for level 0)
+    };
+
+    struct DrawItem {
+        std::uint32_t first_index = 0;  // level 0
+        std::uint32_t index_count = 0;
+        std::array<LodRange, kMaxDrawLods> lods{};
+        std::array<float, kMaxDrawLods> lod_errors{};  // lods[i].error, for select_lod()
+        std::uint32_t lod_count = 1;
+        std::uint32_t batch = 0;  // batch id of level 0 (level l: batch + l); rebuild_batches()
         std::uint32_t material = 0;
         PassKind kind = PassKind::Opaque;
         std::uint32_t mesh = 0;      // glTF mesh index
@@ -206,15 +217,28 @@ private:
         glm::mat4 previous_world{1.0f};
         glm::vec3 bounds_min{0.0f}, bounds_max{0.0f};  // world space
         bool casts_shadows = true;
-        UniformRing::Allocation data;  // InstanceData, allocated when some view sees it
+        std::uint32_t entity = 0;
+        float scale = 1.0f;  // largest axis scale of `world` (LOD error scale)
     };
 
-    // A draw of one item of one instance. Sorted by key (pipeline, model, material).
-    struct DrawRef {
-        std::uint64_t key = 0;
-        std::uint32_t instance = 0;
-        std::uint32_t item = 0;
+    // A batch: one instanced draw of (model, draw item, LOD). See DrawBatching.h.
+    struct BatchInfo {
+        std::uint32_t model = 0;  // index into models_
+        std::uint32_t item = 0;   // index into the model's items
+        std::uint32_t lod = 0;
+        std::uint32_t first_index = 0;
+        std::uint32_t index_count = 0;
+        std::uint32_t material = 0;
+        PassKind kind = PassKind::Opaque;
     };
+
+    // Draw sets: lists of visible entries per batch for each pass (gpu_cull.slang).
+    static constexpr std::uint32_t kSetPrepass1 = 0;  // depth prepass (phase 1; CPU: everything)
+    static constexpr std::uint32_t kSetPrepass2 = 1;  // depth prepass phase 2 (occlusion culling)
+    static constexpr std::uint32_t kSetMain = 2;      // forward pass after phase 2
+    static constexpr std::uint32_t kSetShadow0 = 3;   // + cascade
+    static constexpr std::uint32_t kDrawSets = kSetShadow0 + kShadowCascades;
+    enum class BatchPass : std::uint8_t { Depth, Forward, Shadow };
 
     // Anti-aliasing actually in use (Auto resolved, upscaler availability checked).
     enum class AaMode : std::uint8_t { Off, Taa, Upscaler };
@@ -265,7 +289,17 @@ private:
     void build_draw_lists();
     // Grows the instance ring (logged) so `count` instances fit; call before begin_frame().
     void ensure_instance_capacity(std::size_t count);
-    // Starts the staged environment's precomputation (upload_.env).
+    // GPU-driven draws (RendererDraws.cpp).
+    void rebuild_batches();
+    void ensure_draw_capacity(std::size_t objects);
+    void read_gpu_draw_stats();
+    void record_batches(rhi::CommandList& cmd, std::uint32_t set, BatchPass pass, std::uint32_t cascade);
+    void record_cull_phase1(rhi::CommandList& cmd);
+    void record_cull_hiz(rhi::CommandList& cmd, std::uint32_t level);
+    void record_cull_phase2(rhi::CommandList& cmd);
+    void record_depth_prepass2(rhi::CommandList& cmd);
+    void record_contact_shadows(rhi::CommandList& cmd);
+    std::uint32_t cascade_update_mask();    // Starts the staged environment's precomputation (upload_.env).
     bool begin_environment(const RenderEnvironment& env);
     void apply_environment_lighting();
     // ---- Atmosphere (Phase 6; README "Atmosphere and procedural sky") ------------------------
@@ -303,6 +337,9 @@ private:
         bool fog = false;
         bool ssr = false;
         bool lines_depth = false;  // the output pass samples scene depth (depth-tested physics lines)
+        bool gpu_cull = false;     // GPU culling passes (phase 1 before the shadows)
+        bool occlusion = false;    // two-phase occlusion culling (Hi-Z, phase 2, second prepass)
+        bool contact = false;      // contact shadow pass
         friend bool operator==(const GraphKey&, const GraphKey&) = default;
     };
     GraphKey graph_key() const;
@@ -436,9 +473,53 @@ private:
 
     // Per-frame lists (capacity kept; growth is logged).
     std::vector<FrameInstance> instances_;
-    std::vector<DrawRef> main_draws_;
-    std::array<std::vector<DrawRef>, kShadowCascades> shadow_draws_;
-    UniformRing instance_ring_;          // InstanceData, one 256-byte slot per drawn instance
+    // ---- GPU-driven draws (Phase 6b; README "GPU-driven rendering") ---------------------------
+    // Per frame, in per-frame-in-flight Upload rings: InstanceData of every instance, the cull
+    // objects (GPU mode), the indirect arguments (kDrawSets x batches) and the visible lists
+    // (kDrawSets x objects). Batches are fixed per committed scene.
+    struct CpuObject {
+        glm::vec3 bounds_min{0.0f}, bounds_max{0.0f};
+        std::uint32_t instance = 0;
+        std::uint32_t batch = 0;
+        std::uint32_t lod = 0;
+        bool casts_shadows = true;
+    };
+    UniformRing instance_ring_;          // InstanceData array (structured buffer)
+    UniformRing object_ring_;            // gpu::CullObject array
+    UniformRing args_ring_;              // rhi::DrawIndexedIndirectArgs [kDrawSets][batches]
+    UniformRing entry_ring_;             // visible entries [kDrawSets][objects]
+    UniformRing::Allocation instances_alloc_, objects_alloc_, args_alloc_, entries_alloc_, cull_alloc_;
+    rhi::BufferHandle visibility_buffer_;  // GpuOnly, one uint per object: visible last frame
+    std::size_t visibility_capacity_ = 0;
+    std::vector<BatchInfo> batch_info_;
+    std::vector<std::uint32_t> batch_order_;  // every batch id, by pipeline, model, material
+    BatchTable batches_;
+    std::vector<CpuObject> objects_;
+    std::vector<std::uint32_t> cpu_counts_;   // CPU mode: [kDrawSets][batches] instances
+    std::vector<std::uint32_t> lod_state_;    // per object: current LOD (hysteresis)
+    std::vector<std::uint64_t> lod_key_;      // per object: (entity, item) the state belongs to
+    bool gpu_draws_ = false;                  // this frame's lists come from the GPU culling passes
+    bool cull_enabled_ = true;                // this frame: frustum culling (off during warm-up)
+    std::uint32_t cascade_mask_ = 0xF;        // cascades rendered this frame
+    std::uint32_t main_set_ = kSetPrepass1;   // set the forward pass draws
+    // Shadow cascade cache (far cascades on alternate frames).
+    std::array<glm::mat4, kShadowCascades> cached_cascade_view_proj_{};
+    std::array<float, kShadowCascades> cached_cascade_texel_{};
+    std::uint32_t shadow_cache_valid_ = 0;    // cascades whose map content matches cached_*
+    std::uint64_t shadow_cache_key_ = 0;      // settings the cache was made with
+    // GPU-mode statistics read back from an earlier frame's arguments (per frame slot).
+    struct DrawStatsSlot {
+        const rhi::DrawIndexedIndirectArgs* args = nullptr;
+        std::uint32_t batch_count = 0;
+        std::vector<std::uint32_t> active;
+    };
+    std::array<DrawStatsSlot, rhi::kMaxFramesInFlight> draw_stats_{};
+    rhi::ComputePipelineHandle cull_phase1_pipeline_, cull_phase2_pipeline_, cull_hiz_pipeline_;
+    rhi::ComputePipelineHandle contact_pipeline_;
+    rhi::TextureHandle cull_hiz_, contact_shadows_;  // graph transients
+    static constexpr std::uint32_t kMaxCullHizLevels = 12;
+    std::array<rhi::TextureHandle, kMaxCullHizLevels> cull_hiz_levels_{};
+    std::uint32_t cull_hiz_level_count_ = 0;
 
     // ---- Asynchronous scene upload (Phase 5; see README "Asynchronous scene upload") ---------
     UploadQueue uploads_;  // staging ring + background command list
@@ -535,8 +616,13 @@ private:
     static constexpr std::uint32_t kTimingOutput = kShadowCascades + 5;
     static constexpr std::uint32_t kTimingVolumetrics = kShadowCascades + 6;
     static constexpr std::uint32_t kTimingSsr = kShadowCascades + 7;
-    // shadows, depth, SSAO, forward, resolve, bloom, output, volumetrics (sky-view LUT + fog), SSR
-    static constexpr std::size_t kPassGroups = 9;
+    static constexpr std::uint32_t kTimingCull1 = kShadowCascades + 8;
+    static constexpr std::uint32_t kTimingCull2 = kShadowCascades + 9;   // Hi-Z + phase 2
+    static constexpr std::uint32_t kTimingDepth2 = kShadowCascades + 10;  // second depth prepass
+    static constexpr std::uint32_t kTimingContact = kShadowCascades + 11;
+    // shadows, depth, SSAO, forward, resolve, bloom, output, volumetrics (sky-view LUT + fog), SSR,
+    // culling (GPU culling + Hi-Z), contact shadows
+    static constexpr std::size_t kPassGroups = 11;
     std::array<double, kPassGroups> pass_sum_ms_{};
     std::uint32_t pass_frames_ = 0;
     std::array<float, kPassGroups> pass_smoothed_ms_{};  // overlay: moving average (~0.5 s)

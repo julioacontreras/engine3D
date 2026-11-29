@@ -56,6 +56,10 @@ struct OverlayInfo {
     std::uint32_t triangles = 0;     // main-view triangles after culling, last frame
     std::uint32_t draws = 0;         // main-view draws after culling, last frame
     std::uint32_t shadow_draws = 0;  // all cascades, last frame
+    std::uint32_t instances = 0;     // main-view instances drawn (draws are instanced)
+    std::uint32_t shadow_instances = 0;
+    std::uint32_t cull_objects = 0;  // objects tested (instances x draw items)
+    const char* culling = "";        // "GPU, occlusion", "GPU", "CPU"; GPU counts are 3 frames old
     const char* model = "";
     const char* environment = "";
     const char* texture_format = "";  // GPU format KTX2/Basis textures are transcoded to
@@ -64,7 +68,7 @@ struct OverlayInfo {
     double gpu_memory_mb = 0.0;       // Device::allocated_memory_bytes()
     double texture_memory_mb = 0.0;   // material textures
     // GPU time per pass group, moving average over ~0.5 s (ms, < 0 = not measured).
-    static constexpr std::size_t kMaxPassGroups = 10;
+    static constexpr std::size_t kMaxPassGroups = 12;
     std::array<const char*, kMaxPassGroups> pass_names{};
     std::array<float, kMaxPassGroups> pass_ms{};
     std::size_t pass_count = 0;
@@ -105,9 +109,21 @@ struct RenderSettings {
     float slope_bias = -2.0f;       // raster slope-scaled bias
     float cascade_blend = 0.1f;     // fraction of a cascade blended into the next
     int debug_view = 0;  // 0 lit, 1 base color, 2 normals, 3 rough/metal, 4 material AO, 5 shadow,
-                         // 6 SSAO, 7 combined AO, 8 motion vectors, 9 screen-space reflections
+                         // 6 SSAO, 7 combined AO, 8 motion vectors, 9 screen-space reflections,
+                         // 10 level of detail, 11 contact shadows
     bool nan_check = false;         // tone mapper paints NaN/Inf pixels magenta
     bool frustum_culling = true;
+    // Phase 6b: GPU-driven culling and instanced draws (README "GPU-driven rendering").
+    bool gpu_culling = true;        // compute culling + indirect draws; off = CPU culling (fallback)
+    bool occlusion_culling = true;  // GPU only: two-phase Hi-Z occlusion culling
+    bool lod = true;                // levels of detail (generated at load)
+    float lod_bias = 0.0f;          // log2 of the error threshold in pixels (game.json render.lod_bias)
+    float lod_hysteresis = 0.25f;   // fraction of the threshold an object must undercut to coarsen
+    // Phase 6b shadows.
+    bool shadow_cache = true;       // far cascades (2, 3) update on alternate frames
+    bool contact_shadows = true;    // screen-space short rays toward the sun
+    float contact_shadow_length = 0.2f;  // m (scaled with distance, 0.5x .. 2x)
+    float contact_shadow_thickness = 0.15f;  // m
     bool alias_transients = true;   // render graph: transient targets share memory where lifetimes allow
     // Volumetric fog: on when the scene's fog has a density (scene values, editable here).
     bool fog = true;
