@@ -171,6 +171,24 @@ public:
     // A view of part of an existing texture (see TextureViewDesc).
     virtual TextureHandle create_texture_view(const TextureViewDesc& desc) = 0;
 
+    // ---- Placed resources (memory aliasing; load or resize time) ---------------------------
+    // A heap holds textures created with TextureDesc::heap; textures placed at overlapping
+    // ranges share memory (the render graph aliases transient targets whose lifetimes do
+    // not overlap). False when the backend cannot place resources: callers then create
+    // each texture in its own allocation.
+    // Metal: MTLHeap of type Placement, private storage, hazardTrackingMode Tracked, so
+    // Metal orders every access to the heap's resources itself (dependencies at heap
+    // granularity), which also covers aliasing hazards. Vulkan: one VkDeviceMemory
+    // (DEVICE_LOCAL) and vkBindImageMemory at the offset; the first barrier of each placed
+    // image has oldLayout UNDEFINED and must wait for all earlier work on the memory
+    // (srcStageMask ALL_COMMANDS, srcAccessMask MEMORY_WRITE), which barrier() does for any
+    // transition from ResourceState::Undefined.
+    virtual bool supports_placed_resources() const = 0;
+    virtual MemoryRequirements texture_memory_requirements(const TextureDesc& desc) const = 0;
+    virtual HeapHandle create_heap(const HeapDesc& desc) = 0;
+    // Destroy the heap's textures first.
+    virtual void destroy(HeapHandle handle) = 0;
+
     virtual void destroy(BufferHandle handle) = 0;
     virtual void destroy(TextureHandle handle) = 0;
     virtual void destroy(SamplerHandle handle) = 0;

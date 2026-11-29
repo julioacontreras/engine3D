@@ -18,6 +18,7 @@ add_executable(engine_tests
     physics/PhysicsWorldTests.cpp
     platform/InputTests.cpp
     rendering/CameraTests.cpp
+    rendering/RenderGraphTests.cpp
     rendering/ShadowCascadesTests.cpp
     rendering/StagingRingTests.cpp
     rendering/TemporalJitterTests.cpp

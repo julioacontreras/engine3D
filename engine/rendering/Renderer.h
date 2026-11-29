@@ -40,6 +40,7 @@
 #include "rendering/DrawCulling.h"
 #include "assets/TextureLoader.h"
 #include "rendering/Environment.h"
+#include "rendering/RenderGraph.h"
 #include "rendering/RenderWorld.h"
 #include "rendering/ShaderTypes.h"
 #include "rendering/ShaderHotReload.h"
@@ -273,15 +274,38 @@ private:
     // model drawn once, so that the first frames of the loop do not pay for first use of
     // render targets, textures and pipelines on the GPU.
     void warm_up();
-    // Every pass up to (not including) the swapchain output.
+
+    // ---- Frame graph (RendererPasses.cpp; README "Render graph") ------------------------------
+    // Declares the frame's passes and resources for the current targets and settings and
+    // compiles the graph (transient targets, aliasing, barriers). Load, resize, or a setting
+    // that changes the set of passes; never in steady state.
+    bool build_frame_graph();
+    // Settings the compiled graph depends on (rebuilt when one changes).
+    struct GraphKey {
+        AaMode aa = AaMode::Taa;
+        bool ssao = true, bloom = true, alias = true;
+        bool lines_depth = false;  // the output pass samples scene depth (depth-tested physics lines)
+        friend bool operator==(const GraphKey&, const GraphKey&) = default;
+    };
+    GraphKey graph_key() const;
+    // Binds this frame's imported textures (histories, swapchain image).
+    void bind_frame_graph(rhi::TextureHandle backbuffer);
+    // Every pass up to (not including) the swapchain output, then the output pass.
     void record_scene(rhi::CommandList& cmd);
-    void record_shadows(rhi::CommandList& cmd);
-    void record_depth_prepass(rhi::CommandList& cmd);
-    void record_ssao(rhi::CommandList& cmd);
-    void record_forward(rhi::CommandList& cmd);
-    void record_resolve(rhi::CommandList& cmd);
-    void record_bloom(rhi::CommandList& cmd);
     void record_output(rhi::CommandList& cmd, rhi::TextureHandle backbuffer);
+    // Pass bodies (no barriers: the graph issues them).
+    void record_shadow_cascade(rhi::CommandList& cmd, std::uint32_t cascade);
+    void record_depth_prepass(rhi::CommandList& cmd);
+    void record_ssao_depth(rhi::CommandList& cmd);
+    void record_ssao_gtao(rhi::CommandList& cmd);
+    void record_ssao_blur(rhi::CommandList& cmd);
+    void record_forward(rhi::CommandList& cmd);
+    void record_taa(rhi::CommandList& cmd);
+    void record_exposure(rhi::CommandList& cmd);
+    void record_upscale(rhi::CommandList& cmd);
+    void record_bloom_down(rhi::CommandList& cmd, std::uint32_t level);
+    void record_bloom_up(rhi::CommandList& cmd, std::uint32_t level);
+    void record_output_pass(rhi::CommandList& cmd);
     void bind_material(rhi::CommandList& cmd, const GpuModel& model, const GpuMaterial& m, bool all_textures);
     void save_screenshot(rhi::CommandList& cmd, rhi::TextureHandle swapchain_texture);
     void fullscreen_pass(rhi::CommandList& cmd, rhi::TextureHandle target, rhi::LoadOp load, std::string_view label,
@@ -317,16 +341,23 @@ private:
     rhi::Format motion_format_ = rhi::Format::RG16Float;
     rhi::Format depth_format_ = rhi::Format::D32Float;
     rhi::Format bloom_format_ = rhi::Format::RG11B10Float;
+    // Frame-lifetime targets are render graph transients (handles valid while the graph is
+    // compiled); histories and the upscaler output persist across frames (imported).
+    RenderGraph graph_;
+    GraphKey graph_built_{};
+    RenderGraph::PassId output_pass_ = 0;  // first pass that needs the swapchain image
+    RenderGraph::ResourceId rg_backbuffer_ = RenderGraph::kInvalid, rg_taa_out_ = RenderGraph::kInvalid,
+                            rg_taa_prev_ = RenderGraph::kInvalid;
     rhi::TextureHandle hdr_color_;
     rhi::TextureHandle motion_;
     rhi::TextureHandle depth_;
     rhi::TextureHandle ssao_depth_, ssao_raw_, ssao_blurred_;
+    UniformRing::Allocation ssao_params_;  // this frame's SsaoParams (the three SSAO passes)
     std::array<rhi::TextureHandle, 2> taa_history_{};
     rhi::TextureHandle upscaled_;
     rhi::UpscalerHandle upscaler_;
     rhi::TextureHandle exposure_texture_;  // 1x1 R16F for the upscaler
     static constexpr std::uint32_t kMaxBloomLevels = 6;
-    rhi::TextureHandle bloom_;
     std::array<rhi::TextureHandle, kMaxBloomLevels> bloom_levels_{};  // one view per mip
     std::array<std::uint32_t, kMaxBloomLevels> bloom_width_{}, bloom_height_{};
     std::uint32_t bloom_level_count_ = 0;
