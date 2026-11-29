@@ -43,6 +43,8 @@ constexpr std::size_t kUploadBytesPerFrame = 24u << 20;
 constexpr double kIblMsPerSample = 2e-7;
 constexpr double kIblMinGpuMs = 0.3, kIblMaxGpuMs = 2.5, kIblMarginMs = 1.0;
 constexpr std::size_t kStagingRingBytes = 64u << 20;
+// Warm-up frames at load (Renderer::warm_up); ENGINE_WARMUP_FRAMES overrides.
+std::uint32_t g_warm_up_frames = 1;  // set once at init (ENGINE_WARMUP_FRAMES)
 constexpr float kPi = 3.14159265358979f;
 
 // Default sun when neither the environment nor the model provides one.
@@ -172,6 +174,15 @@ bool Renderer::init(Window& window, const RendererDesc& desc) {
     rhi::DeviceDesc dd;
     dd.shader_dir = fs::executable_directory() / "shaders";
     dd.frames_in_flight = 3;
+    // Development overrides for pacing experiments (README "Pacing").
+    if (const char* f = std::getenv("ENGINE_FRAMES_IN_FLIGHT"); f != nullptr && f[0] >= '1' && f[0] <= '3') {
+        dd.frames_in_flight = static_cast<std::uint32_t>(f[0] - '0');
+        ENGINE_LOG_INFO("ENGINE_FRAMES_IN_FLIGHT={} (development override)", dd.frames_in_flight);
+    }
+    if (const char* w = std::getenv("ENGINE_WARMUP_FRAMES"); w != nullptr) {
+        g_warm_up_frames = static_cast<std::uint32_t>(std::clamp(std::atoi(w), 1, 60));
+        ENGINE_LOG_INFO("ENGINE_WARMUP_FRAMES={} (development override)", g_warm_up_frames);
+    }
     device_ = rhi::create_device(dd);
     if (!device_) return false;
     settings_.upscaler_available = device_->temporal_upscaler() != rhi::UpscalerKind::None;
@@ -1686,25 +1697,32 @@ void Renderer::warm_up() {
         view_.far_plane = 0.0f;
     }
     ensure_instance_capacity(instances_.size());
-    uniforms_.begin_frame(0);  // the GPU is idle: frame 0's region is free
-    instance_ring_.begin_frame(0);
-    warming_up_ = true;
-    rhi::CommandList& cmd = device_->begin_immediate();
-    update_frame_data(static_cast<float>(render_width_) / static_cast<float>(std::max(render_height_, 1u)));
-    if (frame_alloc_) {
-        record_scene(cmd);
-        record_output(cmd, target);
+    // The first frame pays for first use of targets, textures and pipelines. More frames
+    // (ENGINE_WARMUP_FRAMES) were tried against the startup drawable stalls (README
+    // "Pacing"); they did not change them, so the default stays one.
+    double first_ms = 0.0, gpu_ms = 0.0;
+    for (std::uint32_t i = 0; i < g_warm_up_frames; ++i) {
+        uniforms_.begin_frame(0);  // the GPU is idle: frame 0's region is free
+        instance_ring_.begin_frame(0);
+        warming_up_ = true;
+        rhi::CommandList& cmd = device_->begin_immediate();
+        update_frame_data(static_cast<float>(render_width_) / static_cast<float>(std::max(render_height_, 1u)));
+        if (frame_alloc_) {
+            record_scene(cmd);
+            record_output(cmd, target);
+        }
+        warming_up_ = false;
+        device_->submit_immediate(&gpu_ms);
+        if (i == 0) first_ms = gpu_ms;
     }
-    warming_up_ = false;
-    double gpu_ms = 0.0;
-    device_->submit_immediate(&gpu_ms);
     device_->destroy(target);
     instances_.clear();
     // The warm-up image is not a history for the first real frame.
     history_valid_ = false;
     fog_history_valid_ = false;
     have_prev_view_proj_ = false;
-    ENGINE_LOG_INFO("Renderer warm-up frame: {} models, {:.1f} ms GPU", models_.size(), gpu_ms);
+    ENGINE_LOG_INFO("Renderer warm-up: {} frames, {} models, first {:.1f} ms GPU, last {:.1f} ms", g_warm_up_frames,
+                    models_.size(), first_ms, gpu_ms);
 }
 
 void Renderer::bind_material(rhi::CommandList& cmd, const GpuModel& model, const GpuMaterial& m, bool all_textures) {
