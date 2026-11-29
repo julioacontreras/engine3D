@@ -27,7 +27,7 @@ void read_render(const json::Value& render, GameConfig& cfg, json::Diagnostics& 
         diag.warn("render", std::format("expected an object, got {}; using the defaults", json::describe(render)));
         return;
     }
-    json::warn_unknown_keys(render, "render", {"anti_aliasing", "render_scale", "vsync"}, diag);
+    json::warn_unknown_keys(render, "render", {"anti_aliasing", "render_scale", "vsync", "show_debug_overlay"}, diag);
     if (const auto it = render.find("anti_aliasing"); it != render.end()) {
         const std::string v = it->is_string() ? it->get<std::string>() : std::string();
         if (v == "taa") {
@@ -58,6 +58,14 @@ void read_render(const json::Value& render, GameConfig& cfg, json::Diagnostics& 
         } else {
             diag.warn("render.vsync", std::format("expected true or false, got {}; using the default",
                                                   json::describe(*it)));
+        }
+    }
+    if (const auto it = render.find("show_debug_overlay"); it != render.end()) {
+        if (it->is_boolean()) {
+            cfg.show_debug_overlay = it->get<bool>();
+        } else {
+            diag.warn("render.show_debug_overlay", std::format("expected true or false, got {}; using the default",
+                                                               json::describe(*it)));
         }
     }
 }

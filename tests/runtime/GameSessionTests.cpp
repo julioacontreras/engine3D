@@ -103,3 +103,28 @@ TEST_CASE("A start scene that fails leaves an empty scene running", "[session]")
     REQUIRE(session.scene().entity_count() == 0);
     session.update(0.016);
 }
+
+TEST_CASE("The render world carries mesh_name and skips disabled lights", "[session]") {
+    test::TempGameFolder game;
+    game.write("assets/Bottle.glb", "x");
+    game.write("scenes/a.json", R"({ "format_version": 1, "entities": [
+        { "id": "m", "mesh_renderer": { "model": "assets/Bottle.glb", "mesh": "Cap" } },
+        { "id": "whole", "mesh_renderer": { "model": "assets/Bottle.glb" } },
+        { "id": "on", "light": { "type": "point" } },
+        { "id": "off", "light": { "type": "point", "enabled": false } }
+    ] })");
+    GameSession session;
+    GameSessionDesc desc;
+    desc.game_folder = game.path();
+    desc.start_scene = "scenes/a.json";
+    desc.hot_reload = false;
+    REQUIRE(session.init(desc));
+    session.update(1.0 / 60.0);
+    RenderWorld world;
+    session.build_render_world(world);
+    REQUIRE(world.meshes.size() == 2);
+    int named = 0;
+    for (const auto& m : world.meshes) named += m.mesh_name == "Cap" ? 1 : 0;
+    REQUIRE(named == 1);
+    REQUIRE(world.lights.size() == 1);
+}

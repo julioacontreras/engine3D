@@ -34,13 +34,17 @@ add_library(engine STATIC
     scene/SceneJson.cpp
     scene/SceneSerializer.cpp
     scripting/ScriptHost.cpp
+    scripting/bindings/Components.cpp
     scripting/bindings/Entity.cpp
     scripting/bindings/Hud.cpp
     scripting/bindings/Input.cpp
     scripting/bindings/Log.cpp
     scripting/bindings/Math.cpp
+    scripting/bindings/Messages.cpp
+    scripting/bindings/Random.cpp
     scripting/bindings/Scene.cpp
     scripting/bindings/Time.cpp
+    scripting/bindings/Timer.cpp
 )
 add_library(engine::engine ALIAS engine)
 

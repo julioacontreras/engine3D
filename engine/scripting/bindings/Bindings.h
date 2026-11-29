@@ -3,6 +3,8 @@
 // Internal to engine/scripting/: one bind_* function per API area, each in its own file.
 // Conventions are in engine/scripting/README.md ("Adding bindings").
 
+#include <string>
+
 #include <sol/sol.hpp>
 
 #include "ecs/PropertyValue.h"
@@ -28,6 +30,19 @@ void bind_input(ScriptHost::Impl& host);   // input.*
 void bind_entity(ScriptHost::Impl& host);  // entity methods (transform, hierarchy)
 void bind_scene(ScriptHost::Impl& host);   // scene.* (find, spawn, destroy, load)
 void bind_hud(ScriptHost::Impl& host);     // hud.text
+void bind_components(ScriptHost::Impl& host);  // entity: has_*, mesh_renderer, light, camera, tags
+void bind_messages(ScriptHost::Impl& host);    // entity:script(), scene.send, scene.broadcast
+void bind_timer(ScriptHost::Impl& host);       // timer.after, timer.every
+void bind_random(ScriptHost::Impl& host);      // random.*
+
+// Frame hooks of the timer and message areas (called by ScriptHost).
+void run_timers(ScriptHost::Impl& host);
+void cancel_timers(ScriptHost::Impl& host, std::uint32_t owner_slot);
+void deliver_messages(ScriptHost::Impl& host);
+
+// How scripts see a value in text: integral floats print without ".0" (50, not 50.0),
+// other floats with up to 14 significant digits, everything else through tostring.
+std::string to_display_string(sol::state_view lua, const sol::object& value);
 
 // PropertyValue (scene-file data) -> Lua value; arrays become sequences (1-based).
 sol::object to_lua(sol::state_view lua, const PropertyValue& value);

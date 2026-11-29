@@ -68,6 +68,12 @@ CommandLineResult parse_command_line(int argc, const char* const* argv) {
                     return result;
                 }
                 opt.screenshot_path = std::string(*value);
+            } else if (flag.name == "--no-frame-limit") {
+                if (flag.value) {
+                    result.error = "--no-frame-limit takes no value";
+                    return result;
+                }
+                opt.no_frame_limit = true;
             } else if (flag.name == "--log-level") {
                 const auto value = take_value();
                 const auto level = value ? parse_level(*value) : std::nullopt;
@@ -100,6 +106,7 @@ std::string_view command_line_usage() {
            "  --frames N           run N frames, then exit with code 0\n"
            "  --screenshot PATH    with --frames: save the last frame (with the debug overlay) as PNG\n"
            "  --log-level LEVEL    trace, debug, info, warn, error, critical or off\n"
+           "  --no-frame-limit     for measurements: turn off the frame limiter and vsync (frames run as fast as possible)\n"
            "  -h, --help           show this help\n";
 }
 

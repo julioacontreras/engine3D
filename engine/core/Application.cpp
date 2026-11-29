@@ -94,7 +94,8 @@ bool Application::init_renderer() {
     }
     if (game_config_.render_scale) desc.render_scale = *game_config_.render_scale;
     // ENGINE_AA, ENGINE_RENDER_SCALE and ENGINE_VSYNC still override these (Renderer::init).
-    desc.vsync = game_config_.vsync;
+    desc.vsync = game_config_.vsync && config_.frame_rate_limit >= 0.0;  // --no-frame-limit turns vsync off too
+    desc.show_debug_overlay = game_config_.show_debug_overlay;  // ENGINE_DEBUG_OVERLAY still overrides (Renderer::init)
     desc.allow_screenshots = !config_.screenshot_path.empty();
     renderer_ = std::make_unique<Renderer>();
     if (!renderer_->init(window_, desc)) {
