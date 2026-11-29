@@ -232,6 +232,8 @@ void Platform::pump_events(const Window& window, Input& input, EventDispatcher& 
             case SDL_EVENT_WINDOW_RESIZED:
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: resized = true; break;
             case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED: scale_changed = true; break;
+            case SDL_EVENT_WINDOW_EXPOSED: window_exposed_ = true; break;
+            case SDL_EVENT_WINDOW_HIDDEN: window_exposed_ = false; break;
             case SDL_EVENT_WINDOW_FOCUS_GAINED: deliver(WindowFocusChangedEvent{true}, input, events); break;
             case SDL_EVENT_WINDOW_FOCUS_LOST: deliver(WindowFocusChangedEvent{false}, input, events); break;
             case SDL_EVENT_WINDOW_MINIMIZED:

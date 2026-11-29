@@ -41,15 +41,19 @@ constexpr std::uint64_t kInnerBodyFlag = 1ull << 63;
 constexpr std::uint64_t kUserMask = ~kInnerBodyFlag;
 
 // ---- Collision filtering ---------------------------------------------------------------
-// Object layer bits: [0..7] mask of layers it collides with, [8..10] its layer, [11] static.
+// Object layer bits: [0..7] mask of layers it collides with, [8..10] its layer, [11] static,
+// [12] trigger (sensor).
 constexpr JPH::ObjectLayer kStaticBit = 1u << 11;
+constexpr JPH::ObjectLayer kTriggerBit = 1u << 12;
 
-JPH::ObjectLayer make_object_layer(std::uint8_t layer, std::uint8_t mask, bool is_static) {
-    return static_cast<JPH::ObjectLayer>((is_static ? kStaticBit : 0u) | ((layer & 7u) << 8) | mask);
+JPH::ObjectLayer make_object_layer(std::uint8_t layer, std::uint8_t mask, bool is_static, bool is_trigger = false) {
+    return static_cast<JPH::ObjectLayer>((is_static ? kStaticBit : 0u) | (is_trigger ? kTriggerBit : 0u) |
+                                         ((layer & 7u) << 8) | mask);
 }
 std::uint8_t layer_of(JPH::ObjectLayer l) { return static_cast<std::uint8_t>((l >> 8) & 7u); }
 std::uint8_t mask_of(JPH::ObjectLayer l) { return static_cast<std::uint8_t>(l & 0xFFu); }
 bool static_of(JPH::ObjectLayer l) { return (l & kStaticBit) != 0; }
+bool trigger_of(JPH::ObjectLayer l) { return (l & kTriggerBit) != 0; }
 
 namespace bp {
 constexpr JPH::BroadPhaseLayer kStatic(0);
@@ -71,8 +75,9 @@ public:
 
 class ObjectVsBroadPhase final : public JPH::ObjectVsBroadPhaseLayerFilter {
 public:
+    // Triggers never pair with static bodies: see ObjectPairs.
     bool ShouldCollide(JPH::ObjectLayer layer, JPH::BroadPhaseLayer bp_layer) const override {
-        return !static_of(layer) || bp_layer == bp::kMoving;
+        return bp_layer == bp::kMoving || (!static_of(layer) && !trigger_of(layer));
     }
 };
 
@@ -80,6 +85,11 @@ class ObjectPairs final : public JPH::ObjectLayerPairFilter {
 public:
     bool ShouldCollide(JPH::ObjectLayer a, JPH::ObjectLayer b) const override {
         if (static_of(a) && static_of(b)) return false;
+        // Triggers detect dynamic and kinematic bodies and characters, not static geometry.
+        // A kinematic trigger touching a static triangle mesh would otherwise collide with
+        // every triangle it overlaps at every step (measured: 3-4 ms per step for twelve
+        // spheres resting against Sponza's floor and columns), for events nobody uses.
+        if ((trigger_of(a) && static_of(b)) || (trigger_of(b) && static_of(a))) return false;
         return (mask_of(a) & (1u << layer_of(b))) != 0 && (mask_of(b) & (1u << layer_of(a))) != 0;
     }
 };
@@ -518,7 +528,7 @@ BodyId PhysicsWorld::create_body(const BodyDesc& d, std::string& error) {
                                     : d.type == RigidBodyType::Kinematic ? JPH::EMotionType::Kinematic
                                                                          : JPH::EMotionType::Dynamic;
     JPH::BodyCreationSettings s(shape, to_jolt_r(d.position), to_jolt(glm::normalize(d.rotation)), motion,
-                                make_object_layer(d.layer, d.collides_with, d.type == RigidBodyType::Static));
+                                make_object_layer(d.layer, d.collides_with, d.type == RigidBodyType::Static, d.is_trigger));
     s.mFriction = d.material.friction;
     s.mRestitution = d.material.restitution;
     s.mLinearDamping = d.linear_damping;

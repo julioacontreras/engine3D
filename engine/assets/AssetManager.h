@@ -147,6 +147,7 @@ public:
 
     // Drops the manager's reference to the decoded CPU data of one slot (after its GPU
     // upload). Data of assets still waiting for their upload (a pending scene) stays.
+    // The memory is freed on a worker when a job system is set (see retire()).
     void release_cpu_data(std::uint32_t slot_index);
 
     // Slots by handle index (models and environments share the table).
@@ -164,6 +165,10 @@ private:
     std::uint32_t new_slot();
     void start_load(std::uint32_t index);
     void finish_load(std::uint32_t index);
+    // Drops decoded CPU data. With a running job system the last reference is dropped on
+    // a worker (freeing large decoded textures is slow); otherwise here.
+    void retire_cpu_data(AssetSlot& s);
+    void retire(std::shared_ptr<const ModelData> model, std::shared_ptr<const EnvironmentData> environment);
 
     std::filesystem::path game_folder_;
     JobSystem* jobs_ = nullptr;

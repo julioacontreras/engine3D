@@ -1,6 +1,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <cmath>
 #include <vector>
 
 #include "core/JobSystem.h"
@@ -372,6 +373,54 @@ TEST_CASE("Characters are detected by triggers", "[physics]") {
     REQUIRE(enters == 1);
     REQUIRE(exits == 1);
     REQUIRE(w.character_position(ch).x > 8.0f);  // walked through it
+}
+
+TEST_CASE("Triggers ignore static bodies but still see moving ones", "[physics]") {
+    // A moving kinematic trigger resting against static geometry (the collector's bottles
+    // in Sponza) must not collide with the static bodies at every step: that cost 3-4 ms
+    // per step against a triangle mesh. Dynamic bodies are still detected.
+    PhysicsWorld w;
+    PhysicsWorldDesc desc;
+    desc.gravity = glm::vec3(0.0f);
+    REQUIRE(w.init(desc));
+    add_floor(w, 1);
+    add_box(w, RigidBodyType::Static, {0, 1, -1}, {2, 1, 0.25f}, 2, kLayerStatic);  // a wall it touches
+    BodyDesc trig;
+    trig.type = RigidBodyType::Kinematic;
+    trig.shape.type = ShapeType::Sphere;
+    trig.shape.radius = 1.25f;
+    trig.position = {0, 1, 0};  // overlaps the floor and the wall
+    trig.is_trigger = true;
+    trig.layer = kLayerTrigger;
+    trig.user_data = 30;
+    std::string error;
+    const BodyId trigger = w.create_body(trig, error);
+    REQUIRE(trigger.valid());
+
+    BodyDesc ball;
+    ball.type = RigidBodyType::Dynamic;
+    ball.shape.type = ShapeType::Sphere;
+    ball.shape.radius = 0.25f;
+    ball.position = {-5, 1, 0};
+    ball.linear_velocity = {6, 0, 0};
+    ball.linear_damping = 0.0f;
+    ball.user_data = 31;
+    REQUIRE(w.create_body(ball, error).valid());
+
+    int ball_enters = 0;
+    for (int i = 0; i < 90; ++i) {
+        // Spins and bobs like a collectible: a kinematic body that moves every step.
+        const float t = static_cast<float>(i) * kStep;
+        w.move_kinematic(trigger, {0, 1.0f + 0.1f * std::sin(t * 2.0f), 0}, glm::angleAxis(t, glm::vec3(0, 1, 0)),
+                         kStep);
+        w.step(kStep);
+        for (const PhysicsEvent& e : w.events()) {
+            REQUIRE_FALSE((e.user_a == 30 && (e.user_b == 1 || e.user_b == 2)));
+            REQUIRE_FALSE((e.user_b == 30 && (e.user_a == 1 || e.user_a == 2)));
+        }
+        ball_enters += has_event(w, PhysicsEventType::TriggerEnter, 30, 31) ? 1 : 0;
+    }
+    REQUIRE(ball_enters == 1);
 }
 
 TEST_CASE("Forces and impulses move dynamic bodies", "[physics]") {

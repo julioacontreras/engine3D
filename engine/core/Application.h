@@ -125,6 +125,15 @@ private:
     std::uint64_t upload_serial_ = 0;   // GameSession::render_assets_serial() of that upload
     bool initialized_ = false;
     bool quit_requested_ = false;
+    // Where the last iteration of the main loop spent its time (hitch reports).
+    struct FrameBreakdown {
+        std::int64_t events_ns = 0;
+        std::int64_t scene_ns = 0;  // includes fixed_ns
+        std::int64_t fixed_ns = 0;  // fixed steps: scripts' on_fixed_update and physics
+        std::uint32_t fixed_steps = 0;
+        std::int64_t render_ns = 0;
+    };
+    FrameBreakdown last_breakdown_;
 };
 
 }  // namespace engine

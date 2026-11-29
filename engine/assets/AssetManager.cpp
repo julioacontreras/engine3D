@@ -150,6 +150,8 @@ void AssetManager::finish_load(std::uint32_t index) {
     const bool cancelled = !task->ok && task->cancel.load(std::memory_order_relaxed);
     if (s.references == 0) {
         // Nobody wants it any more (cancelled or not): free the slot.
+        retire_cpu_data(s);
+        retire(std::move(task->model), std::move(task->environment));
         s = AssetSlot{};
         return;
     }
@@ -165,10 +167,12 @@ void AssetManager::finish_load(std::uint32_t index) {
             ENGINE_LOG_INFO("Asset {} loaded in {:.1f} ms on the job system ({:.1f} MB decoded){}", s.path, ms,
                             static_cast<double>(model_bytes(*task->model)) / (1024.0 * 1024.0),
                             s.version > 1 ? std::format(", version {}", s.version) : std::string());
+            retire(std::move(s.model), nullptr);  // a previous version not uploaded yet
             s.model = std::move(task->model);
         } else {
             ENGINE_LOG_INFO("Environment {} (rotation {}) prepared in {:.1f} ms on the job system",
                             s.path.empty() ? "built-in sky" : s.path, s.rotation_degrees, ms);
+            retire(nullptr, std::move(s.environment));
             s.environment = std::move(task->environment);
         }
     } else {
@@ -330,8 +334,28 @@ bool AssetManager::settled(std::span<const ModelHandle> models,
 
 void AssetManager::release_cpu_data(std::uint32_t slot_index) {
     if (slot_index >= slots_.size()) return;
-    slots_[slot_index].model.reset();
-    slots_[slot_index].environment.reset();
+    retire_cpu_data(slots_[slot_index]);
+}
+
+void AssetManager::retire_cpu_data(AssetSlot& s) {
+    retire(std::move(s.model), std::move(s.environment));
+    s.model.reset();
+    s.environment.reset();
+}
+
+void AssetManager::retire(std::shared_ptr<const ModelData> model, std::shared_ptr<const EnvironmentData> environment) {
+    if (!model && !environment) return;
+    // Freeing hundreds of MB of decoded textures is slow (measured: 735 ms for the
+    // collector's 212 MB in a Debug build), so the last reference drops on a worker, not on
+    // the main thread between frames.
+    if (jobs_ != nullptr && jobs_->running()) {
+        jobs_->submit([m = std::move(model), e = std::move(environment)]() mutable {
+            ENGINE_PROFILE_SCOPE("Free decoded asset data");
+            m.reset();
+            e.reset();
+        }, JobPriority::Background);
+    }
+    // No job system: the shared_ptrs drop here.
 }
 
 std::size_t AssetManager::live_model_count() const {
@@ -361,6 +385,7 @@ void AssetManager::collect_unused() {
         if (s.task) {
             s.task->cancel.store(true, std::memory_order_relaxed);  // slot freed when it stops (update)
         } else {
+            retire_cpu_data(s);
             s = AssetSlot{};
         }
     }

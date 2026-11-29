@@ -3,6 +3,7 @@
 #include <chrono>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <thread>
 
 #include "TempGameFolder.h"
@@ -84,6 +85,43 @@ TEST_CASE("Models load on the job system, are shared, and are freed when unused"
     REQUIRE(am.live_count() == 0);
     REQUIRE(am.model(a) == nullptr);
     REQUIRE(am.cpu_bytes() == 0);
+}
+
+TEST_CASE("Released decoded data is freed by a job, not by the caller", "[assets][pipeline]") {
+    // Freeing hundreds of MB of decoded textures takes hundreds of milliseconds; the main
+    // thread hands the last reference to a worker.
+    test::TempGameFolder game;
+    game.write("assets/tri.gltf", kTriangleGltf);
+    JobSystem jobs;
+    jobs.init({.worker_count = 2});
+    AssetManager am;
+    am.set_game_folder(game.path());
+    am.set_job_system(&jobs);
+    std::string error;
+    const ModelHandle a = am.acquire_model("assets/tri.gltf", error);
+    REQUIRE(a.valid());
+    am.wait_all();
+    std::weak_ptr<const ModelData> data = am.model(a)->model;
+    REQUIRE_FALSE(data.expired());
+
+    const std::uint64_t jobs_before = jobs.stats().jobs_run;
+    am.release_cpu_data(a.index);
+    REQUIRE(am.model(a)->model == nullptr);
+    wait_until([&] { return data.expired() && jobs.stats().jobs_run > jobs_before; }, [] {});
+    REQUIRE(data.expired());
+    REQUIRE(jobs.stats().jobs_run > jobs_before);  // the free ran as a job
+
+    // Without a job system the data is dropped right away.
+    AssetManager inline_am;
+    inline_am.set_game_folder(game.path());
+    const ModelHandle b = inline_am.acquire_model("assets/tri.gltf", error);
+    REQUIRE(b.valid());
+    std::weak_ptr<const ModelData> inline_data = inline_am.model(b)->model;
+    REQUIRE_FALSE(inline_data.expired());
+    inline_am.release_cpu_data(b.index);
+    REQUIRE(inline_data.expired());
+    am.release_model(a);
+    inline_am.release_model(b);
 }
 
 TEST_CASE("A load released before it finishes is cancelled and its slot freed", "[assets][pipeline]") {

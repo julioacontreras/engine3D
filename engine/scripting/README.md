@@ -507,7 +507,7 @@ end
 |---|---|
 | `on_collision(self, other, info)` | This entity's body or character started touching `other` (a solid body or character). `info.point` (vec3, world), `info.normal` (vec3, from self toward other), `info.speed` (how fast they approached, m/s: use it for impact sounds and damage). Once per pair of entities until they separate, not every step. |
 | `on_collision_end(self, other)` | They stopped touching. |
-| `on_trigger_enter(self, other)` | A trigger and a body or character started to overlap. Both scripts get it: the trigger's (`other` is what entered) and the other's (`other` is the trigger). A trigger detects dynamic and kinematic bodies and characters; a kinematic trigger also detects static bodies (the level). |
+| `on_trigger_enter(self, other)` | A trigger and a body or character started to overlap. Both scripts get it: the trigger's (`other` is what entered) and the other's (`other` is the trigger). A trigger detects dynamic and kinematic bodies and characters, not static bodies (the level): use `physics.raycast` or `physics.sphere_cast` to find the level. |
 | `on_trigger_exit(self, other)` | They stopped overlapping. Not called when one of them is destroyed. |
 
 The callbacks run after the fixed step that produced them, before the frame's `on_update`.
