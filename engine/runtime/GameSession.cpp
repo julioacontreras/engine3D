@@ -5,6 +5,7 @@
 
 #include "core/Log.h"
 #include "core/Profiler.h"
+#include "core/Time.h"
 #include "scene/SceneSerializer.h"
 
 namespace engine {
@@ -15,6 +16,8 @@ GameSession::~GameSession() { shutdown(); }
 bool GameSession::init(const GameSessionDesc& desc) {
     desc_ = desc;
     assets_.set_game_folder(desc.game_folder);
+    assets_.set_job_system(desc.jobs);
+    assets_.set_transcode_target(desc.transcode_target);
     overlay_text_.reserve(8192);
     changed_files_.reserve(16);
     time_.fixed_delta = desc.fixed_step_seconds;
@@ -22,11 +25,16 @@ bool GameSession::init(const GameSessionDesc& desc) {
     if (desc.start_scene.empty()) {
         ENGINE_LOG_INFO("No start_scene in game.json; running an empty scene");
         start_scripts();
-    } else if (!load_scene(desc.start_scene)) {
+        started_ = true;
+    } else if (!begin_load(desc.start_scene, {})) {
         ENGINE_LOG_ERROR("The start scene {} did not load; running an empty scene. Fix the file and it reloads.",
                          desc.start_scene);
         scene_path_ = normalize_game_path(desc.start_scene);  // so a fixed file hot-reloads
         start_scripts();
+        started_ = true;
+    } else {
+        assets_.update();
+        if (assets_.settled(pending_models(), std::span(&pending_->environment, 1))) activate_pending();
     }
 
     if (desc.hot_reload && !desc.game_folder.empty()) {
@@ -35,15 +43,24 @@ bool GameSession::init(const GameSessionDesc& desc) {
         wc.extensions = {".json", ".lua"};
         wc.interval_ms = 250;
         watcher_.start(std::move(wc));
-        ENGINE_LOG_INFO("Hot reload: watching scenes/ and scripts/");
+        FileWatcher::Config ac;
+        ac.folders = {desc.game_folder / "assets"};
+        ac.extensions = {".gltf", ".glb", ".bin", ".png", ".jpg", ".jpeg", ".ktx2", ".hdr"};
+        ac.interval_ms = 500;
+        asset_watcher_.start(std::move(ac));
+        ENGINE_LOG_INFO("Hot reload: watching scenes/, scripts/ and assets/");
     }
     return true;
 }
 
 void GameSession::shutdown() {
     watcher_.stop();
+    asset_watcher_.stop();
+    drop_pending();
     scripts_.shutdown();
     if (scene_) release_assets(*scene_);
+    assets_.release_environment(environment_);
+    environment_ = {};
     assets_.collect_unused();
 }
 
@@ -53,7 +70,12 @@ void GameSession::start_scripts() {
     ctx.input = desc_.input;
     ctx.time = &time_;
     ctx.assets = &assets_;
-    ctx.request_scene_load = [this](const std::string& path) { request_scene(path); };
+    ctx.request_scene_load = [this](const std::string& path, PropertyValue data) {
+        request_scene(path, std::move(data));
+    };
+    ctx.scene_data = &scene_data_;
+    ctx.scene_loading = [this] { return loading(); };
+    ctx.scene_load_progress = [this] { return load_progress(); };
     ctx.set_mouse_captured = desc_.set_mouse_captured;
     ctx.overlay_text = &overlay_text_;
     ctx.on_spawned = [this](entt::entity e) { acquire_assets(*scene_, e, "scene.spawn"); };
@@ -70,9 +92,9 @@ void GameSession::acquire_assets(Scene& scene, entt::entity e, std::string_view 
         if (m->handle.valid()) {
             assets_.add_reference(m->handle);
         } else {
-            ENGINE_LOG_ERROR("scene.spawn: entity \"{}\": mesh_renderer.model \"{}\" is not used by the scene file, "
-                             "and models load only at scene load (Phase 4); add an entity that uses it to the scene "
-                             "(it may be hidden with \"visible\": false)",
+            ENGINE_LOG_ERROR("scene.spawn: entity \"{}\": mesh_renderer.model \"{}\" is not used by the scene file; "
+                             "models load with the scene, so add an entity that uses it to the scene (it may be "
+                             "hidden with \"visible\": false)",
                              scene.id_of(e), m->model);
         }
         return;
@@ -96,8 +118,36 @@ void GameSession::release_assets(Scene& scene) {
     }
 }
 
-bool GameSession::load_scene(const std::string& path) {
+EnvironmentHandle GameSession::acquire_environment(const Scene& scene, std::string_view file) {
+    std::string hdri;
+    float rotation = 0.0f;
+    if (const auto env = scene.registry().view<const EnvironmentSettings>(); !env.empty()) {
+        const EnvironmentSettings& e = scene.registry().get<const EnvironmentSettings>(env.front());
+        hdri = e.hdri;
+        rotation = e.rotation_degrees;
+    }
+    std::string error;
+    EnvironmentHandle h = assets_.acquire_environment(hdri, rotation, error);
+    if (!h.valid()) {
+        ENGINE_LOG_WARN("{}: environment.hdri: {}; using the built-in sky", file, error);
+        h = assets_.acquire_environment({}, rotation, error);
+    }
+    return h;
+}
+
+std::vector<ModelHandle> GameSession::pending_models() const {
+    std::vector<ModelHandle> out;
+    if (!pending_) return out;
+    for (auto [e, m] : pending_->scene->registry().view<const MeshRenderer>().each()) {
+        (void)e;
+        if (m.handle.valid()) out.push_back(m.handle);
+    }
+    return out;
+}
+
+bool GameSession::begin_load(const std::string& path, PropertyValue data) {
     ENGINE_PROFILE_FUNCTION();
+    const std::int64_t start = Clock::now_ns();
     const std::string rel = normalize_game_path(path);
     std::filesystem::path file;
     std::string error;
@@ -112,62 +162,145 @@ bool GameSession::load_scene(const std::string& path) {
         ENGINE_LOG_ERROR("Scene {} was not loaded", rel);
         return false;
     }
-    Scene& next = *result.scene;
-    if (const auto env = next.registry().view<const EnvironmentSettings>(); !env.empty()) {
-        const EnvironmentSettings& e = next.registry().get<const EnvironmentSettings>(env.front());
-        std::filesystem::path hdri;
-        if (!e.hdri.empty() && !resolve_game_path(desc_.game_folder, e.hdri, hdri, error)) {
-            ENGINE_LOG_WARN("{}: environment.hdri: {}; using the built-in sky", rel, error);
-        }
-    }
-    // New references first, then the old scene's: models both scenes use stay loaded.
-    acquire_assets(next, rel);
+    // A newer request replaces a pending one. New references first, so assets both
+    // requests use are not cancelled.
+    auto next = std::make_unique<Pending>();
+    next->path = rel;
+    next->scene = std::move(result.scene);
+    next->data = std::move(data);
+    next->start_ns = start;
+    next->error_count = result.errors.size();
+    acquire_assets(*next->scene, rel);
+    next->environment = acquire_environment(*next->scene, rel);
+    drop_pending();
+    pending_ = std::move(next);
+    ENGINE_LOG_INFO("Scene {} parsed in {:.2f} ms; loading {} assets in the background", rel,
+                    ns_to_ms(Clock::now_ns() - start), assets_.loads_in_flight());
+    return true;
+}
+
+void GameSession::drop_pending() {
+    if (!pending_) return;
+    release_assets(*pending_->scene);
+    assets_.release_environment(pending_->environment);
+    pending_.reset();
+    assets_.collect_unused();  // cancels loads nobody needs any more
+}
+
+void GameSession::activate_pending() {
+    ENGINE_PROFILE_FUNCTION();
+    std::unique_ptr<Pending> p = std::move(pending_);
     scripts_.shutdown();  // on_destroy for the old scene's instances
     release_assets(*scene_);
+    assets_.release_environment(environment_);
     assets_.collect_unused();
 
-    scene_ = std::move(result.scene);
-    scene_path_ = rel;
+    scene_ = std::move(p->scene);
+    environment_ = p->environment;
+    scene_path_ = p->path;
+    scene_data_ = std::move(p->data);
     time_.elapsed = 0.0;
     time_.frame = 0;
     start_scripts();
-    ENGINE_LOG_INFO("Scene {} loaded: {} entities, {} models, {} scripts{}", rel, scene_->entity_count(),
-                    assets_.live_model_count(), scene_->registry().view<const Script>().size(),
-                    result.errors.empty() ? "" : std::format(" ({} errors above)", result.errors.size()));
+    started_ = true;
+    ENGINE_LOG_INFO("Scene {} active {:.1f} ms after the request: {} entities, {} models ({} assets alive, {:.1f} MB "
+                    "decoded data waiting for upload), {} scripts{}",
+                    scene_path_, ns_to_ms(Clock::now_ns() - p->start_ns), scene_->entity_count(),
+                    assets_.live_model_count(), assets_.live_count(),
+                    static_cast<double>(assets_.cpu_bytes()) / (1024.0 * 1024.0),
+                    scene_->registry().view<const Script>().size(),
+                    p->error_count == 0 ? "" : std::format(" ({} errors above)", p->error_count));
+}
+
+bool GameSession::load_scene(const std::string& path, PropertyValue data) {
+    if (!begin_load(path, std::move(data))) return false;
+    assets_.wait_all();
+    activate_pending();
     return true;
+}
+
+void GameSession::request_scene(const std::string& path, PropertyValue data) {
+    requested_scene_ = path;
+    requested_data_ = std::move(data);
+}
+
+float GameSession::load_progress() const {
+    if (!pending_) return requested_scene_.empty() ? 1.0f : 0.0f;
+    // Parsing counts as done; the rest is the assets' own progress.
+    return assets_.progress(pending_models(), std::span(&pending_->environment, 1));
+}
+
+const std::string& GameSession::loading_path() const {
+    static const std::string kNone;
+    if (!requested_scene_.empty()) return requested_scene_;
+    return pending_ ? pending_->path : kNone;
 }
 
 void GameSession::handle_file_changes() {
     changed_files_.clear();
-    if (!watcher_.poll(changed_files_)) return;
-    for (const auto& abs : changed_files_) {
-        const std::string rel = abs.lexically_relative(desc_.game_folder).generic_string();
-        if (rel.ends_with(".lua")) {
-            const std::size_t n = scripts_.reload_script(rel);
-            ENGINE_LOG_INFO("Hot reload: {} changed; {} script instance{} reloaded", rel, n, n == 1 ? "" : "s");
-        } else if (rel == scene_path_) {
-            reload_scene_ = true;
-        } else {
-            ENGINE_LOG_DEBUG("Hot reload: {} changed (not the current scene)", rel);
+    if (watcher_.poll(changed_files_)) {
+        for (const auto& abs : changed_files_) {
+            const std::string rel = abs.lexically_relative(desc_.game_folder).generic_string();
+            if (rel.ends_with(".lua")) {
+                const std::size_t n = scripts_.reload_script(rel);
+                ENGINE_LOG_INFO("Hot reload: {} changed; {} script instance{} reloaded", rel, n, n == 1 ? "" : "s");
+            } else if (rel == scene_path_) {
+                reload_scene_ = true;
+            } else {
+                ENGINE_LOG_DEBUG("Hot reload: {} changed (not the current scene)", rel);
+            }
+        }
+    }
+    changed_files_.clear();
+    if (asset_watcher_.poll(changed_files_)) {
+        std::vector<std::string> targets;
+        for (const auto& abs : changed_files_) {
+            const std::string rel = abs.lexically_relative(desc_.game_folder).generic_string();
+            if (assets_.reload(rel)) {
+                ENGINE_LOG_INFO("Hot reload: {} changed; reloading it in the background", rel);
+                continue;
+            }
+            // A texture or .bin next to a glTF file: reload the models of that folder.
+            targets.clear();
+            assets_.find_in_folder(std::filesystem::path(rel).parent_path().generic_string(), targets);
+            for (const std::string& t : targets) {
+                if (assets_.reload(t)) ENGINE_LOG_INFO("Hot reload: {} changed; reloading {} in the background", rel, t);
+            }
         }
     }
 }
 
+bool GameSession::current_assets_changed() {
+    // An asset hot reload finished for a model or the environment of the current scene.
+    for (const auto& [index, version] : uploaded_versions_) {
+        if (index < assets_.slots().size() && assets_.slots()[index].version != version) return true;
+    }
+    return false;
+}
+
 bool GameSession::apply_pending() {
+    assets_.update();
     handle_file_changes();
-    bool replaced = false;
     if (!requested_scene_.empty()) {
         const std::string next = std::move(requested_scene_);
         requested_scene_.clear();
-        ENGINE_LOG_INFO("Switching to scene {}", next);
-        replaced = load_scene(next);
+        ENGINE_LOG_INFO("Switching to scene {} (loading in the background)", next);
+        begin_load(next, std::move(requested_data_));
+        requested_data_ = {};
         reload_scene_ = false;
     } else if (reload_scene_) {
         reload_scene_ = false;
         ENGINE_LOG_INFO("Hot reload: {} changed; reloading the scene", scene_path_);
-        replaced = load_scene(scene_path_);
+        begin_load(scene_path_, scene_data_);  // the data the scene started with
     }
-    return replaced;
+    if (pending_) {
+        assets_.update();  // inline loads (no job system) finished in begin_load
+        if (assets_.settled(pending_models(), std::span(&pending_->environment, 1))) {
+            activate_pending();
+            return true;
+        }
+    }
+    return started_ && current_assets_changed();
 }
 
 void GameSession::fixed_update(double step_seconds) {
@@ -244,7 +377,7 @@ void GameSession::build_render_world(RenderWorld& out) const {
 SceneRenderAssets GameSession::render_assets() const {
     SceneRenderAssets a;
     // Models in the order the scene's entities first use them, so "the first model" is
-    // the first mesh_renderer in the file (the Phase 4 renderer draws only that one).
+    // the first mesh_renderer in the file.
     std::vector<std::pair<std::uint64_t, std::uint32_t>> first_use;
     for (auto [e, m, id] : scene_->registry().view<const MeshRenderer, const EntityId>().each()) {
         (void)e;
@@ -260,17 +393,32 @@ SceneRenderAssets GameSession::render_assets() const {
     }
     std::sort(first_use.begin(), first_use.end());
     for (const auto& [order, index] : first_use) {
-        if (const ModelAsset* m = assets_.model(ModelHandle{index})) a.models.push_back({index, m->absolute});
+        const AssetSlot* m = assets_.model(ModelHandle{index});
+        if (m == nullptr) continue;  // version 0 = failed to load (reported): the renderer skips it
+        a.models.push_back({index, m->absolute, m->version, m->model});
+    }
+    if (const AssetSlot* env = assets_.environment(environment_)) {
+        a.environment.hdri = env->absolute;
+        a.environment.rotation_degrees = env->rotation_degrees;
+        a.environment.version = env->version;
+        a.environment.data = env->environment;
     }
     if (const auto env = scene_->registry().view<const EnvironmentSettings>(); !env.empty()) {
-        const EnvironmentSettings& e = scene_->registry().get<const EnvironmentSettings>(env.front());
-        std::filesystem::path hdri;
-        std::string error;
-        if (!e.hdri.empty() && resolve_game_path(desc_.game_folder, e.hdri, hdri, error)) a.environment.hdri = hdri;
-        a.environment.rotation_degrees = e.rotation_degrees;
-        a.environment.exposure_ev = e.exposure_ev;
+        a.environment.exposure_ev = scene_->registry().get<const EnvironmentSettings>(env.front()).exposure_ev;
     }
     return a;
+}
+
+void GameSession::render_assets_uploaded() {
+    uploaded_versions_.clear();
+    for (auto [e, m] : scene_->registry().view<const MeshRenderer>().each()) {
+        (void)e;
+        if (const AssetSlot* s = assets_.model(m.handle)) uploaded_versions_.emplace_back(m.handle.index, s->version);
+    }
+    if (const AssetSlot* s = assets_.environment(environment_)) {
+        uploaded_versions_.emplace_back(environment_.index, s->version);
+    }
+    for (const auto& [index, version] : uploaded_versions_) assets_.release_cpu_data(index);
 }
 
 }  // namespace engine

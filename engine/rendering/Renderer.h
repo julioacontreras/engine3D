@@ -35,6 +35,7 @@
 #include "rendering/Camera.h"
 #include "rendering/DebugOverlay.h"
 #include "rendering/DrawCulling.h"
+#include "assets/TextureLoader.h"
 #include "rendering/Environment.h"
 #include "rendering/RenderWorld.h"
 #include "rendering/ShaderTypes.h"
@@ -90,10 +91,16 @@ public:
     // The window's pixel size or density changed.
     void resize(std::uint32_t width_pixels, std::uint32_t height_pixels, float content_scale);
 
-    // Loads (or keeps, when the path is unchanged) the GPU resources of a scene: every
-    // model and the environment. Called between frames at scene load or switch; waits for
-    // the GPU and may allocate. Models the new scene no longer uses are released.
+    // Uploads (or keeps, when path and version are unchanged) the GPU resources of a
+    // scene: every model and the environment, from CPU data the asset pipeline decoded on
+    // worker threads (no file is read here). Called between frames when a scene becomes
+    // active or an asset was hot-reloaded; still waits for the GPU and uploads
+    // synchronously (Phase 5 handoff: asynchronous GPU upload). Models the new scene no
+    // longer uses are released.
     bool load_scene_assets(const SceneRenderAssets& assets);
+
+    // What the asset pipeline should transcode KTX2 / Basis textures to on this device.
+    TranscodeTarget texture_transcode_target() const;
 
     // Records and submits one frame of `world`. `cpu_frame_ms` is the last frame's
     // wall-clock time, shown in the overlay.
@@ -149,6 +156,7 @@ private:
     struct GpuModel {
         RenderModelId id = kInvalidRenderModel;
         std::filesystem::path path;
+        std::uint64_t version = 0;  // asset version this upload came from
         std::string label;
         rhi::BufferHandle vertex_buffer, index_buffer, material_buffer;
         std::vector<rhi::TextureHandle> textures;
@@ -215,7 +223,7 @@ private:
     void build_draw_lists();
     // Grows the instance ring (logged) so `count` instances fit; call before begin_frame().
     void ensure_instance_capacity(std::size_t count);
-    bool load_environment(const std::filesystem::path& path, float rotation_degrees);
+    bool load_environment(const RenderEnvironment& env);
     bool create_triangle();
     AaMode resolve_aa_mode(AntiAliasing requested) const;
     void start_hot_reload();
@@ -315,6 +323,7 @@ private:
     bool environment_loaded_ = false;
     std::filesystem::path environment_path_;
     float environment_rotation_ = 0.0f;
+    std::uint64_t environment_version_ = 0;
     rhi::BufferHandle triangle_buffer_;          // test triangle when the scene has no model
     std::uint64_t texture_bytes_ = 0;
     std::uint32_t triangles_drawn_ = 0;

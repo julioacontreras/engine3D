@@ -31,6 +31,8 @@
 
 #include <entt/entity/fwd.hpp>
 
+#include "ecs/PropertyValue.h"
+
 namespace engine {
 
 class AssetManager;
@@ -52,8 +54,15 @@ struct ScriptContext {
     const Input* input = nullptr;
     const ScriptTime* time = nullptr;
     AssetManager* assets = nullptr;  // scene.spawn with a mesh_renderer uses already loaded models only
-    // scene.load(path): the owner switches scenes between frames. Null = unavailable.
-    std::function<void(const std::string& path)> request_scene_load;
+    // scene.load(path[, data]): the owner loads the scene in the background and switches
+    // at a frame boundary; `data` (a copy of a plain Lua table, or null) is handed to the
+    // new scene. Null = unavailable.
+    std::function<void(const std::string& path, PropertyValue data)> request_scene_load;
+    // scene.data(): what the scene.load call that started this scene passed. Null = none.
+    const PropertyValue* scene_data = nullptr;
+    // scene.loading() and scene.load_progress() (0..1). Null = never loading.
+    std::function<bool()> scene_loading;
+    std::function<float()> scene_load_progress;
     // input.set_mouse_captured(on): hides the cursor and reports relative motion (mouse
     // look). Returns whether it worked. Null = unavailable.
     std::function<bool(bool)> set_mouse_captured;

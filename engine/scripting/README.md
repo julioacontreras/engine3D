@@ -210,13 +210,22 @@ if player and player.health < 10 then ... end
 | `scene.find(id)` | entity or nil | By `"id"`. |
 | `scene.find_by_name(name)` | entity or nil | The first entity (in creation order) with that `"name"`. |
 | `scene.entities([filter])` | list of entities | In scene-file order; entities marked for destruction are left out. `filter` is a table whose keys are all optional and must all match: `id_prefix` (the id starts with it), `name_prefix`, `tag`. An unknown key or a non-string value is an error. A new table is built on every call: call it once in `on_start` and keep the list (check `e:valid()` when you use it later). |
-| `scene.spawn(desc)` | entity, or `nil, message` | Creates an entity from a table in the same form as an entity in a scene file (see `docs/scene-format.md`; `tags` and `light.enabled` work too). `vec3` values and entities are accepted where the file has `[x, y, z]` and ids. `"id"` is optional (one is generated). A `mesh_renderer.model` must already be used by an entity in the scene file: models load only at scene load. Add a hidden entity (`"visible": false`) to the scene to preload a model you spawn later. The new entity's world transform is ready at the end of the frame, and its script starts at the beginning of the next update. |
+| `scene.spawn(desc)` | entity, or `nil, message` | Creates an entity from a table in the same form as an entity in a scene file (see `docs/scene-format.md`; `tags` and `light.enabled` work too). `vec3` values and entities are accepted where the file has `[x, y, z]` and ids. `"id"` is optional (one is generated). A `mesh_renderer.model` must already be used by an entity in the scene file: models load with the scene (in the background), not during play. Add a hidden entity (`"visible": false`) to the scene to preload a model you spawn later. The new entity's world transform is ready at the end of the frame, and its script starts at the beginning of the next update. |
 | `scene.destroy(e)` | | The same as `e:destroy()`. |
-| `scene.load(path)` | | Switches to the scene file `path` (relative to the game folder) after this frame. If it does not load, the current scene keeps running. A new scene gets new script instances: all `self` state, timers and queued messages of the old one are gone. |
+| `scene.load(path, [data])` | | Loads the scene file `path` (relative to the game folder) in the background and switches to it at a frame boundary once its models and environment are ready. Until then the current scene keeps running and drawing (show a "Loading..." text with `scene.loading()`). If the file does not parse, the current scene keeps running. A new scene gets new script instances: all `self` state, timers and queued messages of the old one are gone; pass what the next scene needs in `data`. `data` is a table of plain values: `nil`, booleans, numbers, strings and tables of those (a list with keys 1..n, or string keys only). It is copied when `scene.load` is called (later changes to your table do not travel); functions, `vec3`, entities and tables that contain themselves are errors. A second `scene.load` before the first finished replaces it. |
+| `scene.data()` | table | The `data` that the `scene.load` which started this scene passed; an empty table if none (the start scene, or `scene.load(path)` without data). The same table on every call. A hot reload of the scene file starts it again with the same data. Whole numbers come back as integers. |
+| `scene.loading()` | boolean | True while a `scene.load` is loading in the background. |
+| `scene.load_progress()` | number | Progress of the pending `scene.load`, 0 to 1 (1 when nothing loads). For loading screens. |
 | `scene.send(target, name, [payload])` | boolean | See "Messages". |
 | `scene.broadcast(name, [payload])` | | See "Messages". |
 
 ```lua
+-- Carry the result to the next scene, and show it there.
+scene.load("scenes/win.json", { final_time = time.elapsed(), bottles = 12 })
+-- scripts/win.lua
+function on_start(self) self.result = scene.data() end
+function on_update(self, dt) hud.text("Time:", self.result.final_time) end
+
 local coins = scene.entities{ tag = "coin" }
 local bullet, err = scene.spawn{
   id = "bullet_" .. n, tags = { "bullet" },

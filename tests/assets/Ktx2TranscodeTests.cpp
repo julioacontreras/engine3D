@@ -10,7 +10,7 @@
 
 #include <ktx.h>
 
-#include "rendering/TextureLoader.h"
+#include "assets/TextureLoader.h"
 
 using namespace engine;
 

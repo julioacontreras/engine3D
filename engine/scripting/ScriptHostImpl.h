@@ -64,6 +64,7 @@ struct ScriptHost::Impl {
     std::uint64_t next_timer_id = 1;
     double clock = 0.0;  // seconds of update() time since init; the timers' time base
     std::vector<ScriptMessage> messages;
+    sol::object scene_data_table;  // scene.data(), built on first use
     std::mt19937_64 rng{std::random_device{}()};  // random.*; random.seed(n) makes it deterministic
 
     // Instruction budget (count hook): remaining instructions for the running callback.

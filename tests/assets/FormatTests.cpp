@@ -1,6 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
-#include "rendering/TextureLoader.h"
+#include "assets/TextureLoader.h"
 #include "rendering/rhi/Types.h"
 
 using namespace engine;

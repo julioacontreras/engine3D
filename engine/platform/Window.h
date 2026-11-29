@@ -10,6 +10,9 @@ struct WindowDesc {
     std::int32_t width = 1280;   // logical points; the pixel size depends on the display scale
     std::int32_t height = 720;
     bool resizable = true;
+    // Created hidden; show() makes it visible. The application shows the window once the
+    // first frame can be drawn, so window activation does not land in gameplay frames.
+    bool hidden = false;
 };
 
 struct Extent2D {
@@ -54,6 +57,8 @@ public:
     float display_scale() const;  // pixels per point times the OS UI scale; 1.0 if unknown
     float refresh_rate() const;   // Hz of the display showing the window; 0 if unknown
     bool is_minimized() const;
+    bool is_visible() const;
+    void show();  // makes a hidden window visible and brings it to the front
     bool has_focus() const;
 
     // Copies the title (allocates); not for per-frame use.

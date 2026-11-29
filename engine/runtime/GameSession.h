@@ -3,15 +3,31 @@
 // The running game: the current scene, its assets, its Lua scripts, scene switching and
 // hot reloading. Owned by the Application, which calls it at fixed points of the frame:
 //
-//   apply_pending()      between frames: hot reload and scene switches (may load files)
+//   apply_pending()      between frames: collects finished asset loads, hot reload, scene
+//                        switches; true = the renderer must upload render_assets()
 //   fixed_update(step)   once per FixedTimestep step: on_fixed_update
 //   update(dt)           on_start for new instances, on_update, deferred destruction,
 //                        world transforms
 //   build_render_world() fills the per-frame RenderWorld (no allocation in steady state)
 //
-// A scene that fails to load is reported in the log; at startup the game then runs an
+// Asynchronous scene loading (Phase 5). A switch (scene.load, a hot reload, the start
+// scene) goes through three steps, none of which blocks the frame:
+//   1. parse: the JSON file is read and parsed into a new, inactive Scene (main thread,
+//      between frames; scene files are small: about a millisecond for the samples);
+//   2. load: the new scene's assets are acquired. Those already alive are shared (no
+//      reload); the others load on the job system's workers (AssetManager);
+//   3. swap: once every asset of the new scene has loaded (or failed for good), the
+//      scene is swapped in at a frame boundary: the old scene's scripts get on_destroy,
+//      its asset references are released, the new scene's scripts start.
+// Until the swap the old scene keeps running and rendering. The swap is all at once,
+// not progressive: scripts' on_start sees a complete scene, nothing pops in, and one
+// renderer upload per switch is easier to schedule than many. scene.loading() and
+// scene.load_progress() report the load for loading screens. A newer request replaces
+// a pending one.
+//
+// A scene that fails to parse is reported in the log; at startup the game then runs an
 // empty scene, on a hot reload or switch the current scene stays. Fixing the file
-// reloads it.
+// reloads it. Assets that fail to load are logged and their instances are not drawn.
 
 #include <cstdint>
 #include <filesystem>
@@ -21,6 +37,7 @@
 #include <vector>
 
 #include "assets/AssetManager.h"
+#include "ecs/PropertyValue.h"
 #include "platform/FileWatcher.h"
 #include "rendering/RenderWorld.h"
 #include "scene/Scene.h"
@@ -29,6 +46,7 @@
 namespace engine {
 
 class Input;
+class JobSystem;
 
 struct GameSessionDesc {
     std::filesystem::path game_folder;  // absolute; empty = no game (empty scene, no scripts)
@@ -36,7 +54,11 @@ struct GameSessionDesc {
     const Input* input = nullptr;
     std::function<bool(bool)> set_mouse_captured;
     double fixed_step_seconds = 1.0 / 60.0;
-    bool hot_reload = true;  // watch scenes/ and scripts/ for changes
+    bool hot_reload = true;  // watch scenes/, scripts/ and assets/ for changes
+    // Asset loads run here (Background priority). Null: they run inline (tests), so a
+    // scene switch completes within one apply_pending().
+    JobSystem* jobs = nullptr;
+    TranscodeTarget transcode_target = TranscodeTarget::RGBA8;  // from the renderer's device
 };
 
 class GameSession {
@@ -46,24 +68,39 @@ public:
     GameSession(const GameSession&) = delete;
     GameSession& operator=(const GameSession&) = delete;
 
+    // Starts loading the start scene (with a job system it becomes active in a later
+    // apply_pending(); see has_started()).
     bool init(const GameSessionDesc& desc);
     void shutdown();
 
-    // Between frames: applies file changes (hot reload) and a requested scene switch.
-    // Returns true if the scene was replaced: the renderer must then load render_assets().
+    // Between frames: collects finished asset loads, applies file changes (hot reload)
+    // and swaps in a scene whose assets are ready. Returns true if the renderer must
+    // upload render_assets() (new scene, or a hot-reloaded asset of the current one);
+    // call render_assets_uploaded() afterwards.
     bool apply_pending();
     void fixed_update(double step_seconds);
     void update(double dt_seconds);
     void build_render_world(RenderWorld& out) const;
 
-    // Models and environment of the current scene, for Renderer::load_scene_assets.
+    // Models and environment of the current scene with their decoded CPU data, for
+    // Renderer::load_scene_assets.
     SceneRenderAssets render_assets() const;
+    // The renderer has uploaded render_assets(): drops the CPU copies of decoded data.
+    void render_assets_uploaded();
 
-    // Loads `path` (relative to the game folder) now. Returns false (and keeps the current
-    // scene) if it cannot be loaded. Use request_scene() during a frame.
-    bool load_scene(const std::string& path);
-    // Switches to `path` at the next apply_pending().
-    void request_scene(const std::string& path) { requested_scene_ = path; }
+    // Loads `path` (relative to the game folder) and waits for its assets (tests and
+    // tools; blocks). Returns false (and keeps the current scene) if it cannot be parsed.
+    bool load_scene(const std::string& path, PropertyValue data = {});
+    // Switches to `path` once it has loaded (parsed at the next apply_pending()). `data`
+    // is handed to the new scene's scripts (scene.data()).
+    void request_scene(const std::string& path, PropertyValue data = {});
+
+    // False until the start scene (or the empty fallback) became active.
+    bool has_started() const { return started_; }
+    // A scene is loading in the background (the current one keeps running).
+    bool loading() const { return pending_ != nullptr || !requested_scene_.empty(); }
+    float load_progress() const;  // 0..1 of the pending load; 1 when nothing loads
+    const std::string& loading_path() const;
 
     Scene& scene() { return *scene_; }
     const Scene& scene() const { return *scene_; }
@@ -71,25 +108,50 @@ public:
     AssetManager& assets() { return assets_; }
     const std::string& scene_path() const { return scene_path_; }
     const ScriptTime& time() const { return time_; }
+    const PropertyValue& scene_data() const { return scene_data_; }
 
 private:
+    // A parsed scene waiting for its assets.
+    struct Pending {
+        std::string path;
+        std::unique_ptr<Scene> scene;
+        EnvironmentHandle environment;
+        PropertyValue data;
+        std::int64_t start_ns = 0;
+        std::size_t error_count = 0;
+    };
+
+    bool begin_load(const std::string& path, PropertyValue data);
+    void activate_pending();
+    void drop_pending();
+    std::vector<ModelHandle> pending_models() const;
     // Acquires the asset handles of every MeshRenderer of `scene` (errors are logged).
     void acquire_assets(Scene& scene, std::string_view file);
     void acquire_assets(Scene& scene, entt::entity e, std::string_view file);
     void release_assets(Scene& scene);
+    EnvironmentHandle acquire_environment(const Scene& scene, std::string_view file);
     void start_scripts();
     void handle_file_changes();
+    bool current_assets_changed();
 
     GameSessionDesc desc_;
     std::unique_ptr<Scene> scene_;
     std::string scene_path_;  // game-relative; empty = no scene file
+    PropertyValue scene_data_;  // scene.load data the current scene started with
+    EnvironmentHandle environment_;
     AssetManager assets_;
     ScriptHost scripts_;
     ScriptTime time_;
     std::string requested_scene_;
+    PropertyValue requested_data_;
+    std::unique_ptr<Pending> pending_;
     std::string overlay_text_;  // hud.text, cleared every frame
+    bool started_ = false;
+    // Versions of the current scene's assets at the last upload (asset hot reload).
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> uploaded_versions_;
 
     FileWatcher watcher_;
+    FileWatcher asset_watcher_;
     std::vector<std::filesystem::path> changed_files_;  // reused
     bool reload_scene_ = false;
 };

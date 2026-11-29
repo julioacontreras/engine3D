@@ -1,28 +1,51 @@
 #pragma once
 
-// Asset registry and handles (Phase 4). Components reference assets by path; the
-// manager resolves each path inside the game folder once and hands out a shared handle,
-// so a model used by many entities is loaded once. Reference counts tell which assets a
-// scene still uses; the renderer receives the list of live models at scene load and
-// uploads them (rendering/RenderWorld.h, SceneRenderAssets).
+// Asset registry, cache and asynchronous loading (Phase 5).
 //
-// Loading is synchronous and happens at scene load only, never during a frame.
-// Phase 5 replaces this with asynchronous loading on the job system; handles and the
-// path rules stay.
+// Components reference assets by path; the manager resolves each path inside the game
+// folder once and hands out a shared, reference-counted handle. The first reference
+// starts a load on the job system (Background priority): a worker reads the file and
+// decodes it on the CPU (glTF with fastgltf; its textures in parallel with stb / libktx;
+// HDR environments with stb plus rotation and sun extraction). Nothing here blocks the
+// main thread: update(), called once per frame on the main thread, collects finished
+// loads (lock-free polling of each in-flight task, no allocation when nothing finished).
+//
+// Lifetime: an asset stays while something references it. A scene switch acquires the
+// new scene's references before it releases the old one's, so assets both scenes use
+// are neither reloaded nor re-uploaded. collect_unused() forgets assets without
+// references (a load still in flight is cancelled and its slot freed when it stops).
+//
+// Decoded CPU data (ModelData, EnvironmentData) is handed to the renderer for GPU
+// upload through SceneRenderAssets (rendering/RenderWorld.h). After the upload the
+// session calls release_cpu_data() for what was uploaded: the GPU copy is the cache from then on, so unified
+// memory does not hold every texture twice. `version` counts completed loads of a slot;
+// the renderer keeps its GPU copy while (path, version) is unchanged and re-uploads when
+// a hot reload produced a new version.
+//
+// Threading: every member function is main-thread only. Workers touch only their own
+// LoadTask (shared ownership), never the manager, so the manager may be destroyed while
+// loads are in flight.
 //
 // Path rules (all game files): relative to the game folder, '/' separators, no ".."
 // that leaves the folder, no absolute paths.
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "assets/AssetHandle.h"
+#include "assets/TextureLoader.h"
 
 namespace engine {
+
+class JobSystem;
+struct ModelData;
+struct EnvironmentData;
 
 // Resolves `relative` inside `game_folder`. Returns false with a message if the path is
 // empty, absolute, leaves the folder, or (with must_exist) does not name a regular file.
@@ -32,37 +55,120 @@ bool resolve_game_path(const std::filesystem::path& game_folder, std::string_vie
 // "assets/./a/../b.glb" -> "assets/b.glb": the key under which an asset is shared.
 std::string normalize_game_path(std::string_view relative);
 
-struct ModelAsset {
-    std::string path;                 // normalized, relative to the game folder
-    std::filesystem::path absolute;   // resolved file
-    std::uint32_t references = 0;     // 0 = unused (slot free after collect_unused)
+// Shared between the manager (main thread) and the worker running the load.
+struct AssetLoadTask {
+    std::filesystem::path absolute;
+    float rotation_degrees = 0.0f;  // environments
+    TranscodeTarget transcode_target = TranscodeTarget::RGBA8;  // models
+    JobSystem* jobs = nullptr;
+    std::atomic<bool> cancel{false};
+    std::atomic<std::uint32_t> steps_total{1};
+    std::atomic<std::uint32_t> steps_done{0};
+    std::atomic<bool> done{false};  // release: the fields below are final
+    bool ok = false;
+    std::string error;
+    std::string warning;
+    std::shared_ptr<const ModelData> model;
+    std::shared_ptr<const EnvironmentData> environment;
+    std::int64_t start_ns = 0;
+    std::int64_t end_ns = 0;
+
+    float progress() const;
+};
+
+enum class AssetKind : std::uint8_t { Model, Environment };
+
+struct AssetSlot {
+    AssetKind kind = AssetKind::Model;
+    std::string path;                 // normalized, relative to the game folder; empty = free slot
+    std::filesystem::path absolute;   // resolved file (empty for the built-in sky)
+    float rotation_degrees = 0.0f;    // environments: part of the key
+    std::uint32_t references = 0;
+    std::uint64_t version = 0;        // completed loads; 0 = never loaded
+    bool failed = false;              // the last load failed (version may still be > 0: old data stays)
+    std::string error;
+    std::shared_ptr<const ModelData> model;              // until release_cpu_data()
+    std::shared_ptr<const EnvironmentData> environment;  // until release_cpu_data()
+    std::shared_ptr<AssetLoadTask> task;                 // load in flight
+    bool reload_after_task = false;   // a file change arrived during the load
+    double last_load_ms = 0.0;
+
+    bool loading() const { return task != nullptr; }
+    // Usable by a scene: loaded (or failed for good), not waiting for its first load.
+    bool settled() const { return task == nullptr || version > 0; }
 };
 
 class AssetManager {
 public:
+    AssetManager() = default;
+    ~AssetManager();
+    AssetManager(const AssetManager&) = delete;
+    AssetManager& operator=(const AssetManager&) = delete;
+
     void set_game_folder(const std::filesystem::path& folder) { game_folder_ = folder; }
     const std::filesystem::path& game_folder() const { return game_folder_; }
+    // Loads run on `jobs` (Background priority). Null: loads run inline in acquire (tests).
+    void set_job_system(JobSystem* jobs) { jobs_ = jobs; }
+    // What KTX2 / Basis textures are transcoded to (the renderer's device decides).
+    void set_transcode_target(TranscodeTarget target) { transcode_target_ = target; }
 
-    // Returns the handle for the model at `relative` (registering it on first use) and
-    // adds a reference. Invalid handle + `error` if the path is bad or the file is missing.
+    // ---- Models ---------------------------------------------------------------------
+    // Returns the handle for the model at `relative` (registering it and starting its load
+    // on first use) and adds a reference. Invalid handle + `error` if the path is bad or
+    // the file is missing.
     ModelHandle acquire_model(std::string_view relative, std::string& error);
-    // Adds a reference to an existing handle (copying a component).
     void add_reference(ModelHandle h);
     void release_model(ModelHandle h);
     // Handle of an already registered model, or invalid; adds no reference.
     ModelHandle find_model(std::string_view relative) const;
+    const AssetSlot* model(ModelHandle h) const;
 
-    const ModelAsset* model(ModelHandle h) const;
-    // Slots by handle index; entries with references == 0 and an empty path are free.
-    std::span<const ModelAsset> models() const { return models_; }
+    // ---- Environments (equirectangular HDR + rotation; empty path = built-in sky) ---
+    EnvironmentHandle acquire_environment(std::string_view relative, float rotation_degrees, std::string& error);
+    void release_environment(EnvironmentHandle h);
+    const AssetSlot* environment(EnvironmentHandle h) const;
+
+    // ---- Loading ----------------------------------------------------------------------
+    // Main thread, once per frame: collects finished loads. Returns how many finished.
+    std::size_t update();
+    // Starts a new load of an asset that is in use (hot reload); the current data stays
+    // until the new version is ready. Returns false if `path` is not a registered asset.
+    bool reload(std::string_view relative);
+    // Assets whose file lies in `folder` (game-relative, normalized), e.g. the glTF files
+    // next to a changed texture.
+    void find_in_folder(std::string_view folder, std::vector<std::string>& out) const;
+    std::size_t loads_in_flight() const;
+    // Blocks until every load in flight has finished and update() collected it (tests,
+    // tools; never in the frame loop).
+    void wait_all();
+    // Progress of a set of assets in [0, 1] (1 when every one is settled).
+    float progress(std::span<const ModelHandle> models, std::span<const EnvironmentHandle> environments) const;
+    bool settled(std::span<const ModelHandle> models, std::span<const EnvironmentHandle> environments) const;
+
+    // Drops the manager's reference to the decoded CPU data of one slot (after its GPU
+    // upload). Data of assets still waiting for their upload (a pending scene) stays.
+    void release_cpu_data(std::uint32_t slot_index);
+
+    // Slots by handle index (models and environments share the table).
+    std::span<const AssetSlot> slots() const { return slots_; }
     std::size_t live_model_count() const;
+    std::size_t live_count() const;
+    // Bytes of decoded CPU data the manager still holds.
+    std::size_t cpu_bytes() const;
 
-    // Forgets models without references, so their slots can be reused.
+    // Forgets assets without references, so their slots can be reused.
     void collect_unused();
 
 private:
+    std::uint32_t find_slot(AssetKind kind, std::string_view key, float rotation) const;
+    std::uint32_t new_slot();
+    void start_load(std::uint32_t index);
+    void finish_load(std::uint32_t index);
+
     std::filesystem::path game_folder_;
-    std::vector<ModelAsset> models_;
+    JobSystem* jobs_ = nullptr;
+    TranscodeTarget transcode_target_ = TranscodeTarget::RGBA8;
+    std::vector<AssetSlot> slots_;
 };
 
 }  // namespace engine

@@ -3,7 +3,7 @@
 
 #include <filesystem>
 
-#include "rendering/GltfLoader.h"
+#include "assets/GltfLoader.h"
 
 using namespace engine;
 

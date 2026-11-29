@@ -1,11 +1,11 @@
-#include "rendering/TextureLoader.h"
+#include "assets/TextureLoader.h"
 
 #include <algorithm>
 #include <cstring>
 
 #include <ktx.h>
 
-#include "rendering/Image.h"
+#include "assets/Image.h"
 
 namespace engine {
 

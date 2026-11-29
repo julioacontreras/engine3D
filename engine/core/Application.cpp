@@ -1,6 +1,7 @@
 #include "core/Application.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <utility>
 
 #include "core/Log.h"
@@ -11,6 +12,9 @@
 #include "runtime/GameSession.h"
 
 namespace engine {
+namespace {
+constexpr std::uint64_t kStartupFramesLogged = 12;
+}  // namespace
 
 Application::Application() = default;
 Application::~Application() { shutdown(); }
@@ -26,7 +30,26 @@ bool Application::init(const ApplicationConfig& config) {
     desc.title = game_config_.window_title;
     desc.width = game_config_.window_width;
     desc.height = game_config_.window_height;
+    desc.hidden = true;  // shown by run() once the first scene can be drawn
     if (!window_.create(desc)) {
+        platform_.shutdown();
+        return false;
+    }
+
+    jobs_.init();
+
+#if !defined(__APPLE__)
+    if (config_.enable_renderer) {
+        // Only the Metal backend exists so far; the Vulkan backend is a parallel track.
+        ENGINE_LOG_WARN("No rendering backend on this platform yet; running without a renderer");
+        config_.enable_renderer = false;
+    }
+#endif
+    // The renderer first (without scene content): the asset pipeline needs its texture
+    // format, and the scene's assets load while the main loop already runs.
+    if (config_.enable_renderer && !init_renderer()) {
+        jobs_.shutdown();
+        window_.destroy();
         platform_.shutdown();
         return false;
     }
@@ -39,20 +62,9 @@ bool Application::init(const ApplicationConfig& config) {
         sd.input = &input_;
         sd.set_mouse_captured = [this](bool on) { return window_.set_relative_mouse_mode(on); };
         sd.fixed_step_seconds = fixed_.step_seconds();
+        sd.jobs = &jobs_;
+        if (renderer_) sd.transcode_target = renderer_->texture_transcode_target();
         session_->init(sd);
-    }
-
-#if !defined(__APPLE__)
-    if (config_.enable_renderer) {
-        // Only the Metal backend exists so far; the Vulkan backend is a parallel track.
-        ENGINE_LOG_WARN("No rendering backend on this platform yet; running without a renderer");
-        config_.enable_renderer = false;
-    }
-#endif
-    if (config_.enable_renderer && !init_renderer()) {
-        window_.destroy();
-        platform_.shutdown();
-        return false;
     }
 
     {
@@ -84,8 +96,7 @@ bool Application::init(const ApplicationConfig& config) {
 }
 
 bool Application::init_renderer() {
-    RendererDesc desc;
-    desc.scene = session_->render_assets();
+    RendererDesc desc;  // desc.scene stays empty: scene content arrives through load_scene_assets
     switch (game_config_.anti_aliasing) {
         case GameConfig::AntiAliasing::Default: desc.anti_aliasing = AntiAliasing::Auto; break;
         case GameConfig::AntiAliasing::Taa: desc.anti_aliasing = AntiAliasing::Taa; break;
@@ -180,12 +191,52 @@ void Application::pace_frame() {
     if (next_frame_ns_ > now) Platform::sleep_precise(next_frame_ns_ - now);
 }
 
+void Application::upload_scene_assets() {
+    if (renderer_) {
+        const std::int64_t t0 = Clock::now_ns();
+        renderer_->load_scene_assets(session_->render_assets());
+        ENGINE_LOG_INFO("Renderer upload of the scene's assets: {:.1f} ms on the main thread",
+                        ns_to_ms(Clock::now_ns() - t0));
+    }
+    session_->render_assets_uploaded();
+}
+
+void Application::run_startup_phase() {
+    // Loading the start scene: the window is hidden, the loop only keeps the app responsive.
+    const std::int64_t start = Clock::now_ns();
+    bool uploaded = false;
+    while (!quit_requested_) {
+        input_.begin_frame();
+        platform_.pump_events(window_, input_, events_);
+        jobs_.run_main_thread_tasks();
+        if (session_->apply_pending()) {
+            upload_scene_assets();
+            uploaded = true;
+        }
+        if (session_->has_started()) break;
+        Platform::sleep_precise(2'000'000);
+    }
+    if (!uploaded) upload_scene_assets();  // the empty fallback scene, or nothing loaded
+    const std::int64_t loaded = Clock::now_ns();
+
+    // Show the window and let Cocoa finish activating it before the first timed frame.
+    window_.show();
+    for (int i = 0; i < 3; ++i) {
+        input_.begin_frame();
+        platform_.pump_events(window_, input_, events_);
+    }
+    input_.begin_frame();
+    ENGINE_LOG_INFO("Startup: start scene ready {:.1f} ms after run(); window shown in {:.1f} ms",
+                    ns_to_ms(loaded - start), ns_to_ms(Clock::now_ns() - loaded));
+}
+
 int Application::run() {
     if (!initialized_) {
         ENGINE_LOG_ERROR("Application::run called before a successful init");
         return 1;
     }
     quit_requested_ = false;
+    run_startup_phase();
     const std::int64_t start = Clock::now_ns();
     timer_.reset(start);
     next_frame_ns_ = start;
@@ -214,6 +265,7 @@ int Application::run() {
             }
         }
 
+        const std::int64_t t_events = Clock::now_ns();
         {
             ENGINE_PROFILE_SCOPE("Events and input");
             input_.begin_frame();
@@ -224,10 +276,13 @@ int Application::run() {
             request_quit();
         }
 
+        const std::int64_t t_scene = Clock::now_ns();
         {
             ENGINE_PROFILE_SCOPE("Scene and scripts");
-            // Between frames: hot reload and scene switches (not steady state: may load files).
-            if (session_->apply_pending() && renderer_) renderer_->load_scene_assets(session_->render_assets());
+            // Callbacks from jobs, then scene changes: finished loads, hot reload, and the swap
+            // to a scene whose assets are ready (the renderer's upload still blocks here).
+            jobs_.run_main_thread_tasks();
+            if (session_->apply_pending()) upload_scene_assets();
             const std::uint32_t steps = fixed_.advance(timer_.delta_ns());
             for (std::uint32_t i = 0; i < steps; ++i) session_->fixed_update(fixed_.step_seconds());
             session_->update(timer_.delta_seconds());
@@ -235,6 +290,7 @@ int Application::run() {
         }
 
         const bool last_frame = config_.max_frames > 0 && timer_.frame_count() >= config_.max_frames;
+        const std::int64_t t_render = Clock::now_ns();
         if (renderer_) {
             if (window_.is_minimized()) {
                 // Nothing to present to; do not spin.
@@ -249,6 +305,14 @@ int Application::run() {
             }
         }
         ENGINE_PROFILE_FRAME();
+        if (timer_.frame_count() <= kStartupFramesLogged) {
+            // Startup diagnostics: the first frames are where window activation and first
+            // presents show up. Interval = since the previous frame's start.
+            const std::int64_t t_end = Clock::now_ns();
+            ENGINE_LOG_DEBUG("Startup frame {}: interval {:.2f} ms; events {:.2f} ms, scene {:.2f} ms, render {:.2f} ms",
+                             timer_.frame_count(), ns_to_ms(timer_.raw_delta_ns()), ns_to_ms(t_scene - t_events),
+                             ns_to_ms(t_render - t_scene), ns_to_ms(t_end - t_render));
+        }
 
         if (last_frame) break;
         pace_frame();
@@ -271,6 +335,7 @@ void Application::shutdown() {
     renderer_.reset();  // GPU resources and the swapchain go before the window
     if (session_) session_->shutdown();  // scripts' on_destroy, then the scene
     session_.reset();
+    jobs_.shutdown();  // runs (cancelled) loads to their end; their tasks own their data
     window_.destroy();
     platform_.shutdown();
     if (initialized_) ENGINE_LOG_INFO("Engine shut down");

@@ -7,6 +7,7 @@
 
 #include "core/EventDispatcher.h"
 #include "core/GameConfig.h"
+#include "core/JobSystem.h"
 #include "core/Time.h"
 #include "platform/Input.h"
 #include "platform/Platform.h"
@@ -35,12 +36,21 @@ struct ApplicationConfig {
 // the main loop until quit, shutdown() tears everything down in reverse order.
 // shutdown() is safe to call after a failed init() and is also run by the destructor.
 //
+// Startup: the window is created hidden. The renderer initializes, the start scene is
+// parsed and its assets load on the job system while run() pumps OS events (the app stays
+// responsive) without drawing. Once the scene is active and uploaded, the window is shown
+// and its activation (about 30-50 ms of Cocoa work on macOS, measured) is absorbed before
+// the first timed frame, so gameplay never starts with a hitch.
+//
 // One frame of run():
 //   1. timer.tick          (delta, clamped against hitches)
 //   2. input.begin_frame   (clear per-frame edges)
 //   3. platform.pump_events (OS events -> Input -> EventDispatcher listeners)
 //   4. quit checks         (window close, OS quit, Escape)
-//   5. scene changes       (hot reload, scene switch: between frames, may load files)
+//   5. main-thread tasks   (callbacks that jobs posted with JobSystem::post_to_main)
+//      scene changes       (finished asset loads, hot reload, scene swap when the next
+//                           scene's assets are ready; reads no files except the small
+//                           scene JSON; the renderer's GPU upload still runs here)
 //   6. fixed steps         (FixedTimestep at 60 Hz: scripts' on_fixed_update)
 //   7. update              (scripts' on_update, deferred destruction, world transforms)
 //   8. render              (RenderWorld from the scene; waits for a frame slot and a
@@ -69,6 +79,7 @@ public:
     Input& input() { return input_; }
     const Input& input() const { return input_; }
     EventDispatcher& events() { return events_; }
+    JobSystem& jobs() { return jobs_; }
     const FrameTimer& time() const { return timer_; }
     const GameConfig& game_config() const { return game_config_; }
     const std::filesystem::path& game_folder() const { return game_folder_; }  // empty if none
@@ -78,6 +89,8 @@ private:
     void subscribe_core_events();
     void pace_frame();
     bool init_renderer();
+    void run_startup_phase();
+    void upload_scene_assets();
 
     ApplicationConfig config_;
     GameConfig game_config_;
@@ -93,6 +106,7 @@ private:
     FrameStats stats_;
     FixedTimestep fixed_{1.0 / 60.0};
 
+    JobSystem jobs_;  // workers stop (after draining) in shutdown(), after the session
     std::unique_ptr<GameSession> session_;  // the scene, its scripts and assets
     RenderWorld render_world_;              // rebuilt every frame, capacity kept
 

@@ -4,9 +4,12 @@
 // renderer does not depend on the scene runtime (and tests can build a RenderWorld by hand).
 //
 // Two kinds of handoff:
-// - SceneRenderAssets, once per scene load (outside the frame loop): the models and the
-//   environment the scene uses. The renderer loads or reuses GPU resources for them here;
-//   this is the only place where it may load files or allocate for scene content.
+// - SceneRenderAssets, when a scene becomes active (or an asset was hot-reloaded): the
+//   models and the environment the scene uses, already decoded on the CPU by the asset
+//   pipeline (assets/AssetManager.h, on worker threads). The renderer uploads new data
+//   and reuses its GPU copies of the rest; it reads no files. Data pointers may be null
+//   for assets the renderer already holds at that version (the CPU copy is dropped after
+//   the upload).
 // - RenderWorld, every frame: what to draw this frame. Built by the scene runtime into
 //   vectors that keep their capacity, so building it does not allocate in steady state.
 //
@@ -15,6 +18,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string_view>
 #include <vector>
 
@@ -22,19 +26,31 @@
 
 namespace engine {
 
+struct ModelData;        // assets/GltfLoader.h
+struct EnvironmentData;  // assets/EnvironmentImage.h
+
 // Index of a model in SceneRenderAssets::models (the AssetManager's handle index).
 using RenderModelId = std::uint32_t;
 inline constexpr RenderModelId kInvalidRenderModel = ~0u;
 
 struct RenderModelAsset {
     RenderModelId id = kInvalidRenderModel;
-    std::filesystem::path path;  // absolute path to the .gltf / .glb file
+    std::filesystem::path path;  // absolute path to the .gltf / .glb file (identity, labels)
+    std::uint64_t version = 0;   // the GPU copy stays valid while (path, version) is unchanged;
+                                 // 0 = the file failed to load (nothing to draw)
+    // Decoded CPU data to upload. Null when the renderer should already hold this
+    // (path, version); a model it does not hold and has no data for is not drawn.
+    std::shared_ptr<const ModelData> data;
 };
 
 struct RenderEnvironment {
     std::filesystem::path hdri;     // absolute path to an equirectangular .hdr; empty = built-in sky
     float rotation_degrees = 0.0f;  // about +Y; rotates lighting, reflections and background
     float exposure_ev = 0.0f;       // exposure offset in stops on top of the automatic base
+    std::uint64_t version = 0;      // asset version: a hot-reloaded file has a new one
+    // Decoded, rotated, sun extracted (asset pipeline). Null when the renderer already
+    // holds (hdri, rotation); otherwise null means the built-in sky, made by the renderer.
+    std::shared_ptr<const EnvironmentData> data;
 };
 
 struct SceneRenderAssets {
