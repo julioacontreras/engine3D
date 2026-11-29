@@ -28,6 +28,7 @@
 #include <glm/glm.hpp>
 
 #include "assets/EnvironmentImage.h"
+#include "rendering/ShaderTypes.h"
 #include "rendering/rhi/Device.h"
 
 namespace engine {
@@ -37,8 +38,8 @@ class UploadQueue;
 // Created once at renderer start: the precomputation pipelines (no pipeline is created
 // when an environment loads), the sampler and the BRDF LUT.
 struct IblShared {
-    rhi::ShaderLibraryHandle lib_equirect, lib_convolve;
-    rhi::ComputePipelineHandle equirect, irradiance, prefilter;
+    rhi::ShaderLibraryHandle lib_equirect, lib_convolve, lib_sky_capture;
+    rhi::ComputePipelineHandle equirect, irradiance, prefilter, sky_capture;
     rhi::SamplerHandle sampler;
     rhi::TextureHandle brdf_lut;
 
@@ -60,6 +61,14 @@ public:
     // equirectangular radiance after extract_sun) must stay alive until recorded() is true.
     bool begin(rhi::Device& device, const IblShared& shared, const ImageRgbF& image, UploadQueue& queue,
                std::uint32_t owner);
+    // Procedural source (the atmosphere, Atmosphere::begin_ibl): the first step captures the
+    // sky into the cube (ibl_sky_capture.slang) instead of converting an image; no upload.
+    // Reuses this object's textures, views and step list when the face size is unchanged, so
+    // rebuilding allocates nothing; finish() then keeps them. Fewer convolution samples (the
+    // sky is smooth).
+    bool begin_procedural(rhi::Device& device, const IblShared& shared, std::uint32_t face_size,
+                          const gpu::AtmosphereData& data, rhi::TextureHandle transmittance,
+                          rhi::TextureHandle multi_scattering, rhi::TextureHandle hdri_cube);
     // Records the next dispatches into the queue's background command list: bands of
     // rows totalling about `max_samples` (output texels x samples per texel; at least one
     // band of 8 rows). Does nothing until the source upload has been recorded. Returns
@@ -92,7 +101,16 @@ private:
     };
     void destroy_temporaries(rhi::Device& device);
 
+    void create_cubes(rhi::Device& device, std::uint32_t prefilter_size, bool* ok);
+    void build_steps(std::uint32_t prefilter_size, std::uint32_t source_samples, std::uint32_t irradiance_samples,
+                     std::uint32_t prefilter_samples);
+
     State state_ = State::Empty;
+    // Procedural source (begin_procedural).
+    bool procedural_ = false;
+    gpu::AtmosphereData atmosphere_{};
+    rhi::TextureHandle transmittance_, multi_scattering_, hdri_cube_;
+    std::uint32_t irradiance_samples_ = 0, prefilter_samples_ = 0;
     std::uint32_t owner_ = 0;
     rhi::TextureHandle environment_;
     rhi::TextureHandle irradiance_;

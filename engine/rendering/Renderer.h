@@ -34,6 +34,7 @@
 #include <string>
 #include <vector>
 
+#include "rendering/Atmosphere.h"
 #include "rendering/Camera.h"
 #include "rendering/DebugLineRenderer.h"
 #include "rendering/DebugOverlay.h"
@@ -47,6 +48,7 @@
 #include "rendering/ShadowCascades.h"
 #include "rendering/UniformRing.h"
 #include "rendering/UploadQueue.h"
+#include "rendering/VolumetricFog.h"
 #include "rendering/rhi/Device.h"
 
 namespace engine {
@@ -265,6 +267,18 @@ private:
     // Starts the staged environment's precomputation (upload_.env).
     bool begin_environment(const RenderEnvironment& env);
     void apply_environment_lighting();
+    // ---- Atmosphere (Phase 6; README "Atmosphere and procedural sky") ------------------------
+    // Environment whose IBL lights the scene: the procedural sky's when the scene's sky is
+    // the atmosphere and its first IBL is ready, else the image's.
+    const Environment& lighting_environment() const;
+    // Sun direction the atmosphere starts from for an upload request.
+    glm::vec3 initial_sun_direction(const RenderEnvironment& env) const;
+    // Calibration of the procedural sky at commit (environment sun and sky luminance).
+    void apply_atmosphere_lighting(const glm::vec3& sun_direction);
+    // Per frame: this frame's AtmosphereData, the sun's color at the camera, and IBL rebuilds
+    // on the background queue when the sun moved.
+    void update_atmosphere(const glm::vec3& sun_direction);
+    gpu::AtmosphereData atmosphere_data(const glm::vec3& sun_direction) const;
     bool create_triangle();
     AaMode resolve_aa_mode(AntiAliasing requested) const;
     void start_hot_reload();
@@ -284,6 +298,8 @@ private:
     struct GraphKey {
         AaMode aa = AaMode::Taa;
         bool ssao = true, bloom = true, alias = true;
+        bool atmosphere = false;
+        bool fog = false;
         bool lines_depth = false;  // the output pass samples scene depth (depth-tested physics lines)
         friend bool operator==(const GraphKey&, const GraphKey&) = default;
     };
@@ -449,6 +465,32 @@ private:
 
     // ---- Lighting -----------------------------------------------------------------------------
     Environment environment_;
+    Atmosphere atmosphere_;
+    bool atmosphere_mode_ = false;      // the committed scene's sky is the atmosphere
+    bool atmosphere_upload_ = false;    // the upload request's sky is the atmosphere (IBL built during it)
+    float hdri_blend_ = 0.0f;
+    float hdri_sky_luminance_ = 0.0f;   // the image's mean sky luminance (blend scale)
+    float atmosphere_sky_luminance_ = 0.0f;
+    RenderFog fog_;                      // the committed scene's fog
+    UniformRing::Allocation atmosphere_alloc_;  // this frame's AtmosphereData
+    rhi::TextureHandle sky_view_lut_;           // graph transient
+    // ---- Volumetric fog (README "Volumetric fog") ------------------------------------------
+    VolumetricFog fog_volume_;
+    rhi::TextureHandle fog_integrated_;         // graph transient
+    RenderGraph::ResourceId rg_fog_out_ = RenderGraph::kInvalid, rg_fog_prev_ = RenderGraph::kInvalid;
+    bool fog_history_valid_ = false;
+    glm::mat4 prev_view_{1.0f};
+    // The integrated fog volume to bind (a dummy when fog is off).
+    rhi::TextureHandle fog_volume_texture() const;
+    void prepare_fog();
+    std::uint64_t frames_rendered_ = 0;
+    glm::vec3 atmosphere_sun_color_{0.0f};  // sun illuminance at the camera this frame
+    // The environment image's own sun and sky (apply_environment_lighting), kept so a scene
+    // switch between sky modes can restore them without reloading the image.
+    bool image_sun_found_ = false;
+    glm::vec3 image_sun_direction_{0.0f, -1.0f, 0.0f};
+    glm::vec3 image_sun_illuminance_{0.0f};
+    float image_sky_luminance_ = 0.0f;
     glm::vec3 sun_direction_{0.0f, -1.0f, 0.0f};  // direction the light travels
     glm::vec3 sun_illuminance_{0.0f};
     bool sun_casts_shadows_ = true;

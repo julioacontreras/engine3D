@@ -18,7 +18,7 @@
 // Bindings (engine/rendering/README.md):
 //   b0 FrameData, b1 MaterialData, b2 InstanceData (the drawn instance's transforms)
 //   t0 base color (sRGB), t1 metallic-roughness (G roughness, B metallic), t2 normal,
-//   t3 occlusion (R), t4 emissive (sRGB), t5 irradiance cube, t6 prefiltered specular
+//   t3 occlusion (R), t4 emissive (sRGB), t5 irradiance cube, t6 prefiltered specular (t11: integrated fog volume)
 //   cube, t7 BRDF LUT, t8 cascaded shadow map (2D array, reverse-Z depth), t9 SSAO (half
 //   resolution, blurred), t10 SSAO linear view depth (same size, for the bilateral upsample)
 //   s0 detail sampler (trilinear, 8x anisotropic, repeat: base color, normal),
@@ -27,6 +27,7 @@
 //   filtering on these low-contrast maps cost ~0.5 ms at 1440p for no visible gain)
 
 #include "include/common.slang"
+#include "include/fog_apply.slang"
 
 struct MaterialData
 {
@@ -49,6 +50,7 @@ struct MaterialData
 [[vk::binding(24)]] Texture2DArray<float> shadowMap : register(t8);
 [[vk::binding(25)]] Texture2D<float> ssaoTexture : register(t9);
 [[vk::binding(26)]] Texture2D<float> ssaoDepth : register(t10);
+[[vk::binding(27)]] Texture3D<float4> fogVolume : register(t11);
 [[vk::binding(32)]] SamplerState materialSampler : register(s0);
 [[vk::binding(33)]] SamplerState linearClamp : register(s1);
 [[vk::binding(34)]] SamplerComparisonState shadowSampler : register(s2);
@@ -353,6 +355,8 @@ ForwardOutput fragmentForward(VSOutput input, bool frontFacing : SV_IsFrontFace)
 {
     ForwardOutput output;
     output.color = shade(input, frontFacing);
+    if (frame.debug.x == 0)  // volumetric fog (and aerial perspective) between the camera and the surface
+        output.color.rgb = applyFog(frame, fogVolume, linearClamp, input.position.xy, input.viewDepth, output.color.rgb);
     output.motion = motionVector(input.currentClip, input.previousClip);
     if (frame.debug.x == 8)
         output.color = float4(abs(output.motion) * frame.renderSize.xy * 0.05, 0.0, 1.0);  // 20 px = full

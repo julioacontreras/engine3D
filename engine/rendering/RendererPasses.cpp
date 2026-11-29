@@ -36,6 +36,8 @@ Renderer::GraphKey Renderer::graph_key() const {
     k.bloom = settings_.bloom && bloom_level_count_ > 0;
     k.alias = settings_.alias_transients;
     k.lines_depth = settings_.physics_lines_depth_tested;
+    k.atmosphere = atmosphere_mode_;
+    k.fog = settings_.fog && settings_.fog_density > 0.0f;
     return k;
 }
 
@@ -92,6 +94,19 @@ bool Renderer::build_frame_graph() {
         }
     }
     rg_backbuffer_ = g.import_texture("Swapchain image", S::Undefined, S::Undefined);  // the renderer presents it
+    Id fog_integrated = RenderGraph::kInvalid;
+    rg_fog_out_ = rg_fog_prev_ = RenderGraph::kInvalid;
+    if (key.fog) {
+        rg_fog_out_ = g.import_texture("Fog scattering (out)", S::Undefined, S::ShaderRead);
+        rg_fog_prev_ = g.import_texture("Fog scattering (previous)", S::ShaderRead, S::ShaderRead);
+        fog_integrated = g.create_texture("Fog integrated", fog_volume_.volume_desc());
+    }
+    Id sky_view = RenderGraph::kInvalid;
+    if (key.atmosphere) {
+        rhi::TextureDesc d = texture_2d(Atmosphere::kSkyViewWidth, Atmosphere::kSkyViewHeight, rhi::Format::RGBA16Float,
+                                        U::Storage | U::Sampled);
+        sky_view = g.create_texture("Sky-view LUT", d);
+    }
 
     // ---- Passes --------------------------------------------------------------------------------
     using P = RenderGraph::PassId;
@@ -102,6 +117,26 @@ bool Renderer::build_frame_graph() {
     {
         const P p = g.add_pass("Depth prepass", [this](rhi::CommandList& cmd) { record_depth_prepass(cmd); });
         g.write(p, depth, S::DepthWrite);
+    }
+    if (key.atmosphere) {
+        const P p = g.add_pass("Atmosphere sky-view LUT", [this](rhi::CommandList& cmd) {
+            atmosphere_.record_sky_view(cmd, atmosphere_alloc_, sky_view_lut_, linear_clamp_);
+        });
+        g.write(p, sky_view, S::ShaderWrite);
+    }
+    if (key.fog) {
+        P p = g.add_pass("Fog inject", [this](rhi::CommandList& cmd) {
+            fog_volume_.record_inject(cmd, frame_alloc_, shadow_map_, lighting_environment().irradiance_cube(),
+                                      linear_clamp_, shadow_sampler_);
+        });
+        g.read(p, shadow, S::ShaderRead);
+        g.read(p, rg_fog_prev_, S::ShaderRead);
+        g.write(p, rg_fog_out_, S::ShaderWrite);
+        p = g.add_pass("Fog integrate", [this](rhi::CommandList& cmd) {
+            fog_volume_.record_integrate(cmd, fog_integrated_);
+        });
+        g.read(p, rg_fog_out_, S::ShaderRead);
+        g.write(p, fog_integrated, S::ShaderWrite);
     }
     if (key.ssao) {
         P p = g.add_pass("SSAO linear depth", [this](rhi::CommandList& cmd) { record_ssao_depth(cmd); });
@@ -121,6 +156,8 @@ bool Renderer::build_frame_graph() {
         g.write(p, motion, S::RenderTarget);
         g.read(p, depth, S::DepthRead);  // read-only attachment (depth test Equal)
         g.read(p, shadow, S::ShaderRead);
+        if (key.atmosphere) g.read(p, sky_view, S::ShaderRead);
+        if (key.fog) g.read(p, fog_integrated, S::ShaderRead);
         if (key.ssao) {
             g.read(p, ssao_blurred, S::ShaderRead);
             g.read(p, ssao_depth, S::ShaderRead);
@@ -175,6 +212,9 @@ bool Renderer::build_frame_graph() {
     depth_ = g.texture(depth);
     hdr_color_ = g.texture(hdr);
     motion_ = g.texture(motion);
+    sky_view_lut_ = key.atmosphere ? g.texture(sky_view) : rhi::TextureHandle{};
+    fog_integrated_ = key.fog ? g.texture(fog_integrated) : rhi::TextureHandle{};
+    fog_history_valid_ = false;
     ssao_depth_ = key.ssao ? g.texture(ssao_depth) : rhi::TextureHandle{};
     ssao_raw_ = key.ssao ? g.texture(ssao_raw) : rhi::TextureHandle{};
     ssao_blurred_ = key.ssao ? g.texture(ssao_blurred) : rhi::TextureHandle{};
@@ -191,8 +231,16 @@ bool Renderer::build_frame_graph() {
     return true;
 }
 
+rhi::TextureHandle Renderer::fog_volume_texture() const {
+    return graph_built_.fog && fog_integrated_.valid() ? fog_integrated_ : fog_volume_.dummy();
+}
+
 void Renderer::bind_frame_graph(rhi::TextureHandle backbuffer) {
     graph_.bind(rg_backbuffer_, backbuffer);
+    if (graph_built_.fog) {
+        graph_.bind(rg_fog_out_, fog_volume_.current());
+        graph_.bind(rg_fog_prev_, fog_volume_.previous());
+    }
     switch (graph_built_.aa) {
         case AaMode::Taa:
             graph_.bind(rg_taa_out_, taa_history_[taa_index_]);
@@ -207,7 +255,13 @@ void Renderer::bind_frame_graph(rhi::TextureHandle backbuffer) {
 void Renderer::record_scene(rhi::CommandList& cmd) {
     bind_frame_graph({});
     overlay_info_.shadow_draws = 0;
+    prepare_fog();
     graph_.execute(cmd, 0, output_pass_);
+    if (graph_built_.fog) {
+        fog_volume_.swap();
+        fog_history_valid_ = true;
+    }
+    prev_view_ = view_.view;
     overlay_info_.triangles = triangles_drawn_;
 }
 
@@ -371,6 +425,7 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
     cmd.begin_render_pass(pass);
 
     std::uint32_t draws = 0;
+    const Environment& env = lighting_environment();
     const bool ssao = graph_built_.ssao && ssao_params_;
     const rhi::TextureHandle ao = ssao ? ssao_blurred_ : white_linear_;
     const rhi::TextureHandle ao_depth = ssao ? ssao_depth_ : white_linear_;
@@ -387,12 +442,13 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
                 bound_model = bound_instance = last_material = ~0u;
                 cmd.set_pipeline(pbr_pipelines_[static_cast<std::size_t>(d.kind)]);
                 cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
-                cmd.set_texture(5, environment_.irradiance_cube());
-                cmd.set_texture(6, environment_.prefiltered_cube());
-                cmd.set_texture(7, environment_.brdf_lut());
+                cmd.set_texture(5, env.irradiance_cube());
+                cmd.set_texture(6, env.prefiltered_cube());
+                cmd.set_texture(7, env.brdf_lut());
                 cmd.set_texture(8, shadow_map_);
                 cmd.set_texture(9, ao);
                 cmd.set_texture(10, ao_depth);
+                cmd.set_texture(11, fog_volume_texture());
                 cmd.set_sampler(0, material_sampler_);
                 cmd.set_sampler(1, linear_clamp_);
                 cmd.set_sampler(2, shadow_sampler_);
@@ -420,9 +476,20 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
 
     // Background after opaque geometry: only pixels still at the far plane.
     cmd.push_debug_group("Sky");
-    cmd.set_pipeline(sky_pipeline_);
-    cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
-    cmd.set_texture(0, environment_.environment_cube());
+    if (graph_built_.atmosphere && atmosphere_alloc_) {
+        cmd.set_pipeline(atmosphere_.sky_pipeline());
+        cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
+        cmd.set_uniform_buffer(1, atmosphere_alloc_.buffer, atmosphere_alloc_.offset);
+        cmd.set_texture(0, sky_view_lut_);
+        cmd.set_texture(1, atmosphere_.transmittance_lut());
+        cmd.set_texture(2, environment_.environment_cube());
+        cmd.set_texture(3, fog_volume_texture());
+    } else {
+        cmd.set_pipeline(sky_pipeline_);
+        cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
+        cmd.set_texture(0, environment_.environment_cube());
+        cmd.set_texture(1, fog_volume_texture());
+    }
     cmd.set_sampler(0, linear_clamp_);
     cmd.draw(3);
     cmd.pop_debug_group();
@@ -577,6 +644,40 @@ void Renderer::record_output_pass(rhi::CommandList& cmd) {
                         settings_.physics_line_width * content_scale_);
     overlay_.record(cmd);
     cmd.end_render_pass();
+}
+
+}  // namespace engine
+
+namespace engine {
+
+void Renderer::prepare_fog() {
+    if (!graph_built_.fog) return;
+    gpu::FogData d{};
+    const glm::mat4 view_proj = unjittered_proj_ * view_.view;
+    d.inv_view_proj = glm::inverse(view_proj);
+    d.prev_view_proj = frame_.prev_unjittered_view_proj;
+    d.view = view_.view;
+    d.prev_view = fog_history_valid_ ? prev_view_ : view_.view;
+    const glm::uvec3 g = fog_volume_.grid();
+    d.grid = glm::vec4(static_cast<float>(g.x), static_cast<float>(g.y), static_cast<float>(g.z),
+                       static_cast<float>(frame_counter_ & 0xFFFF));
+    const float near = frame_.fog_params.y, far = frame_.fog_params.z;
+    // History weight: 10% of the new sample per frame (~10 frames of accumulation).
+    d.depth = glm::vec4(near, far, std::log(far / near), fog_history_valid_ ? 0.1f : 0.0f);
+    d.medium = glm::vec4(settings_.fog_density, settings_.fog_anisotropy, fog_.height_falloff, fog_.height);
+    d.albedo = glm::vec4(fog_.albedo, fog_.ambient);
+    // Sample position within the froxel: a different depth every frame (Halton base 3 over
+    // 16 frames), the cell centre across, so accumulation integrates each slice.
+    float h = 0.0f, f = 1.0f / 3.0f;
+    for (std::uint32_t i = static_cast<std::uint32_t>(frame_counter_ % 16) + 1; i > 0; i /= 3, f /= 3.0f) {
+        h += f * static_cast<float>(i % 3);
+    }
+    d.jitter = glm::vec4(0.5f, 0.5f, h, atmosphere_mode_ ? 1.0f : 0.0f);
+    if (atmosphere_mode_) {
+        const atmosphere::Parameters& p = atmosphere_.parameters();
+        d.atmosphere = glm::vec4(p.rayleigh_scattering * 1e-3f, p.mie_scattering * 1e-3f);  // 1/km -> 1/m
+    }
+    fog_volume_.prepare(uniforms_, d);
 }
 
 }  // namespace engine

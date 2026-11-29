@@ -39,6 +39,9 @@ struct FrameData {
     glm::vec4 render_size;    // xy internal resolution, zw reciprocal
     glm::vec4 jitter;         // xy NDC jitter this frame, zw previous frame
     glm::vec4 ao_params;      // x SSAO on, y strength, zw AO texture size
+    glm::vec4 fog_params;     // x volumetric fog on, y first slice depth, z last, w 1 / log(z / y)
+    glm::vec4 fog_grid;       // xyz froxel grid size
+    glm::vec4 ssr_params;     // x SSR on
     Light lights[kMaxLights];
 };
 
@@ -91,7 +94,38 @@ struct IblParams {
     glm::uvec4 region;  // cube passes: x face, y first row
 };
 
+// shaders/include/atmosphere.slang
+struct AtmosphereData {
+    glm::vec4 radii;            // x bottom radius, y top radius (km), z camera altitude (km), w world units -> km
+    glm::vec4 rayleigh;         // rgb scattering (1/km), w -1 / scale height
+    glm::vec4 mie;              // x scattering, y extinction, z -1 / scale height, w phase g
+    glm::vec4 ozone;            // rgb absorption, w centre altitude (km)
+    glm::vec4 ozone_albedo;     // x half width (km), yzw ground albedo
+    glm::vec4 sun_direction;    // xyz toward the sun, w cos of the sun's angular radius
+    glm::vec4 sun_illuminance;  // rgb at the top of the atmosphere, w sun disk on
+    glm::vec4 camera;           // xyz camera in atmosphere space (km)
+    glm::vec4 lut;              // xy sky-view LUT size, z unused, w unused
+    glm::vec4 hdri;             // x HDRI blend weight, y HDRI scale, z background scale
+    glm::mat4 inv_view_proj;    // unjittered
+};
+
+// shaders/fog_inject.slang and fog_integrate.slang
+struct FogData {
+    glm::mat4 inv_view_proj;       // unjittered, this frame
+    glm::mat4 prev_view_proj;      // unjittered, previous frame (reprojection)
+    glm::mat4 view;                // this frame (view depth of a froxel)
+    glm::mat4 prev_view;           // previous frame
+    glm::vec4 grid;                // xyz froxel grid, w frame index
+    glm::vec4 depth;               // x first slice depth, y last, z log(y / x), w history weight (0 = no history)
+    glm::vec4 medium;              // x density (1/m), y anisotropy g, z height falloff (1/m), w base height (m)
+    glm::vec4 albedo;              // rgb scattering albedo, w ambient scale
+    glm::vec4 jitter;              // xyz sample offset within the froxel this frame, w atmosphere medium on
+    glm::vec4 atmosphere;          // rgb atmosphere scattering at the ground (1/m), w its extinction
+};
+
 static_assert(sizeof(FrameData) % 16 == 0);
+static_assert(sizeof(AtmosphereData) % 16 == 0);
+static_assert(sizeof(FogData) % 16 == 0);
 static_assert(sizeof(Light) == 64);
 static_assert(sizeof(InstanceData) == 192);
 

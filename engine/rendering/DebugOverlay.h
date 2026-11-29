@@ -109,6 +109,11 @@ struct RenderSettings {
     bool nan_check = false;         // tone mapper paints NaN/Inf pixels magenta
     bool frustum_culling = true;
     bool alias_transients = true;   // render graph: transient targets share memory where lifetimes allow
+    // Volumetric fog: on when the scene's fog has a density (scene values, editable here).
+    bool fog = true;
+    float fog_density = 0.0f;       // 1/m
+    float fog_anisotropy = 0.6f;
+    float fog_range = 40.0f;        // m covered by the froxel volume (from the scene size at load)
     // Physics view (F3) lines: on top of everything (default), or depth-tested against the
     // scene with hidden parts faded.
     bool physics_lines_depth_tested = false;

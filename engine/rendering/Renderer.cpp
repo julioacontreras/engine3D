@@ -200,6 +200,8 @@ bool Renderer::init(Window& window, const RendererDesc& desc) {
     for (auto& list : shadow_draws_) list.reserve(kInitialDraws);
     if (!create_shadow_map()) return false;
     if (!create_pipelines()) return false;
+    if (!atmosphere_.init(*device_, pipelines_, hdr_format_, motion_format_, depth_format_)) return false;
+    if (!fog_volume_.init(*device_, pipelines_)) return false;
     if (!create_default_textures()) return false;
     if (!uploads_.init(*device_, kStagingRingBytes)) return false;
     if (!ibl_.create(*device_)) return false;
@@ -253,6 +255,8 @@ void Renderer::shutdown() {
     upload_.env.shutdown(*device_);
     upload_ = SceneUpload{};
     environment_.shutdown(*device_);
+    atmosphere_.shutdown(*device_);
+    fog_volume_.shutdown(*device_);
     ibl_.destroy(*device_);
     for (GpuModel& m : models_) unload_model(m);
     models_.clear();
@@ -387,6 +391,8 @@ bool Renderer::create_render_targets(std::uint32_t output_width, std::uint32_t o
         bloom_width_[i] = std::max(1u, bw >> i);
         bloom_height_[i] = std::max(1u, bh >> i);
     }
+    ok = ok && fog_volume_.resize(*device_, render_width_, render_height_);
+    fog_history_valid_ = false;
     ok = ok && build_frame_graph();
     history_valid_ = false;
 
@@ -672,6 +678,10 @@ void Renderer::apply_environment_lighting() {
     env_sun_direction_ = sun_direction_;
     env_sun_illuminance_ = sun_illuminance_;
     env_sky_luminance_ = sun.sky_luminance;
+    image_sun_found_ = sun.found;
+    image_sun_direction_ = env_sun_direction_;
+    image_sun_illuminance_ = env_sun_illuminance_;
+    image_sky_luminance_ = env_sky_luminance_;
 }
 
 bool Renderer::prepare_model_tables(const RenderModelAsset& asset, StagedModel& staged) {
@@ -972,6 +982,15 @@ void Renderer::begin_scene_upload(const SceneRenderAssets& assets) {
         u.has_env = false;
     }
 
+    // Procedural sky: its first IBL is built during the upload (the commit waits for it).
+    atmosphere_upload_ = env.sky == RenderSky::Atmosphere;
+    if (atmosphere_upload_ && !atmosphere_.ibl_building()) {
+        gpu::AtmosphereData d = atmosphere::pack(atmosphere_.parameters(), -initial_sun_direction(env),
+                                                 glm::vec3(atmosphere::kSunIlluminance), view_.position, 0.001f);
+        d.hdri = glm::vec4(active_env ? env.hdri_blend : 0.0f, 1.0f, settings_.ibl_intensity, 0.0f);
+        atmosphere_.begin_ibl(*device_, ibl_, d, environment_.environment_cube(), frames_rendered_);
+    }
+
     // Models: those the renderer holds (active or staged) at the same (path, version) are
     // kept; staged ones the request no longer uses are dropped; the rest are staged.
     auto same = [](const GpuModel& m, const RenderModelAsset& a) { return m.path == a.path && m.version == a.version; };
@@ -1038,7 +1057,14 @@ bool Renderer::advance_scene_upload(bool blocking) {
         const double gpu_ms = std::clamp(headroom, kIblMinGpuMs, kIblMaxGpuMs);
         u.env.record(uploads_, ibl_, blocking ? 1e15 : gpu_ms / kIblMsPerSample);
     }
+    if (atmosphere_upload_ && atmosphere_.ibl_building()) {
+        const double headroom = smoothed_interval_ms_ - smoothed_gpu_ms_ - kIblMarginMs;
+        const double gpu_ms = std::clamp(headroom, kIblMinGpuMs, kIblMaxGpuMs);
+        atmosphere_.record_ibl(uploads_, ibl_, blocking ? 1e15 : gpu_ms / kIblMsPerSample);
+    }
     uploads_.submit();
+    if (blocking && atmosphere_.ibl_building()) uploads_.wait();
+    atmosphere_.finish_ibl(*device_, uploads_.idle(), frames_rendered_);
     ++u.frames;
     u.worst_frame_ms = std::max(u.worst_frame_ms, ns_to_ms(Clock::now_ns() - start));
 
@@ -1048,6 +1074,7 @@ bool Renderer::advance_scene_upload(bool blocking) {
         if (!m.prepared && !m.failed) return false;
     }
     if (u.has_env && !u.env.recorded()) return false;
+    if (atmosphere_upload_ && (atmosphere_.ibl_building() || atmosphere_.active_ibl() == nullptr)) return false;
     if (!uploads_.idle()) return false;
     if (u.has_env) u.env.finish(*device_);
     return true;
@@ -1079,6 +1106,18 @@ void Renderer::commit_scene_upload() {
         environment_version_ = u.env_version;
         apply_environment_lighting();
         u.has_env = false;
+    }
+    // Sky mode: the image's sun and sky, or the atmosphere's for the scene's starting sun.
+    atmosphere_mode_ = assets.environment.sky == RenderSky::Atmosphere;
+    hdri_blend_ = assets.environment.hdri_blend;
+    fog_ = assets.environment.fog;
+    hdri_sky_luminance_ = image_sky_luminance_;
+    if (atmosphere_mode_) {
+        apply_atmosphere_lighting(initial_sun_direction(assets.environment));
+    } else {
+        env_sun_direction_ = image_sun_found_ ? image_sun_direction_ : env_sun_direction_;
+        env_sun_illuminance_ = image_sun_illuminance_;
+        env_sky_luminance_ = image_sky_luminance_;
     }
 
     // Models, in the request's order: active ones kept, staged ones moved in, the rest
@@ -1137,6 +1176,7 @@ void Renderer::commit_scene_upload() {
 
     settings_.exposure_ev = assets.environment.exposure_ev;
     history_valid_ = false;
+    fog_history_valid_ = false;
     have_prev_view_proj_ = false;
     scene_calibrated_ = false;
     orbit_framed_ = false;
@@ -1301,6 +1341,11 @@ void Renderer::calibrate_scene(const RenderWorld& world) {
     settings_.shadow_distance = std::clamp(scene_size, 1.0f, 200.0f);
     // AO radius: contact-scale occlusion, ~2% of the scene (0.7 m in Sponza, 7 mm on a 35 cm bottle).
     settings_.ssao_radius = std::clamp(scene_size * 0.02f, 0.005f, 1.0f);
+    // Volumetric fog: the scene's medium; the volume covers the scene (or the given range).
+    settings_.fog_density = fog_.density;
+    settings_.fog_anisotropy = fog_.anisotropy;
+    settings_.fog_range = fog_.range > 0.0f ? fog_.range : std::clamp(scene_size, 16.0f, 150.0f);
+    fog_history_valid_ = false;
 
     // Exposure. The environment map is in relative units; the sun in use (a scene
     // directional light in lux, else a glTF one, else the environment's own) sets the
@@ -1481,6 +1526,11 @@ void Renderer::update_frame_data(float aspect) {
         offset_direction(sun_direction_, settings_.sun_elevation_offset, settings_.sun_azimuth_offset);
     f.sun_direction = glm::vec4(sun_dir, 0.0f);
     f.sun_color = glm::vec4(sun_illuminance_ * (light_scale_ * settings_.sun_intensity), 0.0f);
+    atmosphere_alloc_ = {};
+    if (atmosphere_mode_) {
+        update_atmosphere(sun_dir);  // sky-view data, IBL rebuilds when the sun moved
+        f.sun_color = glm::vec4(atmosphere_sun_color_, 0.0f);
+    }
 
     // Shadow casters' depth range: the scene bounds since load (only grows, so the
     // cascades' depth mapping stays put while objects move inside it).
@@ -1507,7 +1557,8 @@ void Renderer::update_frame_data(float aspect) {
     const bool shadows = settings_.shadows && sun_casts_shadows_ && sun_dir.y < 0.0f;
     f.shadow_params = glm::vec4(settings_.normal_offset, settings_.cascade_blend,
                                 static_cast<float>(shadow_resolution_), shadows ? 1.0f : 0.0f);
-    f.ibl_params = glm::vec4(settings_.ibl_intensity, static_cast<float>(environment_.prefiltered_mip_count() - 1),
+    f.ibl_params = glm::vec4(settings_.ibl_intensity,
+                             static_cast<float>(lighting_environment().prefiltered_mip_count() - 1),
                              settings_.ibl_intensity, 0.0f);
     f.debug = glm::uvec4(static_cast<std::uint32_t>(settings_.debug_view), settings_.show_cascades ? 1u : 0u,
                          light_count_, 0u);
@@ -1521,6 +1572,13 @@ void Renderer::update_frame_data(float aspect) {
         f.lights[i].color *= light_scale_;  // candela -> environment units (calibrate_scene)
     }
     frustum_planes_ = frustum_planes(unjittered_view_proj);
+    f.fog_params = glm::vec4(0.0f);
+    if (graph_built_.fog) {
+        const float near = VolumetricFog::kNear, far = std::max(settings_.fog_range, 1.0f);
+        f.fog_params = glm::vec4(1.0f, near, far, 1.0f / std::log(far / near));
+        const glm::uvec3 g = fog_volume_.grid();
+        f.fog_grid = glm::vec4(static_cast<float>(g.x), static_cast<float>(g.y), static_cast<float>(g.z), 0.0f);
+    }
 
     frame_alloc_ = uniforms_.push(f);
     for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
@@ -1644,6 +1702,7 @@ void Renderer::warm_up() {
     instances_.clear();
     // The warm-up image is not a history for the first real frame.
     history_valid_ = false;
+    fog_history_valid_ = false;
     have_prev_view_proj_ = false;
     ENGINE_LOG_INFO("Renderer warm-up frame: {} models, {:.1f} ms GPU", models_.size(), gpu_ms);
 }
@@ -1727,6 +1786,7 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
         if (frame_alloc_) record_scene(cmd);
     }
     ++frame_counter_;
+    ++frames_rendered_;
 
     // Acquire as late as possible: this is where the loop waits for the display.
     const rhi::TextureHandle backbuffer = device_->acquire_swapchain_texture();
