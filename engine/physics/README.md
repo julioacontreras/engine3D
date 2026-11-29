@@ -45,9 +45,46 @@ in this folder: only `JoltCommon.h` (internal) and the `.cpp` files that include
 - **Memory.** Allocation happens when the world is built (bodies, a 16 MB temp allocator,
   event buffers). Steps, queries, interpolation and event delivery do not allocate in steady
   state; Lua callbacks allocate their argument tables in the Lua heap.
+- **Jolt jobs.** Each Jolt job runs as one High-priority engine job. A worker releases its job
+  after running it, possibly after the step that waited for it has returned; `EngineJobs`
+  waits for those releases before it is destroyed (before this, destroying a world right
+  after a multithreaded step could crash a worker in `Job::Release`).
 - **Determinism.** Bodies are created in scene-file order; the same scene and inputs give the
   same steps bit for bit on one platform and build (Jolt's cross-platform determinism mode
   is off in the Conan package).
+
+## Physics view (F3)
+
+`PhysicsWorld::collect_debug_lines` / `ScenePhysics::collect_debug_lines` fill a
+`DebugLineList` (DebugLines.h: the legend, the colors, the parameters) once per frame while
+the view is on; GameSession passes the active camera (`DebugViewParams`).
+
+- **Priority.** Triggers, characters, dynamic and kinematic bodies, recent collision contacts
+  (point + normal, fading over `contact_steps`), each character's ground normal and contacts,
+  and the scene queries of the last `query_frames` frames (Lua `physics.raycast` and
+  `physics.sphere_cast`, recorded by ScenePhysics in a 128-entry ring) are always drawn
+  whole. Spheres, capsules and boxes are drawn as outlines (a sphere: its equator and its
+  silhouette from the eye), other shapes as triangle edges. A first-person camera inside its
+  own character sees only the character's footprint (the capsule would cut the view). The
+  static lines come first in the list and the priority lines last, so they are drawn on top.
+- **Static bodies** get what is left of the line cap. Boxes, spheres, capsules and hulls
+  within `static_radius` are drawn whole. Triangle meshes (a level) only by their triangles
+  near the eye: front faces in a cone around the view direction, nearest first, at most
+  `static_triangle_budget` (default 6000), green when walkable, grey when steeper, fading with
+  distance. Tiny triangles away from the eye (radius < 0.5% of their distance: foliage,
+  ornaments) are left out.
+- **Cost.** The level's triangles around the eye are gathered into a cache (up to 131072
+  triangles, two 5.8 MB buffers, allocated the first time the view is drawn) once, then
+  again a slice per frame (3072 triangles) after the eye has moved an eighth of the radius;
+  if a region is denser than the cache, the radius shrinks (`stats.static_radius`). They are
+  ordered by distance in shells (a counting sort), so the selection reads them nearest first
+  and stops at the budget. The selection runs again only when the eye has moved 0.2 m or
+  turned 3 degrees, spread over frames (8000 triangles per frame; the lines are written on
+  the next frame); between selections the kept lines are copied. Measured in the Debug build
+  for the collector (Sponza, 12 bottles, on a loaded machine, load average about 16):
+  standing 0.35 ms per frame on average (p95 0.42 ms); running through the level at 7 m/s
+  0.53 ms on average, p95 1.0 ms, max 1.7 ms. Turning the view on gathers at once: about
+  20 ms on that frame.
 
 ## Build notes
 
@@ -63,4 +100,6 @@ in this folder: only `JoltCommon.h` (internal) and the `.cpp` files that include
 
 Constraints (joints), compound shapes from several colliders, changing components at
 runtime, per-triangle materials of level meshes, rebuilding model colliders on an asset hot
-reload (they are rebuilt at the next scene load), and drawing the debug lines (renderer).
+reload (they are rebuilt at the next scene load). The physics view's legend
+(`DebugLineList::legend`) and stats are not shown on screen yet (renderer). Static meshes
+with more than 256 bodies near the eye: the rest are left out of the view.

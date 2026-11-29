@@ -1,6 +1,7 @@
 #include "physics/ScenePhysics.h"
 
 #include <algorithm>
+#include <chrono>
 #include <format>
 
 #include "core/Log.h"
@@ -330,11 +331,15 @@ bool ScenePhysics::raycast(const glm::vec3& origin, const glm::vec3& direction, 
                            std::uint8_t layers, entt::entity ignore, SceneRayHit& hit) const {
     if (scene_ == nullptr) return false;
     RayHit h;
-    if (!world_.raycast(origin, direction, max_distance, h, filter_for(layers, ignore))) return false;
+    if (!world_.raycast(origin, direction, max_distance, h, filter_for(layers, ignore))) {
+        record_query(origin, direction, max_distance, 0.0f, nullptr);
+        return false;
+    }
     hit.entity = entity_of(h.user_data);
     hit.point = h.point;
     hit.normal = h.normal;
     hit.distance = h.distance;
+    record_query(origin, direction, max_distance, 0.0f, &hit);
     return true;
 }
 
@@ -346,17 +351,76 @@ bool ScenePhysics::sphere_cast(const glm::vec3& origin, float radius, const glm:
     s.radius = radius;
     RayHit h;
     if (!world_.shape_cast(s, origin, glm::quat(1, 0, 0, 0), direction, max_distance, h, filter_for(layers, ignore))) {
+        record_query(origin, direction, max_distance, radius, nullptr);
         return false;
     }
     hit.entity = entity_of(h.user_data);
     hit.point = h.point;
     hit.normal = h.normal;
     hit.distance = h.distance;
+    record_query(origin, direction, max_distance, radius, &hit);
     return true;
 }
 
-void ScenePhysics::collect_debug_lines(DebugLineList& out, const glm::vec3& center, float radius) const {
-    world_.collect_debug_lines(out, center, radius);
+void ScenePhysics::record_query(const glm::vec3& origin, const glm::vec3& direction, float max_distance, float radius,
+                                const SceneRayHit* hit) const {
+    const float len = glm::length(direction);
+    if (!(len > 1e-12f) || !(max_distance > 0.0f)) return;
+    const glm::vec3 dir = direction / len;
+    QueryRecord& q = queries_[next_query_];
+    next_query_ = (next_query_ + 1) % kQueryRecords;
+    q.origin = origin;
+    q.radius = radius;
+    q.hit = hit != nullptr;
+    q.end = origin + dir * (hit != nullptr ? hit->distance : max_distance);
+    q.point = hit != nullptr ? hit->point : q.end;
+    q.normal = hit != nullptr ? hit->normal : glm::vec3(0.0f);
+    q.frame = debug_frame_;
+}
+
+void ScenePhysics::collect_debug_lines(DebugLineList& out, const DebugViewParams& params) {
+    const auto t0 = std::chrono::steady_clock::now();
+    // Lines per query at most: the ray, a cross and an arrow at the hit, a circle (sphere casts).
+    constexpr std::uint32_t kQueryLines = 1 + 3 + 3 + 24;
+    std::uint32_t live = 0;
+    for (const QueryRecord& q : queries_) live += q.frame != 0 && debug_frame_ - q.frame < params.query_frames ? 1u : 0u;
+    DebugViewParams p = params;
+    p.reserve_lines += live * kQueryLines;
+    world_.collect_debug_lines(out, p);
+
+    const std::uint32_t before = out.size();
+    for (const QueryRecord& q : queries_) {
+        if (q.frame == 0 || debug_frame_ - q.frame >= params.query_frames) continue;
+        const std::uint32_t color = q.hit ? debug_colors::kQueryHit : debug_colors::kQueryMiss;
+        out.add(q.origin, q.end, color);
+        if (q.hit) {
+            const glm::vec3 s(0.05f);
+            out.add(q.point - glm::vec3(s.x, 0, 0), q.point + glm::vec3(s.x, 0, 0), color);
+            out.add(q.point - glm::vec3(0, s.y, 0), q.point + glm::vec3(0, s.y, 0), color);
+            out.add(q.point - glm::vec3(0, 0, s.z), q.point + glm::vec3(0, 0, s.z), color);
+            const glm::vec3 tip = q.point + q.normal * 0.3f;
+            out.add(q.point, tip, color);
+        }
+        if (q.radius > 0.0f) {
+            // The sphere where the cast stopped, as a circle facing the eye.
+            glm::vec3 n = q.end - params.eye;
+            n = glm::length(n) > 1e-6f ? glm::normalize(n) : glm::vec3(0, 0, 1);
+            const glm::vec3 a = glm::normalize(std::abs(n.y) < 0.9f ? glm::cross(n, glm::vec3(0, 1, 0))
+                                                                     : glm::cross(n, glm::vec3(1, 0, 0)));
+            const glm::vec3 b = glm::cross(n, a);
+            glm::vec3 prev = q.end + q.radius * a;
+            for (int i = 1; i <= 24; ++i) {
+                const float t = 6.2831853f * static_cast<float>(i) / 24.0f;
+                const glm::vec3 next = q.end + q.radius * (std::cos(t) * a + std::sin(t) * b);
+                out.add(prev, next, color);
+                prev = next;
+            }
+        }
+        ++out.stats.queries;
+    }
+    out.stats.priority_lines += out.size() - before;
+    ++debug_frame_;
+    out.stats.build_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
 }  // namespace engine

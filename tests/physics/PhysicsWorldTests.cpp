@@ -1,11 +1,14 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
 #include "core/JobSystem.h"
 #include "physics/PhysicsWorld.h"
+#include "physics/ScenePhysics.h"
+#include "scene/SceneSerializer.h"
 
 using namespace engine;
 using Catch::Approx;
@@ -447,4 +450,260 @@ TEST_CASE("Forces and impulses move dynamic bodies", "[physics]") {
     }
     REQUIRE(w.linear_velocity(ball).y == Approx(1.0f).margin(0.02f));
     REQUIRE(w.body_type(ball) == RigidBodyType::Dynamic);
+}
+
+// ---- Physics view (debug lines) ---------------------------------------------------------------
+
+namespace {
+
+// A flat level: `cells` x `cells` quads of 1 m centred on the origin at y = 0, front faces up.
+CookedShapeRef grid_mesh(int cells) {
+    std::vector<glm::vec3> verts;
+    std::vector<std::uint32_t> indices;
+    const float h = 0.5f * static_cast<float>(cells);
+    for (int z = 0; z <= cells; ++z) {
+        for (int x = 0; x <= cells; ++x) verts.emplace_back(static_cast<float>(x) - h, 0.0f, static_cast<float>(z) - h);
+    }
+    const auto at = [cells](int x, int z) { return static_cast<std::uint32_t>(z * (cells + 1) + x); };
+    for (int z = 0; z < cells; ++z) {
+        for (int x = 0; x < cells; ++x) {
+            indices.insert(indices.end(), {at(x, z), at(x, z + 1), at(x + 1, z)});
+            indices.insert(indices.end(), {at(x + 1, z), at(x, z + 1), at(x + 1, z + 1)});
+        }
+    }
+    std::string error;
+    CookedShapeRef mesh = cook_triangle_mesh(verts, indices, error);
+    INFO(error);
+    REQUIRE(mesh);
+    return mesh;
+}
+
+std::size_t count_rgb(const DebugLineList& l, std::uint32_t color) {
+    return static_cast<std::size_t>(std::count_if(l.lines.begin(), l.lines.end(), [color](const DebugLine& d) {
+        return (d.color & 0x00FFFFFFu) == (color & 0x00FFFFFFu);
+    }));
+}
+
+bool is_static_color(std::uint32_t c) {
+    return (c & 0x00FFFFFFu) == (debug_colors::kStatic & 0x00FFFFFFu) ||
+           (c & 0x00FFFFFFu) == (debug_colors::kStaticSteep & 0x00FFFFFFu);
+}
+
+// A level of 2 x 160 x 160 = 51200 triangles, a trigger, a kinematic box, a dynamic ball and
+// a character standing on the level.
+struct ViewWorld {
+    PhysicsWorld w;
+    CharacterId player;
+    ViewWorld() {
+        REQUIRE(w.init());
+        std::string error;
+        BodyDesc level;
+        level.shape.type = ShapeType::Cooked;
+        level.shape.cooked = grid_mesh(160);
+        level.layer = kLayerStatic;
+        REQUIRE(w.create_body(level, error).valid());
+        BodyDesc trigger;
+        trigger.type = RigidBodyType::Kinematic;
+        trigger.is_trigger = true;
+        trigger.shape.type = ShapeType::Sphere;
+        trigger.shape.radius = 0.5f;
+        trigger.position = {2, 1, -4};
+        trigger.layer = kLayerTrigger;
+        REQUIRE(w.create_body(trigger, error).valid());
+        BodyDesc box;
+        box.type = RigidBodyType::Kinematic;
+        box.shape.half_extents = glm::vec3(0.5f);
+        box.position = {-2, 1, -4};
+        REQUIRE(w.create_body(box, error).valid());
+        BodyDesc ball;
+        ball.type = RigidBodyType::Dynamic;
+        ball.shape.type = ShapeType::Sphere;
+        ball.shape.radius = 0.25f;
+        ball.position = {0, 3, -6};
+        REQUIRE(w.create_body(ball, error).valid());
+        CharacterDesc c;
+        c.position = {0, 0.05f, 0};
+        player = w.create_character(c, error);
+        REQUIRE(player.valid());
+        for (int i = 0; i < 30; ++i) w.step(kStep);
+        REQUIRE(w.character_grounded(player));
+    }
+};
+
+// The view after the eye has been at one place for a while: the selection of level
+// triangles is spread over frames after the first one.
+void settled_view(const PhysicsWorld& w, DebugLineList& out, const DebugViewParams& p) {
+    for (int frame = 0; frame < 120; ++frame) {
+        out.clear();
+        w.collect_debug_lines(out, p);
+    }
+}
+
+DebugViewParams view_from(glm::vec3 eye, glm::vec3 forward) {
+    DebugViewParams p;
+    p.eye = eye;
+    p.forward = forward;
+    return p;
+}
+
+}  // namespace
+
+TEST_CASE("Physics view: triggers, characters and moving bodies come first and whole when a level exceeds the budget",
+          "[physics][debug]") {
+    ViewWorld v;
+    // Seen from a third-person eye, so the character is drawn whole.
+    DebugViewParams p = view_from({0, 3, 4}, {0, -0.4f, -1});
+    p.static_radius = 50.0f;
+    p.static_triangle_budget = 100000;  // more than fits: the line cap decides
+    DebugLineList out;
+    out.max_lines = 2000;
+    v.w.collect_debug_lines(out, p);
+
+    // Trigger sphere: equator + silhouette, 24 segments each. Kinematic box: 12 edges.
+    // Character capsule: 2 rings + 4 half circles + 4 lines. Ball: equator + silhouette.
+    REQUIRE(count_rgb(out, debug_colors::kTrigger) == 48);
+    REQUIRE(count_rgb(out, debug_colors::kKinematic) == 12);
+    REQUIRE(count_rgb(out, debug_colors::kCharacter) == 2 * 24 + 4 * 12 + 4);
+    REQUIRE(count_rgb(out, debug_colors::kDynamic) + count_rgb(out, debug_colors::kTouching) +
+                count_rgb(out, debug_colors::kSleeping) ==
+            48);
+    REQUIRE(count_rgb(out, debug_colors::kGroundNormal) == 3);  // the character stands: an arrow
+    REQUIRE(out.stats.priority_bodies == 4);
+
+    // The level filled the rest, up to the cap, and the priority lines come last (on top).
+    REQUIRE(out.size() <= out.max_lines);
+    REQUIRE(out.size() + 3 > out.max_lines);  // whole triangles
+    REQUIRE_FALSE(out.truncated);
+    REQUIRE(out.stats.static_lines + out.stats.priority_lines == out.size());
+    REQUIRE(out.stats.static_triangles_over_budget > 0);
+    for (std::uint32_t i = 0; i < out.stats.static_lines; ++i) REQUIRE(is_static_color(out.lines[i].color));
+    for (std::uint32_t i = out.stats.static_lines; i < out.size(); ++i) REQUIRE_FALSE(is_static_color(out.lines[i].color));
+
+    // A cap smaller than the priority lines: those are cut (and reported), no static line.
+    DebugLineList tiny;
+    tiny.max_lines = 50;
+    v.w.collect_debug_lines(tiny, p);
+    REQUIRE(tiny.size() == 50);
+    REQUIRE(tiny.truncated);
+    REQUIRE(tiny.stats.static_lines == 0);
+}
+
+TEST_CASE("Physics view: level triangles are the nearest ones in view, facing the eye, within the budget",
+          "[physics][debug]") {
+    ViewWorld v;
+    const glm::vec3 eye(0, 1.7f, 0);
+    DebugViewParams p = view_from(eye, {0, 0, -1});
+    p.static_triangle_budget = 200;
+    DebugLineList out;
+    v.w.collect_debug_lines(out, p);
+    REQUIRE(out.stats.static_triangles == 200);
+    REQUIRE(out.stats.static_lines == 600);
+    REQUIRE(out.stats.static_triangles_over_budget > 0);
+    float farthest = 0.0f;
+    for (std::uint32_t i = 0; i < out.stats.static_lines; ++i) {
+        for (const glm::vec3& q : {out.lines[i].from, out.lines[i].to}) {
+            farthest = std::max(farthest, glm::length(q - eye));
+            REQUIRE(q.z < 1.5f);  // nothing well behind the eye (the cone has a margin)
+        }
+    }
+    // 200 triangles of half a square metre, in the view cone (about 125 degrees wide here,
+    // the floor below the eye is outside it): a sector of about 10 m. Approximately nearest
+    // first (by distance from where the level was gathered, here the eye).
+    REQUIRE(farthest < 12.0f);
+    // Nearer triangles are more opaque.
+    std::uint8_t near_alpha = 0, far_alpha = 255;
+    for (std::uint32_t i = 0; i < out.stats.static_lines; ++i) {
+        const float d = glm::length(out.lines[i].from - eye);
+        if (d < 2.5f) near_alpha = std::max(near_alpha, debug_color_alpha(out.lines[i].color));
+        if (d > 5.0f) far_alpha = std::min(far_alpha, debug_color_alpha(out.lines[i].color));
+    }
+    REQUIRE(near_alpha > far_alpha);
+
+    // From below the level every triangle faces away: none is drawn.
+    DebugLineList below;
+    settled_view(v.w, below, view_from({0, -2, 0}, {0, 0, -1}));
+    REQUIRE(below.stats.static_triangles == 0);
+    // Without culling they are.
+    DebugViewParams all = view_from({0, -2, 0}, {0, 0, -1});
+    all.cull_static_to_view = false;
+    all.static_triangle_budget = 50;
+    DebugLineList unculled;
+    settled_view(v.w, unculled, all);
+    REQUIRE(unculled.stats.static_triangles == 50);
+}
+
+TEST_CASE("Physics view: rebuilding the list each frame keeps its storage", "[physics][debug]") {
+    ViewWorld v;
+    DebugLineList out;
+    DebugViewParams p = view_from({0, 1.7f, 0}, {0, 0, -1});
+    v.w.collect_debug_lines(out, p);
+    out.clear();
+    v.w.collect_debug_lines(out, p);
+    const DebugLine* data = out.lines.data();
+    const std::size_t capacity = out.lines.capacity();
+    const std::uint32_t lines = out.size();
+    for (int frame = 0; frame < 20; ++frame) {
+        v.w.step(kStep);
+        p.eye.z -= 0.05f;  // walking: the selection is redone every few frames
+        out.clear();
+        v.w.collect_debug_lines(out, p);
+        REQUIRE(out.lines.data() == data);
+        REQUIRE(out.lines.capacity() == capacity);
+    }
+    REQUIRE(lines > 0);
+}
+
+TEST_CASE("Physics view: recent collisions show contact points and normals", "[physics][debug]") {
+    PhysicsWorld w;
+    REQUIRE(w.init());
+    add_floor(w);
+    add_box(w, RigidBodyType::Dynamic, {0, 1, 0}, glm::vec3(0.25f), 5);
+    bool began = false;
+    for (int i = 0; i < 120 && !began; ++i) {
+        w.step(kStep);
+        began = has_event(w, PhysicsEventType::CollisionBegin, 1, 5) || has_event(w, PhysicsEventType::CollisionBegin, 5, 1);
+    }
+    REQUIRE(began);
+    DebugViewParams p = view_from({0, 2, 5}, {0, -0.3f, -1});
+    DebugLineList out;
+    w.collect_debug_lines(out, p);
+    REQUIRE(out.stats.contacts >= 1);
+    REQUIRE(count_rgb(out, debug_colors::kContact) >= 6);  // a cross and an arrow
+    // They fade out after contact_steps.
+    for (std::uint32_t i = 0; i < p.contact_steps; ++i) w.step(kStep);
+    out.clear();
+    w.collect_debug_lines(out, p);
+    REQUIRE(out.stats.contacts == 0);
+}
+
+TEST_CASE("Physics view: scene raycasts and sphere casts are drawn for a few frames", "[physics][debug]") {
+    const SceneLoadResult r = parse_scene(R"({ "format_version": 1, "entities": [
+        { "id": "floor", "transform": { "position": [0, -0.5, 0] }, "collider": { "shape": "box", "size": [20, 1, 20] } } ] })",
+                                          "scenes/t.json");
+    REQUIRE(r.clean());
+    ScenePhysics physics;
+    REQUIRE(physics.init(*r.scene, nullptr, nullptr, nullptr));
+    SceneRayHit hit;
+    REQUIRE(physics.raycast({0, 2, 0}, {0, -1, 0}, 10.0f, kPhysicsAllLayers, entt::null, hit));
+    REQUIRE_FALSE(physics.raycast({0, 2, 0}, {0, 1, 0}, 10.0f, kPhysicsAllLayers, entt::null, hit));
+    REQUIRE(physics.sphere_cast({3, 2, 0}, 0.5f, {0, -1, 0}, 10.0f, kPhysicsAllLayers, entt::null, hit));
+
+    DebugViewParams p = view_from({0, 2, 6}, {0, -0.3f, -1});
+    p.query_frames = 3;
+    DebugLineList out;
+    physics.collect_debug_lines(out, p);
+    REQUIRE(out.stats.queries == 3);
+    // Hit ray: the ray, a cross, the normal. Miss: the ray. Sphere cast: as a hit, plus a circle.
+    REQUIRE(count_rgb(out, debug_colors::kQueryHit) == (1 + 3 + 1) + 1 + (1 + 3 + 1 + 24));
+    const auto ray = std::find_if(out.lines.begin(), out.lines.end(), [](const DebugLine& l) {
+        return l.color == debug_colors::kQueryHit && l.from == glm::vec3(0, 2, 0);
+    });
+    REQUIRE(ray != out.lines.end());
+    REQUIRE(ray->to.y == Approx(0.0f).margin(1e-3f));  // up to the hit on the floor
+    REQUIRE(out.stats.build_ms >= 0.0f);
+    for (int frame = 0; frame < 3; ++frame) {
+        out.clear();
+        physics.collect_debug_lines(out, p);
+    }
+    REQUIRE(out.stats.queries == 0);  // older than query_frames
 }

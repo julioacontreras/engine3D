@@ -1,6 +1,10 @@
 #include "physics/PhysicsWorld.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <limits>
 #include <format>
 #include <mutex>
 #include <thread>
@@ -22,8 +26,11 @@
 #include <Jolt/Physics/Collision/ObjectLayer.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
+#include <Jolt/Physics/Collision/Shape/ScaledShape.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 
 #include "core/JobSystem.h"
@@ -130,7 +137,11 @@ public:
     explicit EngineJobs(engine::JobSystem& jobs) : JobSystemWithBarrier(kMaxBarriers), jobs_(jobs) {
         free_.Init(kMaxJobs, kMaxJobs);
     }
-    ~EngineJobs() override = default;
+    // A worker releases its job after the job has run, which may be after the step that
+    // waited for it has returned: wait for those last releases (they touch free_).
+    ~EngineJobs() override {
+        while (in_flight_.load(std::memory_order_acquire) != 0) std::this_thread::yield();
+    }
 
     int GetMaxConcurrency() const override {
         return static_cast<int>(std::min(jobs_.worker_count(), kMaxWorkers)) + 1;
@@ -150,10 +161,12 @@ public:
     }
     void QueueJob(Job* job) override {
         job->AddRef();
+        in_flight_.fetch_add(1, std::memory_order_relaxed);
         jobs_.submit(
-            [job] {
+            [this, job] {
                 job->Execute();
                 job->Release();
+                in_flight_.fetch_sub(1, std::memory_order_release);
             },
             JobPriority::High);
     }
@@ -166,6 +179,7 @@ private:
     using Jobs = JPH::FixedSizeFreeList<Job>;
     engine::JobSystem& jobs_;
     Jobs free_;
+    std::atomic<std::uint32_t> in_flight_{0};
 };
 
 // ---- Contacts ---------------------------------------------------------------------------
@@ -205,6 +219,292 @@ struct CharacterListener final : public JPH::CharacterContactListener {
                           const JPH::SubShapeID& sub) override;
 };
 
+// ---- Physics view (debug lines) -----------------------------------------------------------
+// Only used while the physics view is on. See DebugLines.h for what is drawn and why.
+
+#ifdef JPH_DOUBLE_PRECISION
+JPH::Mat44 single(const JPH::RMat44& m) { return m.ToMat44(); }
+#else
+JPH::Mat44 single(const JPH::Mat44& m) { return m; }
+#endif
+
+glm::vec3 point_of(const JPH::Mat44& m, float x, float y, float z) { return to_glm(m * JPH::Vec3(x, y, z)); }
+
+// Two unit vectors perpendicular to `n` (and to each other).
+void basis_of(const glm::vec3& n, glm::vec3& a, glm::vec3& b) {
+    a = std::abs(n.y) < 0.9f ? glm::normalize(glm::cross(n, glm::vec3(0, 1, 0))) : glm::normalize(glm::cross(n, glm::vec3(1, 0, 0)));
+    b = glm::cross(n, a);
+}
+
+constexpr int kCircleSegments = 24;
+
+// An arc in the shape-space plane spanned by axes `u` and `v` (0 = X, 1 = Y, 2 = Z), around
+// `c`, from angle a0 to a1 (radians), in `segments` pieces.
+void shape_arc(DebugLineList& out, const JPH::Mat44& m, const JPH::Vec3& c, int u, int v, float r, float a0,
+               float a1, int segments, std::uint32_t color) {
+    auto at = [&](float a) {
+        JPH::Vec3 p = c;
+        p.SetComponent(static_cast<JPH::uint>(u), p[u] + r * std::cos(a));
+        p.SetComponent(static_cast<JPH::uint>(v), p[v] + r * std::sin(a));
+        return to_glm(m * p);
+    };
+    glm::vec3 prev = at(a0);
+    for (int i = 1; i <= segments; ++i) {
+        const glm::vec3 next = at(a0 + (a1 - a0) * static_cast<float>(i) / static_cast<float>(segments));
+        out.add(prev, next, color);
+        prev = next;
+    }
+}
+
+// A world-space circle around `c` in the plane perpendicular to `n`.
+void world_circle(DebugLineList& out, const glm::vec3& c, const glm::vec3& n, float r, std::uint32_t color) {
+    glm::vec3 a, b;
+    basis_of(n, a, b);
+    glm::vec3 prev = c + r * a;
+    for (int i = 1; i <= kCircleSegments; ++i) {
+        const float t = 6.2831853f * static_cast<float>(i) / kCircleSegments;
+        const glm::vec3 next = c + r * (std::cos(t) * a + std::sin(t) * b);
+        out.add(prev, next, color);
+        prev = next;
+    }
+}
+
+void arrow(DebugLineList& out, const glm::vec3& from, const glm::vec3& dir, float length, std::uint32_t color) {
+    const float len = glm::length(dir);
+    if (!(len > 1e-6f)) return;
+    const glm::vec3 d = dir / len;
+    const glm::vec3 tip = from + d * length;
+    glm::vec3 a, b;
+    basis_of(d, a, b);
+    const float head = 0.25f * length;
+    out.add(from, tip, color);
+    out.add(tip, tip - d * head + a * (0.5f * head), color);
+    out.add(tip, tip - d * head - a * (0.5f * head), color);
+}
+
+void cross_marker(DebugLineList& out, const glm::vec3& p, float size, std::uint32_t color) {
+    out.add(p - glm::vec3(size, 0, 0), p + glm::vec3(size, 0, 0), color);
+    out.add(p - glm::vec3(0, size, 0), p + glm::vec3(0, size, 0), color);
+    out.add(p - glm::vec3(0, 0, size), p + glm::vec3(0, 0, size), color);
+}
+
+const JPH::Shape* leaf_of(const JPH::Shape* s) {
+    while (s->GetType() == JPH::EShapeType::Decorated) s = static_cast<const JPH::DecoratedShape*>(s)->GetInnerShape();
+    return s;
+}
+
+// Whether the shape is a box, sphere or capsule (possibly rotated, translated, scaled).
+bool is_primitive(const JPH::Shape* s) {
+    switch (leaf_of(s)->GetSubType()) {
+        case JPH::EShapeSubType::Sphere:
+        case JPH::EShapeSubType::Box:
+        case JPH::EShapeSubType::Capsule: return true;
+        default: return false;
+    }
+}
+
+bool is_triangle_mesh(const JPH::Shape* s) { return leaf_of(s)->GetSubType() == JPH::EShapeSubType::Mesh; }
+
+// Outlines of a primitive shape whose shape space `m` maps to world space: spheres as their
+// equator plus their silhouette seen from `eye`, capsules as two rings, four lines
+// and their caps, boxes as twelve edges.
+void draw_primitive(DebugLineList& out, const JPH::Shape* s, const JPH::Mat44& m, const glm::vec3& eye,
+                    std::uint32_t color) {
+    switch (s->GetSubType()) {
+        case JPH::EShapeSubType::Sphere: {
+            const float r = static_cast<const JPH::SphereShape*>(s)->GetRadius();
+            const JPH::Vec3 o = JPH::Vec3::sZero();
+            shape_arc(out, m, o, 0, 2, r, 0.0f, 6.2831853f, kCircleSegments, color);  // equator
+            const glm::vec3 c = point_of(m, 0, 0, 0);
+            const float world_r = r * m.GetAxisX().Length();
+            const glm::vec3 view = c - eye;
+            const float d = glm::length(view);
+            if (d > world_r * 1.01f) {  // silhouette: the circle where the view rays touch the sphere
+                const float k = world_r / d;
+                world_circle(out, c - view * (k * k), view / d, world_r * std::sqrt(1.0f - k * k), color);
+            }
+            return;
+        }
+        case JPH::EShapeSubType::Capsule: {
+            const auto* cs = static_cast<const JPH::CapsuleShape*>(s);
+            const float r = cs->GetRadius(), h = cs->GetHalfHeightOfCylinder();
+            const JPH::Vec3 top(0, h, 0), bottom(0, -h, 0);
+            constexpr float pi = 3.14159265f;
+            shape_arc(out, m, top, 0, 2, r, 0.0f, 2.0f * pi, kCircleSegments, color);
+            shape_arc(out, m, bottom, 0, 2, r, 0.0f, 2.0f * pi, kCircleSegments, color);
+            shape_arc(out, m, top, 0, 1, r, 0.0f, pi, kCircleSegments / 2, color);
+            shape_arc(out, m, bottom, 0, 1, r, pi, 2.0f * pi, kCircleSegments / 2, color);
+            shape_arc(out, m, top, 2, 1, r, 0.0f, pi, kCircleSegments / 2, color);
+            shape_arc(out, m, bottom, 2, 1, r, pi, 2.0f * pi, kCircleSegments / 2, color);
+            out.add(point_of(m, r, h, 0), point_of(m, r, -h, 0), color);
+            out.add(point_of(m, -r, h, 0), point_of(m, -r, -h, 0), color);
+            out.add(point_of(m, 0, h, r), point_of(m, 0, -h, r), color);
+            out.add(point_of(m, 0, h, -r), point_of(m, 0, -h, -r), color);
+            return;
+        }
+        case JPH::EShapeSubType::Box: {
+            const JPH::Vec3 e = static_cast<const JPH::BoxShape*>(s)->GetHalfExtent();
+            glm::vec3 p[8];
+            for (int i = 0; i < 8; ++i) {
+                p[i] = point_of(m, (i & 1) ? e.GetX() : -e.GetX(), (i & 2) ? e.GetY() : -e.GetY(),
+                                (i & 4) ? e.GetZ() : -e.GetZ());
+            }
+            for (int i = 0; i < 8; ++i) {
+                for (int bit = 1; bit < 8; bit <<= 1) {
+                    if ((i & bit) == 0) out.add(p[i], p[i | bit], color);
+                }
+            }
+            return;
+        }
+        case JPH::EShapeSubType::RotatedTranslated: {
+            const auto* rt = static_cast<const JPH::RotatedTranslatedShape*>(s);
+            draw_primitive(out, rt->GetInnerShape(), m * JPH::Mat44::sRotationTranslation(rt->GetRotation(), rt->GetPosition()),
+                           eye, color);
+            return;
+        }
+        case JPH::EShapeSubType::Scaled: {
+            const auto* sc = static_cast<const JPH::ScaledShape*>(s);
+            draw_primitive(out, sc->GetInnerShape(), m * JPH::Mat44::sScale(sc->GetScale()), eye, color);
+            return;
+        }
+        default:
+            if (s->GetType() == JPH::EShapeType::Decorated) {  // offset centre of mass: same shape space
+                draw_primitive(out, static_cast<const JPH::DecoratedShape*>(s)->GetInnerShape(), m, eye, color);
+            }
+            return;
+    }
+}
+
+// Every triangle edge of a transformed shape within `box`.
+void draw_triangles(DebugLineList& out, const JPH::TransformedShape& ts, const JPH::AABox& box, std::uint32_t color) {
+    constexpr int kBatch = 64;
+    JPH::Float3 v[kBatch * 3];
+    JPH::Shape::GetTrianglesContext ctx;
+    ts.GetTrianglesStart(ctx, box, JPH::RVec3::sZero());
+    for (;;) {
+        const int n = ts.GetTrianglesNext(ctx, kBatch, v);
+        if (n <= 0 || out.full()) break;
+        for (int t = 0; t < n; ++t) {
+            const glm::vec3 a(v[t * 3].x, v[t * 3].y, v[t * 3].z);
+            const glm::vec3 b(v[t * 3 + 1].x, v[t * 3 + 1].y, v[t * 3 + 1].z);
+            const glm::vec3 c(v[t * 3 + 2].x, v[t * 3 + 2].y, v[t * 3 + 2].z);
+            out.add(a, b, color);
+            out.add(b, c, color);
+            out.add(c, a, color);
+        }
+    }
+}
+
+// The triangles of static triangle meshes around a point, in world space, kept between
+// frames: a level's triangles near the eye are gathered once and re-gathered (a slice per
+// frame, into a second buffer) when the eye has moved away. They are ordered by distance
+// from the point where they were gathered, in shells (a counting sort, linear time), so
+// the per-frame selection reads them nearest first and stops at the budget instead of
+// visiting all of them. Plain floats: the selection must be cheap in unoptimized builds.
+struct CachedTriangle {
+    float a[3], b[3], c[3];
+    float radius;  // bounding sphere around the centroid
+    std::uint32_t shell;
+};
+
+constexpr std::size_t kMaxCachedTriangles = std::size_t{1} << 17;  // 5.8 MB per buffer
+constexpr int kRefreshTrianglesPerFrame = 3072;
+constexpr std::uint32_t kShells = 256;
+constexpr float kMinAngularSize = 0.005f;  // bounding radius / distance
+
+struct StaticMeshCache {
+    // The buffer drawn from.
+    std::vector<CachedTriangle> ready;
+    glm::vec3 ready_centre{0.0f};
+    float ready_select_radius = 0.0f;  // the static radius it was built for
+    std::uint64_t ready_generation = 0;
+    bool ready_valid = false;
+    float ready_param_radius = 0.0f;   // DebugViewParams::static_radius it was built for
+    float ready_radius = 0.0f;         // gathered within this distance of ready_centre
+    std::size_t ready_size = 0;              // triangles in ready (sized to capacity once)
+    std::vector<std::uint32_t> ready_order;  // indices into ready, by shell
+    std::array<std::uint32_t, kShells + 1> ready_shell_start{};
+
+    // The buffer being gathered (a slice per frame).
+    std::vector<CachedTriangle> building;
+    glm::vec3 building_centre{0.0f};
+    float building_radius = 0.0f;
+    float building_select_radius = 0.0f;
+    std::uint64_t building_generation = 0;
+    bool building_active = false;
+    std::vector<JPH::BodyID> building_bodies;
+    std::size_t building_body = 0;
+    JPH::TransformedShape context_shape;  // holds a reference to the shape
+    JPH::Shape::GetTrianglesContext context;
+    bool context_open = false;
+    std::array<std::uint32_t, kShells> building_shell_count{};
+    std::size_t building_size = 0;
+
+    std::uint64_t version = 0;  // changes whenever `ready` does
+    float radius_scale = 1.0f;  // < 1 after a region was denser than the buffer holds
+};
+
+struct DebugDrawState {
+    StaticMeshCache mesh;
+    struct Candidate {
+        float key;  // distance from the eye to the triangle's bounding sphere
+        std::uint32_t index;
+    };
+    std::vector<Candidate> candidates;
+    std::vector<std::uint32_t> touching;  // body ids in a solid contact pair (sorted)
+    std::vector<std::uint32_t> occupied;  // body ids in a trigger pair (sorted)
+    std::vector<JPH::BodyID> static_bodies;
+    DebugLineList priority;
+    bool reserved = false;
+
+    // The static mesh lines of the last selection, and what decided it.
+    std::vector<DebugLine> static_lines;
+    std::uint32_t static_line_count = 0;
+    std::uint32_t static_triangle_count = 0;
+    std::uint32_t last_over_budget = 0;
+    struct SelectionKey {
+        glm::vec3 eye{0.0f};
+        glm::vec3 forward{0.0f};
+        std::uint64_t cache_version = 0;
+        std::uint32_t budget = 0;
+        float fov = 0.0f;
+        float aspect = 0.0f;
+        float radius = 0.0f;
+        bool cull = false;
+    };
+    SelectionKey last_selection;
+    struct Selection {  // a selection in progress
+        SelectionKey key;
+        std::uint32_t shell = 0;
+        std::uint32_t next = 0;  // position in ready_order
+        bool active = false;
+        bool complete = false;   // visited: the lines are written on the next frame
+    } selection;
+    bool selection_valid = false;
+
+    void reserve() {
+        if (reserved) return;
+        reserved = true;
+        mesh.ready.resize(kMaxCachedTriangles);
+        mesh.building.resize(kMaxCachedTriangles);
+        mesh.ready_order.resize(kMaxCachedTriangles);
+        mesh.building_bodies.reserve(256);
+        candidates.reserve(kMaxCachedTriangles);
+        touching.reserve(1024);
+        occupied.reserve(1024);
+        static_bodies.reserve(1024);
+        priority.lines.reserve(16384);
+        static_lines.reserve(3 * 16384);
+    }
+};
+
+struct RecentContact {
+    glm::vec3 point{0.0f};
+    glm::vec3 normal{0.0f};
+    std::uint64_t step = 0;
+};
+constexpr std::size_t kRecentContacts = 128;
+
 }  // namespace
 
 struct PhysicsWorld::Impl final : public JPH::ContactListener {
@@ -236,6 +536,14 @@ struct PhysicsWorld::Impl final : public JPH::ContactListener {
     std::uint64_t events_dropped = 0;
     std::uint64_t steps = 0;
     mutable JPH::BodyIDVector scratch_bodies;
+
+    // Physics view: recent collision contacts (a ring), a counter that changes whenever a
+    // static body is added, removed or moved (the static mesh cache is then rebuilt), and
+    // the view's buffers (allocated the first time the view is drawn).
+    std::array<RecentContact, kRecentContacts> recent_contacts{};
+    std::size_t recent_contacts_next = 0;
+    std::uint64_t static_generation = 1;
+    mutable DebugDrawState debug;
 
     // ---- Contact callbacks (Jolt worker threads) ----------------------------------------
     JPH::ValidateResult OnContactValidate(const JPH::Body& b1, const JPH::Body& b2, JPH::RVec3Arg,
@@ -353,6 +661,10 @@ struct PhysicsWorld::Impl final : public JPH::ContactListener {
             e.normal = swap ? -c.normal : c.normal;
             e.speed = c.speed;
             add_event(e);
+            if (!c.sensor) {
+                recent_contacts[recent_contacts_next] = {e.point, e.normal, steps + 1};
+                recent_contacts_next = (recent_contacts_next + 1) % kRecentContacts;
+            }
         }
         for (const RawContact& c : raw_removed) {
             PairEntry* p = find_pair(c.key);
@@ -568,12 +880,14 @@ BodyId PhysicsWorld::create_body(const BodyDesc& d, std::string& error) {
     const JPH::EActivation activation =
         d.type == RigidBodyType::Static ? JPH::EActivation::DontActivate : JPH::EActivation::Activate;
     impl_->bodies().AddBody(body->GetID(), activation);
+    if (d.type == RigidBodyType::Static) ++impl_->static_generation;
     return BodyId{body->GetID().GetIndexAndSequenceNumber()};
 }
 
 void PhysicsWorld::destroy_body(BodyId id) {
     if (!valid(id)) return;
     const JPH::BodyID bid(id.value);
+    if (impl_->bodies().GetMotionType(bid) == JPH::EMotionType::Static) ++impl_->static_generation;
     impl_->forget_pairs_of(id.value);
     impl_->bodies().RemoveBody(bid);
     impl_->bodies().DestroyBody(bid);
@@ -622,6 +936,7 @@ void PhysicsWorld::set_transform(BodyId id, const glm::vec3& position, const glm
     if (!valid(id)) return;
     const JPH::BodyID bid(id.value);
     const bool is_static = impl_->bodies().GetMotionType(bid) == JPH::EMotionType::Static;
+    if (is_static) ++impl_->static_generation;
     impl_->bodies().SetPositionAndRotation(bid, to_jolt_r(position), to_jolt(glm::normalize(rotation)),
                                            is_static ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
 }
@@ -869,51 +1184,487 @@ bool PhysicsWorld::shape_cast(const ShapeDesc& shape, const glm::vec3& position,
     return true;
 }
 
-void PhysicsWorld::collect_debug_lines(DebugLineList& out, const glm::vec3& center, float radius) const {
-    if (!impl_) return;
-    const Impl& w = *impl_;
-    w.system.GetBodies(w.scratch_bodies);
-    const JPH::AABox around(to_jolt(center - glm::vec3(radius)), to_jolt(center + glm::vec3(radius)));
-    constexpr int kBatch = 64;
-    JPH::Float3 verts[kBatch * 3];
+// ---- Physics view ---------------------------------------------------------------------------
+
+namespace {
+
+// Starts gathering the static mesh triangles within `radius` of `centre` into the building
+// buffer.
+void begin_mesh_refresh(const PhysicsWorld::Impl& w, StaticMeshCache& m, const glm::vec3& centre, float radius,
+                        float select_radius) {
+    m.building_size = 0;
+    m.building_shell_count.fill(0);
+    m.building_bodies.clear();
+    m.building_body = 0;
+    m.context_open = false;
+    m.context_shape = JPH::TransformedShape();
+    m.building_centre = centre;
+    m.building_radius = radius;
+    m.building_select_radius = select_radius;
+    m.building_generation = w.static_generation;
+    m.building_active = true;
+    const JPH::AABox box(to_jolt(centre - glm::vec3(radius)), to_jolt(centre + glm::vec3(radius)));
     for (const JPH::BodyID& id : w.scratch_bodies) {
-        if (out.full()) {
-            out.truncated = true;
-            return;
-        }
-        JPH::BodyLockRead lock(w.system.GetBodyLockInterface(), id);
+        JPH::BodyLockRead lock(w.system.GetBodyLockInterfaceNoLock(), id);
         if (!lock.Succeeded()) continue;
         const JPH::Body& body = lock.GetBody();
-        std::uint32_t color = debug_colors::kStatic;
-        if ((body.GetUserData() & kInnerBodyFlag) != 0) {
-            color = debug_colors::kCharacter;
-        } else if (body.IsSensor()) {
-            color = debug_colors::kTrigger;
-        } else if (body.IsKinematic()) {
-            color = debug_colors::kKinematic;
-        } else if (body.IsDynamic()) {
-            color = body.IsActive() ? debug_colors::kDynamic : debug_colors::kSleeping;
-        }
-        JPH::AABox box = body.GetWorldSpaceBounds();
-        if (!box.Overlaps(around)) continue;
-        box = box.Intersect(around);
-        const JPH::TransformedShape ts = body.GetTransformedShape();
-        JPH::Shape::GetTrianglesContext ctx;
-        ts.GetTrianglesStart(ctx, box, JPH::RVec3::sZero());
-        for (;;) {
-            const int n = ts.GetTrianglesNext(ctx, kBatch, verts);
-            if (n <= 0) break;
-            for (int t = 0; t < n; ++t) {
-                const glm::vec3 a(verts[t * 3].x, verts[t * 3].y, verts[t * 3].z);
-                const glm::vec3 b(verts[t * 3 + 1].x, verts[t * 3 + 1].y, verts[t * 3 + 1].z);
-                const glm::vec3 c(verts[t * 3 + 2].x, verts[t * 3 + 2].y, verts[t * 3 + 2].z);
-                out.add(a, b, color);
-                out.add(b, c, color);
-                out.add(c, a, color);
+        if (!body.IsStatic() || body.IsSensor() || !is_triangle_mesh(body.GetShape())) continue;
+        if (!body.GetWorldSpaceBounds().Overlaps(box)) continue;
+        if (m.building_bodies.size() < m.building_bodies.capacity()) m.building_bodies.push_back(id);
+    }
+}
+
+enum class RefreshResult { Done, More, Overflow };
+
+// Gathers up to `max_triangles` more (Jolt returns some outside the box: those are
+// skipped here).
+RefreshResult advance_mesh_refresh(const PhysicsWorld::Impl& w, StaticMeshCache& m, int max_triangles) {
+    constexpr int kBatch = 64;
+    JPH::Float3 v[kBatch * 3];
+    const float cx = m.building_centre.x, cy = m.building_centre.y, cz = m.building_centre.z;
+    const float range = m.building_radius;
+    const JPH::AABox box(to_jolt(m.building_centre - glm::vec3(range)), to_jolt(m.building_centre + glm::vec3(range)));
+    while (m.building_body < m.building_bodies.size()) {
+        if (!m.context_open) {
+            JPH::BodyLockRead lock(w.system.GetBodyLockInterfaceNoLock(), m.building_bodies[m.building_body]);
+            if (!lock.Succeeded()) {
+                ++m.building_body;
+                continue;
             }
-            if (out.full()) break;
+            m.context_shape = lock.GetBody().GetTransformedShape();
+            m.context_shape.GetTrianglesStart(m.context, box, JPH::RVec3::sZero());
+            m.context_open = true;
+        }
+        for (;;) {
+            if (max_triangles <= 0) return RefreshResult::More;
+            const int n = m.context_shape.GetTrianglesNext(m.context, kBatch, v);
+            if (n <= 0) {
+                m.context_open = false;
+                m.context_shape = JPH::TransformedShape();
+                ++m.building_body;
+                break;
+            }
+            max_triangles -= n;
+            for (int t = 0; t < n; ++t) {
+                const JPH::Float3& a = v[t * 3];
+                const JPH::Float3& b = v[t * 3 + 1];
+                const JPH::Float3& c = v[t * 3 + 2];
+                CachedTriangle tri;  // NOLINT: every field is set below
+                tri.a[0] = a.x, tri.a[1] = a.y, tri.a[2] = a.z;
+                tri.b[0] = b.x, tri.b[1] = b.y, tri.b[2] = b.z;
+                tri.c[0] = c.x, tri.c[1] = c.y, tri.c[2] = c.z;
+                const float mx = (a.x + b.x + c.x) / 3.0f, my = (a.y + b.y + c.y) / 3.0f, mz = (a.z + b.z + c.z) / 3.0f;
+                const float ra = (a.x - mx) * (a.x - mx) + (a.y - my) * (a.y - my) + (a.z - mz) * (a.z - mz);
+                const float rb = (b.x - mx) * (b.x - mx) + (b.y - my) * (b.y - my) + (b.z - mz) * (b.z - mz);
+                const float rc = (c.x - mx) * (c.x - mx) + (c.y - my) * (c.y - my) + (c.z - mz) * (c.z - mz);
+                const float r2 = ra > rb ? (ra > rc ? ra : rc) : (rb > rc ? rb : rc);
+                const float radius = std::sqrt(r2);
+                const float ox = mx - cx, oy = my - cy, oz = mz - cz;
+                const float reach = range + radius;
+                const float o2 = ox * ox + oy * oy + oz * oz;
+                if (o2 > reach * reach) continue;
+                if (!(radius > 1e-6f)) continue;  // degenerate
+                tri.radius = radius;
+                const float near = std::max(0.0f, std::sqrt(o2) - radius);
+                // Tiny triangles away from the eye (ornaments, foliage) are unreadable as
+                // lines and would crowd out the rest: kept only when they span at least
+                // about 0.3 degrees seen from the gather centre.
+                if (radius < kMinAngularSize * near) continue;
+                tri.shell = std::min(kShells - 1, static_cast<std::uint32_t>(near / range * static_cast<float>(kShells)));
+                if (m.building_size >= kMaxCachedTriangles) return RefreshResult::Overflow;
+                m.building[m.building_size++] = tri;
+                ++m.building_shell_count[tri.shell];
+            }
         }
     }
+    return RefreshResult::Done;
+}
+
+// Keeps the static mesh cache around the eye: rebuilds it at once when there is none or the
+// static bodies changed, else re-gathers it a slice per frame once the eye has moved away.
+// Returns how much work it did this frame (0 none, 1 a slice, 2 a slice and the sort), so
+// the selection can do less on the same frame.
+int update_mesh_cache(const PhysicsWorld::Impl& w, StaticMeshCache& m, const DebugViewParams& p) {
+    auto radii = [&](float& select, float& gather) {
+        select = std::max(0.5f, p.static_radius * m.radius_scale);
+        gather = select + std::max(1.0f, 0.25f * select);  // the eye may move this far before a refresh
+    };
+    auto finish = [&] {
+        std::swap(m.ready, m.building);
+        m.ready_size = m.building_size;
+        m.building_size = 0;
+        m.ready_centre = m.building_centre;
+        m.ready_select_radius = m.building_select_radius;
+        m.ready_generation = m.building_generation;
+        m.ready_param_radius = p.static_radius;
+        m.ready_radius = m.building_radius;
+        m.ready_valid = true;
+        ++m.version;
+        // Counting sort by shell.
+        std::array<std::uint32_t, kShells> cursor{};
+        std::uint32_t sum = 0;
+        for (std::uint32_t i = 0; i < kShells; ++i) {
+            m.ready_shell_start[i] = sum;
+            cursor[i] = sum;
+            sum += m.building_shell_count[i];
+        }
+        m.ready_shell_start[kShells] = sum;
+        const CachedTriangle* tris = m.ready.data();
+        std::uint32_t* order = m.ready_order.data();
+        for (std::uint32_t i = 0, n = static_cast<std::uint32_t>(m.ready_size); i < n; ++i) {
+            order[cursor[tris[i].shell]++] = i;
+        }
+        m.building_active = false;
+        m.context_shape = JPH::TransformedShape();
+        // Room to spare: let the radius grow back towards the requested one.
+        if (m.radius_scale < 1.0f && m.ready_size < kMaxCachedTriangles / 3) {
+            m.radius_scale = std::min(1.0f, m.radius_scale * 1.25f);
+        }
+    };
+    float select = 0.0f, gather = 0.0f;
+    const bool stale = !m.ready_valid || m.ready_generation != w.static_generation ||
+                       m.ready_param_radius != p.static_radius;
+    if (stale) {
+        // At once (the view was just turned on, or the level changed).
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            radii(select, gather);
+            begin_mesh_refresh(w, m, p.eye, gather, select);
+            const RefreshResult r = advance_mesh_refresh(w, m, std::numeric_limits<int>::max());
+            if (r != RefreshResult::Overflow) break;
+            m.radius_scale *= 0.7f;
+        }
+        finish();
+        return 2;
+    }
+    if (!m.building_active) {
+        const glm::vec3 d = p.eye - m.ready_centre;
+        const float margin = std::max(1.0f, 0.25f * m.ready_select_radius);
+        // Start early (half the margin), so the new buffer is ready before the eye leaves.
+        if (glm::dot(d, d) > 0.25f * margin * margin) {
+            radii(select, gather);
+            begin_mesh_refresh(w, m, p.eye, gather, select);
+        }
+    }
+    if (!m.building_active) return 0;
+    const RefreshResult r = advance_mesh_refresh(w, m, kRefreshTrianglesPerFrame);
+    if (r == RefreshResult::Done) {
+        finish();
+        return 2;
+    }
+    if (r == RefreshResult::Overflow) {
+        m.radius_scale *= 0.7f;
+        radii(select, gather);
+        begin_mesh_refresh(w, m, p.eye, gather, select);
+    }
+    return 1;
+}
+
+// Selecting the static mesh triangles to draw: a pass over the cached triangles, nearest
+// shells first, that keeps the front faces in the view cone within the radius, until the
+// budget is full (whole shells). Nearest to the eye is approximate by the eye's distance
+// from the gather centre (at most a quarter of the radius); the farthest are dropped at the
+// end. The pass is spread over frames (at most kVisitsPerFrame triangles each), and runs
+// again only when the eye has moved or turned enough: the lines are exact world-space
+// triangles either way, only which ones are chosen lags (by a few frames at most).
+constexpr std::uint32_t kVisitsPerFrame = 8000;
+constexpr float kReselectDistance = 0.2f;
+constexpr float kReselectCos = 0.99863f;  // 3 degrees; the view cone has a wider margin
+
+bool same_selection(const DebugDrawState::SelectionKey& a, const DebugDrawState::SelectionKey& b) {
+    return a.cache_version == b.cache_version && a.budget == b.budget && a.fov == b.fov && a.aspect == b.aspect &&
+           a.cull == b.cull && a.radius == b.radius &&
+           glm::dot(a.eye - b.eye, a.eye - b.eye) < kReselectDistance * kReselectDistance &&
+           glm::dot(a.forward, b.forward) > kReselectCos;
+}
+
+void begin_selection(DebugDrawState& dd, const DebugDrawState::SelectionKey& key) {
+    DebugDrawState::Selection& s = dd.selection;
+    s.key = key;
+    s.active = true;
+    s.complete = false;
+    s.shell = 0;
+    s.next = dd.mesh.ready_shell_start[0];
+    dd.candidates.clear();
+}
+
+// Visits up to `max_visits` triangles; true when the selection is complete.
+bool advance_selection(DebugDrawState& dd, std::uint32_t max_visits) {
+    DebugDrawState::Selection& s = dd.selection;
+    const StaticMeshCache& m = dd.mesh;
+    const DebugDrawState::SelectionKey& key = s.key;
+    const float ex = key.eye.x, ey = key.eye.y, ez = key.eye.z;
+    const float fx = key.forward.x, fy = key.forward.y, fz = key.forward.z;
+    // The view cone covers the corners of the screen.
+    const float half_y = 0.5f * std::clamp(key.fov, 0.1f, 3.0f);
+    const float half_diag = std::min(1.55f, std::atan(std::tan(half_y) * std::sqrt(1.0f + key.aspect * key.aspect)) + 0.08f);
+    const float cos_a = std::cos(half_diag), sin_a = std::sin(half_diag);
+    const float radius = key.radius;
+    const float offset = glm::length(key.eye - m.ready_centre);
+    const float shell_width = m.ready_radius / static_cast<float>(kShells);
+    const CachedTriangle* tris = m.ready.data();
+    const std::uint32_t* order = m.ready_order.data();
+    std::uint32_t visits = 0;
+    for (; s.shell < kShells; ++s.shell, s.next = m.ready_shell_start[s.shell < kShells ? s.shell : kShells]) {
+        if (dd.candidates.size() >= key.budget) return true;
+        if (static_cast<float>(s.shell) * shell_width - offset > radius) return true;
+        const std::uint32_t end = m.ready_shell_start[s.shell + 1];
+        for (; s.next < end; ++s.next) {
+            if (visits++ >= max_visits) return false;
+            const std::uint32_t i = order[s.next];
+            const CachedTriangle& t = tris[i];
+            const float dx = (t.a[0] + t.b[0] + t.c[0]) * (1.0f / 3.0f) - ex;
+            const float dy = (t.a[1] + t.b[1] + t.c[1]) * (1.0f / 3.0f) - ey;
+            const float dz = (t.a[2] + t.b[2] + t.c[2]) * (1.0f / 3.0f) - ez;
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            const float reach = radius + t.radius;
+            if (d2 > reach * reach) continue;
+            if (key.cull) {
+                // Facing away from the eye (the winding's normal, unnormalized).
+                const float e1x = t.b[0] - t.a[0], e1y = t.b[1] - t.a[1], e1z = t.b[2] - t.a[2];
+                const float e2x = t.c[0] - t.a[0], e2y = t.c[1] - t.a[1], e2z = t.c[2] - t.a[2];
+                const float nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x;
+                if (nx * (ex - t.a[0]) + ny * (ey - t.a[1]) + nz * (ez - t.a[2]) <= 0.0f) continue;
+                // Outside the view cone (bounding sphere against the cone; the eye inside it passes).
+                if (d2 > t.radius * t.radius) {
+                    const float along = dx * fx + dy * fy + dz * fz;
+                    const float across = std::sqrt(std::max(0.0f, d2 - along * along));
+                    if (across * cos_a - along * sin_a > t.radius) continue;
+                }
+            }
+            const float k = std::max(0.0f, std::sqrt(d2) - t.radius);
+            if (dd.candidates.size() < dd.candidates.capacity()) dd.candidates.push_back({k, i});
+        }
+    }
+    return true;
+}
+
+// The selection's triangles, nearest first within the budget, as lines in the kept buffer.
+// Walkable (green) when the normal is within 50 degrees of up; fading out with distance.
+// Plain stores (cheap without optimization).
+void finish_selection(DebugDrawState& dd) {
+    const DebugDrawState::SelectionKey& key = dd.selection.key;
+    const CachedTriangle* tris = dd.mesh.ready.data();
+    auto nearer = [](const DebugDrawState::Candidate& a, const DebugDrawState::Candidate& b) {
+        return a.key < b.key || (a.key == b.key && a.index < b.index);
+    };
+    dd.last_over_budget = 0;
+    if (dd.candidates.size() > key.budget) {
+        dd.last_over_budget = static_cast<std::uint32_t>(dd.candidates.size() - key.budget);
+        std::nth_element(dd.candidates.begin(), dd.candidates.begin() + key.budget, dd.candidates.end(), nearer);
+        dd.candidates.resize(key.budget);
+    }
+    constexpr float kWalkable = 0.6427876f;
+    const float inv_radius = 1.0f / std::max(key.radius, 1e-3f);
+    const std::size_t lines = dd.candidates.size() * 3;
+    if (dd.static_lines.size() < lines) dd.static_lines.resize(lines);  // grows with the budget only
+    DebugLine* dst = dd.static_lines.data();
+    for (const DebugDrawState::Candidate& c : dd.candidates) {
+        const CachedTriangle& t = tris[c.index];
+        const float f = std::min(1.0f, c.key * inv_radius);
+        const auto alpha = static_cast<std::uint8_t>(200.0f - 160.0f * f);
+        const float e1x = t.b[0] - t.a[0], e1y = t.b[1] - t.a[1], e1z = t.b[2] - t.a[2];
+        const float e2x = t.c[0] - t.a[0], e2y = t.c[1] - t.a[1], e2z = t.c[2] - t.a[2];
+        const float nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x;
+        const bool walkable = ny > kWalkable * std::sqrt(nx * nx + ny * ny + nz * nz);
+        const std::uint32_t color =
+            debug_color_with_alpha(walkable ? debug_colors::kStatic : debug_colors::kStaticSteep, alpha);
+        const float* v[4] = {t.a, t.b, t.c, t.a};
+        for (int e = 0; e < 3; ++e, ++dst) {
+            dst->from.x = v[e][0], dst->from.y = v[e][1], dst->from.z = v[e][2];
+            dst->to.x = v[e + 1][0], dst->to.y = v[e + 1][1], dst->to.z = v[e + 1][2];
+            dst->color = color;
+        }
+    }
+    dd.static_line_count = static_cast<std::uint32_t>(lines);
+    dd.static_triangle_count = static_cast<std::uint32_t>(dd.candidates.size());
+    dd.last_selection = key;
+    dd.selection_valid = true;
+    dd.selection.active = false;
+}
+
+// Static mesh lines for this frame: the kept selection, re-selected when the eye has moved
+// or turned enough (spread over frames; the first one at once).
+void static_mesh_lines(DebugDrawState& dd, const DebugViewParams& p, std::uint32_t line_limit, std::uint32_t visits,
+                       DebugLineList& out) {
+    const StaticMeshCache& m = dd.mesh;
+    out.stats.static_radius = m.ready_select_radius;
+    if (!m.ready_valid) return;
+    const std::uint32_t room = line_limit > out.size() ? line_limit - out.size() : 0u;
+    const DebugDrawState::SelectionKey key{p.eye,          p.forward, m.version, std::min(p.static_triangle_budget, room / 3),
+                                          p.fov_y_radians, p.aspect,  m.ready_select_radius, p.cull_static_to_view};
+    DebugDrawState::Selection& s = dd.selection;
+    if (s.active && s.key.cache_version != m.version) s.active = false;  // the cache changed under it
+    if (!s.active && (!dd.selection_valid || !same_selection(key, dd.last_selection))) begin_selection(dd, key);
+    const bool first = !dd.selection_valid;
+    if (s.active && first) {
+        advance_selection(dd, std::numeric_limits<std::uint32_t>::max());
+        finish_selection(dd);
+    } else if (s.active && s.complete) {
+        finish_selection(dd);  // on its own frame: sorting and writing the lines costs about a slice
+    } else if (s.active && visits > 0) {
+        s.complete = advance_selection(dd, visits);
+    }
+    out.stats.static_triangles = dd.static_triangle_count;
+    out.stats.static_triangles_over_budget = dd.last_over_budget;
+    const std::size_t n = std::min<std::size_t>(room, dd.static_line_count);
+    out.lines.insert(out.lines.end(), dd.static_lines.data(), dd.static_lines.data() + n);
+}
+
+bool contains_sorted(const std::vector<std::uint32_t>& v, std::uint32_t x) { return std::binary_search(v.begin(), v.end(), x); }
+
+}  // namespace
+
+void PhysicsWorld::collect_debug_lines(DebugLineList& out, const DebugViewParams& params_in) const {
+    if (!impl_) return;
+    const Impl& w = *impl_;
+    DebugDrawState& dd = w.debug;
+    dd.reserve();
+    DebugViewParams p = params_in;
+    const float flen = glm::length(p.forward);
+    p.forward = flen > 1e-6f ? p.forward / flen : glm::vec3(0, 0, -1);
+
+    // Bodies in contact pairs: solid (touching) and trigger (occupied).
+    dd.touching.clear();
+    dd.occupied.clear();
+    const JPH::BodyLockInterfaceNoLock& locks = w.system.GetBodyLockInterfaceNoLock();
+    for (const PairEntry& e : w.pairs) {
+        const std::uint32_t a = static_cast<std::uint32_t>(e.key >> 32) & 0x7FFFFFFFu;
+        const std::uint32_t b = static_cast<std::uint32_t>(e.key);
+        if (e.sensor) {
+            // A trigger is occupied by a body or character that is not itself a trigger.
+            const JPH::BodyID ids[2] = {JPH::BodyID(a), JPH::BodyID(b)};
+            JPH::BodyLockMultiRead lock(locks, ids, 2);
+            const JPH::Body* ba = lock.GetBody(0);
+            const JPH::Body* bb = lock.GetBody(1);
+            if (ba == nullptr || bb == nullptr || (ba->IsSensor() && bb->IsSensor())) continue;
+            if (dd.occupied.size() < dd.occupied.capacity()) dd.occupied.push_back(ba->IsSensor() ? a : b);
+            continue;
+        }
+        if (dd.touching.size() + 2 > dd.touching.capacity()) continue;
+        dd.touching.push_back(a);
+        dd.touching.push_back(b);
+    }
+    std::sort(dd.touching.begin(), dd.touching.end());
+    std::sort(dd.occupied.begin(), dd.occupied.end());
+
+    // 1. Priority: triggers, dynamic and kinematic bodies, characters, contacts.
+    DebugLineList& pri = dd.priority;
+    pri.clear();
+    pri.max_lines = out.max_lines;
+    w.system.GetBodies(w.scratch_bodies);
+    std::sort(w.scratch_bodies.begin(), w.scratch_bodies.end());  // Jolt's order is not stable
+    dd.static_bodies.clear();
+    for (const JPH::BodyID& id : w.scratch_bodies) {
+        JPH::BodyLockRead lock(locks, id);
+        if (!lock.Succeeded()) continue;
+        const JPH::Body& body = lock.GetBody();
+        if ((body.GetUserData() & kInnerBodyFlag) != 0) continue;  // characters are drawn below
+        if (body.IsStatic() && !body.IsSensor()) {
+            if (dd.static_bodies.size() < dd.static_bodies.capacity()) dd.static_bodies.push_back(id);
+            continue;
+        }
+        const std::uint32_t key = id.GetIndexAndSequenceNumber();
+        std::uint32_t color;
+        if (body.IsSensor()) {
+            color = contains_sorted(dd.occupied, key) ? debug_colors::kTriggerOccupied : debug_colors::kTrigger;
+        } else if (contains_sorted(dd.touching, key) && body.IsActive()) {
+            color = debug_colors::kTouching;
+        } else if (body.IsKinematic()) {
+            color = debug_colors::kKinematic;
+        } else {
+            color = body.IsActive() ? debug_colors::kDynamic : debug_colors::kSleeping;
+        }
+        if (is_primitive(body.GetShape())) {
+            draw_primitive(pri, body.GetShape(), single(body.GetWorldTransform()), p.eye, color);
+        } else {
+            // Convex hulls (and kinematic meshes, near the eye only).
+            const glm::vec3 r(is_triangle_mesh(body.GetShape()) ? p.static_radius : 1e6f);
+            draw_triangles(pri, body.GetTransformedShape(), JPH::AABox(to_jolt(p.eye - r), to_jolt(p.eye + r)), color);
+        }
+        ++out.stats.priority_bodies;
+    }
+    for (const Impl::Character& c : w.characters) {
+        if (!c.live) continue;
+        const JPH::CharacterVirtual& ch = *c.ch;
+        // Seen from inside (a first-person camera on the character), the capsule's lines
+        // would cut through the middle of the view: only its footprint is drawn then.
+        const glm::vec3 feet = to_glm(JPH::Vec3(ch.GetPosition()));
+        const JPH::Shape* shape = ch.GetShape();
+        const JPH::AABox bounds = shape->GetWorldSpaceBounds(
+            single(ch.GetWorldTransform()) * JPH::Mat44::sTranslation(shape->GetCenterOfMass()), JPH::Vec3::sOne());
+        if (bounds.Contains(to_jolt(p.eye))) {
+            const float r = std::min(bounds.GetExtent().GetX(), bounds.GetExtent().GetZ());  // half extent
+            world_circle(pri, feet + glm::vec3(0, 0.02f, 0), glm::vec3(0, 1, 0), r, debug_colors::kCharacter);
+        } else {
+            draw_primitive(pri, ch.GetShape(), single(ch.GetWorldTransform()), p.eye, debug_colors::kCharacter);
+        }
+        ++out.stats.priority_bodies;
+        for (const JPH::CharacterContact& k : ch.GetActiveContacts()) {
+            if (!k.mHadCollision || k.mIsSensorB) continue;
+            const glm::vec3 at = to_glm(JPH::Vec3(k.mPosition));
+            cross_marker(pri, at, 0.04f, debug_colors::kContact);
+            arrow(pri, at, to_glm(k.mContactNormal), 0.2f, debug_colors::kContact);
+            ++out.stats.contacts;
+        }
+        if (ch.IsSupported()) {
+            arrow(pri, to_glm(JPH::Vec3(ch.GetGroundPosition())), to_glm(ch.GetGroundNormal()), 0.6f,
+                  debug_colors::kGroundNormal);
+        }
+    }
+    for (const RecentContact& rc : w.recent_contacts) {
+        if (rc.step == 0 || w.steps < rc.step || w.steps - rc.step >= p.contact_steps) continue;
+        const float age = static_cast<float>(w.steps - rc.step) / static_cast<float>(std::max(1u, p.contact_steps));
+        const std::uint32_t color =
+            debug_color_with_alpha(debug_colors::kContact, static_cast<std::uint8_t>(255.0f - 175.0f * age));
+        cross_marker(pri, rc.point, 0.06f, color);
+        arrow(pri, rc.point, rc.normal, 0.35f, color);
+        ++out.stats.contacts;
+    }
+    out.stats.priority_lines = pri.size();
+
+    // 2. Static bodies near the eye, within what the priority lines leave.
+    const std::uint32_t reserved = std::min<std::uint64_t>(out.max_lines, std::uint64_t{pri.size()} + p.reserve_lines);
+    const std::uint32_t static_limit = out.max_lines - reserved;
+    const std::uint32_t start = out.size();
+    {
+        DebugLineList& o = out;
+        const std::uint32_t saved_max = o.max_lines;
+        o.max_lines = std::min(saved_max, start + static_limit);
+        // Primitives and convex hulls: whole, within the radius (few lines each).
+        const JPH::AABox near(to_jolt(p.eye - glm::vec3(p.static_radius)), to_jolt(p.eye + glm::vec3(p.static_radius)));
+        bool has_meshes = false;
+        for (const JPH::BodyID& id : dd.static_bodies) {
+            JPH::BodyLockRead lock(locks, id);
+            if (!lock.Succeeded()) continue;
+            const JPH::Body& body = lock.GetBody();
+            if (is_triangle_mesh(body.GetShape())) {
+                has_meshes = true;
+                continue;
+            }
+            if (!body.GetWorldSpaceBounds().Overlaps(near)) continue;
+            if (is_primitive(body.GetShape())) {
+                draw_primitive(o, body.GetShape(), single(body.GetWorldTransform()), p.eye, debug_colors::kStatic);
+            } else {
+                draw_triangles(o, body.GetTransformedShape(), near, debug_colors::kStaticSteep);
+            }
+        }
+        // Triangle meshes: the nearest triangles in view.
+        if (has_meshes) {
+            const int cache_work = update_mesh_cache(w, dd.mesh, p);
+            // A frame that gathered (or sorted) the cache selects less (or nothing new).
+            const std::uint32_t visits = cache_work == 0 ? kVisitsPerFrame : cache_work == 1 ? kVisitsPerFrame / 2 : 0u;
+            static_mesh_lines(dd, p, o.max_lines, visits, o);
+        }
+        o.max_lines = saved_max;
+        o.truncated = false;  // the static part is a selection within its budget, not a loss
+    }
+    out.stats.static_lines = out.size() - start;
+
+    // 3. The priority lines last: drawn on top.
+    const std::size_t room = out.max_lines > out.size() ? out.max_lines - out.size() : 0;
+    const std::size_t n = std::min<std::size_t>(room, pri.lines.size());
+    out.lines.insert(out.lines.end(), pri.lines.begin(), pri.lines.begin() + static_cast<std::ptrdiff_t>(n));
+    if (n < pri.lines.size() || pri.truncated) out.truncated = true;
 }
 
 PhysicsStats PhysicsWorld::stats() const {

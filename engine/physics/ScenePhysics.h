@@ -27,6 +27,7 @@
 //
 // The runtime state of an entity is the PhysicsBody component (added here).
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -105,7 +106,11 @@ public:
     bool sphere_cast(const glm::vec3& origin, float radius, const glm::vec3& direction, float max_distance,
                      std::uint8_t layers, entt::entity ignore, SceneRayHit& hit) const;
 
-    void collect_debug_lines(DebugLineList& out, const glm::vec3& center, float radius) const;
+    // The physics view (F3), once per frame while it is on: the world's lines (see
+    // PhysicsWorld::collect_debug_lines and DebugLines.h), then the raycasts and sphere
+    // casts of the last params.query_frames calls (made from Lua: physics.raycast and
+    // physics.sphere_cast). Sets out.stats.build_ms.
+    void collect_debug_lines(DebugLineList& out, const DebugViewParams& params);
 
     std::size_t error_count() const { return errors_; }
 
@@ -123,6 +128,23 @@ private:
     const AssetManager* assets_ = nullptr;
     PhysicsWorld world_;
     std::vector<SceneContactEvent> events_;
+
+    // Recent queries for the physics view (a ring; recorded whether the view is on or not).
+    struct QueryRecord {
+        glm::vec3 origin{0.0f};
+        glm::vec3 end{0.0f};     // the hit (sphere casts: the sphere's centre there), else the far end
+        glm::vec3 normal{0.0f};  // at the hit
+        glm::vec3 point{0.0f};   // the hit point
+        float radius = 0.0f;     // 0 = ray
+        bool hit = false;
+        std::uint64_t frame = 0;
+    };
+    static constexpr std::size_t kQueryRecords = 128;
+    void record_query(const glm::vec3& origin, const glm::vec3& direction, float max_distance, float radius,
+                      const SceneRayHit* hit) const;
+    mutable std::array<QueryRecord, kQueryRecords> queries_{};
+    mutable std::size_t next_query_ = 0;
+    std::uint64_t debug_frame_ = 1;  // counts physics view frames; queries are stamped with it
     std::size_t errors_ = 0;
 };
 
