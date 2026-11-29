@@ -315,7 +315,7 @@ struct PumpTrace {
 
 #if defined(__APPLE__)
 namespace {
-// AppKit fills parts of the menu bar lazily, on the first key press of the session: to look
+// AppKit fills parts of the menu bar lazily, on the first key equivalent search: to look
 // for a key equivalent, -[NSApplication sendEvent:] populates the menus SDL created. Two
 // of them are slow, and the work happens inside the event pump: the Services submenu waits
 // for the pasteboard server's list of services (about 40 ms measured), and the Window menu,
@@ -324,6 +324,31 @@ namespace {
 // the population, so it cannot be done ahead of time; a game needs neither menu, so they
 // are detached: the Services item is removed and the Window menu stays as a plain menu
 // (Minimize, Zoom, Full Screen and their shortcuts still work) that AppKit does not manage.
+// The root cause: for every key press AppKit asks the menu bar for a matching key
+// equivalent, and the first time it does it populates every menu, including the system
+// Apple menu (symbol images loaded from the asset catalog: 50-75 ms measured in play
+// sessions). Menu key equivalents need Command or Control, and a game's keys never have
+// them, so plain key presses skip the menu search: -[NSMenu performKeyEquivalent:] answers
+// NO for them without looking. Cmd+Q, Cmd+M, Cmd+H and Ctrl+Cmd+F still go to the menus.
+using PerformKeyEquivalent = signed char (*)(id, SEL, id);
+PerformKeyEquivalent g_menu_perform_key_equivalent = nullptr;
+
+signed char menu_perform_key_equivalent(id self, SEL cmd, id event) {
+    constexpr unsigned long kControl = 1ul << 18;  // NSEventModifierFlagControl
+    constexpr unsigned long kCommand = 1ul << 20;  // NSEventModifierFlagCommand
+    const unsigned long flags =
+        reinterpret_cast<unsigned long (*)(id, SEL)>(objc_msgSend)(event, sel_registerName("modifierFlags"));
+    if ((flags & (kControl | kCommand)) == 0) return 0;
+    return g_menu_perform_key_equivalent(self, cmd, event);
+}
+
+void skip_menu_search_for_plain_keys() {
+    Method m = class_getInstanceMethod(objc_getClass("NSMenu"), sel_registerName("performKeyEquivalent:"));
+    if (m == nullptr || g_menu_perform_key_equivalent != nullptr) return;
+    g_menu_perform_key_equivalent = reinterpret_cast<PerformKeyEquivalent>(
+        method_setImplementation(m, reinterpret_cast<IMP>(menu_perform_key_equivalent)));
+}
+
 void detach_lazy_menus() {
     using Id = id;
     const auto sel = [](const char* name) { return sel_registerName(name); };
@@ -385,7 +410,8 @@ bool Platform::init() {
     }
     initialized_ = true;
 #if defined(__APPLE__)
-    detach_lazy_menus();  // SDL created them in SDL_Init
+    skip_menu_search_for_plain_keys();
+    detach_lazy_menus();  // SDL created them in SDL_Init; this keeps Command shortcuts cheap too
 #endif
 #ifndef NDEBUG
     SDL_AddEventWatch(record_push, nullptr);  // pump timing (Debug builds only)

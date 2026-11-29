@@ -248,26 +248,39 @@ void Application::run_startup_phase() {
     // window server orders the window in, activates the app and reports the window
     // exposed (measured: 50-90 ms stalls, sometimes several, spread over the first
     // pumps). Inside the main loop each of those is a dropped frame, so pump here until
-    // the window is exposed and the pump has been quick a few times in a row.
+    // the window is exposed and focused and the pump has been quick a few times in a row
+    // (at most kSettleTimeoutNs: a window launched in the background never gets focus).
     window_.show();
-    constexpr std::int64_t kSettleTimeoutNs = 600'000'000;
+    constexpr std::int64_t kSettleTimeoutNs = 900'000'000;
     constexpr std::int64_t kQuickPumpNs = 1'000'000;
     constexpr int kQuickPumpsNeeded = 3;
+    constexpr std::int64_t kAfterFocusNs = 300'000'000;
     int quick_pumps = 0;
+    std::int64_t focus_ns = 0;
     std::int64_t now = Clock::now_ns();
     while (!quit_requested_ && now - loaded < kSettleTimeoutNs) {
         input_.begin_frame();
         platform_.pump_events(window_, input_, events_);
         const std::int64_t after = Clock::now_ns();
         quick_pumps = after - now < kQuickPumpNs ? quick_pumps + 1 : 0;
-        if (platform_.window_exposed() && quick_pumps >= kQuickPumpsNeeded) break;
+        // Focus too: gaining it re-applies relative mouse mode and makes SDL read the
+        // pasteboard (measured 25-50 ms of window server and pasteboard round trips), and
+        // about 150-250 ms later a run-loop timer activates the text input (TSM) document,
+        // another 10-26 ms in the pump. So wait kAfterFocusNs past the focus gain as well.
+        const bool focused = window_.has_focus();
+        if (focused && focus_ns == 0) focus_ns = after;
+        if (platform_.window_exposed() && focused && after - focus_ns >= kAfterFocusNs &&
+            quick_pumps >= kQuickPumpsNeeded) {
+            break;
+        }
         Platform::sleep_precise(2'000'000);
         now = Clock::now_ns();
     }
     input_.begin_frame();
     ENGINE_LOG_INFO("Startup: start scene ready {:.1f} ms after run(); window shown in {:.1f} ms{}",
                     ns_to_ms(loaded - start), ns_to_ms(Clock::now_ns() - loaded),
-                    platform_.window_exposed() ? "" : " (not reported exposed yet)");
+                    platform_.window_exposed() ? (window_.has_focus() ? "" : " (without focus)")
+                                               : " (not reported exposed yet)");
 }
 
 int Application::run() {
