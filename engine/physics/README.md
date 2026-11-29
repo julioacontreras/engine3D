@@ -36,6 +36,10 @@ in this folder: only `JoltCommon.h` (internal) and the `.cpp` files that include
   merged per body pair (a ball rolling over mesh triangles begins one collision). Trigger
   events come from sensors; characters are seen by triggers through their inner kinematic
   body, whose contacts with solid bodies are rejected (the character itself collides).
+  Triggers detect dynamic and kinematic bodies and characters, never static bodies: the
+  pair is filtered out by object layer (a trigger bit next to the static bit), so a moving
+  trigger that overlaps a static triangle mesh costs nothing (before: 3-4 ms per step for
+  the collector's twelve bottles against Sponza).
 - **Layers.** 8 layers. Jolt's 16-bit object layer holds the mask (8 bits), the layer (3 bits)
   and a static bit; two broad-phase layers (static, moving).
 - **Memory.** Allocation happens when the world is built (bodies, a 16 MB temp allocator,

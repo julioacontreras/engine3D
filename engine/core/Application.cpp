@@ -243,15 +243,31 @@ void Application::run_startup_phase() {
     if (!uploaded) upload_scene_assets();  // the empty fallback scene, or nothing loaded
     const std::int64_t loaded = Clock::now_ns();
 
-    // Show the window and let Cocoa finish activating it before the first timed frame.
+    // Show the window and let the OS finish putting it on screen before the first timed
+    // frame. On macOS the event pump blocks for tens of milliseconds at a time while the
+    // window server orders the window in, activates the app and reports the window
+    // exposed (measured: 50-90 ms stalls, sometimes several, spread over the first
+    // pumps). Inside the main loop each of those is a dropped frame, so pump here until
+    // the window is exposed and the pump has been quick a few times in a row.
     window_.show();
-    for (int i = 0; i < 3; ++i) {
+    constexpr std::int64_t kSettleTimeoutNs = 600'000'000;
+    constexpr std::int64_t kQuickPumpNs = 1'000'000;
+    constexpr int kQuickPumpsNeeded = 3;
+    int quick_pumps = 0;
+    std::int64_t now = Clock::now_ns();
+    while (!quit_requested_ && now - loaded < kSettleTimeoutNs) {
         input_.begin_frame();
         platform_.pump_events(window_, input_, events_);
+        const std::int64_t after = Clock::now_ns();
+        quick_pumps = after - now < kQuickPumpNs ? quick_pumps + 1 : 0;
+        if (platform_.window_exposed() && quick_pumps >= kQuickPumpsNeeded) break;
+        Platform::sleep_precise(2'000'000);
+        now = Clock::now_ns();
     }
     input_.begin_frame();
-    ENGINE_LOG_INFO("Startup: start scene ready {:.1f} ms after run(); window shown in {:.1f} ms",
-                    ns_to_ms(loaded - start), ns_to_ms(Clock::now_ns() - loaded));
+    ENGINE_LOG_INFO("Startup: start scene ready {:.1f} ms after run(); window shown in {:.1f} ms{}",
+                    ns_to_ms(loaded - start), ns_to_ms(Clock::now_ns() - loaded),
+                    platform_.window_exposed() ? "" : " (not reported exposed yet)");
 }
 
 int Application::run() {
@@ -271,9 +287,14 @@ int Application::run() {
         if (timer_.frame_count() > 1) {
             if (timer_.was_clamped()) ++clamped_frames_;
             // Hitch report: a frame that took more than two display refresh periods.
+            // The interval ends now, so it holds the previous iteration's work: report where
+            // that went (the rest is waiting in the frame limiter or for the display).
             if (hitch_threshold_ns_ > 0 && timer_.raw_delta_ns() > hitch_threshold_ns_) {
-                ENGINE_LOG_DEBUG("Hitch: frame {} took {:.2f} ms", timer_.frame_count(),
-                                 ns_to_ms(timer_.raw_delta_ns()));
+                const FrameBreakdown& b = last_breakdown_;
+                ENGINE_LOG_DEBUG("Hitch: frame {} took {:.2f} ms (events {:.2f}, scene {:.2f} with {} physics steps "
+                                 "{:.2f}, render {:.2f} ms)",
+                                 timer_.frame_count(), ns_to_ms(timer_.raw_delta_ns()), ns_to_ms(b.events_ns),
+                                 ns_to_ms(b.scene_ns), b.fixed_steps, ns_to_ms(b.fixed_ns), ns_to_ms(b.render_ns));
             }
             if (stats_.add(timer_.raw_delta_ns())) {
                 const FrameStatsReport& r = stats_.last_report();
@@ -308,8 +329,11 @@ int Application::run() {
             jobs_.run_main_thread_tasks();
             if (session_->apply_pending()) begin_scene_upload();
             poll_scene_upload();
+            const std::int64_t t_fixed = Clock::now_ns();
             const std::uint32_t steps = fixed_.advance(timer_.delta_ns());
             for (std::uint32_t i = 0; i < steps; ++i) session_->fixed_update(fixed_.step_seconds());
+            last_breakdown_.fixed_steps = steps;
+            last_breakdown_.fixed_ns = Clock::now_ns() - t_fixed;
             session_->update(timer_.delta_seconds(), fixed_.alpha());  // alpha: physics interpolation
             session_->build_render_world(render_world_);
         }
@@ -330,10 +354,13 @@ int Application::run() {
             }
         }
         ENGINE_PROFILE_FRAME();
+        const std::int64_t t_end = Clock::now_ns();
+        last_breakdown_.events_ns = t_scene - t_events;
+        last_breakdown_.scene_ns = t_render - t_scene;
+        last_breakdown_.render_ns = t_end - t_render;
         if (timer_.frame_count() <= kStartupFramesLogged) {
             // Startup diagnostics: the first frames are where window activation and first
             // presents show up. Interval = since the previous frame's start.
-            const std::int64_t t_end = Clock::now_ns();
             ENGINE_LOG_DEBUG("Startup frame {}: interval {:.2f} ms; events {:.2f} ms, scene {:.2f} ms, render {:.2f} ms",
                              timer_.frame_count(), ns_to_ms(timer_.raw_delta_ns()), ns_to_ms(t_scene - t_events),
                              ns_to_ms(t_render - t_scene), ns_to_ms(t_end - t_render));

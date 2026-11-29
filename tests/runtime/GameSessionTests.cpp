@@ -91,6 +91,21 @@ TEST_CASE("Scene switching from Lua happens between frames; a broken scene keeps
     REQUIRE(session.scene().name == "B");
 }
 
+TEST_CASE("Scripts start when their scene becomes active, before the first update", "[session]") {
+    // on_start (compiling the scripts, capturing the mouse) belongs to the scene switch,
+    // not to the first timed frame.
+    test::TempGameFolder game;
+    write_game(game);
+    GameSession session;
+    GameSessionDesc desc;
+    desc.game_folder = game.path();
+    desc.start_scene = "scenes/b.json";
+    desc.hot_reload = false;
+    REQUIRE(session.init(desc));
+    const auto only = session.scene().find("only");
+    REQUIRE(session.scene().registry().get<Transform>(only).position().x == 5.0f);  // no update yet
+}
+
 TEST_CASE("With swap_after_upload the swap waits for the renderer's upload", "[session]") {
     test::TempGameFolder game;
     write_game(game);

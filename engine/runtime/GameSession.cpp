@@ -92,6 +92,11 @@ void GameSession::start_scripts() {
     };
     ctx.physics = physics_.get();
     scripts_.init(*scene_, std::move(ctx));
+    // Build the instances and run on_start now, while the scene is being activated, not in
+    // the first update: compiling a dozen scripts takes milliseconds, and an on_start that
+    // captures the mouse waits on the window server (measured up to 120 ms). For the start
+    // scene this runs before the window is shown and the first frame is timed.
+    scripts_.start_pending();
 }
 
 void GameSession::start_physics() {

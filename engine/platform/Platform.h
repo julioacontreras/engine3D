@@ -35,6 +35,11 @@ public:
     // Does not allocate, except when a gamepad connects or disconnects.
     void pump_events(const Window& window, Input& input, EventDispatcher& events);
 
+    // True once the OS has reported the window on screen (SDL "exposed" event), until it
+    // is hidden again. After showing the window, Application waits for it before the first
+    // timed frame.
+    bool window_exposed() const { return window_exposed_; }
+
     // Name of the controller in `slot`, or empty. Valid until it disconnects.
     std::string_view gamepad_name(std::uint32_t slot) const;
 
@@ -55,6 +60,7 @@ private:
     std::array<GamepadSlot, kMaxGamepads> gamepads_{};
     bool initialized_ = false;
     bool minimized_ = false;
+    bool window_exposed_ = false;
 };
 
 }  // namespace engine
