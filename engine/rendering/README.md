@@ -4,7 +4,9 @@ Rendering code. Status: Phase 2 (RHI, Metal backend, overlay, screenshots) and P
 (materials, PBR lighting, image-based lighting, HDR + tone mapping, cascaded shadow maps,
 KTX2 textures, GPU pass timing; 3b: depth prepass, motion vectors, GTAO, TAA, MetalFX
 temporal upscaling, bloom, shader hot reloading), Phase 5 rendering step (asynchronous scene
-upload: staging ring, background queue, IBL precomputation in bands). Build wiring is in
+upload: staging ring, background queue, IBL precomputation in bands), Phase 6a (render graph,
+physics debug lines, atmosphere and procedural sky, volumetric fog, screen-space
+reflections). Build wiring is in
 `engine/CMakeLists.txt`.
 
 ## Layout
@@ -20,6 +22,12 @@ upload: staging ring, background queue, IBL precomputation in bands). Build wiri
 | `Renderer.h/.cpp` | The frame: shadow, forward (HDR) and output passes; models, instances, draw lists, materials, lights, camera, overlay, screenshots. |
 | `DrawCulling.h` | Bounding boxes, frustum planes (reverse Z, optional far plane), culling, per-instance GPU data, draw sort key (header-only, unit tested). |
 | `ShaderTypes.h` | C++ mirrors of the shader uniform structs. |
+| `RenderGraph.h/.cpp` | Render graph: passes with texture accesses, culling, transient lifetimes and aliasing, barriers (Phase 6). |
+| `RendererPasses.cpp` | The frame's graph declaration and pass bodies. |
+| `DebugLineRenderer.h/.cpp` | Physics view (F3) lines. |
+| `Atmosphere.h/.cpp`, `RendererAtmosphere.cpp` | Procedural sky: LUTs, sky-view pass, IBL from the sky, CPU reference model. |
+| `VolumetricFog.h/.cpp` | Froxel volumetric fog. |
+| `ScreenSpaceReflections.h/.cpp` | Hi-Z screen-space reflections. |
 | `Environment.h/.cpp` | Equirectangular HDR -> IBL maps on the GPU, in bands over several frames (`IblShared`: pipelines and BRDF LUT, created once). The CPU side (decode, rotation, sun extraction: `EnvironmentData`) is `engine/assets/EnvironmentImage.h`. |
 | `UploadQueue.h` | Asynchronous uploads: staging ring in Upload memory, copy tasks (buffers, texture mips in bands of rows, RGB float -> RGBA16F), per-frame budgets, the background command list (header-only). |
 | `StagingRing.h` | Offset allocator of the staging ring, freed per submission ticket (header-only, unit tested). |
@@ -74,6 +82,155 @@ temporal upscaler when the device has one, else TAA):
 Uniforms come from the per-frame `UniformRing`; per-material data lives in one GPU buffer
 created at load time. GPU timing slots: 0..3 shadow cascades, 4 depth prepass, 5 SSAO (last
 of its three dispatches), 6 forward, 7 resolve, 8 bloom (last upsample), 9 output.
+
+## The frame (Phase 6a)
+
+```
+ shadows x4 -> depth prepass -> [sky-view LUT] -> [fog inject -> fog integrate] -> SSAO x3
+                                  atmosphere        froxels 16 px x 64 slices      1/2 res
+   -> forward (HDR, motion [, SSR normal, SSR weight + roughness]; applies fog per pixel)
+   -> [SSR: Hi-Z mips -> trace (1/2 res) -> temporal -> composite (additive)]
+   -> TAA | MetalFX -> bloom -> tone map + physics lines + overlay
+```
+
+Bracketed passes exist when their feature is on; the render graph (below) is rebuilt when a
+feature is toggled. GPU timing groups: shadows, depth, SSAO, forward, TAA/upscale, bloom,
+output, volumetrics (sky-view LUT + fog), SSR (all four passes).
+
+## Physics debug lines (F3)
+
+`RenderWorld::debug_lines` (a span into the session's `DebugLineList`, rebuilt every frame
+without allocating) is drawn by `DebugLineRenderer` in the output pass, after tone mapping and
+before the overlay: one instance per line (from, to, 0xAABBGGRR color as RGBA8 vertex data),
+expanded in `debug_lines.slang` to a screen-space quad 1.5 points wide with a one-pixel
+anti-aliased edge, clipped at the near plane, with the unjittered view-projection (the
+resolved image is unjittered). Colors are display sRGB: the shader decodes them so the sRGB
+target stores exactly the given value. Default: on top of everything; the overlay's
+"Physics lines depth-tested" samples the scene depth and draws hidden parts at 30% opacity.
+The 5.6 MB-per-frame line buffer (Upload memory, 200000 lines, the producer's cap) is created
+the first time lines are drawn; lines past the cap are dropped and counted. A small label
+"Physics view (F3): N lines" sits at the bottom left. `ENGINE_PHYSICS_VIEW=1` starts with the
+view on. In the collector, Sponza's triangle mesh within 25 m of the camera alone fills the
+producer's 200000-line cap, so the list is truncated (the ceiling and arches come first in
+Jolt's order; the floor and the bottles' triggers can be missing): for the physics side to
+prioritize (nearest first, or fewer mesh triangles).
+
+## Atmosphere and procedural sky
+
+`Atmosphere.h/.cpp`, `RendererAtmosphere.cpp`, `shaders/include/atmosphere.slang`,
+`atmosphere_*.slang`, `sky_atmosphere.slang`, `ibl_sky_capture.slang`. Hillaire 2020 with
+Earth's parameters (Rayleigh, Mie g 0.8, ozone, ground albedo 0.3), distances in km:
+
+| LUT | Size | When |
+|---|---|---|
+| Transmittance (Bruneton mapping) | 256 x 64 RGBA16F | once at init (with the next: 1.1 ms GPU) |
+| Multiple scattering (64 directions, geometric series) | 32 x 32 | once at init |
+| Sky-view (azimuth from the sun, nonlinear zenith around the horizon) | 192 x 108 | every frame, graph compute pass |
+
+The background (`sky_atmosphere.slang`) reads the sky-view LUT and adds a limb-darkened sun
+disk (0.27 degrees, clamped to 30000 to stay in RGBA16F) through the transmittance LUT,
+optionally blended with the scene's image (`hdri_blend`, scaled to the sky's mean
+luminance). Units: the sun has `kSunIlluminance` = pi at the top of the atmosphere, so a white
+surface under a high sun has a radiance of about 1; the scene light's lux only scale it
+relative to the calibration ("Lights and exposure"). The sun's color at the camera is
+`atmosphere::transmittance()` on the CPU each frame (it reddens and dims toward the horizon
+and is zero below it). Calibration at commit: the environment sun is the transmitted sun for
+the scene's starting direction; the sky's mean luminance comes from the CPU single-scattering
+model x 1.3. The CPU model is unit tested (`tests/rendering/AtmosphereTests.cpp`: LUT mapping
+round trip, transmittance values and reddening, a blue sky brighter toward the sun, night).
+
+**Image-based lighting from the sky.** `ibl_sky_capture.slang` integrates the atmosphere
+directly (32 steps; 16 below the horizon, where the sunlit ground adds its bounce) into a
+128-texel environment cube; then mips, irradiance and prefiltering run through the same banded
+`Environment` code as an image, with 128 samples (the sky is smooth). Two slots are allocated
+once; a rebuild goes to the free slot within the frame's GPU headroom (0.3-2.5 ms per frame,
+about 10M samples in all, so 1-7 frames) and is swapped in when the background queue has
+finished it. The free slot is reused only after the frames that read it as the active IBL have
+completed. A rebuild starts when the sun moved by more than 0.5 degrees, its illuminance
+changed by more than 2%, the blend changed, or the camera altitude by 50 m. A scene upload
+builds the first IBL for the scene's starting sun (`RenderEnvironment::sun_direction`) and the
+commit waits for it, so a scene never starts with the wrong sky light. Nothing is allocated
+per frame; no pipeline is created (the capture pipeline is in `IblShared`).
+
+**Aerial perspective** is folded into the froxel volume: in sky mode the fog inject adds the
+atmosphere's Rayleigh and Mie scattering at ground density, lit by the shadowed sun and the
+sky, so the air is shadowed like the fog (only while the fog volume is on). Beyond the
+volume's range only the background has it; scenes much larger than 150 m would need
+Hillaire's separate aerial-perspective volume (not implemented).
+
+Look: a clear sky is much darker than the partly cloudy HDRI (sun : sky illuminance about
+14 : 1 against 4 : 1), so shaded areas and metals reflecting the sky are dark at the
+calibrated exposure; scenes with `"sky": "atmosphere"` want `"exposure": 1` or so.
+
+## Volumetric fog
+
+`VolumetricFog.h/.cpp`, `fog_inject.slang`, `fog_integrate.slang`,
+`shaders/include/fog_apply.slang`. A view-aligned froxel grid, 16 x 16 internal pixels by 64
+slices spaced exponentially in view depth from 0.25 m to the fog range (160 x 90 x 64 at
+1440p, RGBA16F, 7.4 MB per volume):
+
+1. **Inject** (one thread per froxel): height-fog density and albedo; in-scattered light from
+   the sun through the cascaded shadow map (one bilinear comparison tap, cascade by view
+   depth: the light shafts) with a Henyey-Greenstein phase of the scene's anisotropy, the sky
+   (irradiance cube, mean of up and down), the punctual lights (unshadowed), and in sky mode
+   the air. The sample sits at a different depth in its froxel every frame (Halton base 3,
+   16 phases) and is blended with last frame's volume at the reprojected position (10% new),
+   which turns the jitter into a smooth integral and removes shadow-map aliasing. The two
+   scattering volumes are persistent and ping-pong (imported into the graph); this frame's is
+   next frame's history, nothing is copied.
+2. **Integrate** (one thread per column): front-to-back energy-conserving integration
+   (Hillaire 2015), in-scatter and transmittance per slice (a transient 3D texture).
+3. **Apply**: the forward pass and both sky shaders sample the integrated volume trilinearly
+   at the pixel and its view depth: color * T + S. The SSR composite multiplies its term by T.
+
+On when the scene's `fog.density` > 0 and the overlay's "Volumetric fog" is on (sliders:
+density, anisotropy, range). `ENGINE_FOG=0|1` and `ENGINE_FOG_DENSITY=x` override it.
+
+## Screen-space reflections
+
+`ScreenSpaceReflections.h/.cpp`, `ssr_*.slang`. Needs last frame's resolved image, so it runs
+only with TAA or the temporal upscaler.
+
+- The forward pass writes two more targets (pipeline variants with four color targets, also
+  for the sky): an octahedral world normal (RG16F) and the specular weight (E x energy
+  compensation x specular occlusion) with the perceptual roughness (RGBA8).
+- **Hi-Z**: closest-depth (reverse Z: max) pyramid at half the internal resolution, one
+  compute pass per mip (graph views; an odd last row or column folds into the last cell).
+- **Trace** (half resolution, at most 64 iterations): one ray per pixel, the mirror direction
+  or a GGX half vector from the brighter 70% of the lobe (interleaved gradient noise per
+  frame), marched in screen space (x, y in Hi-Z pixels, device depth, which is affine in screen
+  space): up a level after passing in front of a cell, down a level where the ray may be
+  behind its closest surface, a hit at level 0 within the thickness (0.25 m + 2% of the
+  distance). The color is last frame's resolved image at the hit, reprojected with the motion
+  vectors. Confidence fades within 6% of the screen edges (at the hit and at the reprojected
+  point), over the last 30% of the ray (as long as the scene), near the roughness cutoff, and
+  for rays that turn back toward the camera.
+- **Temporal**: last frame's result reprojected with the surface motion, clamped to the 3 x 3
+  neighbourhood (box widened by 10%), 15% new.
+- **Composite** (internal resolution, additive blend): depth-aware upsample of the four
+  nearest texels; adds weight x (reflection x intensity - environment x confidence), so the
+  prefiltered environment is replaced where the reflection is known. Debug view 9 shows it.
+
+Defaults: max roughness 0.8 (Sponza's floor is rough: its reflections are blurry and mostly
+remove sky light that leaked into the IBL under the arcades; the metal embroidery, vases and
+the bottle get sharp ones), intensity 1, thickness 0.25 m. Overlay: toggle and sliders.
+`ENGINE_SSR=0|1`, `ENGINE_SSR_MAX_ROUGHNESS=x`.
+
+## Pacing at startup (study, not fixed)
+
+Reported: in the first frames after the window appears, frame 5-7 waits 20-30 ms in
+`nextDrawable` (the first 3-5 frames run at 1-9 ms intervals while 3 drawables are free).
+Tracy captures of the first 5 s of the collector (battery, Low Power Mode, 60 Hz, load 7-12):
+the long early frame waits in `begin_frame` for the GPU (the first real frames take 20+ ms of
+GPU time), and a second one around frame 15 has 8.7 ms in "Events and input" plus the
+drawable wait. Tried, three runs each, max of the first 40 intervals: 2 frames in flight
+27.2 / 25.0 / 21.7 ms against 3 in flight 22.3 / 29.3 / 22.9 ms; 8 warm-up frames before the
+window is shown 22.9 / 32.1 / 23.9 ms against 1: 23.3 / 25.9 / 24.2 ms. Neither changes it
+beyond noise, so both stay at their previous values (3 in flight, 1 warm-up frame) behind
+`ENGINE_FRAMES_IN_FLIGHT` and `ENGINE_WARMUP_FRAMES` for further study. Most likely cause:
+the GPU clock governor starts low after the loading phase (Low Power Mode), so the first
+frames' GPU time is long whatever the CPU does; the "Events and input" spike is outside the
+renderer.
 
 ## Render graph (Phase 6)
 
@@ -535,6 +692,9 @@ override game.json's `render.anti_aliasing`, `render.render_scale` and `render.v
 `ENGINE_AA=off|taa|metalfx`, `ENGINE_RENDER_SCALE=0.34..1`, `ENGINE_BLOOM=0|1`,
 `ENGINE_SSAO=0|1`, `ENGINE_DEBUG_VIEW=n`, `ENGINE_CAMERA_MOTION=1` (slow automatic orbit, to
 judge ghosting), `ENGINE_VSYNC=0` (uncapped: see measurements), `ENGINE_SHADER_SOURCE_DIR`.
+Phase 6a: `ENGINE_SSR=0|1`, `ENGINE_SSR_MAX_ROUGHNESS=x`, `ENGINE_FOG=0|1`,
+`ENGINE_FOG_DENSITY=x`, `ENGINE_RG_ALIAS=0|1`, `ENGINE_PHYSICS_VIEW=1` (read by GameSession),
+`ENGINE_FRAMES_IN_FLIGHT=1..3`, `ENGINE_WARMUP_FRAMES=n`.
 
 ## Reference measurements (Phase 3a)
 
@@ -709,6 +869,49 @@ collector at a median GPU frame of 13.3 ms (p99 16.1, 1% of frames above 16.6 ms
 occasional misses are expected there; they are not caused by the upload. Not measured: AC
 power at 120 Hz (the machine was on battery); the IBL band size adapts to the GPU headroom
 for that case (README "Image-based lighting").
+
+## Reference measurements (Phase 6a)
+
+MacBook Pro M3 Pro **on battery, Low Power Mode on (display at 60 Hz)**, Release, 2560x1440
+output and internal resolution, TAA, vsync, overlay off; 10 s Tracy capture after load
+(`measure.sh` in the session scratch directory). The machine was shared: another agent's
+builds and a virtual machine (200-500% CPU, load average 6-43) ran during these runs, which
+shows in the p99 and max intervals of every configuration, the baseline included.
+"All" = the scratch scenes `sponza_atmo` / `collector_atmo`: `"sky": "atmosphere"`, fog
+density 0.012, anisotropy 0.6, a 100000 lux sun at 55 degrees, SSR on.
+
+| Scene, features | GPU median | Interval mean / p99 / max | shadows | depth | SSAO | forward | TAA | bloom | output | volumetrics | SSR |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Sponza, baseline (before Phase 6a) | 12.9-13.9 ms | 16.7-17.1 / 17.6-33.6 / 18-107 ms | 2.6-3.4 | 0.4 | 2.5-2.7 | 3.0-3.7 | 2.2 | 0.7 | 0.7 | - | - |
+| Sponza, render graph only (SSR off) | 13.47 | 16.78 / 20.3 / 46.8 | 3.18 | 0.38 | 2.54 | 3.50 | 2.20 | 0.74 | 0.69 | - | - |
+| Sponza, SSR (default) | 13.9-14.3 | 16.7-17.0 / 17.4-33.6 / 18-51 | 2.1-2.3 | 0.3-0.5 | 1.5-2.8 | 2.3-2.9 | 1.3-1.7 | 0.5-0.8 | 0.4-0.5 | - | 3.7-4.8 |
+| Sponza, all | 13.42 | 16.93 / 32.5 / 53.3 | 2.32 | 0.36 | 2.63 | 2.39 | 2.03 | 0.68 | 0.65 | 0.62 | 1.50 |
+| Collector, SSR off | 13.06 | 17.00 / 37.5 / 83.2 | 2.80 | 0.45 | 3.05 | 3.26 | 2.17 | 0.72 | 0.69 | - | - |
+| Collector, SSR (default) | 14.10 | 16.67 / 20.1 / 21.0 | 1.85 | 0.25 | 1.78 | 2.85 | 1.80 | 0.59 | 0.55 | - | 4.42 |
+| Collector, all | 13.76 | 16.78 / 26.4 / 83.6 | 2.13 | 0.29 | 3.75 | 2.06 | 1.49 | 0.64 | 0.43 | 0.87 | 1.69 |
+
+Reading these: in Low Power Mode the GPU clock governor lowers clocks until the frame just
+fits the 16.7 ms interval, so the GPU median sits at 13-14 ms whatever the load and the
+per-pass times move together (adding SSR made shadows, TAA and output "faster"). They show
+that every configuration fits the 60 Hz budget at these lowered clocks; they are not costs at
+full clock. Two further effects: with SSR on, the forward pass stores four targets and the
+stage-boundary timestamps charge part of that store to the next timed pass (SSR), and the
+SSR group with a roughness cutoff of 0.05 (almost nothing traced) still read 3.45 ms, so most
+of that group is the fixed cost of its seven small passes and the forward pass's extra
+stores at low clock, not the tracing (cutoff 0.5: 2.4 ms; 0.8: 3.7-4.8 ms). Uncapped numbers
+on AC power at full clock (the Phase 3b method) were not possible in this session (battery).
+GPU memory at load: 264 MB (238.8 MB before; + fog and SSR history volumes, the sky IBL
+slots and LUTs). Transient memory with everything on: 72-80 MB in the graph's heap.
+
+Defaults chosen: SSR on (TAA or upscaler only), max roughness 0.8, intensity 1; volumetric
+fog on but only where a scene sets `fog.density` (none of the examples do yet); the
+atmosphere only with `"sky": "atmosphere"`; render-graph aliasing on. Everything fits the
+budget in these runs; if SSR's cost at full clock turns out high, the first lever is the
+cutoff (`ENGINE_SSR_MAX_ROUGHNESS`, overlay).
+
+Render-graph port (A/B against a build of the commit before it, interleaved, same
+conditions): GPU median 13.37 / 13.90 ms before, 13.50 / 13.58 ms after; per pass within
+0.05 ms; no frame above 32 ms in either. Aliasing on or off: no difference measurable.
 
 ## Shaders
 
