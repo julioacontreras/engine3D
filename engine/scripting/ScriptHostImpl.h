@@ -23,6 +23,7 @@ struct ScriptInstance {
     sol::environment env;
     sol::table self;
     sol::protected_function on_start, on_update, on_fixed_update, on_destroy, on_message;
+    sol::protected_function on_collision, on_collision_end, on_trigger_enter, on_trigger_exit;
     bool live = false;     // slot in use
     bool enabled = false;  // false after an error (until reload)
     bool started = false;  // on_start ran
@@ -98,6 +99,8 @@ struct ScriptHost::Impl {
     static std::string summarize_error(std::string_view text);
 
     bool build_instance(ScriptInstance& inst);
+    // The started, enabled instance of `e`'s script, or null.
+    ScriptInstance* running_instance(entt::entity e);
     void destroy_instance(std::uint32_t slot, bool run_on_destroy);
     std::string current_label() const;
     void reset_budget();

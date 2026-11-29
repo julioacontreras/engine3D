@@ -7,6 +7,9 @@
 //   on_fixed_update(self, dt) every fixed simulation step (FixedTimestep), dt = step length
 //   on_update(self, dt)       every frame, dt = the frame's (clamped) delta
 //   on_destroy(self)          when the entity is destroyed or the scene unloads
+//   on_collision(self, other, info), on_collision_end(self, other),
+//   on_trigger_enter(self, other), on_trigger_exit(self, other)
+//                             physics events, after the fixed step that produced them
 //
 // Every callback is optional. `self` is a table per instance: self.entity (the entity),
 // self.id (its id) and the script's properties from the scene file (self.speed, ...);
@@ -30,6 +33,7 @@
 #include <string_view>
 
 #include <entt/entity/fwd.hpp>
+#include <glm/glm.hpp>
 
 #include "ecs/PropertyValue.h"
 
@@ -38,6 +42,7 @@ namespace engine {
 class AssetManager;
 class Input;
 class Scene;
+class ScenePhysics;
 
 // Clock values the `time` API returns; the owner updates them each frame.
 struct ScriptTime {
@@ -68,6 +73,8 @@ struct ScriptContext {
     std::function<bool(bool)> set_mouse_captured;
     // hud.text(...) appends lines here; the owner clears it every frame and shows it.
     std::string* overlay_text = nullptr;
+    // physics.* and the entity physics methods. Null = unavailable (they report an error).
+    ScenePhysics* physics = nullptr;
     // Called for entities created by scene.spawn (for example to resolve their assets).
     std::function<void(entt::entity)> on_spawned;
     // Instruction budget per callback (endless-loop protection); 0 = unlimited.
@@ -92,6 +99,18 @@ public:
     void start_pending();
     void fixed_update(double dt);
     void update(double dt);
+
+    // Physics callbacks of `self`'s script (nothing happens if it has none, or no such
+    // callback). `point` is on self's surface, `normal` points from self to other,
+    // `speed` is the approach speed along it (m/s).
+    struct Collision {
+        glm::vec3 point{0.0f};
+        glm::vec3 normal{0.0f};
+        float speed = 0.0f;
+    };
+    void on_collision(entt::entity self, entt::entity other, const Collision& info);
+    void on_collision_end(entt::entity self, entt::entity other);
+    void on_trigger(entt::entity self, entt::entity other, bool enter);
 
     // The entity is about to be destroyed: runs its on_destroy and frees the instance.
     void on_entity_destroyed(entt::entity e);

@@ -5,9 +5,10 @@
 //
 //   apply_pending()      between frames: collects finished asset loads, hot reload, scene
 //                        switches; true = the renderer must upload render_assets()
-//   fixed_update(step)   once per FixedTimestep step: on_fixed_update
-//   update(dt)           on_start for new instances, on_update, deferred destruction,
-//                        world transforms
+//   fixed_update(step)   once per FixedTimestep step: on_fixed_update, the physics step,
+//                        then the physics callbacks (on_collision, on_trigger_enter, ...)
+//   update(dt, alpha)    physics interpolation (alpha = FixedTimestep::alpha()), on_start
+//                        for new instances, on_update, deferred destruction, world transforms
 //   build_render_world() fills the per-frame RenderWorld (no allocation in steady state)
 //
 // Asynchronous scene loading (Phase 5). A switch (scene.load, a hot reload, the start
@@ -28,6 +29,11 @@
 // A scene that fails to parse is reported in the log; at startup the game then runs an
 // empty scene, on a hot reload or switch the current scene stays. Fixing the file
 // reloads it. Assets that fail to load are logged and their instances are not drawn.
+//
+// Physics (Phase 7): each active scene has a ScenePhysics (engine/physics/). Model
+// colliders ("collider": { "mesh": true }) are cooked on the workers between steps 2
+// and 3 above (CollisionMeshCache), so the swap also waits for them. F3 toggles the
+// physics debug view: physics_debug_lines() then holds the wireframes for the renderer.
 
 #include <cstdint>
 #include <filesystem>
@@ -38,6 +44,8 @@
 
 #include "assets/AssetManager.h"
 #include "ecs/PropertyValue.h"
+#include "physics/CollisionMeshCache.h"
+#include "physics/DebugLines.h"
 #include "platform/FileWatcher.h"
 #include "rendering/RenderWorld.h"
 #include "scene/Scene.h"
@@ -47,6 +55,7 @@ namespace engine {
 
 class Input;
 class JobSystem;
+class ScenePhysics;
 
 struct GameSessionDesc {
     std::filesystem::path game_folder;  // absolute; empty = no game (empty scene, no scripts)
@@ -79,7 +88,8 @@ public:
     // call render_assets_uploaded() afterwards.
     bool apply_pending();
     void fixed_update(double step_seconds);
-    void update(double dt_seconds);
+    // `alpha`: how far the frame is between the last two fixed steps (FixedTimestep::alpha()).
+    void update(double dt_seconds, double alpha = 1.0);
     void build_render_world(RenderWorld& out) const;
 
     // Models and environment of the current scene with their decoded CPU data, for
@@ -109,6 +119,13 @@ public:
     const std::string& scene_path() const { return scene_path_; }
     const ScriptTime& time() const { return time_; }
     const PropertyValue& scene_data() const { return scene_data_; }
+    ScenePhysics* physics() { return physics_.get(); }  // null before the first scene starts
+
+    // Physics debug view (F3): wireframes of the bodies near the camera, rebuilt every
+    // update while it is on; empty while it is off.
+    bool physics_debug_view() const { return physics_debug_view_; }
+    void set_physics_debug_view(bool on) { physics_debug_view_ = on; }
+    const DebugLineList& physics_debug_lines() const { return physics_debug_lines_; }
 
 private:
     // A parsed scene waiting for its assets.
@@ -131,6 +148,9 @@ private:
     void release_assets(Scene& scene);
     EnvironmentHandle acquire_environment(const Scene& scene, std::string_view file);
     void start_scripts();
+    void start_physics();
+    void dispatch_physics_events();
+    void update_physics_debug_lines();
     void handle_file_changes();
     bool current_assets_changed();
 
@@ -154,6 +174,11 @@ private:
     FileWatcher asset_watcher_;
     std::vector<std::filesystem::path> changed_files_;  // reused
     bool reload_scene_ = false;
+
+    CollisionMeshCache collision_meshes_;  // shared across scenes
+    std::unique_ptr<ScenePhysics> physics_;
+    DebugLineList physics_debug_lines_;
+    bool physics_debug_view_ = false;
 };
 
 }  // namespace engine
