@@ -19,7 +19,11 @@
 //   3. swap: once every asset of the new scene has loaded (or failed for good), the
 //      scene is swapped in at a frame boundary: the old scene's scripts get on_destroy,
 //      its asset references are released, the new scene's scripts start.
-// Until the swap the old scene keeps running and rendering. The swap is all at once,
+// With GameSessionDesc::swap_after_upload (the Application), step 3 waits for the
+// renderer: once the assets have loaded, apply_pending() returns true and render_assets()
+// describes the *pending* scene; the swap happens in render_assets_uploaded(), which the
+// application calls when the renderer's asynchronous GPU upload has finished. Until the
+// swap the old scene keeps running and rendering. The swap is all at once,
 // not progressive: scripts' on_start sees a complete scene, nothing pops in, and one
 // renderer upload per switch is easier to schedule than many. scene.loading() and
 // scene.load_progress() report the load for loading screens. A newer request replaces
@@ -59,6 +63,9 @@ struct GameSessionDesc {
     // scene switch completes within one apply_pending().
     JobSystem* jobs = nullptr;
     TranscodeTarget transcode_target = TranscodeTarget::RGBA8;  // from the renderer's device
+    // The swap of a loaded scene waits for render_assets_uploaded() (asynchronous GPU
+    // upload). False: it happens in apply_pending() (tests, tools without a renderer).
+    bool swap_after_upload = false;
 };
 
 class GameSession {
@@ -74,18 +81,25 @@ public:
     void shutdown();
 
     // Between frames: collects finished asset loads, applies file changes (hot reload)
-    // and swaps in a scene whose assets are ready. Returns true if the renderer must
-    // upload render_assets() (new scene, or a hot-reloaded asset of the current one);
-    // call render_assets_uploaded() afterwards.
+    // and swaps in a scene whose assets are ready (or, with swap_after_upload, hands it to
+    // the renderer). Returns true if the renderer must upload render_assets() (new scene,
+    // or a hot-reloaded asset of the current one); call render_assets_uploaded() once that
+    // upload is done. Returns true once per request (render_assets_serial() changes).
     bool apply_pending();
     void fixed_update(double step_seconds);
     void update(double dt_seconds);
     void build_render_world(RenderWorld& out) const;
 
-    // Models and environment of the current scene with their decoded CPU data, for
-    // Renderer::load_scene_assets.
+    // Models and environment with their decoded CPU data, for the renderer's upload: of
+    // the pending scene while it waits for its upload (swap_after_upload), else of the
+    // current scene.
     SceneRenderAssets render_assets() const;
-    // The renderer has uploaded render_assets(): drops the CPU copies of decoded data.
+    // Changes whenever render_assets() describes something new to upload, and when a
+    // scene waiting for its upload is dropped (a newer request): an upload that finishes
+    // under an older serial is stale and must not be reported.
+    std::uint64_t render_assets_serial() const { return serial_; }
+    // The renderer has uploaded render_assets(): swaps in the pending scene that waited
+    // for it (swap_after_upload), then drops the CPU copies of the uploaded data.
     void render_assets_uploaded();
 
     // Loads `path` (relative to the game folder) and waits for its assets (tests and
@@ -119,6 +133,8 @@ private:
         PropertyValue data;
         std::int64_t start_ns = 0;
         std::size_t error_count = 0;
+        bool uploading = false;  // loaded; waiting for render_assets_uploaded()
+        std::vector<std::pair<std::uint32_t, std::uint64_t>> versions;  // what was handed out
     };
 
     bool begin_load(const std::string& path, PropertyValue data);
@@ -133,6 +149,8 @@ private:
     void start_scripts();
     void handle_file_changes();
     bool current_assets_changed();
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> asset_versions(const Scene& scene,
+                                                                        EnvironmentHandle environment) const;
 
     GameSessionDesc desc_;
     std::unique_ptr<Scene> scene_;
@@ -147,8 +165,9 @@ private:
     std::unique_ptr<Pending> pending_;
     std::string overlay_text_;  // hud.text, cleared every frame
     bool started_ = false;
-    // Versions of the current scene's assets at the last upload (asset hot reload).
-    std::vector<std::pair<std::uint32_t, std::uint64_t>> uploaded_versions_;
+    // Versions of the current scene's assets last handed to the renderer (asset hot reload).
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> requested_versions_;
+    std::uint64_t serial_ = 0;
 
     FileWatcher watcher_;
     FileWatcher asset_watcher_;

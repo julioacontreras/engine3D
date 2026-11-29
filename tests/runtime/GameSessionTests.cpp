@@ -91,6 +91,49 @@ TEST_CASE("Scene switching from Lua happens between frames; a broken scene keeps
     REQUIRE(session.scene().name == "B");
 }
 
+TEST_CASE("With swap_after_upload the swap waits for the renderer's upload", "[session]") {
+    test::TempGameFolder game;
+    write_game(game);
+    GameSession session;
+    GameSessionDesc desc;
+    desc.game_folder = game.path();
+    desc.start_scene = "scenes/a.json";
+    desc.hot_reload = false;
+    desc.swap_after_upload = true;
+    REQUIRE(session.init(desc));
+    REQUIRE(session.scene().name == "A");
+    session.render_assets_uploaded();
+
+    for (int frame = 0; frame < 2; ++frame) {
+        REQUIRE_FALSE(session.apply_pending());
+        session.update(1.0 / 60.0);
+    }
+    // B has loaded: the renderer is asked to upload it while A keeps running.
+    const std::uint64_t before = session.render_assets_serial();
+    REQUIRE(session.apply_pending());
+    const std::uint64_t upload_b = session.render_assets_serial();
+    REQUIRE(upload_b != before);
+    REQUIRE(session.scene().name == "A");
+    REQUIRE(session.loading());
+    REQUIRE(session.render_assets().models.size() == 1);  // B's assets, not A's two
+    REQUIRE_FALSE(session.apply_pending());              // asked once per request
+    REQUIRE(session.render_assets_serial() == upload_b);
+    session.update(1.0 / 60.0);
+    REQUIRE(session.scene().name == "A");
+
+    // A newer request replaces B before its upload finished: B's upload is stale.
+    session.request_scene("scenes/a.json");
+    REQUIRE(session.apply_pending());
+    REQUIRE(session.render_assets_serial() != upload_b);
+    REQUIRE(session.render_assets().models.size() == 2);
+    REQUIRE(session.scene().name == "A");
+    session.render_assets_uploaded();  // the upload of the newest request finished: swap
+    REQUIRE(session.scene().name == "A");
+    REQUIRE_FALSE(session.loading());
+    REQUIRE(session.scene_path() == "scenes/a.json");
+    REQUIRE_FALSE(session.apply_pending());
+}
+
 TEST_CASE("A start scene that fails leaves an empty scene running", "[session]") {
     test::TempGameFolder game;
     write_game(game);

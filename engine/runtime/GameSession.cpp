@@ -181,6 +181,7 @@ bool GameSession::begin_load(const std::string& path, PropertyValue data) {
 
 void GameSession::drop_pending() {
     if (!pending_) return;
+    if (pending_->uploading) ++serial_;  // the renderer's upload of it is stale
     release_assets(*pending_->scene);
     assets_.release_environment(pending_->environment);
     pending_.reset();
@@ -190,6 +191,7 @@ void GameSession::drop_pending() {
 void GameSession::activate_pending() {
     ENGINE_PROFILE_FUNCTION();
     std::unique_ptr<Pending> p = std::move(pending_);
+    const bool uploaded = p->uploading;
     scripts_.shutdown();  // on_destroy for the old scene's instances
     release_assets(*scene_);
     assets_.release_environment(environment_);
@@ -203,6 +205,7 @@ void GameSession::activate_pending() {
     time_.frame = 0;
     start_scripts();
     started_ = true;
+    requested_versions_ = uploaded ? std::move(p->versions) : asset_versions(*scene_, environment_);
     ENGINE_LOG_INFO("Scene {} active {:.1f} ms after the request: {} entities, {} models ({} assets alive, {:.1f} MB "
                     "decoded data waiting for upload), {} scripts{}",
                     scene_path_, ns_to_ms(Clock::now_ns() - p->start_ns), scene_->entity_count(),
@@ -270,9 +273,23 @@ void GameSession::handle_file_changes() {
     }
 }
 
+std::vector<std::pair<std::uint32_t, std::uint64_t>> GameSession::asset_versions(const Scene& scene,
+                                                                                 EnvironmentHandle environment) const {
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> out;
+    for (auto [e, m] : scene.registry().view<const MeshRenderer>().each()) {
+        (void)e;
+        const AssetSlot* s = assets_.model(m.handle);
+        if (s == nullptr) continue;
+        const bool listed = std::any_of(out.begin(), out.end(), [&](const auto& v) { return v.first == m.handle.index; });
+        if (!listed) out.emplace_back(m.handle.index, s->version);
+    }
+    if (const AssetSlot* s = assets_.environment(environment)) out.emplace_back(environment.index, s->version);
+    return out;
+}
+
 bool GameSession::current_assets_changed() {
     // An asset hot reload finished for a model or the environment of the current scene.
-    for (const auto& [index, version] : uploaded_versions_) {
+    for (const auto& [index, version] : requested_versions_) {
         if (index < assets_.slots().size() && assets_.slots()[index].version != version) return true;
     }
     return false;
@@ -293,14 +310,30 @@ bool GameSession::apply_pending() {
         ENGINE_LOG_INFO("Hot reload: {} changed; reloading the scene", scene_path_);
         begin_load(scene_path_, scene_data_);  // the data the scene started with
     }
+    if (pending_ && pending_->uploading) return false;  // waiting for the renderer's upload
     if (pending_) {
         assets_.update();  // inline loads (no job system) finished in begin_load
         if (assets_.settled(pending_models(), std::span(&pending_->environment, 1))) {
-            activate_pending();
+            ++serial_;
+            if (!desc_.swap_after_upload) {
+                activate_pending();
+                return true;
+            }
+            // Loaded: the renderer uploads it while the current scene keeps running; the
+            // swap happens in render_assets_uploaded().
+            pending_->uploading = true;
+            pending_->versions = asset_versions(*pending_->scene, pending_->environment);
+            ENGINE_LOG_INFO("Scene {} loaded {:.1f} ms after the request; uploading to the GPU", pending_->path,
+                            ns_to_ms(Clock::now_ns() - pending_->start_ns));
             return true;
         }
     }
-    return started_ && current_assets_changed();
+    if (started_ && current_assets_changed()) {
+        requested_versions_ = asset_versions(*scene_, environment_);
+        ++serial_;
+        return true;
+    }
+    return false;
 }
 
 void GameSession::fixed_update(double step_seconds) {
@@ -375,11 +408,14 @@ void GameSession::build_render_world(RenderWorld& out) const {
 }
 
 SceneRenderAssets GameSession::render_assets() const {
+    const bool pending = pending_ && pending_->uploading;
+    const Scene& scene = pending ? *pending_->scene : *scene_;
+    const EnvironmentHandle environment = pending ? pending_->environment : environment_;
     SceneRenderAssets a;
     // Models in the order the scene's entities first use them, so "the first model" is
     // the first mesh_renderer in the file.
     std::vector<std::pair<std::uint64_t, std::uint32_t>> first_use;
-    for (auto [e, m, id] : scene_->registry().view<const MeshRenderer, const EntityId>().each()) {
+    for (auto [e, m, id] : scene.registry().view<const MeshRenderer, const EntityId>().each()) {
         (void)e;
         if (!m.handle.valid()) continue;
         bool found = false;
@@ -397,28 +433,24 @@ SceneRenderAssets GameSession::render_assets() const {
         if (m == nullptr) continue;  // version 0 = failed to load (reported): the renderer skips it
         a.models.push_back({index, m->absolute, m->version, m->model});
     }
-    if (const AssetSlot* env = assets_.environment(environment_)) {
+    if (const AssetSlot* env = assets_.environment(environment)) {
         a.environment.hdri = env->absolute;
         a.environment.rotation_degrees = env->rotation_degrees;
         a.environment.version = env->version;
         a.environment.data = env->environment;
     }
-    if (const auto env = scene_->registry().view<const EnvironmentSettings>(); !env.empty()) {
-        a.environment.exposure_ev = scene_->registry().get<const EnvironmentSettings>(env.front()).exposure_ev;
+    if (const auto env = scene.registry().view<const EnvironmentSettings>(); !env.empty()) {
+        a.environment.exposure_ev = scene.registry().get<const EnvironmentSettings>(env.front()).exposure_ev;
     }
     return a;
 }
 
 void GameSession::render_assets_uploaded() {
-    uploaded_versions_.clear();
-    for (auto [e, m] : scene_->registry().view<const MeshRenderer>().each()) {
-        (void)e;
-        if (const AssetSlot* s = assets_.model(m.handle)) uploaded_versions_.emplace_back(m.handle.index, s->version);
+    if (pending_ && pending_->uploading) activate_pending();  // the swap waited for the upload
+    // CPU copies of what the renderer now holds (a newer version still needs its data).
+    for (const auto& [index, version] : requested_versions_) {
+        if (index < assets_.slots().size() && assets_.slots()[index].version == version) assets_.release_cpu_data(index);
     }
-    if (const AssetSlot* s = assets_.environment(environment_)) {
-        uploaded_versions_.emplace_back(environment_.index, s->version);
-    }
-    for (const auto& [index, version] : uploaded_versions_) assets_.release_cpu_data(index);
 }
 
 }  // namespace engine

@@ -63,6 +63,7 @@ bool Application::init(const ApplicationConfig& config) {
         sd.set_mouse_captured = [this](bool on) { return window_.set_relative_mouse_mode(on); };
         sd.fixed_step_seconds = fixed_.step_seconds();
         sd.jobs = &jobs_;
+        sd.swap_after_upload = true;  // the swap waits for the renderer's asynchronous upload
         if (renderer_) sd.transcode_target = renderer_->texture_transcode_target();
         session_->init(sd);
     }
@@ -201,6 +202,29 @@ void Application::upload_scene_assets() {
     session_->render_assets_uploaded();
 }
 
+void Application::begin_scene_upload() {
+    if (!renderer_) {
+        session_->render_assets_uploaded();
+        return;
+    }
+    renderer_->begin_scene_upload(session_->render_assets());
+    upload_serial_ = session_->render_assets_serial();
+    upload_in_flight_ = true;
+}
+
+void Application::poll_scene_upload() {
+    if (!upload_in_flight_ || !renderer_->update_scene_upload()) return;
+    upload_in_flight_ = false;
+    if (session_->render_assets_serial() != upload_serial_) {
+        // The scene it was for was replaced by a newer request; that one's upload follows
+        // (and reuses what this one uploaded).
+        ENGINE_LOG_DEBUG("Scene upload finished for a request that was replaced; not swapping");
+        return;
+    }
+    renderer_->commit_scene_upload();
+    session_->render_assets_uploaded();  // swaps the scene in: this frame draws it
+}
+
 void Application::run_startup_phase() {
     // Loading the start scene: the window is hidden, the loop only keeps the app responsive.
     const std::int64_t start = Clock::now_ns();
@@ -279,10 +303,11 @@ int Application::run() {
         const std::int64_t t_scene = Clock::now_ns();
         {
             ENGINE_PROFILE_SCOPE("Scene and scripts");
-            // Callbacks from jobs, then scene changes: finished loads, hot reload, and the swap
-            // to a scene whose assets are ready (the renderer's upload still blocks here).
+            // Callbacks from jobs, then scene changes: finished loads and hot reload start an
+            // asynchronous GPU upload; the swap happens once the GPU has finished it.
             jobs_.run_main_thread_tasks();
-            if (session_->apply_pending()) upload_scene_assets();
+            if (session_->apply_pending()) begin_scene_upload();
+            poll_scene_upload();
             const std::uint32_t steps = fixed_.advance(timer_.delta_ns());
             for (std::uint32_t i = 0; i < steps; ++i) session_->fixed_update(fixed_.step_seconds());
             session_->update(timer_.delta_seconds());

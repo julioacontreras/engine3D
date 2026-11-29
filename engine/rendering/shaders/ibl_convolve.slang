@@ -16,6 +16,7 @@ struct IblParams
 {
     uint4 sizes;   // x output face size, y source face size (or width), z sample count, w source mip count
     float4 values; // x roughness
+    uint4 region;  // cube passes: x face, y first row (the precomputation runs in bands over frames)
 };
 
 [[vk::binding(0)]] ConstantBuffer<IblParams> params : register(b0);
@@ -30,8 +31,9 @@ struct IblParams
 void irradianceMain(uint3 id : SV_DispatchThreadID)
 {
     uint size = params.sizes.x;
-    if (id.x >= size || id.y >= size) return;
-    float3 n = cubeDirection(id.z, (float2(id.xy) + 0.5) / float(size));
+    uint3 p = uint3(id.x, id.y + params.region.y, params.region.x);
+    if (p.x >= size || p.y >= size) return;
+    float3 n = cubeDirection(p.z, (float2(p.xy) + 0.5) / float(size));
     float3 t, b;
     basis(n, t, b);
     uint count = params.sizes.z;
@@ -47,7 +49,7 @@ void irradianceMain(uint3 id : SV_DispatchThreadID)
         sum += environment.SampleLevel(linearSampler, dir, lod).rgb;
     }
     // Mean of cosine-distributed radiance = E / pi; Lambert diffuse = albedo * this.
-    cubeOut[id] = float4(sum / float(count), 1.0);
+    cubeOut[p] = float4(sum / float(count), 1.0);
 }
 
 // ---- Specular prefiltering -------------------------------------------------------------------
@@ -56,15 +58,16 @@ void irradianceMain(uint3 id : SV_DispatchThreadID)
 void prefilterMain(uint3 id : SV_DispatchThreadID)
 {
     uint size = params.sizes.x;
-    if (id.x >= size || id.y >= size) return;
-    float3 n = cubeDirection(id.z, (float2(id.xy) + 0.5) / float(size));
+    uint3 p = uint3(id.x, id.y + params.region.y, params.region.x);
+    if (p.x >= size || p.y >= size) return;
+    float3 n = cubeDirection(p.z, (float2(p.xy) + 0.5) / float(size));
     float roughness = params.values.x;
     float maxLod = float(params.sizes.w - 1);
     if (roughness <= 0.0)
     {
         // Mirror reflection: the source at the matching resolution.
         float lod = clamp(log2(float(params.sizes.y) / float(size)), 0.0, maxLod);
-        cubeOut[id] = float4(environment.SampleLevel(linearSampler, n, lod).rgb, 1.0);
+        cubeOut[p] = float4(environment.SampleLevel(linearSampler, n, lod).rgb, 1.0);
         return;
     }
     float a = max(roughness * roughness, kMinRoughness * kMinRoughness);
@@ -89,6 +92,6 @@ void prefilterMain(uint3 id : SV_DispatchThreadID)
         sum += environment.SampleLevel(linearSampler, l, lod).rgb * nol;
         weight += nol;
     }
-    cubeOut[id] = float4(sum / max(weight, 1e-6), 1.0);
+    cubeOut[p] = float4(sum / max(weight, 1e-6), 1.0);
 }
 

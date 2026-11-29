@@ -12,6 +12,7 @@ struct IblParams
 {
     uint4 sizes;   // x output face size, y source face size (or width), z sample count, w source mip count
     float4 values; // x roughness
+    uint4 region;  // cube passes: x face, y first row (the precomputation runs in bands over frames)
 };
 
 [[vk::binding(0)]] ConstantBuffer<IblParams> params : register(b0);

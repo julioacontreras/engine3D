@@ -12,6 +12,7 @@
 
 #include "core/Log.h"
 #include "core/Profiler.h"
+#include "core/Time.h"
 #include "platform/FileSystem.h"
 #include "platform/Input.h"
 #include "platform/Window.h"
@@ -29,6 +30,19 @@ struct TriangleVertex {
 };
 
 constexpr std::size_t kUniformBytesPerFrame = 256 * 1024;
+// Per-frame budgets of a scene upload (see README "Asynchronous scene upload"). CPU: main-
+// thread time for resource creation and copies into the staging ring; bytes: staged per
+// frame; GPU: IBL precomputation work submitted per frame, in samples (texels x samples per
+// texel), sized from the frame's GPU headroom (smoothed frame interval - GPU frame time -
+// 1 ms margin, clamped to 0.3-2.5 ms) at kIblMsPerSample. Measured on the M3 Pro: 0.1-0.2 ns
+// per sample when the GPU runs it alone (GPU times of background work that overlaps frames
+// read 2-5x higher, so they are not used to adapt the estimate). README "Asynchronous scene
+// upload".
+constexpr double kUploadCpuBudgetMs = 2.0;
+constexpr std::size_t kUploadBytesPerFrame = 24u << 20;
+constexpr double kIblMsPerSample = 2e-7;
+constexpr double kIblMinGpuMs = 0.3, kIblMaxGpuMs = 2.5, kIblMarginMs = 1.0;
+constexpr std::size_t kStagingRingBytes = 64u << 20;
 constexpr float kPi = 3.14159265358979f;
 
 // Default sun when neither the environment nor the model provides one.
@@ -184,6 +198,8 @@ bool Renderer::init(Window& window, const RendererDesc& desc) {
     if (!create_shadow_map()) return false;
     if (!create_pipelines()) return false;
     if (!create_default_textures()) return false;
+    if (!uploads_.init(*device_, kStagingRingBytes)) return false;
+    if (!ibl_.create(*device_)) return false;
     if (!create_render_targets(sd.width, sd.height)) return false;
     if (!overlay_.init(*device_, output_format_, rhi::Format::Undefined, scale)) {
         ENGINE_LOG_ERROR("Debug overlay initialization failed");
@@ -226,7 +242,12 @@ void Renderer::shutdown() {
     overlay_.shutdown();
     uniforms_.shutdown(*device_);
     instance_ring_.shutdown(*device_);
+    uploads_.shutdown();  // waits for background work
+    for (StagedModel& m : upload_.staged) unload_model(m.model);
+    upload_.env.shutdown(*device_);
+    upload_ = SceneUpload{};
     environment_.shutdown(*device_);
+    ibl_.destroy(*device_);
     for (GpuModel& m : models_) unload_model(m);
     models_.clear();
     destroy_render_targets();
@@ -619,24 +640,34 @@ TranscodeTarget Renderer::texture_transcode_target() const {
                                    device_->supports_format(rhi::Format::BC7Srgb));
 }
 
-bool Renderer::load_environment(const RenderEnvironment& env) {
+bool Renderer::begin_environment(const RenderEnvironment& env) {
     ENGINE_PROFILE_FUNCTION();
+    SceneUpload& u = upload_;
     // The asset pipeline decoded, rotated and sun-extracted the image on a worker thread.
     // Without data (renderer init before any scene, or a missing file): the built-in sky,
     // which is small enough to prepare here.
-    EnvironmentData fallback;
-    const EnvironmentData* data = env.data.get();
-    if (data == nullptr) {
+    u.env_data = env.data;
+    if (!u.env_data) {
         if (!env.hdri.empty()) {
             ENGINE_LOG_WARN("Environment {}: no decoded data; using the built-in sky", env.hdri.string());
         }
         std::string warning;
-        prepare_environment({}, env.rotation_degrees, fallback, warning);
-        data = &fallback;
+        u.env_fallback = EnvironmentData{};
+        prepare_environment({}, env.rotation_degrees, u.env_fallback, warning);
     }
-    environment_label_ = data->label;
-    const ImageRgbF& image = data->image;
-    const SunEstimate& sun = data->sun;
+    const EnvironmentData& data = u.env_data ? *u.env_data : u.env_fallback;
+    u.env_path = env.hdri;
+    u.env_rotation = env.rotation_degrees;
+    u.env_version = env.version;
+    u.has_env = true;
+    return u.env.begin(*device_, ibl_, data.image, uploads_, next_owner_++);
+}
+
+// The committed environment's sun and labels (commit_scene_upload).
+void Renderer::apply_environment_lighting() {
+    const EnvironmentData& data = upload_.env_data ? *upload_.env_data : upload_.env_fallback;
+    environment_label_ = data.label;
+    const SunEstimate& sun = data.sun;
     if (sun.found) {
         sun_direction_ = sun.direction;
         sun_illuminance_ = sun.illuminance;
@@ -657,11 +688,9 @@ bool Renderer::load_environment(const RenderEnvironment& env) {
     env_sun_direction_ = sun_direction_;
     env_sun_illuminance_ = sun_illuminance_;
     env_sky_luminance_ = sun.sky_luminance;
-
-    return environment_.init(*device_, image);
 }
 
-bool Renderer::load_model(const RenderModelAsset& asset, GpuModel& out) {
+bool Renderer::prepare_model_tables(const RenderModelAsset& asset, StagedModel& staged) {
     ENGINE_PROFILE_FUNCTION();
     if (!asset.data) {
         if (asset.version == 0) return false;  // the asset failed to load; the asset manager logged why
@@ -669,45 +698,20 @@ bool Renderer::load_model(const RenderModelAsset& asset, GpuModel& out) {
                          asset.path.string(), asset.version);
         return false;
     }
+    staged.data = asset.data;
+    staged.owner = next_owner_++;
     const ModelData& model = *asset.data;
+    GpuModel& out = staged.model;
     const TranscodeTarget transcode_target = texture_transcode_target();
     out.id = asset.id;
     out.path = asset.path;
     out.version = asset.version;
     out.label = asset.path.filename().string();
+    out.textures.assign(model.textures.size(), {});  // created by create_next_model_resource
 
-    rhi::BufferDesc vb;
-    vb.size = model.vertices.size() * sizeof(MeshVertex);
-    vb.usage = rhi::BufferUsage::Vertex;
-    vb.debug_name = "Model vertices";
-    out.vertex_buffer = device_->create_buffer(vb, model.vertices.data());
-    rhi::BufferDesc ib;
-    ib.size = model.indices.size() * sizeof(std::uint32_t);
-    ib.usage = rhi::BufferUsage::Index;
-    ib.debug_name = "Model indices";
-    out.index_buffer = device_->create_buffer(ib, model.indices.data());
-    if (!out.vertex_buffer.valid() || !out.index_buffer.valid()) return false;
-
-    out.textures.reserve(model.textures.size());
     std::uint32_t compressed = 0;
     for (const TextureData& t : model.textures) {
         if (rhi::format_is_compressed(t.format)) ++compressed;
-        rhi::TextureHandle h;
-        if (t.format != rhi::Format::Undefined && !t.mips.empty()) {
-            rhi::TextureDesc td;
-            td.width = t.width;
-            td.height = t.height;
-            td.mip_levels = static_cast<std::uint32_t>(t.mips.size());
-            td.format = t.format;
-            td.usage = rhi::TextureUsage::Sampled;
-            td.debug_name = "Material texture";
-            std::vector<rhi::TextureMipData> mips;
-            mips.reserve(t.mips.size());
-            for (const auto& mip : t.mips) mips.push_back({mip.data(), 0});
-            h = device_->create_texture(td, mips);
-            if (h.valid()) out.texture_bytes += t.byte_size();
-        }
-        out.textures.push_back(h);  // invalid = decode/upload failed: the default is used
     }
     const auto total = static_cast<std::uint32_t>(model.textures.size());
     if (compressed == total && total > 0) {
@@ -719,36 +723,23 @@ bool Renderer::load_model(const RenderModelAsset& asset, GpuModel& out) {
                             transcode_name(transcode_target);
     }
 
-    // Materials: uniform data in one GPU buffer, 256-byte aligned slots.
+    // Materials: uniform data in one GPU buffer, 256-byte aligned slots. Texture handles
+    // are filled in by resolve_materials() once the textures exist.
     const std::size_t align = device_->uniform_buffer_alignment();
-    std::vector<std::uint8_t> material_data(model.materials.size() * align, 0);
+    staged.material_data.assign(model.materials.size() * align, 0);
     out.materials.reserve(model.materials.size());
     for (std::size_t i = 0; i < model.materials.size(); ++i) {
         const ModelMaterial& m = model.materials[i];
-        auto pick = [&](const std::optional<std::uint32_t>& slot, rhi::TextureHandle fallback) {
-            return slot && out.textures[*slot].valid() ? out.textures[*slot] : fallback;
-        };
         GpuMaterial g;
-        g.base_color = pick(m.base_color, white_srgb_);
-        g.metallic_roughness = pick(m.metallic_roughness, white_linear_);
-        g.normal = pick(m.normal, flat_normal_);
-        g.occlusion = pick(m.occlusion, white_linear_);
-        g.emissive = pick(m.emissive, white_srgb_);
         g.uniform_offset = i * align;
         g.masked = m.alpha_mode != AlphaMode::Opaque;  // BLEND is alpha-tested for now
         gpu::MaterialData d;
         d.base_color_factor = m.base_color_factor;
         d.emissive_factor = glm::vec4(m.emissive_factor, m.alpha_mode == AlphaMode::Mask ? m.alpha_cutoff : 0.5f);
         d.params = glm::vec4(m.metallic_factor, m.roughness_factor, m.normal_scale, m.occlusion_strength);
-        std::memcpy(&material_data[i * align], &d, sizeof(d));
+        std::memcpy(&staged.material_data[i * align], &d, sizeof(d));
         out.materials.push_back(g);
     }
-    rhi::BufferDesc mb;
-    mb.size = material_data.size();
-    mb.usage = rhi::BufferUsage::Uniform;
-    mb.debug_name = "Materials";
-    out.material_buffer = device_->create_buffer(mb, material_data.data());
-    if (!out.material_buffer.valid()) return false;
 
     out.items.reserve(model.primitives.size());
     for (const ModelPrimitive& p : model.primitives) {
@@ -826,6 +817,81 @@ bool Renderer::load_model(const RenderModelAsset& asset, GpuModel& out) {
     return true;
 }
 
+bool Renderer::create_next_model_resource(StagedModel& staged) {
+    if (staged.prepared || staged.failed) return false;
+    const ModelData& model = *staged.data;
+    GpuModel& out = staged.model;
+    if (staged.next_resource == 0) {
+        // Buffers (GpuOnly), filled through the staging ring.
+        rhi::BufferDesc vb;
+        vb.size = model.vertices.size() * sizeof(MeshVertex);
+        vb.usage = rhi::BufferUsage::Vertex | rhi::BufferUsage::CopyDst;
+        vb.debug_name = "Model vertices";
+        out.vertex_buffer = device_->create_buffer(vb);
+        rhi::BufferDesc ib;
+        ib.size = model.indices.size() * sizeof(std::uint32_t);
+        ib.usage = rhi::BufferUsage::Index | rhi::BufferUsage::CopyDst;
+        ib.debug_name = "Model indices";
+        out.index_buffer = device_->create_buffer(ib);
+        rhi::BufferDesc mb;
+        mb.size = staged.material_data.size();
+        mb.usage = rhi::BufferUsage::Uniform | rhi::BufferUsage::CopyDst;
+        mb.debug_name = "Materials";
+        out.material_buffer = device_->create_buffer(mb);
+        if (!out.vertex_buffer.valid() || !out.index_buffer.valid() || !out.material_buffer.valid()) {
+            staged.failed = true;
+            return false;
+        }
+        uploads_.enqueue_buffer(staged.owner, out.vertex_buffer, model.vertices.data(), vb.size);
+        uploads_.enqueue_buffer(staged.owner, out.index_buffer, model.indices.data(), ib.size);
+        uploads_.enqueue_buffer(staged.owner, out.material_buffer, staged.material_data.data(), mb.size);
+    } else {
+        const std::uint32_t i = staged.next_resource - 1;
+        const TextureData& t = model.textures[i];
+        if (t.format != rhi::Format::Undefined && !t.mips.empty() && t.mips.size() <= UploadQueue::kMaxMips) {
+            rhi::TextureDesc td;
+            td.width = t.width;
+            td.height = t.height;
+            td.mip_levels = static_cast<std::uint32_t>(t.mips.size());
+            td.format = t.format;
+            td.usage = rhi::TextureUsage::Sampled;
+            td.debug_name = "Material texture";
+            const rhi::TextureHandle h = device_->create_texture(td);
+            if (h.valid()) {
+                std::array<const void*, UploadQueue::kMaxMips> mips{};
+                for (std::size_t m = 0; m < t.mips.size(); ++m) mips[m] = t.mips[m].data();
+                uploads_.enqueue_texture(staged.owner, h, t.format, t.width, t.height,
+                                         std::span<const void* const>(mips.data(), t.mips.size()));
+                out.texture_bytes += t.byte_size();
+            }
+            out.textures[i] = h;  // invalid = decode/upload failed: the default is used
+        }
+    }
+    ++staged.next_resource;
+    if (staged.next_resource > model.textures.size()) staged.prepared = true;
+    return true;
+}
+
+void Renderer::resolve_materials(GpuModel& out) {
+    const ModelData* model = nullptr;
+    for (const StagedModel& s : upload_.staged) {
+        if (&s.model == &out) model = s.data.get();
+    }
+    if (model == nullptr) return;
+    for (std::size_t i = 0; i < out.materials.size(); ++i) {
+        const ModelMaterial& m = model->materials[i];
+        auto pick = [&](const std::optional<std::uint32_t>& slot, rhi::TextureHandle fallback) {
+            return slot && *slot < out.textures.size() && out.textures[*slot].valid() ? out.textures[*slot] : fallback;
+        };
+        GpuMaterial& g = out.materials[i];
+        g.base_color = pick(m.base_color, white_srgb_);
+        g.metallic_roughness = pick(m.metallic_roughness, white_linear_);
+        g.normal = pick(m.normal, flat_normal_);
+        g.occlusion = pick(m.occlusion, white_linear_);
+        g.emissive = pick(m.emissive, white_srgb_);
+    }
+}
+
 bool Renderer::create_triangle() {
     if (triangle_buffer_.valid()) return true;
     const std::array<TriangleVertex, 3> verts = {{
@@ -880,23 +946,159 @@ void Renderer::update_model_labels() {
     overlay_info_.texture_memory_mb = static_cast<double>(texture_bytes_) / (1024.0 * 1024.0);
 }
 
-bool Renderer::load_scene_assets(const SceneRenderAssets& assets) {
-    ENGINE_PROFILE_FUNCTION();
-    if (!device_) return false;
-    device_->wait_idle();  // scene load: nothing may still use the resources we replace
+// ---- Asynchronous scene upload ---------------------------------------------------------------
 
-    const RenderEnvironment& env = assets.environment;
-    if (!environment_loaded_ || env.hdri != environment_path_ || env.rotation_degrees != environment_rotation_ ||
-        env.version != environment_version_) {
-        environment_.shutdown(*device_);
-        if (!load_environment(env)) return false;
-        environment_loaded_ = true;
-        environment_path_ = env.hdri;
-        environment_rotation_ = env.rotation_degrees;
-        environment_version_ = env.version;
+void Renderer::drop_staged(StagedModel& m) {
+    uploads_.cancel(m.owner);
+    unload_model(m.model);
+    m = StagedModel{};
+}
+
+void Renderer::begin_scene_upload(const SceneRenderAssets& assets) {
+    ENGINE_PROFILE_FUNCTION();
+    if (!device_) return;
+    SceneUpload& u = upload_;
+    const bool replacing = u.active;
+    u.active = true;
+    u.assets = assets;
+    u.start_ns = replacing ? u.start_ns : Clock::now_ns();
+    if (!replacing) {
+        u.frames = 0;
+        u.bytes = 0;
+        u.worst_frame_ms = 0.0;
     }
 
-    // Models: keep those whose file is unchanged, load new ones, release the rest.
+    // Environment: keep the active one, or the one already being precomputed, when the
+    // request names the same (hdri, rotation, version).
+    const RenderEnvironment& env = assets.environment;
+    const bool active_env = environment_loaded_ && env.hdri == environment_path_ &&
+                            env.rotation_degrees == environment_rotation_ && env.version == environment_version_;
+    const bool staged_env = u.has_env && env.hdri == u.env_path && env.rotation_degrees == u.env_rotation &&
+                            env.version == u.env_version;
+    if (u.has_env && (active_env || !staged_env)) {
+        uploads_.cancel(u.env.owner());  // its source copy reads env_data, released below
+        u.env.shutdown(*device_);
+        u.has_env = false;
+        u.env_data.reset();
+    }
+    if (!active_env && !staged_env && !begin_environment(env)) {
+        ENGINE_LOG_ERROR("Environment upload could not start; keeping the current environment");
+        uploads_.cancel(u.env.owner());
+        u.env.shutdown(*device_);
+        u.has_env = false;
+    }
+
+    // Models: those the renderer holds (active or staged) at the same (path, version) are
+    // kept; staged ones the request no longer uses are dropped; the rest are staged.
+    auto same = [](const GpuModel& m, const RenderModelAsset& a) { return m.path == a.path && m.version == a.version; };
+    for (StagedModel& m : u.staged) {
+        const bool wanted = std::any_of(assets.models.begin(), assets.models.end(),
+                                        [&](const RenderModelAsset& a) { return same(m.model, a); });
+        if (!wanted) drop_staged(m);
+    }
+    std::erase_if(u.staged, [](const StagedModel& m) { return m.owner == 0; });
+    std::size_t total_items = 0;
+    for (const RenderModelAsset& a : assets.models) {
+        const bool held = std::any_of(models_.begin(), models_.end(), [&](const GpuModel& m) {
+            return m.vertex_buffer.valid() && same(m, a);
+        }) || std::any_of(u.staged.begin(), u.staged.end(), [&](const StagedModel& m) { return same(m.model, a); });
+        if (held) continue;
+        StagedModel m;
+        if (prepare_model_tables(a, m)) {
+            total_items += m.model.items.size();
+            u.staged.push_back(std::move(m));
+        }
+    }
+    for (const GpuModel& m : models_) total_items += m.items.size();
+    // Draw lists: room for every item of every model a few times over before any growth
+    // (allocates here, at load time, not in the frame loop).
+    const std::size_t draws = std::max(kInitialDraws, total_items * 4);
+    main_draws_.reserve(draws);
+    for (auto& list : shadow_draws_) list.reserve(draws);
+    if (assets.models.empty() && !create_triangle()) ENGINE_LOG_ERROR("Test triangle creation failed");
+
+    std::size_t new_textures = 0;
+    for (const StagedModel& m : u.staged) new_textures += m.model.textures.size();
+    ENGINE_LOG_INFO("Scene upload {}: {} new models ({} textures), environment {}", replacing ? "replaced" : "started",
+                    u.staged.size(), new_textures,
+                    u.has_env ? "new" : "unchanged");
+}
+
+bool Renderer::advance_scene_upload(bool blocking) {
+    SceneUpload& u = upload_;
+    if (!u.active) return false;
+    const std::int64_t start = Clock::now_ns();
+    const std::int64_t deadline = blocking ? std::numeric_limits<std::int64_t>::max()
+                                           : start + static_cast<std::int64_t>(kUploadCpuBudgetMs * 1e6);
+    const std::size_t max_bytes = blocking ? std::numeric_limits<std::size_t>::max() : kUploadBytesPerFrame;
+    uploads_.poll();
+
+    // Copies first (they keep the staging ring busy), then the next resources to create.
+    std::size_t copied = 0;
+    while (true) {
+        copied += uploads_.pump(deadline, max_bytes - copied);
+        if (uploads_.has_tasks() || copied >= max_bytes || Clock::now_ns() >= deadline) break;
+        bool created = false;
+        for (StagedModel& m : u.staged) {
+            if (create_next_model_resource(m)) {
+                created = true;
+                break;
+            }
+        }
+        if (!created) break;
+    }
+    u.bytes += copied;
+
+    if (u.has_env && !u.env.recorded()) {
+        const double headroom = smoothed_interval_ms_ - smoothed_gpu_ms_ - kIblMarginMs;
+        const double gpu_ms = std::clamp(headroom, kIblMinGpuMs, kIblMaxGpuMs);
+        u.env.record(uploads_, ibl_, blocking ? 1e15 : gpu_ms / kIblMsPerSample);
+    }
+    uploads_.submit();
+    ++u.frames;
+    u.worst_frame_ms = std::max(u.worst_frame_ms, ns_to_ms(Clock::now_ns() - start));
+
+    // Done when every resource exists, every copy and dispatch is recorded and the GPU
+    // has finished them.
+    for (const StagedModel& m : u.staged) {
+        if (!m.prepared && !m.failed) return false;
+    }
+    if (u.has_env && !u.env.recorded()) return false;
+    if (!uploads_.idle()) return false;
+    if (u.has_env) u.env.finish(*device_);
+    return true;
+}
+
+bool Renderer::update_scene_upload() {
+    ENGINE_PROFILE_SCOPE("Scene upload");
+    return advance_scene_upload(false);
+}
+
+void Renderer::commit_scene_upload() {
+    ENGINE_PROFILE_FUNCTION();
+    SceneUpload& u = upload_;
+    if (!u.active) return;
+    if (u.has_env && !u.env.ready()) {
+        ENGINE_LOG_ERROR("commit_scene_upload before the upload finished; ignored");
+        return;
+    }
+    const SceneRenderAssets& assets = u.assets;
+
+    if (u.has_env) {
+        // The previous environment's textures may still be read by frames in flight; the
+        // RHI keeps them alive until those finish.
+        environment_.shutdown(*device_);
+        environment_ = std::move(u.env);
+        environment_loaded_ = true;
+        environment_path_ = u.env_path;
+        environment_rotation_ = u.env_rotation;
+        environment_version_ = u.env_version;
+        apply_environment_lighting();
+        u.has_env = false;
+    }
+
+    // Models, in the request's order: active ones kept, staged ones moved in, the rest
+    // released.
     std::vector<GpuModel> next;
     next.reserve(assets.models.size());
     for (const RenderModelAsset& a : assets.models) {
@@ -909,29 +1111,34 @@ bool Renderer::load_scene_assets(const SceneRenderAssets& assets) {
             models_.erase(kept);
             continue;
         }
-        GpuModel m;
-        if (load_model(a, m)) {
-            next.push_back(std::move(m));
-        } else {
-            unload_model(m);
+        auto staged = std::find_if(u.staged.begin(), u.staged.end(), [&](const StagedModel& m) {
+            return m.model.path == a.path && m.model.version == a.version;
+        });
+        if (staged == u.staged.end()) continue;  // failed to load: not drawn
+        if (staged->failed) {
+            ENGINE_LOG_ERROR("Model {}: GPU resource creation failed; its instances are not drawn",
+                             staged->model.label);
+            drop_staged(*staged);
+            continue;
         }
+        resolve_materials(staged->model);
+        staged->model.id = a.id;
+        next.push_back(std::move(staged->model));
+        staged->model = GpuModel{};
     }
     for (GpuModel& m : models_) unload_model(m);
     models_ = std::move(next);
+    for (StagedModel& m : u.staged) {
+        if (m.model.vertex_buffer.valid()) drop_staged(m);  // staged twice in one request
+    }
+    u.staged.clear();
 
     model_slot_.clear();
-    std::size_t total_items = 0;
     for (std::uint32_t i = 0; i < models_.size(); ++i) {
         const RenderModelId id = models_[i].id;
         if (id >= model_slot_.size()) model_slot_.resize(std::size_t{id} + 1, ~0u);
         model_slot_[id] = i;
-        total_items += models_[i].items.size();
     }
-    // Draw lists: room for every item of every model a few times over before any growth.
-    const std::size_t draws = std::max(kInitialDraws, total_items * 4);
-    main_draws_.reserve(draws);
-    for (auto& list : shadow_draws_) list.reserve(draws);
-    if (models_.empty() && !create_triangle()) return false;
 
     // Base sun: the environment's, or the first model's glTF directional light.
     base_sun_direction_ = env_sun_direction_;
@@ -944,7 +1151,7 @@ bool Renderer::load_scene_assets(const SceneRenderAssets& assets) {
     }
     update_model_labels();
 
-    settings_.exposure_ev = env.exposure_ev;
+    settings_.exposure_ev = assets.environment.exposure_ev;
     history_valid_ = false;
     have_prev_view_proj_ = false;
     scene_calibrated_ = false;
@@ -954,8 +1161,27 @@ bool Renderer::load_scene_assets(const SceneRenderAssets& assets) {
     warned_bad_mesh_ = false;
     warned_lights_ = false;
 
-    // Warm-up: every model drawn once at the origin, so its pipelines and textures see
-    // first use before the frame loop.
+    ENGINE_LOG_INFO("Scene upload committed {:.1f} ms after it started: {} frames, {:.1f} MB staged, worst "
+                    "main-thread step {:.2f} ms; {} models",
+                    ns_to_ms(Clock::now_ns() - u.start_ns), u.frames,
+                    static_cast<double>(u.bytes) / (1024.0 * 1024.0), u.worst_frame_ms, models_.size());
+    u.assets = {};  // drops the CPU data references
+    u.env_data.reset();
+    u.env_fallback = EnvironmentData{};
+    u.active = false;
+}
+
+bool Renderer::load_scene_assets(const SceneRenderAssets& assets) {
+    ENGINE_PROFILE_FUNCTION();
+    if (!device_) return false;
+    begin_scene_upload(assets);
+    while (!advance_scene_upload(true)) {
+        uploads_.wait();  // staging ring full or GPU still busy: let it drain
+    }
+    commit_scene_upload();
+    // Blocking path (start-up, window hidden): a warm-up frame, so the first frames of the
+    // loop do not pay for first use of render targets, textures and pipelines.
+    device_->wait_idle();
     warm_up();
     return true;
 }
@@ -1884,6 +2110,11 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
     rhi::CommandList& cmd = device_->begin_frame();
     const double gpu_ms = device_->last_gpu_frame_ms();
     history_.push(cpu_frame_ms, static_cast<float>(gpu_ms));
+    // Smoothed frame interval and GPU time: the GPU headroom that sizes background work.
+    if (cpu_frame_ms > 0.0f && cpu_frame_ms < 100.0f) {
+        smoothed_interval_ms_ += 0.1 * (static_cast<double>(cpu_frame_ms) - smoothed_interval_ms_);
+    }
+    if (gpu_ms > 0.0 && gpu_ms < 100.0) smoothed_gpu_ms_ += 0.1 * (gpu_ms - smoothed_gpu_ms_);
     if (gpu_ms >= 0.0) {
         gpu_sum_ms_ += gpu_ms;
         gpu_worst_ms_ = std::max(gpu_worst_ms_, gpu_ms);
