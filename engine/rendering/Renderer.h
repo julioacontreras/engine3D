@@ -4,16 +4,22 @@
 //
 // Frame (render graph by hand for now; see engine/rendering/README.md):
 //   1. Shadow: 4 cascades of the sun into a 2D-array depth map (one pass per cascade).
-//   2. Forward: opaque, then alpha-tested PBR, then the environment background, into the
-//      HDR scene color (RGBA16F) + depth (D32F) at the internal render resolution.
-//   3. Output: exposure + AgX tone mapping from HDR to the sRGB swapchain, then the
-//      debug overlay. Phase 3b inserts bloom, SSAO, TAA and MetalFX upscaling between
-//      2 and 3 (the HDR and depth targets are already sampled-capable and stored).
+//   2. Depth prepass at the internal resolution (jittered), alpha test for masked materials.
+//   3. SSAO (compute, half resolution): linear depth, GTAO, depth-aware blur.
+//   4. Forward: PBR with depth test Equal (each pixel shaded once), then the background,
+//      into HDR scene color (RGBA16F) + motion vectors (RG16F).
+//   5. Resolve: TAA at the internal resolution, or the temporal upscaler (MetalFX) to the
+//      output resolution, or nothing (anti-aliasing off).
+//   6. Bloom: downsample/upsample chain of the resolved HDR image.
+//   7. Output: sharpening, bloom mix, exposure + AgX tone mapping to the sRGB swapchain,
+//      then the debug overlay.
 //
 // Frame-loop guarantees: render() does not allocate and does not create shaders or
-// pipelines; everything is created in init(), including the IBL precomputation.
-// Exceptions, each outside steady state: a window resize recreates the render targets,
-// and a requested screenshot allocates its readback buffer and PNG encoder memory.
+// pipelines; everything is created in init(), including the IBL precomputation and the
+// MetalFX scaler. Exceptions, each outside steady state: a window resize or a change of
+// the anti-aliasing mode / render scale in the overlay recreates the render targets (and
+// the upscaler); a requested screenshot allocates its readback buffer and PNG memory; in
+// debug builds, a shader hot reload swaps pipelines that a worker thread compiled.
 
 #include <cstdint>
 #include <filesystem>
@@ -26,6 +32,7 @@
 #include "rendering/DebugOverlay.h"
 #include "rendering/Environment.h"
 #include "rendering/ShaderTypes.h"
+#include "rendering/ShaderHotReload.h"
 #include "rendering/ShadowCascades.h"
 #include "rendering/UniformRing.h"
 #include "rendering/rhi/Device.h"
@@ -45,9 +52,14 @@ struct RendererDesc {
     };
     std::optional<Camera> camera;  // initial camera; empty = frame the model
     float exposure_ev = 0.0f;      // exposure offset in stops on top of the automatic base
-    // Internal (HDR) resolution as a fraction of the swapchain resolution. The tone
-    // mapping pass resamples to the output; Phase 3b replaces that with MetalFX/FSR.
-    float render_scale = 1.0f;
+    // Anti-aliasing. Auto = TAA at native resolution. On the M3 Pro reference machine
+    // (Phase 3b measurements, engine/rendering/README.md) MetalFX cost a fixed 4-6 ms and
+    // gave a worse p99 frame interval than native TAA, so the temporal upscaler is opt-in
+    // (AntiAliasing::TemporalUpscaler) until it measures better on some hardware.
+    AntiAliasing anti_aliasing = AntiAliasing::Auto;
+    // Internal resolution as a fraction of the output resolution, used with the temporal
+    // upscaler (TAA and "off" render at native resolution). 0.67 = 1715 x 965 for 1440p.
+    float render_scale = 0.67f;
     bool vsync = true;
     bool allow_screenshots = false;  // makes the swapchain readable (slightly slower)
 };
@@ -106,30 +118,43 @@ private:
         bool masked = false;
     };
 
+    // Anti-aliasing actually in use (Auto resolved, upscaler availability checked).
+    enum class AaMode : std::uint8_t { Off, Taa, Upscaler };
+
     bool create_render_targets(std::uint32_t output_width, std::uint32_t output_height);
+    void destroy_render_targets();
     bool create_shadow_map();
     bool create_pipelines();
     bool create_default_textures();
     bool load_model(const std::filesystem::path& path);
     bool load_environment(const std::filesystem::path& path, float rotation_degrees);
     bool create_triangle();
+    AaMode resolve_aa_mode(AntiAliasing requested) const;
+    void start_hot_reload();
 
     void update_frame_data(float aspect);
     // Renders one frame's passes once at load time (immediate command list) so that the
     // first frames of the loop do not pay for first use of render targets, textures and
     // pipelines on the GPU.
     void warm_up();
+    // Every pass up to (not including) the swapchain output.
+    void record_scene(rhi::CommandList& cmd);
     void record_shadows(rhi::CommandList& cmd);
+    void record_depth_prepass(rhi::CommandList& cmd);
+    void record_ssao(rhi::CommandList& cmd);
     void record_forward(rhi::CommandList& cmd);
+    void record_resolve(rhi::CommandList& cmd);
+    void record_bloom(rhi::CommandList& cmd);
     void record_output(rhi::CommandList& cmd, rhi::TextureHandle backbuffer);
     void bind_material(rhi::CommandList& cmd, const GpuMaterial& m, bool all_textures);
     void save_screenshot(rhi::CommandList& cmd, rhi::TextureHandle swapchain_texture);
+    void fullscreen_pass(rhi::CommandList& cmd, rhi::TextureHandle target, rhi::LoadOp load, std::string_view label,
+                         std::uint32_t timing_slot);
 
     std::unique_ptr<rhi::Device> device_;
     Window* window_ = nullptr;
     bool vsync_ = true;
     bool allow_screenshots_ = false;
-    float render_scale_ = 1.0f;
 
     UniformRing uniforms_;
     DebugOverlay overlay_;
@@ -140,15 +165,37 @@ private:
     std::string model_label_;
     std::string environment_label_;
     std::string texture_label_;
+    std::string aa_label_;
 
     // ---- Targets ---------------------------------------------------------------------------
+    // Internal resolution: depth, HDR color, motion, TAA history. Half internal: SSAO.
+    // Output resolution: the upscaler's output. Half of the resolved image: bloom chain.
     rhi::Format output_format_ = rhi::Format::BGRA8Srgb;
     rhi::Format hdr_format_ = rhi::Format::RGBA16Float;
+    rhi::Format motion_format_ = rhi::Format::RG16Float;
     rhi::Format depth_format_ = rhi::Format::D32Float;
+    rhi::Format bloom_format_ = rhi::Format::RG11B10Float;
     rhi::TextureHandle hdr_color_;
+    rhi::TextureHandle motion_;
     rhi::TextureHandle depth_;
+    rhi::TextureHandle ssao_depth_, ssao_raw_, ssao_blurred_;
+    std::array<rhi::TextureHandle, 2> taa_history_{};
+    rhi::TextureHandle upscaled_;
+    rhi::UpscalerHandle upscaler_;
+    rhi::TextureHandle exposure_texture_;  // 1x1 R16F for the upscaler
+    static constexpr std::uint32_t kMaxBloomLevels = 6;
+    rhi::TextureHandle bloom_;
+    std::array<rhi::TextureHandle, kMaxBloomLevels> bloom_levels_{};  // one view per mip
+    std::array<std::uint32_t, kMaxBloomLevels> bloom_width_{}, bloom_height_{};
+    std::uint32_t bloom_level_count_ = 0;
     std::uint32_t output_width_ = 0, output_height_ = 0;
     std::uint32_t render_width_ = 0, render_height_ = 0;
+    std::uint32_t ssao_width_ = 0, ssao_height_ = 0;
+    std::uint32_t resolved_width_ = 0, resolved_height_ = 0;
+    AaMode aa_mode_ = AaMode::Taa;
+    float render_scale_ = 1.0f;     // in use (1 unless upscaling)
+    float upscale_scale_ = 0.67f;   // requested scale for the upscaler
+    rhi::TextureHandle resolved_;   // this frame's resolved HDR image (TAA, upscaler or raw)
 
     rhi::TextureHandle shadow_map_;  // kShadowCascades layers
     std::array<rhi::TextureHandle, kShadowCascades> shadow_layers_{};  // per-layer views (attachments)
@@ -158,10 +205,15 @@ private:
     rhi::Format shadow_format_ = rhi::Format::D16Unorm;
 
     // ---- Pipelines, samplers, defaults --------------------------------------------------------
-    rhi::ShaderLibraryHandle pbr_shaders_, shadow_shaders_, sky_shaders_, tonemap_shaders_, triangle_shaders_;
+    // Shader libraries and pipelines are registered for hot reloading (debug builds).
+    PipelineRegistry pipelines_;
+    ShaderHotReload hot_reload_;
     std::array<rhi::GraphicsPipelineHandle, static_cast<std::size_t>(PassKind::Count)> pbr_pipelines_{};
+    std::array<rhi::GraphicsPipelineHandle, static_cast<std::size_t>(PassKind::Count)> prepass_pipelines_{};
     rhi::GraphicsPipelineHandle shadow_pipeline_, shadow_masked_pipeline_;
-    rhi::GraphicsPipelineHandle sky_pipeline_, tonemap_pipeline_, triangle_pipeline_;
+    rhi::GraphicsPipelineHandle sky_pipeline_, tonemap_pipeline_, exposure_pipeline_, triangle_pipeline_;
+    rhi::GraphicsPipelineHandle taa_pipeline_, bloom_down_pipeline_, bloom_up_pipeline_;
+    rhi::ComputePipelineHandle ssao_depth_pipeline_, ssao_gtao_pipeline_, ssao_blur_pipeline_;
     rhi::SamplerHandle material_sampler_, data_sampler_, linear_clamp_, shadow_sampler_;
     rhi::TextureHandle white_srgb_, white_linear_, flat_normal_;
 
@@ -186,11 +238,16 @@ private:
     std::uint32_t light_count_ = 0;
 
     // ---- GPU pass timing ----------------------------------------------------------------------
-    // Timing slots: one per shadow cascade, then forward and output. Grouped for display.
+    // Timing slots: one per shadow cascade, then the other passes. Only the last pass of a
+    // multi-pass group is timed: exclusive accounting charges it the untimed passes before it.
     static constexpr std::uint32_t kTimingShadowFirst = 0;
-    static constexpr std::uint32_t kTimingForward = kShadowCascades;
-    static constexpr std::uint32_t kTimingOutput = kShadowCascades + 1;
-    static constexpr std::size_t kPassGroups = 3;  // shadows, forward, output
+    static constexpr std::uint32_t kTimingDepth = kShadowCascades;
+    static constexpr std::uint32_t kTimingSsao = kShadowCascades + 1;
+    static constexpr std::uint32_t kTimingForward = kShadowCascades + 2;
+    static constexpr std::uint32_t kTimingResolve = kShadowCascades + 3;
+    static constexpr std::uint32_t kTimingBloom = kShadowCascades + 4;
+    static constexpr std::uint32_t kTimingOutput = kShadowCascades + 5;
+    static constexpr std::size_t kPassGroups = 7;  // shadows, depth, SSAO, forward, resolve, bloom, output
     std::array<double, kPassGroups> pass_sum_ms_{};
     std::uint32_t pass_frames_ = 0;
     void update_pass_timings();
@@ -201,6 +258,16 @@ private:
     UniformRing::Allocation frame_alloc_;
     std::array<UniformRing::Allocation, kShadowCascades> shadow_allocs_{};
     std::array<glm::vec4, 5> frustum_planes_{};  // main view: left, right, bottom, top, near
+    std::uint64_t frame_counter_ = 0;            // drives the jitter sequence
+    glm::vec2 jitter_pixels_{0.0f};              // this frame's jitter (x right, y down)
+    glm::mat4 prev_unjittered_view_proj_{1.0f};
+    glm::mat4 unjittered_proj_{1.0f};
+    bool have_prev_view_proj_ = false;
+    bool history_valid_ = false;  // TAA history / upscaler history usable
+    std::uint32_t taa_index_ = 0;  // which taa_history_ texture this frame writes
+    // Settings that require recreating targets when changed in the overlay.
+    AntiAliasing applied_aa_ = AntiAliasing::Auto;
+    float applied_scale_ = 0.0f;
 
     // Screenshot request (debug tool; may allocate).
     std::filesystem::path screenshot_path_;

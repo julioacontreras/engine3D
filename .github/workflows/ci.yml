@@ -51,5 +51,17 @@ jobs:
       - name: Test
         run: ctest --preset ci
 
+      # libktx's static library also contains lib/etcdec.cxx (Ericsson ETC decoder), which is
+      # not open source (ETCSLA: OpenGL / OpenGL ES / WebGL products only). The engine never
+      # calls the OpenGL upload path that references it, so the linker drops it; fail the
+      # build if it is ever linked in. See THIRD_PARTY_NOTICES.md (KTX-Software).
+      - name: Check that no Ericsson ETC decoder code is linked
+        run: |
+          if nm build/Release/engine/engine | grep -E 'decompressBlockETC|ktxUnpackETC|readCompressParams|setupAlphaTable'; then
+            echo "::error::The engine binary contains libktx etcdec symbols (non-open-source Ericsson code)"
+            exit 1
+          fi
+          echo "No etcdec symbols in the engine binary"
+
       - name: Run
         run: ./build/Release/engine/engine

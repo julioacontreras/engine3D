@@ -1,8 +1,9 @@
 # rendering
 
-Rendering code. Status: Phase 2 (RHI, Metal backend, overlay, screenshots) and the first half
-of Phase 3 (materials, PBR lighting, image-based lighting, HDR + tone mapping, cascaded
-shadow maps, KTX2 textures, GPU pass timing). Build wiring is in `engine/CMakeLists.txt`.
+Rendering code. Status: Phase 2 (RHI, Metal backend, overlay, screenshots) and Phase 3
+(materials, PBR lighting, image-based lighting, HDR + tone mapping, cascaded shadow maps,
+KTX2 textures, GPU pass timing; 3b: depth prepass, motion vectors, GTAO, TAA, MetalFX
+temporal upscaling, bloom, shader hot reloading). Build wiring is in `engine/CMakeLists.txt`.
 
 ## Layout
 
@@ -21,46 +22,54 @@ shadow maps, KTX2 textures, GPU pass timing). Build wiring is in `engine/CMakeLi
 | `Camera.h/.cpp` | Reverse-Z projection and orbit camera (glm). |
 | `Image.h/.cpp` | stb_image decode (LDR and HDR), sRGB-correct mip generation, PNG writing. The only stb implementation TU. |
 | `UniformRing.h/.cpp` | Per-frame linear allocator for uniform data. |
+| `TemporalJitter.h/.cpp` | Halton (2, 3) sub-pixel jitter and jittered projections (pure math, unit tested). |
+| `ShaderHotReload.h/.cpp` | Debug-build shader watcher: recompiles on a worker thread, swaps pipelines between frames. |
 | `DebugOverlay.h/.cpp` | Dear ImGui overlay: frame stats, per-pass GPU times, memory, "Rendering" settings window. |
-| `shaders/*.slang` | `pbr`, `shadow`, `sky`, `tonemap`, `ibl_equirect`, `ibl_convolve`, `ibl_brdf_lut`, `imgui`, `triangle`. |
-| `shaders/include/common.slang` | Shared BRDF, sampling, direction mappings and the frame uniform layout (`#include`d). |
+| `shaders/*.slang` | `pbr`, `shadow`, `sky`, `ssao_depth`, `ssao_gtao`, `ssao_blur`, `taa`, `bloom`, `tonemap`, `ibl_equirect`, `ibl_convolve`, `ibl_brdf_lut`, `imgui`, `triangle`. |
+| `shaders/include/common.slang` | Shared BRDF, sampling, direction mappings, motion vectors and the frame uniform layout (`#include`d). |
+| `shaders/include/ssao_common.slang` | SSAO parameter block and view-space reconstruction. |
 
 ## The frame
 
 ```
- shadow pass x4 ──> forward pass (HDR) ─────────────> output pass ─> present
- D16 2048² array     opaque, masked, sky               tone map + overlay
- one layer each      RGBA16F color + D32F depth         sRGB swapchain
-                     at the internal resolution         at the output resolution
+ shadows x4 -> depth prepass -> SSAO (compute, 1/2 res) -> forward (HDR + motion)
+ D16 2048^2    D32F, jittered   linear depth, GTAO, blur    depth Equal, no writes
+                                                              |
+             +------------------------------------------------+
+             v
+ resolve: TAA (internal res)  |  MetalFX temporal upscaler (-> output res)  |  none
+             |
+             v
+ bloom (downsample/upsample chain, 1/2 of resolved) -> output: sharpen, bloom mix,
+                                                       AgX tone map, overlay -> present
 ```
 
 | Target | Format | Size | Usage | Notes |
 |---|---|---|---|---|
 | Shadow map | D16Unorm, 2D array of 4 | 2048² | depth + sampled | one view per layer as attachment |
-| Scene color | RGBA16Float | internal | color + sampled | linear, scene-referred radiance |
-| Scene depth | D32Float | internal | depth + sampled, stored | reverse Z; readable for SSAO/TAA |
+| Scene depth | D32Float | internal | depth + sampled, stored | reverse Z, written by the prepass only |
+| Scene color | RGBA16Float | internal | color + sampled | linear, scene-referred radiance, jittered |
+| Motion vectors | RG16Float | internal | color + sampled | UV units, current -> previous (x right, y down) |
+| SSAO linear depth | R32Float | internal / 2 | storage + sampled | positive view distance; sky = 65000 |
+| SSAO raw / blurred | R16Float | internal / 2 | storage + sampled | visibility in [0, 1] |
+| TAA history x2 | RGBA16Float | internal | color + sampled | ping-pong; TAA mode only |
+| Upscaled color | RGBA16Float | output | storage + color + sampled | MetalFX output; upscaler mode only |
+| Exposure | R16Float 1x1 | 1x1 | color + sampled | tone mapper's exposure, written on the GPU for MetalFX |
+| Bloom chain | RG11B10Float, up to 6 mips | resolved / 2 | color + sampled | one view per mip |
 | Output | BGRA8Srgb | swapchain | color | hardware sRGB encode |
 
-The internal resolution is `RendererDesc::render_scale` x the swapchain (1.0 today); the
-tone mapper samples the HDR target by UV, so the two may differ. Uniforms come from the
-per-frame `UniformRing`; per-material data lives in one GPU buffer created at load time.
+Anti-aliasing modes (`RenderSettings::anti_aliasing`, overlay "Anti-aliasing"; `Auto` picks the
+temporal upscaler when the device has one, else TAA):
 
-**Where Phase 3b plugs in** (the frame was laid out for it):
+| Mode | Internal resolution | Resolve | Jitter cycle |
+|---|---|---|---|
+| Temporal upscaler (default on Apple) | `render_scale` x output (0.67 -> 1715x965 for 2560x1440) | MetalFX temporal scaler | 8 x ratio² (18 at 1.5x), max 64 |
+| TAA | native | `taa.slang` | 8 |
+| Off | native | none | none |
 
-- *Motion vectors*: add an `RG16Float` target at the internal resolution as color
-  attachment 1 of the forward pass (pipelines get `color_count = 2`), and the previous
-  frame's view-projection in `FrameData`. Vertices are static (baked transforms), so camera
-  motion alone gives the vectors until Phase 4 brings moving objects.
-- *TAA / MetalFX*: sub-pixel jitter goes into `FrameData::proj` (and the motion vectors must
-  exclude it). MetalFX temporal upscaling reads scene color, depth and motion at the
-  internal resolution and writes an output-resolution color target; the tone mapper then
-  reads that instead of `hdr_color_` (or tone mapping moves before the upscaler, whichever
-  measures better). The scene depth is already stored and sampleable for this.
-- *SSAO*: a compute or fullscreen pass between the forward pass's depth and the lighting,
-  either as a depth prepass + AO before forward shading, or applied to the indirect term.
-  The PBR shader already separates direct, indirect (`* ao`) and specular occlusion.
-- *Bloom*: a downsample/upsample chain from the HDR target before tone mapping.
-- Pass timing slots: 0..3 shadows, 4 forward, 5 output; give new passes their own slots.
+Uniforms come from the per-frame `UniformRing`; per-material data lives in one GPU buffer
+created at load time. GPU timing slots: 0..3 shadow cascades, 4 depth prepass, 5 SSAO (last
+of its three dispatches), 6 forward, 7 resolve, 8 bloom (last upsample), 9 output.
 
 ## RHI design
 
@@ -106,7 +115,8 @@ not land in the first frames of the loop (first-frame GPU time 31.6 ms -> 8.8 ms
 another type: one cube mip as a 2D array for compute writes, one array layer as a 2D depth
 attachment. Metal: `newTextureViewWithPixelFormat:textureType:levels:slices:`. Vulkan: a
 `VkImageView`; barriers on a view cover only its subresource range. Destroy views first.
-Formats include `RGBA16Float`, `RG16Float`, `R16Float`, `D16Unorm`, and the sampled-only
+Formats include `RGBA16Float`, `RG16Float`, `RG11B10Float` (bloom; Vulkan
+`B10G11R11_UFLOAT_PACK32`), `R16Float`, `D16Unorm`, and the sampled-only
 block formats `BC7*` and `ASTC4x4*`; `Device::supports_format()` says what the GPU can
 sample (Metal: `MTLGPUFamilyApple2` for ASTC, `supportsBCTextureCompression` for BC;
 Vulkan: `textureCompressionASTC_LDR` / `textureCompressionBC`). Initial data rows are rows of
@@ -312,6 +322,146 @@ Sponza, material textures: PNG/JPEG 362.7 MB GPU -> KTX2/ASTC 90.7 MB (4.0x less
 allocation 498.8 -> 223.6 MB; process resident size 624 -> 373 MB. GPU frame time is unchanged
 within noise; files on disk are larger (60 MB KTX2 vs 41 MB JPEG/PNG).
 
+## Depth prepass
+
+Every opaque and alpha-tested draw is rendered depth-only first (pbr.slang `vertexMain`; masked
+materials add `fragmentDepthMasked`, which alpha-tests). The forward pass then loads that depth,
+tests `Equal` and does not write. Two reasons: SSAO needs the depth before forward shading
+(so it can be applied to ambient light only), and the forward pass shades each pixel exactly
+once with no `discard`, so the GPU's hidden surface removal stays effective on Sponza's
+foliage and chains. Measured on Sponza at native 1440p: forward 5.5 -> 3.0 ms for a 0.3 ms
+prepass (paced, Low Power Mode). Prepass and forward use the same vertex function, vertex
+layout and library, so their depths are bit-identical (Slang cannot emit Metal's
+`[[invariant]]`); verified by an AO-off, AA-off frame that matches the Phase 3a image exactly
+and by the NaN check, which with this change also clears the HDR target to infinity so any
+pixel the forward pass misses shows magenta. Fallback if a GPU ever disagrees:
+`GreaterEqual` with a tiny depth bias and `discard` back in masked forward shading.
+
+## Motion vectors
+
+Second color target of the forward pass (`RG16Float`, UV units, previous uv = uv + motion),
+computed from the unjittered current and previous view-projection (`FrameData::
+unjittered_view_proj`, `prev_unjittered_view_proj`), so jitter never appears as motion. The
+sky uses directions (w = 0), so only camera rotation moves it. Object motion is camera-only
+for now: vertices are static (baked node transforms); Phase 4 must pass each object's previous
+transform to `vertexMain`. Debug view "Motion vectors" shows |motion| (20 px = full red/green).
+
+## Ambient occlusion (GTAO)
+
+Ground-truth ambient occlusion (Jimenez et al. 2016, structured like Intel's XeGTAO), chosen
+over classic hemisphere-sample SSAO because it integrates the cosine-weighted visible arc
+analytically per slice: it needs far fewer samples for a noise-free result, its output is the
+quantity that multiplies irradiance (no arbitrary "intensity" needed: strength 1 is physically
+based), and its distance falloff removes the dark halos of SSAO around foreground objects.
+Three compute passes at half the internal resolution:
+
+1. `ssao_depth`: linear view depth (top-left texel of each 2x2; a min/max checkerboard was
+   tried and turned sloped floors into a zigzag that read as occlusion).
+2. `ssao_gtao`: normal from depth (smaller-difference neighbour per axis), 2 slices x 6 steps
+   per side, radius = 2% of the scene size (0.7 m in Sponza; overlay), capped at 64 AO texels
+   on screen, falloff over the outer 60%. Slice rotation and step offset from a 4x4 Bayer
+   pattern.
+3. `ssao_blur`: 5x5 depth-aware tent blur whose weights give all 16 noise phases equal weight.
+
+`pbr.slang` upsamples it bilaterally (four nearest AO texels, bilinear x depth similarity),
+takes `min(material AO, SSAO)` (they mostly see the same occluders; Filament does the same),
+applies Jimenez's multi-bounce fit with the albedo, and uses it for diffuse IBL and Lagarde's
+specular occlusion only. Sun and punctual lights are never multiplied by AO. Overlay: toggle,
+strength (exponent), radius; debug views "SSAO" and "Combined AO". Effect on Sponza's default
+view: mean brightness -10% (enclosed courtyard lit mostly by the sky).
+
+## Temporal anti-aliasing
+
+`taa.slang`, a fullscreen pass at the internal resolution, history in two `RGBA16Float`
+textures (ping-pong). All filtering is on exposure-scaled colors compressed by 1 / (1 + luma)
+(Karis), in YCoCg:
+
+- current color: 3x3 neighbourhood resampled at the pixel center with a Gaussian fit of
+  Blackman-Harris around the jittered sample positions (removes the jitter wobble);
+- motion of the nearest-depth texel in 3x3 (dilation, so edges carry the foreground motion);
+- history by 5-tap Catmull-Rom (repeated bilinear resampling would blur over time);
+- clip toward the mean, to the intersection of the min/max box and the variance box
+  (gamma 1.25 sigma);
+- current-frame weight 0.06 when still, up to 0.25 with motion (8 px) or when history was
+  clipped far (disocclusion); anti-flicker halves it where the neighbourhood's luminance
+  contrast is high, which is what sub-pixel geometry does between jitter positions;
+- contrast-limited sharpening (0.2) in the output pass, clamped to the 5-tap range (no rings).
+
+Measured with a static camera on chains, ivy and banner edges (frames 240 vs 241, 2560x1440):
+mean change 0.07 of 255, 0.007% of pixels change by more than 8 (MetalFX: 0.25 / 0.003%).
+While panning, no trails behind the chain, lamp, ivy or pillar edges.
+
+## Temporal upscaling (MetalFX now, FSR later)
+
+The RHI has one object for it: `rhi::UpscalerHandle` from `Device::create_upscaler(desc)`
+(input/output sizes and formats, reversed depth; load or resize time only),
+`Device::temporal_upscaler()` to ask which kind exists, and `CommandList::upscale(handle,
+params)` outside passes with color, depth, motion, an optional 1x1 exposure texture, the
+output, the jitter in input pixels (x right, y down), the motion scale to input pixels and a
+reset flag. The renderer is identical for every backend.
+
+- **Metal**: `MTLFXTemporalScaler`, created with `requiresSynchronousInitialization` (its
+  final pipelines compile at load, ~1.8 s on Sponza's first run, instead of a slower interim
+  upscaler running during the first frames). `jitterOffset` takes the projection's own shift
+  in pixels: checked empirically, this sign gives the most stable static image (frame-to-frame
+  difference half that of the negated jitter and lower than either mixed-sign combination).
+  `motionVectorScale` = internal size (motion is in UV units). Exposure: a 1x1 R16F target
+  written by a tiny pass from the tone mapper's exposure each frame.
+- **Vulkan (planned)**: AMD FidelityFX Super Resolution (FSR 2/3 upscaler, FidelityFX SDK with
+  its Vulkan backend). `create_upscaler` -> `ffxFsr*ContextCreate` (flags: depth inverted,
+  infinite far plane, HDR input, motion vectors at render resolution; the context allocates
+  its own history), `upscale` -> `ffxFsr*ContextDispatch` on the frame's `VkCommandBuffer` with
+  the same inputs (`jitterOffset` in pixels, `motionVectorScale` = render size,
+  `reset`, exposure texture, `renderSize`, `frameTimeDelta`, camera near/far/fov, which the
+  params struct will need to grow by). The FidelityFX backend records its own barriers;
+  textures must be in the documented states before and after. Destroy through the per-frame
+  deletion queue. A `UpscalerKind::FidelityFXSuperResolution` value already exists.
+- Timing: MetalFX's passes cannot carry counter samples, and a marker compute pass after it
+  was not ordered after its work (it ran early; its time landed on the next pass), so the
+  first pass that reads the output (bloom's first downsample) carries the resolve slot:
+  "upscale" = MetalFX + that small pass. With bloom off, the output pass absorbs it.
+
+When the upscaler is active it replaces TAA; TAA stays the native-resolution path and the
+fallback for GPUs without an upscaler. Changing mode or render scale in the overlay recreates
+the targets and the scaler (like a resize, outside steady state).
+
+## Bloom
+
+Jimenez 2014 (Call of Duty: Advanced Warfare): no threshold. A chain of up to 6 levels from
+half the resolved resolution (`RG11B10Float`): 13-tap downsample (Karis average on the first
+level against fireflies), then 3x3 tent upsample added onto the next larger level (additive
+blending), so mip 0 holds the sum of all levels. The output pass divides by the level count
+and mixes `lerp(color, bloom, intensity)`, which conserves energy; default intensity 0.04
+(overlay). Bloom reads the resolved (anti-aliased) image, so it does not flicker on aliased
+highlights. Level views use `create_texture_view`; Vulkan barriers on a view cover its mip only.
+
+## Shader hot reloading (debug builds)
+
+`ShaderHotReload` polls `engine/rendering/shaders/*.slang` and `include/*.slang` every 250 ms
+on a worker thread. A change is compiled one poll after the file's time stops moving (editors
+write in steps); an include change recompiles every library. The worker runs `slangc` (the
+build's own, path baked in by CMake for the Debug configuration only) to MSL (SPIR-V on
+Vulkan), loads it with `Device::load_shader_library_file`, and creates new pipelines from the
+same descriptions the renderer registered at load (`PipelineRegistry`). The render thread
+swaps handles at the start of the next frame (`apply()`, a try-lock: never waits) and
+destroys the old ones (frames in flight keep them alive). A compile or pipeline error is
+logged with slangc's message and the old shaders stay. Release builds compile the watcher
+out and load only the prebuilt `.metallib`. Load-time-only shaders (IBL) and the overlay's
+`imgui.slang` are not watched. `ENGINE_SHADER_SOURCE_DIR` (environment) points the watcher at
+a copy of the folder for tests.
+
+RHI contract this needs: `load_shader_library*`, `create_*_pipeline` and destroying
+libraries/pipelines are thread-safe (Metal: a mutex around those pools, never held while
+compiling; `HandlePool` stores slots in a `std::deque` so pointers stay valid while another
+thread inserts). Vulkan: the same mutex; `vkCreate*Pipelines` is thread-safe per device.
+
+## Development overrides (environment variables)
+
+Read once at startup by the renderer, until game.json / command-line options exist for them:
+`ENGINE_AA=off|taa|metalfx`, `ENGINE_RENDER_SCALE=0.34..1`, `ENGINE_BLOOM=0|1`,
+`ENGINE_SSAO=0|1`, `ENGINE_DEBUG_VIEW=n`, `ENGINE_CAMERA_MOTION=1` (slow automatic orbit, to
+judge ghosting), `ENGINE_VSYNC=0` (uncapped: see measurements), `ENGINE_SHADER_SOURCE_DIR`.
+
 ## Reference measurements (Phase 3a)
 
 MacBook Pro M3 Pro, Low Power Mode (60 Hz), 2560x1440 output and internal resolution, Release
@@ -330,6 +480,48 @@ Anisotropic filtering on all five maps cost ~1.2 ms; shadow PCF ~2.2 ms; shadow 
 ~1.7 ms (Sponza's 103 large primitives defeat per-cascade culling: every cascade draws nearly
 the whole scene). No missed vsync in steady state; GPU time depends on Low Power Mode clocks.
 
+## Reference measurements (Phase 3b)
+
+MacBook Pro M3 Pro on AC power, Low Power Mode **off** (it was on for 3a), display at 120 Hz,
+Release build. Frame intervals from a 10 s Tracy capture after load (`tracy-capture` +
+`tracy-csvexport -u -p`, "GPU frame ms" plot timestamps). Paced GPU times are distorted by the
+GPU's clock governor, which lowers clocks until the frame just fits the vsync interval (adding
+a pass can make the others faster), so cost comparisons use **uncapped** runs
+(`ENGINE_VSYNC=0`, GPU saturated, median of per-second averages). Memory: GPU allocation at
+load (`currentAllocatedSize`) and the process's physical footprint (`footprint`; RSS excludes
+GPU memory on unified memory).
+
+| Scene, mode | Output / internal | GPU uncapped | GPU paced | Interval mean / p99 / max | > 16.6 ms | GPU mem / footprint |
+|---|---|---|---|---|---|---|
+| Sponza, TAA | 2560x1440 / 2560x1440 | 5.78 ms | 5.96 ms | 8.33 / 8.75 / 13.1 ms | 0 | 308 / 849 MB |
+| Sponza, MetalFX 0.67 | 2560x1440 / 1715x965 | 6.62 ms | 7.22-7.39 ms | 8.36-8.41 / 10.0-11.3 / 31-41 ms | 3-4 | 383 / 961-998 MB |
+| WaterBottle, TAA | 2560x1440 / 2560x1440 | 4.49 ms | 6.09 ms | 8.33 / 8.73 / 10.1 ms | 0 | 267 / 701 MB |
+| WaterBottle, MetalFX 0.67 | 2560x1440 / 1715x965 | unstable (5-25) | 5.96 ms | 8.34 / 9.91 / 15.3 ms | 0 | 342 / 781 MB |
+| Sponza full window, TAA | 3024x1704 / 3024x1704 | 8.41 ms | 6.49 ms | 8.39 / 12.2 / 49 ms | 2 | 362 / 934 MB |
+| Sponza full window, MetalFX 0.733 | 3024x1704 / 2217x1249 | 12.82 ms | 12.82 ms | 9.85 / 17.3 / 17.5 ms | 159 (120 Hz misses) | 485 / 1080 MB |
+
+Uncapped per pass, Sponza 1440p: TAA path shadows 1.19, prepass 0.18, SSAO 0.85, forward
+1.66, TAA 1.13, bloom 0.38, output 0.37 ms; MetalFX path shadows 0.96, prepass 0.11, SSAO
+0.22, forward 0.79, upscale 3.96, bloom 0.18, output 0.39 ms. MetalFX costs a nearly fixed
+~4-5 ms at 1440p output (5.0 ms even for the 4.5k-triangle bottle) and ~6 ms at 3024x1704; in
+MetalFX runs the next frame's shadow passes also look slower, which suggests its work
+overlaps them, so total GPU time is the reliable figure. Conclusion for this machine and
+these scenes: native TAA is cheaper than MetalFX at both 1440p and full display size, and
+holds 120 Hz where MetalFX does not. Both stay well inside the 60 Hz target (16.6 ms). MetalFX
+remains the default as requested for Phase 3; it pays off only when shading cost per pixel
+is much higher than in Sponza today (later phases), so the default should be revisited with
+measurements then. Load: MetalFX's synchronous initialization adds ~0.4-1.8 s.
+
+Isolated effects (Sponza, AA off, paced): bloom +0.1 brightness levels (subtle at 0.04);
+SSAO -10% mean brightness; prepass + Equal forward pass gives the same image as 3a without
+AO. Static-camera shimmer (frames 240 vs 241, chains view): TAA mean 0.07/255, 0.007% of
+pixels > 8 levels; MetalFX 0.25/255, 0.003%.
+
+Caveat: part of this session ran with the screen locked (no compositing, no vsync, 1 s
+drawable timeouts); those runs were discarded. Several remaining runs show isolated 25-100 ms
+and 1 s stalls while the machine was in use; the table uses clean captures and gives ranges
+where repeats differed.
+
 ## Shaders
 
 Slang only, compiled ahead of time by `engine_add_shaders()` into `<build>/engine/shaders/`
@@ -342,7 +534,9 @@ and shared include files to `ENGINE_SHADER_INCLUDES` (every shader output depend
 
 - `Renderer::render()` does not allocate and does not create pipelines or shaders. ImGui and
   uniform data go into preallocated per-frame regions. Exceptions, outside steady state: a
-  resize recreates the scene targets; a screenshot allocates its readback buffer and PNG data.
+  resize, or a change of anti-aliasing mode or render scale in the overlay, recreates the
+  scene targets and the upscaler; a screenshot allocates its readback buffer and PNG data; in
+  debug builds a shader hot reload swaps in pipelines a worker thread created.
 - Metal itself creates a command buffer, encoders and a drawable object each frame, and the
   pass-timing resolve returns an `NSData`; these are framework objects drawn from Metal's own
   pools, wrapped in `@autoreleasepool` per call.
@@ -355,8 +549,10 @@ and internal resolution, triangles and draws (main view and shadows, after culli
 environment, GPU memory and the texture path, FPS, CPU frame time average/worst over 240
 frames, GPU time, per-pass GPU times and a frame-time graph with a 16.6 ms line. The
 collapsible "Rendering" window has exposure, AgX look, IBL and sun intensity, sun direction
-offsets, shadow toggles and parameters, cascade visualization, debug views (base color,
-normals, roughness/metallic, occlusion, sun shadow), frustum culling and the NaN check.
+offsets, shadow toggles and parameters, cascade visualization, anti-aliasing mode, render
+scale presets, sharpening and TAA weights, camera motion test, bloom and SSAO toggles and
+strengths, debug views (base color, normals, roughness/metallic, material AO, sun shadow,
+SSAO, combined AO, motion vectors), frustum culling and the NaN check.
 Left drag orbits, right/middle drag pans, the wheel zooms, W/A/S/D/Q/E move, F frames the model.
 
 `engine <game> --frames N --screenshot out.png` saves the last frame, including the overlay, as

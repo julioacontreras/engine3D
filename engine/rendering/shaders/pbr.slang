@@ -2,15 +2,25 @@
 // correlated Smith visibility and multiple-scattering energy compensation, Lambert
 // diffuse, a shadowed directional sun (cascaded shadow maps, 5x5 PCF), up to kMaxLights
 // punctual lights (KHR_lights_punctual falloff), split-sum image-based lighting and
-// emissive. Writes linear scene-referred radiance to the HDR target; exposure and tone
-// mapping happen in tonemap.slang.
+// emissive. Writes linear scene-referred radiance to the HDR target (and screen-space
+// motion to the second target); exposure and tone mapping happen in tonemap.slang.
 //
-// Entry points: vertexMain, fragmentOpaque, fragmentMasked (alpha test).
+// The forward pass runs after a depth prepass (vertexMain + fragmentDepthMasked, or no
+// fragment stage for opaque materials) with depth test Equal and no depth write: every
+// pixel is shaded once, and alpha-tested materials need no discard here (the prepass
+// discarded), so the GPU's hidden surface removal stays effective. Prepass and forward
+// pass use the same vertex function, vertex layout and library, so their depths match.
+//
+// SSAO (ssao_*.slang, computed from the prepass depth) multiplies indirect light only:
+// the sun and punctual lights are occluded by shadows, not by ambient occlusion.
+//
+// Entry points: vertexMain, fragmentForward, fragmentDepthMasked (prepass alpha test).
 // Bindings (engine/rendering/README.md):
 //   b0 FrameData, b1 MaterialData
 //   t0 base color (sRGB), t1 metallic-roughness (G roughness, B metallic), t2 normal,
 //   t3 occlusion (R), t4 emissive (sRGB), t5 irradiance cube, t6 prefiltered specular
-//   cube, t7 BRDF LUT, t8 cascaded shadow map (2D array, reverse-Z depth)
+//   cube, t7 BRDF LUT, t8 cascaded shadow map (2D array, reverse-Z depth), t9 SSAO (half
+//   resolution, blurred), t10 SSAO linear view depth (same size, for the bilateral upsample)
 //   s0 detail sampler (trilinear, 8x anisotropic, repeat: base color, normal),
 //   s1 linear clamp, s2 shadow comparison sampler (GreaterEqual),
 //   s3 data sampler (trilinear, repeat: metallic-roughness, occlusion, emissive; anisotropic
@@ -36,6 +46,8 @@ struct MaterialData
 [[vk::binding(22)]] TextureCube prefilteredMap : register(t6);
 [[vk::binding(23)]] Texture2D<float4> brdfLut : register(t7);
 [[vk::binding(24)]] Texture2DArray<float> shadowMap : register(t8);
+[[vk::binding(25)]] Texture2D<float> ssaoTexture : register(t9);
+[[vk::binding(26)]] Texture2D<float> ssaoDepth : register(t10);
 [[vk::binding(32)]] SamplerState materialSampler : register(s0);
 [[vk::binding(33)]] SamplerState linearClamp : register(s1);
 [[vk::binding(34)]] SamplerComparisonState shadowSampler : register(s2);
@@ -57,6 +69,14 @@ struct VSOutput
     float4 tangent       : TANGENT;
     float2 uv            : TEXCOORD0;
     float  viewDepth     : TEXCOORD1;
+    float4 currentClip   : TEXCOORD2;  // unjittered, for motion vectors
+    float4 previousClip  : TEXCOORD3;
+};
+
+struct ForwardOutput
+{
+    float4 color  : SV_Target0;
+    float2 motion : SV_Target1;
 };
 
 [shader("vertex")]
@@ -71,7 +91,51 @@ VSOutput vertexMain(VSInput input)
     output.tangent = input.tangent;
     output.uv = input.uv;
     output.viewDepth = -mul(frame.view, world).z;
+    // Static geometry: the previous position is the same world point seen by the previous
+    // camera. Moving objects (Phase 4) need their previous transform here.
+    output.currentClip = mul(frame.unjitteredViewProj, world);
+    output.previousClip = mul(frame.prevUnjitteredViewProj, world);
     return output;
+}
+
+// ---- Ambient occlusion ------------------------------------------------------------------------
+// Bilateral upsample of the half-resolution SSAO: the four nearest AO texels, bilinear
+// weights times a depth similarity weight, so occlusion does not bleed across silhouettes.
+float sampleSsao(float2 pixel, float viewDepth)
+{
+    if (frame.aoParams.x == 0.0) return 1.0;
+    float2 aoSize = frame.aoParams.zw;
+    float2 p = pixel * aoSize * frame.renderSize.zw - 0.5;
+    float2 base = floor(p);
+    float2 f = p - base;
+    int2 maxCoord = int2(aoSize) - 1;
+    float sum = 0.0;
+    float weightSum = 0.0;
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        int2 o = int2(i & 1, i >> 1);
+        int2 c = clamp(int2(base) + o, int2(0, 0), maxCoord);
+        float d = ssaoDepth.Load(int3(c, 0));
+        float a = ssaoTexture.Load(int3(c, 0));
+        float bilinear = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+        float similarity = exp(-abs(d - viewDepth) / (0.03 * viewDepth + 1e-3));
+        float w = bilinear * similarity + 1e-5;
+        sum += a * w;
+        weightSum += w;
+    }
+    return pow(saturate(sum / weightSum), frame.aoParams.y);
+}
+
+// Multi-bounce approximation (Jimenez et al. 2016, GTAO): bright surfaces receive light
+// that bounced off their occluders, so their occlusion is weaker.
+float3 multiBounceAO(float visibility, float3 albedo)
+{
+    float3 a = 2.0404 * albedo - 0.3324;
+    float3 b = -4.7951 * albedo + 0.6417;
+    float3 c = 2.7552 * albedo + 0.6903;
+    float x = visibility;
+    return max(x, ((x * a + b) * x + c) * x);
 }
 
 // ---- Shadows -------------------------------------------------------------------------------
@@ -202,10 +266,9 @@ float3 punctualLights(Surface s, float3 N, float3 V, float3 worldPosition)
 static const float3 kCascadeColors[4] = { float3(1.0, 0.25, 0.25), float3(0.25, 1.0, 0.25),
                                           float3(0.3, 0.45, 1.0), float3(1.0, 1.0, 0.25) };
 
-float4 shade(VSOutput input, bool frontFacing, bool masked)
+float4 shade(VSOutput input, bool frontFacing)
 {
     float4 baseColor = baseColorTexture.Sample(materialSampler, input.uv) * material.baseColorFactor;
-    if (masked && baseColor.a < material.emissiveFactor.w) discard;
 
     // Tangent frame. Interpolated vectors are used without per-pixel orthogonalization
     // to match MikkTSpace bakers; back faces of double-sided materials flip the frame.
@@ -250,13 +313,20 @@ float4 shade(VSOutput input, bool frontFacing, bool masked)
 
     color += punctualLights(s, N, V, input.worldPosition);
 
-    // Image-based lighting (split sum). Occlusion applies to indirect light only.
+    // Image-based lighting (split sum). Occlusion applies to indirect light only. The
+    // material's baked AO and SSAO mostly see the same small-scale occluders, so the
+    // smaller of the two is used instead of their product (as Filament does).
+    float ssao = sampleSsao(input.position.xy, input.viewDepth);
+    float materialAO = ao;
+    ao = min(ao, ssao);
+    float3 diffuseAO = multiBounceAO(ao, s.diffuseColor);
     float3 E = s.f0 * dfg.x + dfg.y;
     float3 irradiance = irradianceMap.SampleLevel(linearClamp, N, 0).rgb;
     float3 R = reflect(-V, N);
     float3 prefiltered = prefilteredMap.SampleLevel(linearClamp, R, roughness * frame.iblParams.y).rgb;
     float specularAO = saturate(pow(NoV + ao, exp2(-16.0 * s.alpha - 1.0)) - 1.0 + ao);  // Lagarde 2014
-    float3 indirect = s.diffuseColor * irradiance * (1.0 - E) * ao + prefiltered * E * s.energyCompensation * specularAO;
+    float3 indirect = s.diffuseColor * irradiance * (1.0 - E) * diffuseAO +
+                      prefiltered * E * s.energyCompensation * specularAO;
     color += indirect * frame.iblParams.x;
     color += emissive;
 
@@ -265,8 +335,10 @@ float4 shade(VSOutput input, bool frontFacing, bool masked)
     case 1: color = baseColor.rgb; break;
     case 2: color = N * 0.5 + 0.5; color *= color; break;  // squared: the sRGB target re-encodes
     case 3: color = float3(0.0, roughness, metallic); break;
-    case 4: color = ao.xxx; break;
+    case 4: color = materialAO.xxx; break;
     case 5: color = shadow.xxx; break;
+    case 6: color = ssao.xxx; break;
+    case 7: color = ao.xxx; break;
     default: break;
     }
     if (frame.debug.y != 0 && cascade < kCascadeCount) color *= kCascadeColors[cascade];
@@ -274,13 +346,20 @@ float4 shade(VSOutput input, bool frontFacing, bool masked)
 }
 
 [shader("fragment")]
-float4 fragmentOpaque(VSOutput input, bool frontFacing : SV_IsFrontFace) : SV_Target
+ForwardOutput fragmentForward(VSOutput input, bool frontFacing : SV_IsFrontFace)
 {
-    return shade(input, frontFacing, false);
+    ForwardOutput output;
+    output.color = shade(input, frontFacing);
+    output.motion = motionVector(input.currentClip, input.previousClip);
+    if (frame.debug.x == 8)
+        output.color = float4(abs(output.motion) * frame.renderSize.xy * 0.05, 0.0, 1.0);  // 20 px = full
+    return output;
 }
 
+// Depth prepass for alpha-tested materials.
 [shader("fragment")]
-float4 fragmentMasked(VSOutput input, bool frontFacing : SV_IsFrontFace) : SV_Target
+void fragmentDepthMasked(VSOutput input)
 {
-    return shade(input, frontFacing, true);
+    float alpha = baseColorTexture.Sample(materialSampler, input.uv).a * material.baseColorFactor.a;
+    if (alpha < material.emissiveFactor.w) discard;
 }

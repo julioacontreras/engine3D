@@ -83,6 +83,13 @@ public:
     virtual void copy_texture_to_buffer(TextureHandle src, BufferHandle dst, std::size_t dst_offset,
                                         std::size_t row_pitch) = 0;
 
+    // ---- Temporal upscaling -------------------------------------------------------------
+    // Runs `upscaler` on the given inputs (see UpscaleParams for states and usage). Outside
+    // passes. Metal: sets the MTLFXTemporalScaler's textures and parameters and encodes it
+    // into the frame's command buffer. Vulkan (planned): ffxFsr*ContextDispatch with the
+    // frame's VkCommandBuffer; the FidelityFX Vulkan backend records its own barriers.
+    virtual void upscale(UpscalerHandle upscaler, const UpscaleParams& params) = 0;
+
     // Labels for GPU captures (Xcode, RenderDoc). `name` must outlive the call only.
     virtual void push_debug_group(std::string_view name) = 0;
     virtual void pop_debug_group() = 0;
@@ -126,9 +133,24 @@ public:
     virtual BufferHandle create_buffer(const BufferDesc& desc, const void* initial_data = nullptr) = 0;
     virtual TextureHandle create_texture(const TextureDesc& desc, std::span<const TextureMipData> initial_data = {}) = 0;
     virtual SamplerHandle create_sampler(const SamplerDesc& desc) = 0;
+    //
+    // Thread safety: load_shader_library(), load_shader_library_file(),
+    // create_graphics_pipeline(), create_compute_pipeline() and destroy() of shader
+    // libraries and pipelines may be called from any thread, concurrently with frame
+    // recording (shader hot reload compiles on a worker thread and swaps the handles on
+    // the render thread between frames). Every other creation function is render-thread
+    // only. Metal: the shader/pipeline pools are guarded by a mutex that is never held
+    // during compilation. Vulkan: vkCreate*Pipelines and vkCreateShaderModule are
+    // thread-safe per device (the VkPipelineCache is internally synchronized); the pools
+    // need the same mutex, and destroyed pipelines go to the per-frame deletion queue.
+    //
     // Loads <shader_dir>/<name>.<backend extension>. Metal falls back to compiling
     // <name>.metal (with a warning) when the .metallib is missing.
     virtual ShaderLibraryHandle load_shader_library(std::string_view name) = 0;
+    // Loads a compiled shader library from an explicit file (shader hot reload). Metal:
+    // a .metallib, or .metal source compiled by the Metal framework; Vulkan: a .spv.
+    // Blocks for the compile: call it from a worker thread when the frame loop runs.
+    virtual ShaderLibraryHandle load_shader_library_file(const std::filesystem::path& path) = 0;
     virtual GraphicsPipelineHandle create_graphics_pipeline(const GraphicsPipelineDesc& desc) = 0;
     virtual ComputePipelineHandle create_compute_pipeline(const ComputePipelineDesc& desc) = 0;
     // A view of part of an existing texture (see TextureViewDesc).
@@ -140,6 +162,16 @@ public:
     virtual void destroy(ShaderLibraryHandle handle) = 0;
     virtual void destroy(GraphicsPipelineHandle handle) = 0;
     virtual void destroy(ComputePipelineHandle handle) = 0;
+    virtual void destroy(UpscalerHandle handle) = 0;
+
+    // ---- Temporal upscaler (load or resize time) -------------------------------------------
+    // Which temporal upscaler this device offers (None when the GPU or OS lacks one).
+    virtual UpscalerKind temporal_upscaler() const = 0;
+    // Creates the upscaler's internal state for one input/output size. May compile
+    // pipelines and block (MetalFX is created with synchronous initialization so the first
+    // frames do not run a slower interim upscaler). Returns an invalid handle and logs the
+    // reason when unsupported (sizes out of range, formats).
+    virtual UpscalerHandle create_upscaler(const UpscalerDesc& desc) = 0;
 
     // True when `format` can be created as a sampled texture on this device.
     virtual bool supports_format(Format format) const = 0;
