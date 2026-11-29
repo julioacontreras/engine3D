@@ -30,6 +30,7 @@ using SamplerHandle = Handle<struct SamplerTag>;
 using ShaderLibraryHandle = Handle<struct ShaderLibraryTag>;
 using GraphicsPipelineHandle = Handle<struct GraphicsPipelineTag>;
 using ComputePipelineHandle = Handle<struct ComputePipelineTag>;
+using UpscalerHandle = Handle<struct UpscalerTag>;
 
 // ---- Limits and binding slots ---------------------------------------------------------
 // Resources are bound to numbered slots per kind, visible to every stage of the current
@@ -78,6 +79,7 @@ enum class Format : std::uint8_t {
     R16Float,
     RG16Float,
     RGBA16Float,
+    RG11B10Float,  // packed unsigned float, renderable and blendable (bloom). Vulkan: B10G11R11_UFLOAT_PACK32
     R32Float,
     RG32Float,
     RGB32Float,
@@ -380,5 +382,52 @@ struct ScissorRect {
 };
 
 enum class IndexType : std::uint8_t { Uint16, Uint32 };
+
+// ---- Temporal upscaling ---------------------------------------------------------------------
+// A temporal upscaler turns a jittered, aliased color image at the internal resolution into
+// an anti-aliased image at the output resolution, using depth, motion vectors and its own
+// history. It replaces TAA when active. Backends: MetalFX temporal scaler (Apple); the
+// Vulkan backend maps the same object to AMD FidelityFX FSR (2.x/3.x upscaler, Vulkan
+// backend of the FidelityFX SDK): ffxFsr*ContextCreate at create time, ffxFsr*ContextDispatch
+// on the frame's VkCommandBuffer at upscale(). Creation may compile pipelines and allocate
+// internal history: load or resize time only.
+enum class UpscalerKind : std::uint8_t { None, MetalFXTemporal, FidelityFXSuperResolution };
+
+struct UpscalerDesc {
+    std::uint32_t input_width = 0;  // internal (render) resolution
+    std::uint32_t input_height = 0;
+    std::uint32_t output_width = 0;
+    std::uint32_t output_height = 0;
+    Format color_format = Format::RGBA16Float;  // linear HDR scene color
+    Format depth_format = Format::D32Float;
+    Format motion_format = Format::RG16Float;
+    Format output_format = Format::RGBA16Float;
+    bool depth_reversed = true;  // the engine's convention (near = 1)
+    std::string_view debug_name;
+};
+
+// Inputs of one upscale. Recorded outside passes. States: color, depth, motion and
+// exposure in ShaderRead, output in ShaderWrite. Texture usage: inputs Sampled, output
+// Sampled | Storage | RenderTarget (MetalFX writes it from its own render and compute work).
+struct UpscaleParams {
+    TextureHandle color;
+    TextureHandle depth;
+    TextureHandle motion;
+    TextureHandle exposure;  // optional 1x1 R16Float: exposure the tone mapper applies
+    TextureHandle output;
+    // Sub-pixel jitter of this frame's projection in input pixels (x right, y down): the
+    // offset by which the rasterized image was shifted. Both MetalFX and FSR take it in
+    // pixels; the backend applies its API's sign convention.
+    float jitter_x = 0.0f;
+    float jitter_y = 0.0f;
+    // Multiplies the motion texture to give input pixels (x right, y down), pointing from
+    // the current position to the previous frame's position.
+    float motion_scale_x = 1.0f;
+    float motion_scale_y = 1.0f;
+    bool reset = false;  // drop history (first frame, camera cut, resize)
+    // No timing slot: MetalFX's passes cannot carry counter samples, and a marker pass is
+    // not reliably ordered after its work. Time the first pass that reads the output
+    // instead (exclusive accounting then charges it the upscaler's time).
+};
 
 }  // namespace engine::rhi

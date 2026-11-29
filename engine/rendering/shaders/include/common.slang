@@ -20,9 +20,11 @@ struct Light
 struct FrameData
 {
     float4x4 view;
-    float4x4 proj;
-    float4x4 viewProj;
-    float4x4 invViewProj;
+    float4x4 proj;              // jittered (TAA / temporal upscaling)
+    float4x4 viewProj;          // jittered: rasterization
+    float4x4 invViewProj;       // jittered
+    float4x4 unjitteredViewProj;      // this frame without jitter: motion vectors
+    float4x4 prevUnjitteredViewProj;  // previous frame without jitter: motion vectors
     float4 cameraPosition;      // xyz
     float4 sunDirection;        // xyz direction sunlight travels (normalized)
     float4 sunColor;            // rgb illuminance on a surface facing the sun
@@ -32,8 +34,26 @@ struct FrameData
     float4 shadowParams;        // x normal offset (texels), y cascade blend fraction, z map size, w enabled
     float4 iblParams;           // x diffuse+specular IBL scale, y prefiltered mip count - 1, z env intensity
     uint4 debug;                // x debug view, y cascade visualization, z light count
+    float4 renderSize;          // internal resolution: xy pixels, zw 1 / pixels
+    float4 jitter;              // xy this frame's projection jitter in NDC units, zw previous frame's
+    float4 aoParams;            // x SSAO enabled, y strength (power), z AO texture width, w height
     Light lights[kMaxLights];
 };
+
+// Screen-space motion from the current to the previous frame's position, in UV units
+// (x right, y down), from unjittered clip positions: previous uv = uv + motion.
+float2 motionVector(float4 currentClip, float4 previousClip)
+{
+    float2 current = currentClip.xy / currentClip.w;
+    float2 previous = previousClip.xy / previousClip.w;
+    return (previous - current) * float2(0.5, -0.5);
+}
+
+// Luminance of linear Rec.709 color.
+float luminance(float3 c)
+{
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
 
 // ---- BRDF -------------------------------------------------------------------------------
 float D_GGX(float NoH, float a)

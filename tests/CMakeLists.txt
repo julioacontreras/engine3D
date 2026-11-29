@@ -14,6 +14,7 @@ add_executable(engine_tests
     rendering/Ktx2TranscodeTests.cpp
     rendering/ShadowCascadesTests.cpp
     rendering/TangentTests.cpp
+    rendering/TemporalJitterTests.cpp
 )
 target_link_libraries(engine_tests PRIVATE engine::engine Catch2::Catch2WithMain)
 engine_set_warnings(engine_tests)

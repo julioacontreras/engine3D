@@ -17,7 +17,9 @@ add_library(engine STATIC
     rendering/GltfLoader.cpp
     rendering/Image.cpp
     rendering/Renderer.cpp
+    rendering/ShaderHotReload.cpp
     rendering/ShadowCascades.cpp
+    rendering/TemporalJitter.cpp
     rendering/TextureLoader.cpp
     rendering/UniformRing.cpp
     rendering/rhi/Device.cpp
@@ -108,6 +110,7 @@ endif()
 # ---- Shaders (Slang, compiled ahead of time) ---------------------------------------------
 # Outputs land in <build>/engine/shaders/, next to the `engine` binary.
 set(ENGINE_SHADER_SOURCES
+    rendering/shaders/bloom.slang
     rendering/shaders/ibl_brdf_lut.slang
     rendering/shaders/ibl_convolve.slang
     rendering/shaders/ibl_equirect.slang
@@ -115,6 +118,10 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/pbr.slang
     rendering/shaders/shadow.slang
     rendering/shaders/sky.slang
+    rendering/shaders/ssao_blur.slang
+    rendering/shaders/ssao_depth.slang
+    rendering/shaders/ssao_gtao.slang
+    rendering/shaders/taa.slang
     rendering/shaders/tonemap.slang
     rendering/shaders/triangle.slang)
 engine_add_shaders(TARGET engine_runtime SOURCES ${ENGINE_SHADER_SOURCES})
@@ -122,7 +129,8 @@ engine_add_shaders(TARGET engine_runtime SOURCES ${ENGINE_SHADER_SOURCES})
 # Shared shader code (#include'd, not compiled on its own). engine_add_shaders() only
 # tracks each .slang file itself, so make every shader output depend on the includes too.
 set(ENGINE_SHADER_INCLUDES
-    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/common.slang)
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/common.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ssao_common.slang)
 foreach(_shader IN LISTS ENGINE_SHADER_SOURCES)
     cmake_path(GET _shader STEM _stem)
     set(_outputs "${CMAKE_CURRENT_BINARY_DIR}/shaders/${_stem}.spv")
@@ -133,3 +141,12 @@ foreach(_shader IN LISTS ENGINE_SHADER_SOURCES)
         add_custom_command(OUTPUT "${_out}" APPEND DEPENDS ${ENGINE_SHADER_INCLUDES})
     endforeach()
 endforeach()
+
+# Shader hot reloading (rendering/ShaderHotReload.h), Debug builds only: the renderer
+# watches the Slang sources and recompiles them with slangc on a worker thread. Release
+# builds load the prebuilt libraries only. Uses the slangc that builds the shaders above,
+# run as a process (no Slang library linked into the engine).
+target_compile_definitions(engine PRIVATE
+    $<$<CONFIG:Debug>:ENGINE_SHADER_HOT_RELOAD>
+    $<$<CONFIG:Debug>:ENGINE_SHADER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders">
+    $<$<CONFIG:Debug>:ENGINE_SLANGC_PATH="${ENGINE_SLANGC}">)

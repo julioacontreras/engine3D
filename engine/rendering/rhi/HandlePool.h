@@ -6,9 +6,16 @@
 // Slots are reused through a free list; each reuse bumps the slot's generation so stale
 // handles are rejected. Growing the pool allocates, which only happens when resources are
 // created (load time), never while recording commands.
+//
+// Slots live in a std::deque: growing never moves existing slots, so a pointer returned by
+// get() stays valid while other slots are inserted (the command list keeps pointers to the
+// bound pipeline while shader hot reload inserts new pipelines from a worker thread). The
+// pool itself is not synchronized; backends that allow creation from other threads guard
+// insert/get/remove with a mutex.
 
 #include <cstdint>
 #include <utility>
+#include <deque>
 #include <vector>
 
 #include "rendering/rhi/Types.h"
@@ -70,7 +77,7 @@ private:
         std::uint32_t generation = 0;
         bool alive = false;
     };
-    std::vector<Slot> slots_;
+    std::deque<Slot> slots_;
     std::vector<std::uint32_t> free_;
 };
 

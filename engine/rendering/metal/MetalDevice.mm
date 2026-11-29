@@ -21,13 +21,20 @@
 // - Barriers are no-ops: resources use Metal's automatic hazard tracking.
 // - Destruction is immediate: command buffers retain the resources they reference, so
 //   releasing our reference while a frame is in flight is safe.
+// - Thread safety (shader hot reload): the shader library and pipeline pools are guarded
+//   by shader_mutex_, held only around pool access, never during Metal compilation. The
+//   command list looks pipelines up under the same mutex (uncontended: tens of ns).
+// - Temporal upscaling: MTLFXTemporalScaler, created with synchronous initialization;
+//   upscale() encodes it into the frame's command buffer between passes.
 
 #import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
 
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -57,6 +64,7 @@ MTLPixelFormat to_mtl_pixel(Format f) {
         case Format::R16Float: return MTLPixelFormatR16Float;
         case Format::RG16Float: return MTLPixelFormatRG16Float;
         case Format::RGBA16Float: return MTLPixelFormatRGBA16Float;
+        case Format::RG11B10Float: return MTLPixelFormatRG11B10Float;
         case Format::BC7Unorm: return MTLPixelFormatBC7_RGBAUnorm;
         case Format::BC7Srgb: return MTLPixelFormatBC7_RGBAUnorm_sRGB;
         case Format::ASTC4x4Unorm: return MTLPixelFormatASTC_4x4_LDR;
@@ -207,6 +215,11 @@ struct MetalComputePipeline {
     MTLSize thread_group_size = MTLSizeMake(1, 1, 1);
 };
 
+struct MetalUpscaler {
+    id<MTLFXTemporalScaler> scaler = nil;
+    bool usage_error_logged = false;
+};
+
 class MetalDevice;
 
 // ---- Command list -------------------------------------------------------------------------
@@ -248,6 +261,7 @@ public:
     void draw_indexed(std::uint32_t index_count, std::uint32_t instance_count, std::uint32_t first_index,
                       std::int32_t vertex_offset, std::uint32_t first_instance) override;
     void barrier(TextureHandle, ResourceState, ResourceState) override {}  // automatic hazard tracking
+    void upscale(UpscalerHandle upscaler, const UpscaleParams& params) override;
     void copy_texture_to_buffer(TextureHandle src, BufferHandle dst, std::size_t dst_offset,
                                 std::size_t row_pitch) override;
     void push_debug_group(std::string_view name) override;
@@ -303,6 +317,7 @@ public:
     TextureHandle create_texture(const TextureDesc& desc, std::span<const TextureMipData> initial_data) override;
     SamplerHandle create_sampler(const SamplerDesc& desc) override;
     ShaderLibraryHandle load_shader_library(std::string_view name) override;
+    ShaderLibraryHandle load_shader_library_file(const std::filesystem::path& path) override;
     GraphicsPipelineHandle create_graphics_pipeline(const GraphicsPipelineDesc& desc) override;
     ComputePipelineHandle create_compute_pipeline(const ComputePipelineDesc& desc) override;
     TextureHandle create_texture_view(const TextureViewDesc& desc) override;
@@ -313,9 +328,24 @@ public:
         remove(textures_, h);
     }
     void destroy(SamplerHandle h) override { remove(samplers_, h); }
-    void destroy(ShaderLibraryHandle h) override { remove(libraries_, h); }
-    void destroy(GraphicsPipelineHandle h) override { remove(pipelines_, h); }
-    void destroy(ComputePipelineHandle h) override { remove(compute_pipelines_, h); }
+    void destroy(ShaderLibraryHandle h) override {
+        MetalShaderLibrary dead;
+        std::lock_guard lock(shader_mutex_);
+        libraries_.remove(h, dead);
+    }
+    void destroy(GraphicsPipelineHandle h) override {
+        MetalPipeline dead;
+        std::lock_guard lock(shader_mutex_);
+        pipelines_.remove(h, dead);
+    }
+    void destroy(ComputePipelineHandle h) override {
+        MetalComputePipeline dead;
+        std::lock_guard lock(shader_mutex_);
+        compute_pipelines_.remove(h, dead);
+    }
+    void destroy(UpscalerHandle h) override { remove(upscalers_, h); }
+    UpscalerKind temporal_upscaler() const override { return upscaler_kind_; }
+    UpscalerHandle create_upscaler(const UpscalerDesc& desc) override;
 
     bool supports_format(Format format) const override;
     std::uint64_t allocated_memory_bytes() const override { return device_.currentAllocatedSize; }
@@ -349,8 +379,17 @@ public:
     MetalBuffer* buffer(BufferHandle h) { return buffers_.get(h); }
     MetalTexture* texture(TextureHandle h) { return textures_.get(h); }
     MetalSampler* sampler(SamplerHandle h) { return samplers_.get(h); }
-    MetalPipeline* pipeline(GraphicsPipelineHandle h) { return pipelines_.get(h); }
-    MetalComputePipeline* compute_pipeline(ComputePipelineHandle h) { return compute_pipelines_.get(h); }
+    // Slots never move (HandlePool), so the pointers stay valid after the lock is released
+    // until the pipeline is destroyed, which only the render thread does between frames.
+    MetalPipeline* pipeline(GraphicsPipelineHandle h) {
+        std::lock_guard lock(shader_mutex_);
+        return pipelines_.get(h);
+    }
+    MetalComputePipeline* compute_pipeline(ComputePipelineHandle h) {
+        std::lock_guard lock(shader_mutex_);
+        return compute_pipelines_.get(h);
+    }
+    MetalUpscaler* upscaler(UpscalerHandle h) { return upscalers_.get(h); }
 
 private:
     template <typename H, typename T>
@@ -377,6 +416,12 @@ private:
     HandlePool<ShaderLibraryHandle, MetalShaderLibrary> libraries_;
     HandlePool<GraphicsPipelineHandle, MetalPipeline> pipelines_;
     HandlePool<ComputePipelineHandle, MetalComputePipeline> compute_pipelines_;
+    HandlePool<UpscalerHandle, MetalUpscaler> upscalers_;
+    std::mutex shader_mutex_;  // guards libraries_, pipelines_, compute_pipelines_
+    UpscalerKind upscaler_kind_ = UpscalerKind::None;
+
+    ShaderLibraryHandle insert_library(id<MTLLibrary> library, std::string name);
+    id<MTLLibrary> library_object(ShaderLibraryHandle h, std::string* name = nullptr);
 
     // Swapchain
     CAMetalLayer* layer_ = nil;
@@ -689,6 +734,52 @@ void MetalCommandList::copy_texture_to_buffer(TextureHandle src, BufferHandle ds
     [blit endEncoding];
 }
 
+void MetalCommandList::upscale(UpscalerHandle handle, const UpscaleParams& p) {
+    MetalUpscaler* u = device_.upscaler(handle);
+    const MetalTexture* color = device_.texture(p.color);
+    const MetalTexture* depth = device_.texture(p.depth);
+    const MetalTexture* motion = device_.texture(p.motion);
+    const MetalTexture* output = device_.texture(p.output);
+    if (u == nullptr || color == nullptr || depth == nullptr || motion == nullptr || output == nullptr || cb_ == nil) {
+        return;
+    }
+    if (encoder_ != nil || compute_ != nil) {
+        ENGINE_LOG_ERROR("upscale inside a pass");
+        return;
+    }
+    id<MTLFXTemporalScaler> s = u->scaler;
+    auto has = [](id<MTLTexture> t, MTLTextureUsage needed) { return (t.usage & needed) == needed; };
+    if (!has(color->texture, s.colorTextureUsage) || !has(depth->texture, s.depthTextureUsage) ||
+        !has(motion->texture, s.motionTextureUsage) || !has(output->texture, s.outputTextureUsage)) {
+        if (!u->usage_error_logged) {
+            ENGINE_LOG_ERROR("MetalFX: a texture lacks the usage the temporal scaler needs (color {:#x}, depth {:#x}, "
+                             "motion {:#x}, output {:#x})",
+                             static_cast<unsigned>(s.colorTextureUsage), static_cast<unsigned>(s.depthTextureUsage),
+                             static_cast<unsigned>(s.motionTextureUsage), static_cast<unsigned>(s.outputTextureUsage));
+            u->usage_error_logged = true;
+        }
+        return;
+    }
+    s.colorTexture = color->texture;
+    s.depthTexture = depth->texture;
+    s.motionTexture = motion->texture;
+    s.outputTexture = output->texture;
+    const MetalTexture* exposure = p.exposure.valid() ? device_.texture(p.exposure) : nullptr;
+    s.exposureTexture = exposure != nullptr ? exposure->texture : nil;
+    s.inputContentWidth = color->desc.width;
+    s.inputContentHeight = color->desc.height;
+    // MetalFX takes the projection's sub-pixel shift itself, in input pixels (x right, y
+    // down). Verified empirically: with a static camera this sign gives the most stable
+    // output (frame-to-frame difference half that of the negated jitter, and lower than
+    // either mixed-sign combination).
+    s.jitterOffsetX = p.jitter_x;
+    s.jitterOffsetY = p.jitter_y;
+    s.motionVectorScaleX = p.motion_scale_x;
+    s.motionVectorScaleY = p.motion_scale_y;
+    s.reset = p.reset ? YES : NO;
+    [s encodeToCommandBuffer:cb_];
+}
+
 void MetalCommandList::push_debug_group(std::string_view name) {
     if (debug_depth_ >= debug_on_encoder_.size()) return;
     NSString* s = label(name);
@@ -726,6 +817,7 @@ MetalDevice::~MetalDevice() {
     drawable_ = nil;
     frame_cbs_ = {};
     current_cb_ = nil;
+    upscalers_.clear();
     pipelines_.clear();
     compute_pipelines_.clear();
     libraries_.clear();
@@ -757,6 +849,7 @@ bool MetalDevice::init(const DeviceDesc& desc) {
         swapchain_texture_ = textures_.insert(MetalTexture{});
         pass_ms_.fill(-1.0);
         init_pass_timing();
+        if ([MTLFXTemporalScalerDescriptor supportsDevice:device_]) upscaler_kind_ = UpscalerKind::MetalFXTemporal;
 
         ENGINE_LOG_INFO("Metal device: {} ({} memory, {} frames in flight, max buffer {} MB)", device_name_,
                         unified_memory_ ? "unified" : "discrete", frames_in_flight_,
@@ -1061,15 +1154,16 @@ bool MetalDevice::submit_immediate(double* gpu_ms) {
 
 ComputePipelineHandle MetalDevice::create_compute_pipeline(const ComputePipelineDesc& desc) {
     @autoreleasepool {
-        const MetalShaderLibrary* lib = libraries_.get(desc.compute.library);
-        if (lib == nullptr) {
+        std::string lib_name;
+        id<MTLLibrary> library = library_object(desc.compute.library, &lib_name);
+        if (library == nil) {
             ENGINE_LOG_ERROR("Metal: compute pipeline '{}' has no shader library", desc.debug_name);
             return {};
         }
-        id<MTLFunction> f = [lib->library newFunctionWithName:to_ns(desc.compute.entry_point)];
+        id<MTLFunction> f = [library newFunctionWithName:to_ns(desc.compute.entry_point)];
         if (f == nil) {
             ENGINE_LOG_ERROR("Metal: entry point '{}' not found in shader library '{}'", desc.compute.entry_point,
-                             lib->name);
+                             lib_name);
             return {};
         }
         MTLComputePipelineDescriptor* pd = [MTLComputePipelineDescriptor new];
@@ -1091,6 +1185,7 @@ ComputePipelineHandle MetalDevice::create_compute_pipeline(const ComputePipeline
                              desc.debug_name, g[0], g[1], g[2], state.maxTotalThreadsPerThreadgroup);
             return {};
         }
+        std::lock_guard lock(shader_mutex_);
         return compute_pipelines_.insert(MetalComputePipeline{state, MTLSizeMake(g[0], g[1], g[2])});
     }
 }
@@ -1157,19 +1252,110 @@ ShaderLibraryHandle MetalDevice::load_shader_library(std::string_view name) {
             }
         }
         library.label = to_ns(name);
-        return libraries_.insert(MetalShaderLibrary{library, n});
+        return insert_library(library, n);
+    }
+}
+
+ShaderLibraryHandle MetalDevice::insert_library(id<MTLLibrary> library, std::string name) {
+    std::lock_guard lock(shader_mutex_);
+    return libraries_.insert(MetalShaderLibrary{library, std::move(name)});
+}
+
+id<MTLLibrary> MetalDevice::library_object(ShaderLibraryHandle h, std::string* name) {
+    std::lock_guard lock(shader_mutex_);
+    const MetalShaderLibrary* lib = libraries_.get(h);
+    if (lib == nullptr) return nil;
+    if (name != nullptr) *name = lib->name;
+    return lib->library;  // strong reference: stays alive if the library is destroyed meanwhile
+}
+
+ShaderLibraryHandle MetalDevice::load_shader_library_file(const std::filesystem::path& path) {
+    @autoreleasepool {
+        NSError* error = nil;
+        id<MTLLibrary> library = nil;
+        const std::string name = path.stem().string();
+        if (path.extension() == ".metallib") {
+            NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+            library = [device_ newLibraryWithURL:url error:&error];
+        } else {
+            std::string err;
+            auto source = fs::read_text_file(path, err);
+            if (!source) {
+                ENGINE_LOG_ERROR("Metal: reading {} failed: {}", path.string(), err);
+                return {};
+            }
+            MTLCompileOptions* options = [MTLCompileOptions new];
+            options.languageVersion = MTLLanguageVersion3_0;
+            library = [device_ newLibraryWithSource:[NSString stringWithUTF8String:source->c_str()]
+                                            options:options
+                                              error:&error];
+        }
+        if (library == nil) {
+            ENGINE_LOG_ERROR("Metal: loading {} failed: {}", path.string(),
+                             error != nil ? error.localizedDescription.UTF8String : "unknown error");
+            return {};
+        }
+        library.label = to_ns(name);
+        return insert_library(library, name);
+    }
+}
+
+UpscalerHandle MetalDevice::create_upscaler(const UpscalerDesc& desc) {
+    @autoreleasepool {
+        if (upscaler_kind_ != UpscalerKind::MetalFXTemporal) {
+            ENGINE_LOG_ERROR("Metal: this GPU has no MetalFX temporal scaler");
+            return {};
+        }
+        if (desc.input_width == 0 || desc.input_height == 0 || desc.output_width < desc.input_width ||
+            desc.output_height < desc.input_height) {
+            ENGINE_LOG_ERROR("Metal: upscaler '{}': bad sizes {}x{} -> {}x{}", desc.debug_name, desc.input_width,
+                             desc.input_height, desc.output_width, desc.output_height);
+            return {};
+        }
+        MTLFXTemporalScalerDescriptor* d = [MTLFXTemporalScalerDescriptor new];
+        d.colorTextureFormat = to_mtl_pixel(desc.color_format);
+        d.depthTextureFormat = to_mtl_pixel(desc.depth_format);
+        d.motionTextureFormat = to_mtl_pixel(desc.motion_format);
+        d.outputTextureFormat = to_mtl_pixel(desc.output_format);
+        d.inputWidth = desc.input_width;
+        d.inputHeight = desc.input_height;
+        d.outputWidth = desc.output_width;
+        d.outputHeight = desc.output_height;
+        d.autoExposureEnabled = NO;  // the renderer provides its exposure texture
+        // Compile the final upscaler now (load/resize time) instead of running a slower
+        // interim one while it compiles in the background during the first frames.
+        d.requiresSynchronousInitialization = YES;
+        const float scale = static_cast<float>(desc.output_width) / static_cast<float>(desc.input_width);
+        const float min_scale = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device_];
+        const float max_scale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device_];
+        if (scale < min_scale - 1e-3f || scale > max_scale + 1e-3f) {
+            ENGINE_LOG_ERROR("Metal: upscaler '{}': scale {:.2f} outside MetalFX's supported {:.2f}..{:.2f}",
+                             desc.debug_name, scale, min_scale, max_scale);
+            return {};
+        }
+        id<MTLFXTemporalScaler> scaler = [d newTemporalScalerWithDevice:device_];
+        if (scaler == nil) {
+            ENGINE_LOG_ERROR("Metal: MetalFX temporal scaler '{}' creation failed", desc.debug_name);
+            return {};
+        }
+        scaler.depthReversed = desc.depth_reversed ? YES : NO;
+        ENGINE_LOG_INFO("MetalFX temporal scaler: {}x{} -> {}x{} (x{:.2f}; supported x{:.2f}..x{:.2f})",
+                        desc.input_width, desc.input_height, desc.output_width, desc.output_height, scale, min_scale,
+                        max_scale);
+        return upscalers_.insert(MetalUpscaler{scaler, false});
     }
 }
 
 GraphicsPipelineHandle MetalDevice::create_graphics_pipeline(const GraphicsPipelineDesc& desc) {
     @autoreleasepool {
         auto function = [&](const ShaderStageDesc& stage) -> id<MTLFunction> {
-            const MetalShaderLibrary* lib = libraries_.get(stage.library);
-            if (lib == nullptr) return nil;
-            id<MTLFunction> f = [lib->library newFunctionWithName:to_ns(stage.entry_point)];
+            std::string lib_name;
+            id<MTLLibrary> library = library_object(stage.library, &lib_name);
+            if (library == nil) return nil;
+            id<MTLFunction> f = [library newFunctionWithName:to_ns(stage.entry_point)];
             if (f == nil) {
                 ENGINE_LOG_ERROR("Metal: entry point '{}' not found in shader library '{}'", stage.entry_point,
-                                 lib->name);
+                                 lib_name);
             }
             return f;
         };
@@ -1253,6 +1439,7 @@ GraphicsPipelineHandle MetalDevice::create_graphics_pipeline(const GraphicsPipel
                                                      : MTLCullModeBack;
         p.winding = desc.front_face == FrontFace::CounterClockwise ? MTLWindingCounterClockwise : MTLWindingClockwise;
         p.depth_bias = desc.depth_bias;
+        std::lock_guard lock(shader_mutex_);
         return pipelines_.insert(std::move(p));
     }
 }

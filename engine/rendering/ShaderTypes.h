@@ -22,9 +22,11 @@ struct Light {
 
 struct FrameData {
     glm::mat4 view;
-    glm::mat4 proj;
-    glm::mat4 view_proj;
-    glm::mat4 inv_view_proj;
+    glm::mat4 proj;           // jittered
+    glm::mat4 view_proj;      // jittered
+    glm::mat4 inv_view_proj;  // jittered
+    glm::mat4 unjittered_view_proj;
+    glm::mat4 prev_unjittered_view_proj;
     glm::vec4 camera_position;
     glm::vec4 sun_direction;
     glm::vec4 sun_color;
@@ -34,6 +36,9 @@ struct FrameData {
     glm::vec4 shadow_params;  // x normal offset (texels), y blend fraction, z map size, w enabled
     glm::vec4 ibl_params;     // x IBL scale, y prefiltered mip count - 1, z background intensity
     glm::uvec4 debug;         // x debug view, y cascade visualization, z light count
+    glm::vec4 render_size;    // xy internal resolution, zw reciprocal
+    glm::vec4 jitter;         // xy NDC jitter this frame, zw previous frame
+    glm::vec4 ao_params;      // x SSAO on, y strength, zw AO texture size
     Light lights[kMaxLights];
 };
 
@@ -48,7 +53,27 @@ struct ShadowPassData {
 };
 
 struct TonemapParams {
-    glm::vec4 values;  // x exposure scale, y look (0 base, 1 punchy), z NaN check
+    glm::vec4 values;  // x exposure scale, y look (0 base, 1 punchy), z NaN check, w sharpen amount
+    glm::vec4 bloom;   // x intensity (mix), y 1 / summed levels, z bloom enabled
+    glm::vec4 texel;   // xy 1 / source size, zw 1 / output size
+};
+
+// Depth-prepass derived inputs of the SSAO passes (ssao_*.slang).
+struct SsaoParams {
+    glm::vec4 proj;     // x 1 / proj[0][0], y 1 / proj[1][1], z near plane, w radius (m)
+    glm::vec4 size;     // xy AO resolution, zw 1 / AO resolution
+    glm::vec4 params;   // x falloff fraction, y max radius (AO texels), z slice count, w steps per side
+    glm::uvec4 frame;   // x frame index, y unused
+};
+
+struct TaaParams {
+    glm::vec4 jitter;   // xy this frame's jitter in pixels (x right, y down), z history valid, w min current weight
+    glm::vec4 size;     // xy render size, zw 1 / render size
+    glm::vec4 params;   // x max current weight, y clip gamma, z anti-flicker strength, w exposure
+};
+
+struct BloomParams {
+    glm::vec4 texel;    // xy 1 / source size, z filter radius (source texels), w Karis average (first downsample)
 };
 
 struct IblParams {

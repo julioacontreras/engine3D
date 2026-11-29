@@ -201,8 +201,8 @@ void DebugOverlay::build_stats_window(const FrameHistory& history, const Overlay
     if (ImGui::Begin("Frame stats", nullptr, flags)) {
         const float cpu_avg = history.cpu_average();
         ImGui::Text("%s | %s", info.backend, info.device);
-        ImGui::Text("Output %u x %u px | render %u x %u px", info.width, info.height, info.render_width,
-                    info.render_height);
+        ImGui::Text("Output %u x %u px | render %u x %u px | %s", info.width, info.height, info.render_width,
+                    info.render_height, info.anti_aliasing);
         ImGui::Text("%u triangles | %u draws | %u shadow draws", info.triangles, info.draws, info.shadow_draws);
         if (info.model[0] != '\0') ImGui::Text("%s", info.model);
         if (info.environment[0] != '\0') ImGui::Text("Environment: %s", info.environment);
@@ -252,6 +252,42 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::SeparatorText("Camera");
         ImGui::SliderFloat("Exposure (EV)", &s.exposure_ev, -6.0f, 6.0f, "%+.2f");
         ImGui::Checkbox("AgX punchy look", &s.punchy_look);
+        ImGui::SeparatorText("Anti-aliasing");
+        {
+            // Combo index: 0 off, 1 TAA, 2 temporal upscaler (only listed when available).
+            static const char* kModes[] = {"Off", "TAA (native)", "MetalFX upscaling"};
+            int mode = s.anti_aliasing == AntiAliasing::Auto
+                           ? (s.upscaler_available ? 2 : 1)
+                           : static_cast<int>(s.anti_aliasing);
+            if (ImGui::Combo("Mode", &mode, kModes, s.upscaler_available ? 3 : 2)) {
+                s.anti_aliasing = static_cast<AntiAliasing>(mode);
+            }
+            // Presets instead of a slider: each change recreates the render targets.
+            static constexpr float kScales[] = {0.5f, 0.59f, 0.67f, 0.75f, 0.85f, 1.0f};
+            static const char* kScaleNames[] = {"0.50 (2.0x)", "0.59 (1.7x)", "0.67 (1.5x)", "0.75 (1.33x)",
+                                                "0.85 (1.18x)", "1.00 (1x)"};
+            int scale = 2;
+            for (int i = 0; i < 6; ++i) {
+                if (std::abs(s.render_scale - kScales[i]) < 0.005f) scale = i;
+            }
+            if (mode == 2 && ImGui::Combo("Render scale", &scale, kScaleNames, 6)) s.render_scale = kScales[scale];
+            ImGui::SliderFloat("Sharpen", &s.sharpen, 0.0f, 1.0f, "%.2f");
+            if (mode == 1) {
+                ImGui::SliderFloat("TAA weight still", &s.taa_min_weight, 0.02f, 0.5f, "%.3f");
+                ImGui::SliderFloat("TAA weight moving", &s.taa_max_weight, 0.02f, 1.0f, "%.3f");
+                ImGui::SliderFloat("TAA clip gamma", &s.taa_clip_gamma, 0.5f, 3.0f, "%.2f");
+                ImGui::SliderFloat("TAA anti-flicker", &s.taa_anti_flicker, 0.0f, 2.0f, "%.2f");
+            }
+            ImGui::Checkbox("Camera motion test", &s.camera_motion_test);
+        }
+        ImGui::SeparatorText("Post-processing");
+        ImGui::Checkbox("Bloom", &s.bloom);
+        ImGui::SameLine();
+        ImGui::SliderFloat("Bloom intensity", &s.bloom_intensity, 0.0f, 0.3f, "%.3f");
+        ImGui::Checkbox("SSAO", &s.ssao);
+        ImGui::SameLine();
+        ImGui::SliderFloat("SSAO strength", &s.ssao_strength, 0.0f, 3.0f, "%.2f");
+        ImGui::SliderFloat("SSAO radius", &s.ssao_radius, 0.005f, 3.0f, "%.3f", ImGuiSliderFlags_Logarithmic);
         ImGui::SeparatorText("Lighting");
         ImGui::SliderFloat("IBL intensity", &s.ibl_intensity, 0.0f, 4.0f, "%.2f");
         ImGui::SliderFloat("Sun intensity", &s.sun_intensity, 0.0f, 4.0f, "%.2f");
@@ -268,8 +304,9 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::SliderFloat("Depth bias", &s.depth_bias, -20.0f, 0.0f, "%.1f");
         ImGui::SliderFloat("Slope bias", &s.slope_bias, -10.0f, 0.0f, "%.2f");
         ImGui::SeparatorText("Debug");
-        static const char* kViews[] = {"Lit", "Base color", "Normals", "Roughness / metallic", "Occlusion",
-                                       "Sun shadow"};
+        static const char* kViews[] = {"Lit",        "Base color", "Normals",     "Roughness / metallic",
+                                       "Material AO", "Sun shadow", "SSAO",       "Combined AO",
+                                       "Motion vectors"};
         ImGui::Combo("View", &s.debug_view, kViews, IM_ARRAYSIZE(kViews));
         ImGui::Checkbox("Frustum culling", &s.frustum_culling);
         ImGui::SameLine();

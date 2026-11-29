@@ -57,6 +57,7 @@ struct OverlayInfo {
     const char* model = "";
     const char* environment = "";
     const char* texture_format = "";  // GPU format KTX2/Basis textures are transcoded to
+    const char* anti_aliasing = "";   // e.g. "MetalFX x1.49" or "TAA"
     double gpu_memory_mb = 0.0;       // Device::allocated_memory_bytes()
     double texture_memory_mb = 0.0;   // material textures
     // GPU time per pass group of the last completed frame (ms, < 0 = unknown).
@@ -66,8 +67,26 @@ struct OverlayInfo {
     std::size_t pass_count = 0;
 };
 
+// Anti-aliasing choice. TemporalUpscaler = MetalFX on Apple (FSR on Vulkan, later): renders
+// at render_scale and upscales; it does its own temporal anti-aliasing.
+enum class AntiAliasing : int { Auto = -1, Off = 0, Taa = 1, TemporalUpscaler = 2 };
+
 // Renderer settings the overlay edits. Plain data: no ImGui or RHI types.
 struct RenderSettings {
+    AntiAliasing anti_aliasing = AntiAliasing::Auto;
+    bool upscaler_available = false;  // set by the renderer: the device has a temporal upscaler
+    float render_scale = 0.67f;     // internal / output resolution with the upscaler
+    float sharpen = 0.2f;           // contrast-limited sharpening after TAA / upscaling
+    float taa_min_weight = 0.06f;   // current-frame weight when still
+    float taa_max_weight = 0.25f;   // current-frame weight when moving fast or disoccluded
+    float taa_clip_gamma = 1.25f;   // variance clipping box size (sigmas)
+    float taa_anti_flicker = 0.5f;
+    bool bloom = true;
+    float bloom_intensity = 0.04f;  // fraction of the image replaced by its blurred version
+    bool ssao = true;
+    float ssao_strength = 1.0f;     // exponent on the visibility (1 = physically based GTAO)
+    float ssao_radius = 0.6f;       // world units; set from the scene size at load
+    bool camera_motion_test = false;  // slow automatic orbit, to judge TAA ghosting
     float exposure_ev = 0.0f;       // exposure offset in stops
     bool punchy_look = true;        // AgX "punchy" look
     float ibl_intensity = 1.0f;
@@ -82,7 +101,8 @@ struct RenderSettings {
     float depth_bias = -1.0f;       // raster constant bias (reverse Z: negative)
     float slope_bias = -2.0f;       // raster slope-scaled bias
     float cascade_blend = 0.1f;     // fraction of a cascade blended into the next
-    int debug_view = 0;             // 0 lit, 1 base color, 2 normals, 3 rough/metal, 4 AO, 5 shadow
+    int debug_view = 0;  // 0 lit, 1 base color, 2 normals, 3 rough/metal, 4 material AO, 5 shadow,
+                         // 6 SSAO, 7 combined AO, 8 motion vectors
     bool nan_check = false;         // tone mapper paints NaN/Inf pixels magenta
     bool frustum_culling = true;
 };

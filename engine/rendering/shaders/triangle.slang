@@ -20,8 +20,17 @@ VSOutput vertexMain(VSInput input)
     return output;
 }
 
-[shader("fragment")]
-float4 fragmentMain(VSOutput input) : SV_Target
+struct FragmentOutput
 {
-    return float4(input.color, 1.0);
+    float4 color  : SV_Target0;
+    float2 motion : SV_Target1;  // the forward pass's motion target: static
+};
+
+[shader("fragment")]
+FragmentOutput fragmentMain(VSOutput input)
+{
+    FragmentOutput output;
+    output.color = float4(input.color, 1.0);
+    output.motion = float2(0.0, 0.0);
+    return output;
 }
