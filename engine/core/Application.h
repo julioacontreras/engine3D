@@ -11,9 +11,11 @@
 #include "platform/Input.h"
 #include "platform/Platform.h"
 #include "platform/Window.h"
+#include "rendering/RenderWorld.h"
 
 namespace engine {
 
+class GameSession;
 class Renderer;
 
 struct ApplicationConfig {
@@ -37,11 +39,15 @@ struct ApplicationConfig {
 //   2. input.begin_frame   (clear per-frame edges)
 //   3. platform.pump_events (OS events -> Input -> EventDispatcher listeners)
 //   4. quit checks         (window close, OS quit, Escape)
-//   5. render              (waits for a frame slot and a drawable; presents with vsync)
-//   6. frame limiter       (only without a renderer: sleep until the next frame deadline)
-//   7. frame statistics    (logged once per second, with GPU time)
-// Later phases insert the fixed-step simulation and the variable update before 5.
-// The loop body does not allocate; the per-second log line does.
+//   5. scene changes       (hot reload, scene switch: between frames, may load files)
+//   6. fixed steps         (FixedTimestep at 60 Hz: scripts' on_fixed_update)
+//   7. update              (scripts' on_update, deferred destruction, world transforms)
+//   8. render              (RenderWorld from the scene; waits for a frame slot and a
+//                           drawable; presents with vsync)
+//   9. frame limiter       (only without a renderer: sleep until the next frame deadline)
+//  10. frame statistics    (logged once per second, with GPU time)
+// The loop body does not allocate in steady state (Lua scripts may, inside the Lua heap);
+// the per-second log line, scene loads and hot reloads do.
 class Application {
 public:
     Application();
@@ -58,6 +64,7 @@ public:
 
     Window& window() { return window_; }
     Renderer* renderer() { return renderer_.get(); }  // nullptr when disabled
+    GameSession* session() { return session_.get(); }
     Input& input() { return input_; }
     const Input& input() const { return input_; }
     EventDispatcher& events() { return events_; }
@@ -83,6 +90,10 @@ private:
     EventDispatcher events_;
     FrameTimer timer_;
     FrameStats stats_;
+    FixedTimestep fixed_{1.0 / 60.0};
+
+    std::unique_ptr<GameSession> session_;  // the scene, its scripts and assets
+    RenderWorld render_world_;              // rebuilt every frame, capacity kept
 
     // Destroyed first (declared last): GPU resources go before the window and platform.
     std::unique_ptr<Renderer> renderer_;

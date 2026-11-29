@@ -192,6 +192,21 @@ void DebugOverlay::begin_frame(const Input& input, float dt, float width_points,
 
 bool DebugOverlay::wants_mouse() const { return context_ != nullptr && ImGui::GetIO().WantCaptureMouse; }
 
+void DebugOverlay::build_text_window(std::string_view text) {
+    if (text.empty()) return;
+    const ImGuiIO& io = ImGui::GetIO();
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, 10.0f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+    ImGui::SetNextWindowBgAlpha(0.55f);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                                   ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoInputs;
+    if (ImGui::Begin("Script text", nullptr, flags)) {
+        ImGui::SetWindowFontScale(1.5f);
+        ImGui::TextUnformatted(text.data(), text.data() + text.size());
+    }
+    ImGui::End();
+}
+
 void DebugOverlay::build_stats_window(const FrameHistory& history, const OverlayInfo& info) {
     ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
     ImGui::SetNextWindowBgAlpha(0.65f);

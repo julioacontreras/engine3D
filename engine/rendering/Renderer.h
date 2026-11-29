@@ -31,6 +31,7 @@
 #include "rendering/Camera.h"
 #include "rendering/DebugOverlay.h"
 #include "rendering/Environment.h"
+#include "rendering/RenderWorld.h"
 #include "rendering/ShaderTypes.h"
 #include "rendering/ShaderHotReload.h"
 #include "rendering/ShadowCascades.h"
@@ -43,15 +44,8 @@ class Input;
 class Window;
 
 struct RendererDesc {
-    std::filesystem::path preview_model;  // absolute path to a glTF file; empty = test triangle
-    std::filesystem::path environment;    // absolute path to an equirectangular .hdr; empty = built-in sky
-    float environment_rotation_degrees = 0.0f;  // about +Y; rotates lighting, reflections and background
-    struct Camera {
-        glm::vec3 position{0.0f};
-        glm::vec3 target{0.0f};
-    };
-    std::optional<Camera> camera;  // initial camera; empty = frame the model
-    float exposure_ev = 0.0f;      // exposure offset in stops on top of the automatic base
+    // The first scene's models and environment, loaded by init() (see load_scene_assets).
+    SceneRenderAssets scene;
     // Anti-aliasing. Auto = TAA at native resolution. On the M3 Pro reference machine
     // (Phase 3b measurements, engine/rendering/README.md) MetalFX cost a fixed 4-6 ms and
     // gave a worse p99 frame interval than native TAA, so the temporal upscaler is opt-in
@@ -88,9 +82,16 @@ public:
     // The window's pixel size or density changed.
     void resize(std::uint32_t width_pixels, std::uint32_t height_pixels, float content_scale);
 
-    // Records and submits one frame. `cpu_frame_ms` is the last frame's wall-clock time,
-    // shown in the overlay.
-    void render(const Input& input, float dt_seconds, float cpu_frame_ms);
+    // Loads (or keeps, when the path is unchanged) the GPU resources of a scene: models
+    // and environment. Called between frames at scene load or switch; waits for the GPU
+    // and may allocate. Phase 4 limitation: only the first model is loaded and only its
+    // first instance in the RenderWorld is drawn (TODO(render-engineer): every model,
+    // every instance, per-instance transforms in the draw data).
+    bool load_scene_assets(const SceneRenderAssets& assets);
+
+    // Records and submits one frame of `world`. `cpu_frame_ms` is the last frame's
+    // wall-clock time, shown in the overlay.
+    void render(const RenderWorld& world, const Input& input, float dt_seconds, float cpu_frame_ms);
 
     // Saves the next rendered frame (including the debug overlay) as a PNG. The file is
     // written before render() returns.
@@ -108,8 +109,10 @@ private:
         std::uint32_t index_count = 0;
         std::uint32_t material = 0;
         PassKind kind = PassKind::Opaque;
-        glm::vec3 bounds_min{0.0f};
+        glm::vec3 bounds_min{0.0f};  // model space
         glm::vec3 bounds_max{0.0f};
+        glm::vec3 world_min{0.0f};   // bounds under this frame's instance transform (culling)
+        glm::vec3 world_max{0.0f};
     };
 
     struct GpuMaterial {
@@ -127,6 +130,9 @@ private:
     bool create_pipelines();
     bool create_default_textures();
     bool load_model(const std::filesystem::path& path);
+    void unload_model();
+    // Per frame: picks the drawn instance, its transform and the scene camera and lights.
+    void apply_world(const RenderWorld& world);
     bool load_environment(const std::filesystem::path& path, float rotation_degrees);
     bool create_triangle();
     AaMode resolve_aa_mode(AntiAliasing requested) const;
@@ -218,7 +224,25 @@ private:
     rhi::TextureHandle white_srgb_, white_linear_, flat_normal_;
 
     // ---- Scene --------------------------------------------------------------------------------
-    bool has_model_ = false;
+    bool has_model_ = false;   // a model is loaded
+    bool draw_model_ = false;  // this frame: the RenderWorld has an instance of it
+    RenderModelId model_id_ = kInvalidRenderModel;
+    std::filesystem::path model_path_;
+    bool environment_loaded_ = false;
+    std::filesystem::path environment_path_;
+    float environment_rotation_ = 0.0f;
+    glm::mat4 model_world_{1.0f};       // this frame's instance transform
+    glm::mat4 prev_model_world_{1.0f};  // and the previous frame's (motion vectors)
+    glm::mat4 bounds_world_{0.0f};      // transform the world bounds were computed for
+    glm::vec3 model_min_{-1.0f}, model_max_{1.0f};  // model-space bounds of the loaded model
+    bool warned_instances_ = false;
+    // Scene camera last applied to the orbit camera: re-applied only when it changes, so
+    // the orbit controls keep working with a static scene camera.
+    bool scene_camera_applied_ = false;
+    // A script moved the scene camera after it was first applied: the scene camera then
+    // drives the view every frame and the orbit controls are off (until the next scene).
+    bool scene_camera_driven_ = false;
+    RenderCamera applied_camera_;
     rhi::BufferHandle vertex_buffer_;
     rhi::BufferHandle index_buffer_;
     rhi::BufferHandle material_buffer_;
@@ -233,6 +257,13 @@ private:
     Environment environment_;
     glm::vec3 sun_direction_{0.0f, -1.0f, 0.0f};  // direction the light travels
     glm::vec3 sun_illuminance_{0.0f};
+    // Sun from the environment (or the model's glTF directional light); a scene
+    // directional light replaces it per frame.
+    glm::vec3 base_sun_direction_{0.0f, -1.0f, 0.0f};
+    glm::vec3 base_sun_illuminance_{0.0f};
+    bool model_has_sun_ = false;
+    glm::vec3 model_sun_direction_{0.0f}, model_sun_illuminance_{0.0f};
+    std::uint32_t model_light_count_ = 0;  // lights_[0, n) come from the model's glTF
     float base_exposure_ev_ = 0.0f;  // automatic, from the environment's light level
     std::array<gpu::Light, gpu::kMaxLights> lights_{};
     std::uint32_t light_count_ = 0;

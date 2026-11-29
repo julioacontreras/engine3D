@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -9,49 +8,47 @@
 
 namespace engine {
 
-// The subset of a game's game.json the engine reads in Phase 1:
+// A game's game.json (the game folder's manifest):
 //
 //   {
 //     "name": "Hello",
+//     "start_scene": "scenes/main.json",
 //     "window": { "title": "Hello", "width": 1280, "height": 720 },
-//     "preview_model": "assets/WaterBottle/WaterBottle.glb",
-//     "environment": "assets/environment/studio_small_09_1k.hdr",
-//     "environment_rotation": 90,
-//     "camera": { "position": [0, 1, 3], "target": [0, 0, 0], "exposure": 0.0 }
+//     "render": { "anti_aliasing": "taa", "render_scale": 0.67, "vsync": true }
 //   }
 //
-// TEMPORARY keys (Phase 2-3), removed when Phase 4 brings scenes:
-// - "preview_model": a glTF file, relative to the game folder, that the renderer shows.
-// - "environment": an equirectangular Radiance .hdr file, relative to the game folder,
-//   used for image-based lighting and the background. Without it the renderer uses a
-//   built-in neutral sky gradient.
-// - "environment_rotation": rotation of the environment about +Y in degrees (default 0),
-//   to place its sun; lighting, reflections and background rotate together.
-// - "camera": the initial camera. "position" and "target" are world-space [x, y, z]
-//   arrays and must be given together; "exposure" is an exposure offset in EV stops
-//   (default 0). Without it the camera frames the preview model.
+// - "name": the game's name; also the window title when "window.title" is missing.
+// - "start_scene": the scene loaded at startup, relative to the game folder. Without it
+//   the engine starts with an empty scene (and says so in the log).
+// - "window": initial window title and size in points (width and height together).
+// - "render": "anti_aliasing" is "taa" (default), "upscaler" (temporal upscaling, MetalFX
+//   on macOS) or "off"; "render_scale" is the internal resolution fraction used with the
+//   upscaler, in [0.34, 1] (default 0.67); "vsync" (default true).
 //
-// Other keys (start scene, settings) are accepted and ignored until Phase 4 brings
-// the real scene/serialization layer. If "window.title" is missing the game name is
-// used as the title.
+// Every key is optional. Bad values and unknown keys produce warnings and fall back to
+// the defaults; only a document that is not valid JSON (or not an object) is an error.
+// The ENGINE_AA, ENGINE_RENDER_SCALE and ENGINE_VSYNC environment variables still
+// override the render settings during development (see engine/rendering/README.md).
+//
+// The Phase 2-3 keys "preview_model", "environment", "environment_rotation" and "camera"
+// were removed in Phase 4: scenes provide models, the environment and the camera
+// (docs/scene-format.md). They produce a warning that says so.
 struct GameConfig {
     static constexpr std::int32_t kMinWindowSize = 64;
     static constexpr std::int32_t kMaxWindowSize = 16384;
+    static constexpr float kMinRenderScale = 0.34f;
+
+    enum class AntiAliasing : std::uint8_t { Default, Taa, Upscaler, Off };
 
     std::string name = "Untitled";
     std::string window_title = "Engine";
     std::int32_t window_width = 1280;   // logical points, not pixels
     std::int32_t window_height = 720;
-    std::string preview_model;  // temporary, see above; empty = none
-    std::string environment;    // temporary, see above; empty = none
-    float environment_rotation_degrees = 0.0f;  // temporary, see above
+    std::string start_scene;            // relative to the game folder; empty = none
 
-    struct Camera {
-        std::array<float, 3> position{0.0f, 0.0f, 0.0f};
-        std::array<float, 3> target{0.0f, 0.0f, 0.0f};
-    };
-    std::optional<Camera> camera;       // temporary, see above
-    std::optional<float> exposure_ev;   // temporary: camera.exposure
+    AntiAliasing anti_aliasing = AntiAliasing::Default;  // Default = the renderer's choice
+    std::optional<float> render_scale;                    // empty = the renderer's default
+    bool vsync = true;
 };
 
 struct GameConfigResult {
@@ -59,13 +56,12 @@ struct GameConfigResult {
     bool name_from_file = false;
     bool title_from_file = false;
     bool size_from_file = false;
-    std::vector<std::string> warnings;  // bad values that fell back to defaults
-    std::string error;                  // non-empty: the document was not valid JSON
+    std::vector<std::string> warnings;  // "key.path: problem" for bad values and unknown keys
+    std::string error;                  // non-empty: the document was not usable ("line L, column C: ...")
     bool ok() const { return error.empty(); }
 };
 
-// Parses the text of a game.json. On a syntax error, config holds the defaults and
-// error says where parsing stopped.
+// Parses the text of a game.json. On an error, config holds the defaults.
 GameConfigResult parse_game_config(std::string_view json);
 
 }  // namespace engine

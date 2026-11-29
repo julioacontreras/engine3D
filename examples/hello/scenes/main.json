@@ -1,0 +1,30 @@
+{
+  "format_version": 1,
+  "name": "Hello",
+  "entities": [
+    {
+      "id": "environment",
+      "environment": {
+        "hdri": "assets/environment/studio_small_09_1k.hdr",
+        "rotation": 0,
+        "exposure": 0
+      }
+    },
+    {
+      "id": "camera",
+      "name": "Main Camera",
+      "transform": { "position": [0, 0, 0.75] },
+      "camera": { "fov": 45, "near": 0.01 }
+    },
+    {
+      "id": "bottle",
+      "name": "Water Bottle",
+      "transform": { "position": [0, 0, 0] },
+      "mesh_renderer": { "model": "assets/WaterBottle/WaterBottle.glb" },
+      "script": {
+        "path": "scripts/rotate.lua",
+        "properties": { "degrees_per_second": 45, "axis": [0, 1, 0] }
+      }
+    }
+  ]
+}

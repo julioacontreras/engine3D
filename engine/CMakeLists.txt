@@ -1,12 +1,17 @@
 # Static library with all engine code. Each module lives in its own folder and
 # adds its sources to this list. engine-systems: add new .cpp files here.
 add_library(engine STATIC
+    assets/AssetManager.cpp
     core/Application.cpp
     core/CommandLine.cpp
     core/GameConfig.cpp
+    core/JsonUtil.cpp
     core/Log.cpp
     core/Time.cpp
+    ecs/PropertyValue.cpp
+    ecs/TransformSystem.cpp
     platform/FileSystem.cpp
+    platform/FileWatcher.cpp
     platform/Input.cpp
     platform/InputTypes.cpp
     platform/Platform.cpp
@@ -24,6 +29,18 @@ add_library(engine STATIC
     rendering/UniformRing.cpp
     rendering/rhi/Device.cpp
     rendering/rhi/Types.cpp
+    runtime/GameSession.cpp
+    scene/Scene.cpp
+    scene/SceneJson.cpp
+    scene/SceneSerializer.cpp
+    scripting/ScriptHost.cpp
+    scripting/bindings/Entity.cpp
+    scripting/bindings/Hud.cpp
+    scripting/bindings/Input.cpp
+    scripting/bindings/Log.cpp
+    scripting/bindings/Math.cpp
+    scripting/bindings/Scene.cpp
+    scripting/bindings/Time.cpp
 )
 add_library(engine::engine ALIAS engine)
 
@@ -90,6 +107,17 @@ target_include_directories(imgui_backends PUBLIC "${IMGUI_BINDINGS_DIR}")
 target_link_libraries(imgui_backends PUBLIC imgui::imgui ${ENGINE_SDL_TARGET})
 # Third-party code: no engine warning flags. Usage: #include <imgui_impl_sdl3.h>, <imgui_impl_metal.h>
 target_link_libraries(engine PRIVATE imgui_backends)
+
+# ---- Phase 4: ECS, scene format and scripting -------------------------------------------
+# EnTT is PUBLIC: the registry appears in ecs/ and scene/ headers (Scene, components).
+# nlohmann/json is PRIVATE: only core/JsonUtil.h (an internal header) and .cpp files use it.
+# Lua and sol2 are PRIVATE and used only inside scripting/ (.cpp files and the internal
+# scripting/bindings/Bindings.h).
+target_link_libraries(engine PUBLIC EnTT::EnTT)
+target_link_libraries(engine PRIVATE nlohmann_json::nlohmann_json sol2::sol2 lua::lua)
+# sol2: check argument types and stack use on every call into and out of Lua, so script
+# mistakes become Lua errors (caught and logged) instead of undefined behaviour.
+target_compile_definitions(engine PRIVATE SOL_ALL_SAFETIES_ON=1)
 
 # ---- Tracy ------------------------------------------------------------------------------
 # Only core/Profiler.h includes Tracy headers. PUBLIC so that code using the macros compiles.

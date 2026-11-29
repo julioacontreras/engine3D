@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string_view>
+
 // Dear ImGui debug overlay, rendered through the RHI with an engine Slang shader. ImGui is
 // fed from the engine's Input (no SDL backend: SDL stays inside platform/), and its draw
 // lists are recorded with the portable CommandList, so it works on every backend.
@@ -128,6 +130,9 @@ public:
     void build_stats_window(const FrameHistory& history, const OverlayInfo& info);
     // Collapsible "Rendering" window with exposure, lighting, shadow and debug controls.
     void build_settings_window(RenderSettings& settings);
+    // Phase 4 stopgap for script text (hud.text in Lua): a small panel at the top centre.
+    // Does nothing for empty text. TODO(render-engineer): real in-game text when UI exists.
+    void build_text_window(std::string_view text);
 
     // Finishes the ImGui frame and copies vertices/indices into this frame's region.
     // Call after Device::begin_frame() and before recording.

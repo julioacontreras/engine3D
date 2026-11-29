@@ -1,0 +1,25 @@
+{
+  "format_version": 1,
+  "name": "Sponza",
+  "entities": [
+    {
+      "id": "sky",
+      "environment": {
+        "hdri": "assets/kloofendal_48d_partly_cloudy_2k.hdr",
+        "rotation": 105,
+        "exposure": 1.5
+      }
+    },
+    {
+      "id": "camera",
+      "name": "Main Camera",
+      "transform": { "position": [-9.5, 1.7, -0.4], "rotation": [6.32, -94.24, 0] },
+      "camera": { "fov": 45, "near": 0.05 }
+    },
+    {
+      "id": "sponza",
+      "name": "Sponza",
+      "mesh_renderer": { "model": "assets/Sponza/Sponza_ktx2.gltf" }
+    }
+  ]
+}

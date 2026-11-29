@@ -1,10 +1,13 @@
 {
   "name": "Hello",
+  "start_scene": "scenes/main.json",
   "window": {
     "title": "Hello Engine",
     "width": 1280,
     "height": 720
   },
-  "preview_model": "assets/WaterBottle/WaterBottle.glb",
-  "environment": "assets/environment/studio_small_09_1k.hdr"
+  "render": {
+    "anti_aliasing": "taa",
+    "vsync": true
+  }
 }
