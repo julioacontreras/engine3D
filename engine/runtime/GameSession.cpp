@@ -519,7 +519,21 @@ SceneRenderAssets GameSession::render_assets() const {
         a.environment.data = env->environment;
     }
     if (const auto env = scene.registry().view<const EnvironmentSettings>(); !env.empty()) {
-        a.environment.exposure_ev = scene.registry().get<const EnvironmentSettings>(env.front()).exposure_ev;
+        const EnvironmentSettings& e = scene.registry().get<const EnvironmentSettings>(env.front());
+        a.environment.exposure_ev = e.exposure_ev;
+        a.environment.sky = e.atmosphere ? RenderSky::Atmosphere : RenderSky::Hdri;
+        a.environment.hdri_blend = e.hdri_blend;
+        a.environment.fog = {e.fog_density, e.fog_anisotropy, e.fog_height, e.fog_height_falloff,
+                             e.fog_albedo,  e.fog_ambient,    e.fog_range};
+    }
+    // The first enabled directional light (file order): the procedural sky's first lighting.
+    std::uint64_t first = ~0ull;
+    for (auto [e, l, t, id] : scene.registry().view<const Light, const Transform, const EntityId>().each()) {
+        (void)e;
+        if (l.type != LightType::Directional || !l.enabled || id.order >= first) continue;
+        first = id.order;
+        a.environment.has_sun_direction = true;
+        a.environment.sun_direction = glm::normalize(-glm::vec3(t.world()[2]));
     }
     return a;
 }
