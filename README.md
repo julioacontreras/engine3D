@@ -14,13 +14,15 @@ Requirements: Apple Clang (Xcode command line tools), CMake >= 3.25, Ninja, Cona
     brew install cmake ninja conan
     conan profile detect                      # once
 
-    conan install . -s build_type=Debug -s compiler.cppstd=20 --build=missing
+    conan install . -s build_type=Debug -s compiler.cppstd=20 -s "joltphysics/*:build_type=Release" --build=missing
     cmake --preset debug
     cmake --build --preset debug
     ctest --preset debug
     ./build/Debug/engine/engine examples/hello
 
-For release use `Release` and the `release` preset. The `ci` preset also enables
+The debug build links an optimized Jolt Physics (`joltphysics/*:build_type=Release`): an
+unoptimized Jolt is too slow to walk through a level. CMake detects how Jolt was built and
+warns if it is a Debug build. For release use `Release` and the `release` preset. The `ci` preset also enables
 `ENGINE_WARNINGS_AS_ERRORS`. `compile_commands.json` is written to the build folder.
 
 ## Run

@@ -105,6 +105,8 @@ bool ScriptHost::Impl::build_instance(ScriptInstance& inst) {
     inst.self = sol::table();
     inst.on_start = inst.on_update = inst.on_fixed_update = inst.on_destroy = inst.on_message =
         sol::protected_function();
+    inst.on_collision = inst.on_collision_end = inst.on_trigger_enter = inst.on_trigger_exit =
+        sol::protected_function();
     inst.enabled = inst.started = false;
     bindings::cancel_timers(*this, static_cast<std::uint32_t>(&inst - instances.data()));  // a reload starts clean
 
@@ -166,6 +168,10 @@ bool ScriptHost::Impl::build_instance(ScriptInstance& inst) {
     inst.on_fixed_update = callback("on_fixed_update");
     inst.on_destroy = callback("on_destroy");
     inst.on_message = callback("on_message");
+    inst.on_collision = callback("on_collision");
+    inst.on_collision_end = callback("on_collision_end");
+    inst.on_trigger_enter = callback("on_trigger_enter");
+    inst.on_trigger_exit = callback("on_trigger_exit");
 
     inst.self = lua.create_table();
     if (const Script* script = scene->registry().try_get<Script>(inst.entity)) {
@@ -177,6 +183,14 @@ bool ScriptHost::Impl::build_instance(ScriptInstance& inst) {
     inst.self["id"] = scene->id_of(inst.entity);
     inst.enabled = true;
     return true;
+}
+
+ScriptInstance* ScriptHost::Impl::running_instance(entt::entity e) {
+    if (!scene->alive(e)) return nullptr;
+    const Script* s = scene->registry().try_get<Script>(e);
+    if (s == nullptr || s->instance >= instances.size()) return nullptr;
+    ScriptInstance& inst = instances[s->instance];
+    return inst.live && inst.enabled && inst.started ? &inst : nullptr;
 }
 
 void ScriptHost::Impl::destroy_instance(std::uint32_t slot, bool run_on_destroy) {
@@ -280,6 +294,7 @@ bool ScriptHost::init(Scene& scene, ScriptContext context) {
     bindings::bind_messages(h);
     bindings::bind_timer(h);
     bindings::bind_random(h);
+    bindings::bind_physics(h);
 
     for (auto [e, s] : scene.registry().view<Script>().each()) {
         s.instance = Script::kNoInstance;
@@ -378,6 +393,33 @@ void ScriptHost::update(double dt) {
         h.call(inst, inst.on_update, "on_update", inst.self, dt);
     }
     bindings::deliver_messages(h);  // after every on_update, so a message sent this frame arrives this frame
+}
+
+void ScriptHost::on_collision(entt::entity self, entt::entity other, const Collision& info) {
+    if (!impl_) return;
+    Impl& h = *impl_;
+    ScriptInstance* inst = h.running_instance(self);
+    if (inst == nullptr || !inst->on_collision.valid()) return;
+    sol::table t = h.lua.create_table_with("point", info.point, "normal", info.normal, "speed", info.speed);
+    h.call(*inst, inst->on_collision, "on_collision", inst->self, bindings::LuaEntity{h.scene, other}, t);
+}
+
+void ScriptHost::on_collision_end(entt::entity self, entt::entity other) {
+    if (!impl_) return;
+    Impl& h = *impl_;
+    ScriptInstance* inst = h.running_instance(self);
+    if (inst == nullptr || !inst->on_collision_end.valid()) return;
+    h.call(*inst, inst->on_collision_end, "on_collision_end", inst->self, bindings::LuaEntity{h.scene, other});
+}
+
+void ScriptHost::on_trigger(entt::entity self, entt::entity other, bool enter) {
+    if (!impl_) return;
+    Impl& h = *impl_;
+    ScriptInstance* inst = h.running_instance(self);
+    if (inst == nullptr) return;
+    sol::protected_function& fn = enter ? inst->on_trigger_enter : inst->on_trigger_exit;
+    if (!fn.valid()) return;
+    h.call(*inst, fn, enter ? "on_trigger_enter" : "on_trigger_exit", inst->self, bindings::LuaEntity{h.scene, other});
 }
 
 void ScriptHost::on_entity_destroyed(entt::entity e) {

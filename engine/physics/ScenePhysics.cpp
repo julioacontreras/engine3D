@@ -1,0 +1,362 @@
+#include "physics/ScenePhysics.h"
+
+#include <algorithm>
+#include <format>
+
+#include "core/Log.h"
+#include "core/Profiler.h"
+#include "ecs/TransformSystem.h"
+#include "physics/CollisionMeshCache.h"
+#include "scene/Scene.h"
+
+namespace engine {
+
+void decompose_transform(const glm::mat4& m, glm::vec3& position, glm::quat& rotation, glm::vec3& scale) {
+    position = glm::vec3(m[3]);
+    glm::vec3 c0(m[0]), c1(m[1]), c2(m[2]);
+    scale = glm::vec3(glm::length(c0), glm::length(c1), glm::length(c2));
+    if (glm::dot(glm::cross(c0, c1), c2) < 0.0f) scale.x = -scale.x;  // mirrored
+    c0 = scale.x != 0.0f ? c0 / scale.x : glm::vec3(1, 0, 0);
+    c1 = scale.y != 0.0f ? c1 / scale.y : glm::vec3(0, 1, 0);
+    c2 = scale.z != 0.0f ? c2 / scale.z : glm::vec3(0, 0, 1);
+    rotation = glm::normalize(glm::quat_cast(glm::mat3(c0, c1, c2)));
+}
+
+namespace {
+
+glm::quat euler_to_quat(const glm::vec3& degrees) { return quat_from_euler_degrees(degrees); }
+
+}  // namespace
+
+ScenePhysics::~ScenePhysics() { shutdown(); }
+
+bool ScenePhysics::init(Scene& scene, const CollisionMeshCache* meshes, const AssetManager* assets, JobSystem* jobs,
+                        const PhysicsWorldDesc& desc) {
+    ENGINE_PROFILE_FUNCTION();
+    shutdown();
+    scene_ = &scene;
+    meshes_ = meshes;
+    assets_ = assets;
+    world_.init(desc, jobs);
+    events_.reserve(desc.max_events);
+    // Scene-file order: the world is built the same way on every load.
+    std::vector<std::pair<std::uint64_t, entt::entity>> order;
+    auto& reg = scene.registry();
+    for (auto [e, id] : reg.view<const EntityId>().each()) {
+        if (reg.any_of<Collider, CharacterController>(e)) order.emplace_back(id.order, e);
+    }
+    std::sort(order.begin(), order.end());
+    for (const auto& [o, e] : order) create(e);
+    world_.optimize_broad_phase();
+    return true;
+}
+
+void ScenePhysics::shutdown() {
+    if (scene_ != nullptr) scene_->registry().clear<PhysicsBody>();
+    world_.shutdown();
+    events_.clear();
+    scene_ = nullptr;
+}
+
+glm::mat4 ScenePhysics::world_matrix(entt::entity e) const {
+    const auto& reg = scene_->registry();
+    const Transform& t = reg.get<Transform>(e);
+    const entt::entity parent = scene_->parent(e);
+    if (parent == entt::null) return t.local_matrix();
+    return world_matrix(parent) * t.local_matrix();
+}
+
+void ScenePhysics::create(entt::entity e) {
+    auto& reg = scene_->registry();
+    if (reg.all_of<PhysicsBody>(e)) return;
+    const Collider* col = reg.try_get<Collider>(e);
+    const CharacterController* cc = reg.try_get<CharacterController>(e);
+    if (col == nullptr && cc == nullptr) return;
+
+    const glm::mat4 world = world_matrix(e);
+    glm::vec3 position, scale;
+    glm::quat rotation;
+    decompose_transform(world, position, rotation, scale);
+    const std::uint64_t user = static_cast<std::uint64_t>(entt::to_integral(e));
+    std::string error;
+    PhysicsBody pb;
+
+    if (cc != nullptr) {
+        CharacterDesc d;
+        d.position = position;
+        d.radius = cc->radius;
+        d.height = cc->height;
+        d.step_height = cc->step_height;
+        d.max_slope_radians = glm::radians(cc->max_slope);
+        d.mass = cc->mass;
+        d.layer = cc->layer;
+        d.collides_with = cc->collides_with;
+        d.user_data = user;
+        pb.character = world_.create_character(d, error);
+        pb.type = RigidBodyType::Dynamic;
+        if (!pb.character.valid()) {
+            ++errors_;
+            ENGINE_LOG_ERROR("Physics: entity \"{}\": character: {}; it has no character", scene_->id_of(e), error);
+            return;
+        }
+    } else {
+        const RigidBody* rb = reg.try_get<RigidBody>(e);
+        BodyDesc d;
+        d.type = rb != nullptr ? rb->type : RigidBodyType::Static;
+        d.position = position;
+        d.rotation = rotation;
+        d.user_data = user;
+        d.is_trigger = col->is_trigger;
+        d.material = {col->friction, col->restitution};
+        d.collides_with = col->collides_with;
+        d.layer = col->layer != kLayerUnset ? col->layer
+                  : col->is_trigger         ? kLayerTrigger
+                  : d.type == RigidBodyType::Static ? kLayerStatic
+                                                    : kLayerDefault;
+        if (rb != nullptr) {
+            d.mass = rb->mass;
+            d.linear_velocity = rb->velocity;
+            d.angular_velocity = glm::radians(rb->angular_velocity);
+            d.linear_damping = rb->linear_damping;
+            d.angular_damping = rb->angular_damping;
+            d.gravity_scale = rb->gravity_scale;
+            d.lock_position = rb->lock_position;
+            d.lock_rotation = rb->lock_rotation;
+            d.continuous = rb->continuous;
+        }
+        ShapeDesc& s = d.shape;
+        s.offset = col->offset;
+        s.rotation = euler_to_quat(col->rotation);
+        s.scale = scale;
+        switch (col->shape) {
+            case ColliderShape::Box:
+                s.type = ShapeType::Box;
+                s.half_extents = col->size * 0.5f;
+                break;
+            case ColliderShape::Sphere:
+                s.type = ShapeType::Sphere;
+                s.radius = col->radius;
+                break;
+            case ColliderShape::Capsule:
+                s.type = ShapeType::Capsule;
+                s.radius = col->radius;
+                s.half_height = std::max(0.0f, 0.5f * col->height - col->radius);
+                break;
+            case ColliderShape::ConvexHull:
+            case ColliderShape::Mesh:
+                if (col->from_model) {
+                    const MeshRenderer* m = reg.try_get<MeshRenderer>(e);
+                    if (m == nullptr || meshes_ == nullptr || assets_ == nullptr) {
+                        error = m == nullptr ? "collider.mesh needs a mesh_renderer on the entity"
+                                             : "model colliders are not available here";
+                    } else {
+                        s.cooked = meshes_->find(*m, *assets_, col->shape == ColliderShape::ConvexHull, error);
+                    }
+                    if (!s.cooked) {
+                        ++errors_;
+                        ENGINE_LOG_ERROR("Physics: entity \"{}\": collider: {}; it has no physics body",
+                                         scene_->id_of(e), error);
+                        return;
+                    }
+                    s.type = ShapeType::Cooked;
+                } else {
+                    s.type = ShapeType::ConvexHull;
+                    s.points = col->points;
+                }
+                break;
+        }
+        pb.body = world_.create_body(d, error);
+        pb.type = d.type;
+        if (!pb.body.valid()) {
+            ++errors_;
+            ENGINE_LOG_ERROR("Physics: entity \"{}\": collider: {}; it has no physics body", scene_->id_of(e), error);
+            return;
+        }
+    }
+    const Transform& t = reg.get<Transform>(e);
+    pb.previous_position = pb.current_position = position;
+    pb.previous_rotation = pb.current_rotation = rotation;
+    pb.written_position = t.position();
+    pb.written_rotation = t.rotation();
+    pb.synced_world = world;
+    reg.emplace<PhysicsBody>(e, pb);
+}
+
+void ScenePhysics::add_entity(entt::entity e) {
+    if (scene_ != nullptr && scene_->valid(e)) create(e);
+}
+
+void ScenePhysics::remove_entity(entt::entity e) {
+    if (scene_ == nullptr || !scene_->valid(e)) return;
+    auto& reg = scene_->registry();
+    const PhysicsBody* pb = reg.try_get<PhysicsBody>(e);
+    if (pb == nullptr) return;
+    if (pb->body.valid()) world_.destroy_body(pb->body);
+    if (pb->character.valid()) world_.destroy_character(pb->character);
+    reg.remove<PhysicsBody>(e);
+}
+
+const PhysicsBody* ScenePhysics::find(entt::entity e) const {
+    if (scene_ == nullptr || !scene_->valid(e)) return nullptr;
+    return scene_->registry().try_get<PhysicsBody>(e);
+}
+
+void ScenePhysics::fixed_step(float dt) {
+    if (scene_ == nullptr) return;
+    ENGINE_PROFILE_SCOPE("Physics step");
+    auto& reg = scene_->registry();
+    events_.clear();
+
+    // 1. Scripts' transform changes -> physics.
+    for (auto [e, pb, t] : reg.view<PhysicsBody, Transform>().each()) {
+        if (scene_->registry().all_of<PendingDestroy>(e)) continue;
+        if (pb.character.valid()) {
+            if (t.position() != pb.written_position) {
+                const glm::vec3 p(world_matrix(e)[3]);
+                world_.set_character_position(pb.character, p);
+                pb.previous_position = pb.current_position = p;
+                pb.written_position = t.position();
+            }
+            continue;
+        }
+        switch (pb.type) {
+            case RigidBodyType::Static:
+            case RigidBodyType::Kinematic: {
+                const glm::mat4 world = world_matrix(e);
+                const bool moved = world != pb.synced_world;
+                if (!moved && !pb.kinematic_moving) break;
+                glm::vec3 p, s;
+                glm::quat q;
+                decompose_transform(world, p, q, s);
+                if (pb.type == RigidBodyType::Static) {
+                    world_.set_transform(pb.body, p, q);
+                } else {
+                    world_.move_kinematic(pb.body, p, q, dt);  // not moved: stops it (velocity 0)
+                    pb.kinematic_moving = moved;
+                }
+                pb.synced_world = world;
+                break;
+            }
+            case RigidBodyType::Dynamic:
+                if (t.position() != pb.written_position || t.rotation() != pb.written_rotation) {
+                    glm::vec3 p, s;
+                    glm::quat q;
+                    decompose_transform(world_matrix(e), p, q, s);
+                    world_.set_transform(pb.body, p, q);
+                    pb.previous_position = pb.current_position = p;
+                    pb.previous_rotation = pb.current_rotation = q;
+                    pb.written_position = t.position();
+                    pb.written_rotation = t.rotation();
+                }
+                break;
+        }
+    }
+
+    // 2. Step.
+    world_.step(dt);
+
+    // 3. Poses for interpolation.
+    for (auto [e, pb] : reg.view<PhysicsBody>().each()) {
+        (void)e;
+        if (pb.character.valid()) {
+            pb.previous_position = pb.current_position;
+            pb.current_position = world_.character_position(pb.character);
+        } else if (pb.type == RigidBodyType::Dynamic) {
+            pb.previous_position = pb.current_position;
+            pb.previous_rotation = pb.current_rotation;
+            world_.transform(pb.body, pb.current_position, pb.current_rotation);
+        }
+    }
+
+    // 4. Events with entities.
+    for (const PhysicsEvent& ev : world_.events()) {
+        const entt::entity a = entity_of(ev.user_a), b = entity_of(ev.user_b);
+        if (a == entt::null || b == entt::null) continue;
+        if (events_.size() >= events_.capacity()) break;
+        events_.push_back({ev.type, a, b, ev.point, ev.normal, ev.speed});
+    }
+}
+
+void ScenePhysics::write_pose(entt::entity e, PhysicsBody& pb, const glm::vec3& position, const glm::quat* rotation) {
+    Transform& t = scene_->registry().get<Transform>(e);
+    glm::vec3 local_p = position;
+    glm::quat local_q = rotation != nullptr ? *rotation : t.rotation();
+    if (const entt::entity parent = scene_->parent(e); parent != entt::null) {
+        const glm::mat4 pw = world_matrix(parent);
+        const glm::mat4 inv = glm::inverse(pw);
+        local_p = glm::vec3(inv * glm::vec4(position, 1.0f));
+        if (rotation != nullptr) {
+            glm::vec3 pp, ps;
+            glm::quat pq;
+            decompose_transform(pw, pp, pq, ps);
+            local_q = glm::inverse(pq) * *rotation;
+        }
+    }
+    if (local_p != t.position()) t.set_position(local_p);
+    if (rotation != nullptr && local_q != t.rotation()) t.set_rotation(local_q);
+    pb.written_position = t.position();
+    pb.written_rotation = t.rotation();
+}
+
+void ScenePhysics::interpolate(float alpha) {
+    if (scene_ == nullptr) return;
+    alpha = std::clamp(alpha, 0.0f, 1.0f);
+    for (auto [e, pb] : scene_->registry().view<PhysicsBody>().each()) {
+        if (pb.character.valid()) {
+            write_pose(e, pb, glm::mix(pb.previous_position, pb.current_position, alpha), nullptr);
+        } else if (pb.type == RigidBodyType::Dynamic) {
+            const glm::quat q = glm::slerp(pb.previous_rotation, pb.current_rotation, alpha);
+            write_pose(e, pb, glm::mix(pb.previous_position, pb.current_position, alpha), &q);
+        }
+    }
+}
+
+entt::entity ScenePhysics::entity_of(std::uint64_t user) const {
+    const auto e = static_cast<entt::entity>(static_cast<std::uint32_t>(user));
+    return scene_ != nullptr && scene_->valid(e) ? e : entt::entity{entt::null};
+}
+
+QueryFilter ScenePhysics::filter_for(std::uint8_t layers, entt::entity ignore) const {
+    QueryFilter f;
+    f.layers = layers;
+    if (const PhysicsBody* pb = find(ignore)) {
+        f.ignore = pb->body;
+        f.ignore_character = pb->character;
+    }
+    return f;
+}
+
+bool ScenePhysics::raycast(const glm::vec3& origin, const glm::vec3& direction, float max_distance,
+                           std::uint8_t layers, entt::entity ignore, SceneRayHit& hit) const {
+    if (scene_ == nullptr) return false;
+    RayHit h;
+    if (!world_.raycast(origin, direction, max_distance, h, filter_for(layers, ignore))) return false;
+    hit.entity = entity_of(h.user_data);
+    hit.point = h.point;
+    hit.normal = h.normal;
+    hit.distance = h.distance;
+    return true;
+}
+
+bool ScenePhysics::sphere_cast(const glm::vec3& origin, float radius, const glm::vec3& direction, float max_distance,
+                               std::uint8_t layers, entt::entity ignore, SceneRayHit& hit) const {
+    if (scene_ == nullptr) return false;
+    ShapeDesc s;
+    s.type = ShapeType::Sphere;
+    s.radius = radius;
+    RayHit h;
+    if (!world_.shape_cast(s, origin, glm::quat(1, 0, 0, 0), direction, max_distance, h, filter_for(layers, ignore))) {
+        return false;
+    }
+    hit.entity = entity_of(h.user_data);
+    hit.point = h.point;
+    hit.normal = h.normal;
+    hit.distance = h.distance;
+    return true;
+}
+
+void ScenePhysics::collect_debug_lines(DebugLineList& out, const glm::vec3& center, float radius) const {
+    world_.collect_debug_lines(out, center, radius);
+}
+
+}  // namespace engine

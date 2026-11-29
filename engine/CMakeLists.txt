@@ -20,6 +20,10 @@ add_library(engine STATIC
     platform/Input.cpp
     platform/InputTypes.cpp
     platform/Platform.cpp
+    physics/CollisionMeshCache.cpp
+    physics/JoltCommon.cpp
+    physics/PhysicsWorld.cpp
+    physics/ScenePhysics.cpp
     platform/Window.cpp
     rendering/Camera.cpp
     rendering/DebugOverlay.cpp
@@ -43,6 +47,7 @@ add_library(engine STATIC
     scripting/bindings/Log.cpp
     scripting/bindings/Math.cpp
     scripting/bindings/Messages.cpp
+    scripting/bindings/Physics.cpp
     scripting/bindings/Random.cpp
     scripting/bindings/Scene.cpp
     scripting/bindings/Time.cpp
@@ -124,6 +129,38 @@ target_link_libraries(engine PRIVATE nlohmann_json::nlohmann_json sol2::sol2 lua
 # sol2: check argument types and stack use on every call into and out of Lua, so script
 # mistakes become Lua errors (caught and logged) instead of undefined behaviour.
 target_compile_definitions(engine PRIVATE SOL_ALL_SAFETIES_ON=1)
+
+# ---- Phase 7: physics ------------------------------------------------------------------
+# Jolt is PRIVATE and used only inside physics/ (its headers are included by the .cpp files
+# there and the internal physics/JoltCommon.h). The Conan package builds Jolt without RTTI
+# and exceptions; the files that derive from Jolt classes are compiled without RTTI too, so
+# they do not need Jolt typeinfo that the library does not contain.
+target_link_libraries(engine PRIVATE Jolt::Jolt)
+set(ENGINE_JOLT_SOURCES physics/JoltCommon.cpp physics/PhysicsWorld.cpp)
+set_source_files_properties(${ENGINE_JOLT_SOURCES} PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/GR-,-fno-rtti>")
+# Jolt's class layouts depend on JPH_DEBUG / JPH_ENABLE_ASSERTS, which Jolt derives from
+# NDEBUG. The files that include Jolt must see the same NDEBUG as the library was built
+# with. Recommended: an optimized Jolt in Debug engine builds too (an unoptimized Jolt is
+# 10-50x slower: the character against Sponza takes hundreds of ms per frame), with
+#   conan install . -s build_type=Debug -s "joltphysics/*:build_type=Release" ...
+# The build type of the Jolt package is read from its Conan package info.
+string(TOUPPER "${CMAKE_BUILD_TYPE}" _engine_cfg)
+set(_jolt_info "${joltphysics_PACKAGE_FOLDER_${_engine_cfg}}/conaninfo.txt")
+set(_jolt_build_type "${CMAKE_BUILD_TYPE}")
+if(EXISTS "${_jolt_info}")
+    file(STRINGS "${_jolt_info}" _jolt_bt REGEX "^build_type=")
+    string(REPLACE "build_type=" "" _jolt_build_type "${_jolt_bt}")
+endif()
+if(NOT _jolt_build_type STREQUAL "Debug" AND CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set_property(SOURCE ${ENGINE_JOLT_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS NDEBUG)
+    message(STATUS "Jolt: ${_jolt_build_type} library in a Debug build; its headers are compiled with NDEBUG")
+elseif(_jolt_build_type STREQUAL "Debug" AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+    message(FATAL_ERROR "Jolt is a Debug build but the engine is ${CMAKE_BUILD_TYPE}: run conan install with "
+                        "-s \"joltphysics/*:build_type=Release\"")
+elseif(_jolt_build_type STREQUAL "Debug")
+    message(WARNING "Jolt is an unoptimized Debug build: physics will be very slow. Install it optimized with "
+                    "conan install . -s build_type=Debug -s \"joltphysics/*:build_type=Release\" ...")
+endif()
 
 # ---- Tracy ------------------------------------------------------------------------------
 # Only core/Profiler.h includes Tracy headers. PUBLIC so that code using the macros compiles.
