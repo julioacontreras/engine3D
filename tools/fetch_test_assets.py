@@ -19,6 +19,9 @@ Sources and licenses (recorded for reference; these files are not redistributed)
 - "Studio Small 09" 1k HDR, Poly Haven, https://polyhaven.com/a/studio_small_09, CC0 1.0.
   -> examples/hello/assets/environment/studio_small_09_1k.hdr
 
+The files that examples/collector needs are also copied to examples/collector/assets/ (run
+with --ktx first if you want it to use the KTX2 Sponza: it is copied when present).
+
 --ktx: encodes every Sponza texture as KTX2 / Basis Universal UASTC (full mip chain, Zstd
 supercompression; base color and emissive tagged sRGB, the rest linear) with the
 KTX-Software `ktx` CLI and writes Sponza/Sponza_ktx2.gltf, which references them through
@@ -33,6 +36,7 @@ import concurrent.futures
 import hashlib
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 import urllib.request
@@ -155,6 +159,22 @@ def fetch(item):
     return f"fetched {dest.relative_to(ROOT)}"
 
 
+def place_collector_assets():
+    """examples/collector/assets/ gets copies of the files the collector game needs (gitignored)."""
+    dest = ROOT / "examples/collector/assets"
+    sponza = dest / "Sponza"
+    sponza.mkdir(parents=True, exist_ok=True)
+    for src in SPONZA_DIR.iterdir():  # Sponza.gltf/.bin, textures, and Sponza_ktx2.gltf and *.ktx2 if built
+        if src.is_file():
+            shutil.copy2(src, sponza / src.name)
+    shutil.copy2(ROOT / "examples/sponza/assets/kloofendal_48d_partly_cloudy_2k.hdr", dest)
+    bottle = dest / "WaterBottle"
+    bottle.mkdir(exist_ok=True)
+    for name in ("WaterBottle.glb", "LICENSE.txt"):
+        shutil.copy2(ROOT / "examples/hello/assets/WaterBottle" / name, bottle / name)
+    print("placed examples/collector/assets/")
+
+
 def build_ktx2(ktx):
     gltf_path = SPONZA_DIR / "Sponza.gltf"
     gltf = json.loads(gltf_path.read_text())
@@ -215,6 +235,7 @@ def main():
             print(line)
     if args.ktx:
         build_ktx2(args.ktx)
+    place_collector_assets()
     return 0
 
 

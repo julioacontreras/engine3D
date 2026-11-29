@@ -1,0 +1,48 @@
+{
+  "format_version": 1,
+  "name": "Win",
+  "entities": [
+    {
+      "id": "sky",
+      "environment": {
+        "hdri": "assets/kloofendal_48d_partly_cloudy_2k.hdr",
+        "rotation": 105,
+        "exposure": 1.5
+      }
+    },
+    {
+      "id": "camera",
+      "name": "Win Camera",
+      "transform": {
+        "position": [
+          -8,
+          2.0,
+          0
+        ],
+        "rotation": [
+          -6,
+          -90,
+          0
+        ]
+      },
+      "camera": {
+        "fov": 60,
+        "near": 0.05
+      },
+      "script": {
+        "path": "scripts/win.lua",
+        "properties": {
+          "turn_degrees_per_second": 6,
+          "sway": 3
+        }
+      }
+    },
+    {
+      "id": "sponza",
+      "name": "Sponza",
+      "mesh_renderer": {
+        "model": "assets/Sponza/Sponza_ktx2.gltf"
+      }
+    }
+  ]
+}
