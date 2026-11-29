@@ -108,6 +108,10 @@ struct RenderSettings {
                          // 6 SSAO, 7 combined AO, 8 motion vectors
     bool nan_check = false;         // tone mapper paints NaN/Inf pixels magenta
     bool frustum_culling = true;
+    // Physics view (F3) lines: on top of everything (default), or depth-tested against the
+    // scene with hidden parts faded.
+    bool physics_lines_depth_tested = false;
+    float physics_line_width = 1.5f;  // output pixels
 };
 
 class DebugOverlay {
@@ -136,6 +140,9 @@ public:
     // moves below the stats window if they would overlap. Does nothing for empty text.
     // Call after build_stats_window().
     void build_hud(std::string_view text, bool debug_windows);
+    // Small "Physics view (F3)" label at the bottom left with the line count (`drawn` <
+    // `lines` when the renderer's cap was hit; `truncated`: the producer dropped lines).
+    void build_physics_label(std::size_t lines, std::size_t drawn, bool truncated);
 
     // Finishes the ImGui frame and copies vertices/indices into this frame's region.
     // Call after Device::begin_frame() and before recording.

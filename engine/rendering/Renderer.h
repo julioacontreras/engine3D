@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "rendering/Camera.h"
+#include "rendering/DebugLineRenderer.h"
 #include "rendering/DebugOverlay.h"
 #include "rendering/DrawCulling.h"
 #include "assets/TextureLoader.h"
@@ -297,6 +298,8 @@ private:
 
     UniformRing uniforms_;
     DebugOverlay overlay_;
+    DebugLineRenderer debug_lines_;  // physics view (F3)
+    float content_scale_ = 1.0f;     // output pixels per window point
     FrameHistory history_;
     OrbitCamera camera_;
     OverlayInfo overlay_info_;

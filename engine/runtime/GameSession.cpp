@@ -1,6 +1,7 @@
 #include "runtime/GameSession.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <format>
 
 #include "core/Log.h"
@@ -12,7 +13,10 @@
 
 namespace engine {
 
-GameSession::GameSession() : scene_(std::make_unique<Scene>()) {}
+GameSession::GameSession() : scene_(std::make_unique<Scene>()) {
+    // Development override: ENGINE_PHYSICS_VIEW=1 starts with the physics debug view (F3) on.
+    if (const char* v = std::getenv("ENGINE_PHYSICS_VIEW"); v != nullptr && v[0] == '1') physics_debug_view_ = true;
+}
 GameSession::~GameSession() { shutdown(); }
 
 bool GameSession::init(const GameSessionDesc& desc) {
@@ -477,6 +481,9 @@ void GameSession::build_render_world(RenderWorld& out) const {
         out.camera.far_plane = c.far_plane;
     }
     out.overlay_text = overlay_text_;
+    out.physics_debug_view = physics_debug_view_;
+    out.debug_lines = physics_debug_lines_.lines;
+    out.debug_lines_truncated = physics_debug_lines_.truncated;
 }
 
 SceneRenderAssets GameSession::render_assets() const {
