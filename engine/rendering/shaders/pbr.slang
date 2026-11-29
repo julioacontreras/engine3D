@@ -18,7 +18,7 @@
 // Bindings (engine/rendering/README.md):
 //   b0 FrameData, b1 MaterialData, b2 InstanceData (the drawn instance's transforms)
 //   t0 base color (sRGB), t1 metallic-roughness (G roughness, B metallic), t2 normal,
-//   t3 occlusion (R), t4 emissive (sRGB), t5 irradiance cube, t6 prefiltered specular
+//   t3 occlusion (R), t4 emissive (sRGB), t5 irradiance cube, t6 prefiltered specular (t11: integrated fog volume)
 //   cube, t7 BRDF LUT, t8 cascaded shadow map (2D array, reverse-Z depth), t9 SSAO (half
 //   resolution, blurred), t10 SSAO linear view depth (same size, for the bilateral upsample)
 //   s0 detail sampler (trilinear, 8x anisotropic, repeat: base color, normal),
@@ -27,6 +27,7 @@
 //   filtering on these low-contrast maps cost ~0.5 ms at 1440p for no visible gain)
 
 #include "include/common.slang"
+#include "include/fog_apply.slang"
 
 struct MaterialData
 {
@@ -49,6 +50,7 @@ struct MaterialData
 [[vk::binding(24)]] Texture2DArray<float> shadowMap : register(t8);
 [[vk::binding(25)]] Texture2D<float> ssaoTexture : register(t9);
 [[vk::binding(26)]] Texture2D<float> ssaoDepth : register(t10);
+[[vk::binding(27)]] Texture3D<float4> fogVolume : register(t11);
 [[vk::binding(32)]] SamplerState materialSampler : register(s0);
 [[vk::binding(33)]] SamplerState linearClamp : register(s1);
 [[vk::binding(34)]] SamplerComparisonState shadowSampler : register(s2);
@@ -269,7 +271,15 @@ float3 punctualLights(Surface s, float3 N, float3 V, float3 worldPosition)
 static const float3 kCascadeColors[4] = { float3(1.0, 0.25, 0.25), float3(0.25, 1.0, 0.25),
                                           float3(0.3, 0.45, 1.0), float3(1.0, 1.0, 0.25) };
 
-float4 shade(VSOutput input, bool frontFacing)
+// What screen-space reflections need from the forward pass (fragmentForwardSsr).
+struct ReflectionInputs
+{
+    float3 normal;
+    float roughness;
+    float3 specularWeight;  // what multiplies the prefiltered environment (without the IBL scale)
+};
+
+float4 shade(VSOutput input, bool frontFacing, out ReflectionInputs refl)
 {
     float4 baseColor = baseColorTexture.Sample(materialSampler, input.uv) * material.baseColorFactor;
 
@@ -330,6 +340,9 @@ float4 shade(VSOutput input, bool frontFacing)
     float specularAO = saturate(pow(NoV + ao, exp2(-16.0 * s.alpha - 1.0)) - 1.0 + ao);  // Lagarde 2014
     float3 indirect = s.diffuseColor * irradiance * (1.0 - E) * diffuseAO +
                       prefiltered * E * s.energyCompensation * specularAO;
+    refl.normal = N;
+    refl.roughness = roughness;
+    refl.specularWeight = E * s.energyCompensation * specularAO;
     color += indirect * frame.iblParams.x;
     color += emissive;
 
@@ -342,6 +355,7 @@ float4 shade(VSOutput input, bool frontFacing)
     case 5: color = shadow.xxx; break;
     case 6: color = ssao.xxx; break;
     case 7: color = ao.xxx; break;
+    case 9: color = 0.0; break;  // SSR view: ssr_composite.slang adds the raw reflections
     default: break;
     }
     if (frame.debug.y != 0 && cascade < kCascadeCount) color *= kCascadeColors[cascade];
@@ -352,10 +366,47 @@ float4 shade(VSOutput input, bool frontFacing)
 ForwardOutput fragmentForward(VSOutput input, bool frontFacing : SV_IsFrontFace)
 {
     ForwardOutput output;
-    output.color = shade(input, frontFacing);
+    ReflectionInputs refl;
+    output.color = shade(input, frontFacing, refl);
+    if (frame.debug.x == 0)  // volumetric fog (and aerial perspective) between the camera and the surface
+        output.color.rgb = applyFog(frame, fogVolume, linearClamp, input.position.xy, input.viewDepth, output.color.rgb);
     output.motion = motionVector(input.currentClip, input.previousClip);
     if (frame.debug.x == 8)
         output.color = float4(abs(output.motion) * frame.renderSize.xy * 0.05, 0.0, 1.0);  // 20 px = full
+    return output;
+}
+
+// Octahedral encoding of a unit vector into [0, 1]^2.
+float2 octEncode(float3 n)
+{
+    n /= abs(n.x) + abs(n.y) + abs(n.z);
+    float2 p = n.xy;
+    if (n.z < 0.0) p = (1.0 - abs(n.yx)) * select(n.xy >= 0.0, 1.0, -1.0);
+    return p * 0.5 + 0.5;
+}
+
+struct ForwardSsrOutput
+{
+    float4 color      : SV_Target0;
+    float2 motion     : SV_Target1;
+    float2 normal     : SV_Target2;  // octahedral world normal (RG16F)
+    float4 reflection : SV_Target3;  // rgb specular weight, a perceptual roughness (RGBA8)
+};
+
+// Forward pass with screen-space reflections on: also writes the SSR inputs.
+[shader("fragment")]
+ForwardSsrOutput fragmentForwardSsr(VSOutput input, bool frontFacing : SV_IsFrontFace)
+{
+    ForwardSsrOutput output;
+    ReflectionInputs refl;
+    output.color = shade(input, frontFacing, refl);
+    if (frame.debug.x == 0)
+        output.color.rgb = applyFog(frame, fogVolume, linearClamp, input.position.xy, input.viewDepth, output.color.rgb);
+    output.motion = motionVector(input.currentClip, input.previousClip);
+    if (frame.debug.x == 8)
+        output.color = float4(abs(output.motion) * frame.renderSize.xy * 0.05, 0.0, 1.0);
+    output.normal = octEncode(refl.normal);
+    output.reflection = float4(saturate(refl.specularWeight), refl.roughness);
     return output;
 }
 

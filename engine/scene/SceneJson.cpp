@@ -241,11 +241,32 @@ void read_light(const Value& v, std::string_view path, Diagnostics& diag, Scene&
 void read_environment(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
     if (!expect_object(v, path, diag)) return;
     EnvironmentSettings env;
-    each_field(v, path, {"hdri", "rotation", "exposure"}, diag,
+    each_field(v, path, {"hdri", "rotation", "exposure", "sky", "hdri_blend", "fog"}, diag,
                [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "hdri") read_game_path(f, p, diag, env.hdri, "assets/sky.hdr");
                    if (key == "rotation") read_number(f, p, diag, env.rotation_degrees, -360.0f, 360.0f, " of degrees");
                    if (key == "exposure") read_number(f, p, diag, env.exposure_ev, -20.0f, 20.0f, " of EV stops");
+                   if (key == "hdri_blend") read_number(f, p, diag, env.hdri_blend, 0.0f, 1.0f, "");
+                   if (key == "sky") {
+                       if (f.is_string() && (f.get<std::string>() == "atmosphere" || f.get<std::string>() == "hdri")) {
+                           env.atmosphere = f.get<std::string>() == "atmosphere";
+                       } else {
+                           diag.error(p, "must be \"hdri\" or \"atmosphere\"; using \"hdri\"");
+                       }
+                   }
+                   if (key == "fog") {
+                       if (!expect_object(f, p, diag)) return;
+                       each_field(f, p, {"density", "anisotropy", "height", "height_falloff", "albedo", "ambient", "range"},
+                                  diag, [&](const std::string& k, const Value& g, const std::string& q) {
+                                      if (k == "density") read_number(g, q, diag, env.fog_density, 0.0f, 1.0f, " per metre");
+                                      if (k == "anisotropy") read_number(g, q, diag, env.fog_anisotropy, -0.95f, 0.95f, "");
+                                      if (k == "height") read_number(g, q, diag, env.fog_height, -10000.0f, 10000.0f, " of metres");
+                                      if (k == "height_falloff") read_number(g, q, diag, env.fog_height_falloff, 0.0f, 10.0f, " per metre");
+                                      if (k == "albedo") read_vec3(g, q, diag, env.fog_albedo);
+                                      if (k == "ambient") read_number(g, q, diag, env.fog_ambient, 0.0f, 10.0f, "");
+                                      if (k == "range") read_number(g, q, diag, env.fog_range, 0.0f, 1000.0f, " of metres");
+                                  });
+                   }
                });
     for (auto [other, existing, id] : scene.registry().view<const EnvironmentSettings, const EntityId>().each()) {
         (void)existing;
@@ -873,6 +894,21 @@ Value write_entity(const Scene& scene, entt::entity e) {
         if (!env->hdri.empty()) ej["hdri"] = env->hdri;
         ej["rotation"] = json::tidy(env->rotation_degrees);
         ej["exposure"] = json::tidy(env->exposure_ev);
+        if (env->atmosphere) {
+            ej["sky"] = "atmosphere";
+            if (env->hdri_blend > 0.0f) ej["hdri_blend"] = json::tidy(env->hdri_blend);
+        }
+        if (env->fog_density > 0.0f) {
+            Value fj = Value::object();
+            fj["density"] = json::tidy(env->fog_density);
+            fj["anisotropy"] = json::tidy(env->fog_anisotropy);
+            fj["height"] = json::tidy(env->fog_height);
+            fj["height_falloff"] = json::tidy(env->fog_height_falloff);
+            fj["albedo"] = vec3_json(env->fog_albedo);
+            fj["ambient"] = json::tidy(env->fog_ambient);
+            fj["range"] = json::tidy(env->fog_range);
+            ej["fog"] = std::move(fj);
+        }
         out["environment"] = std::move(ej);
     }
     if (const Script* sc = reg.try_get<Script>(e)) {

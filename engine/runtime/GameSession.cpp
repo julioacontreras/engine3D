@@ -1,6 +1,7 @@
 #include "runtime/GameSession.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <format>
 
 #include "core/Log.h"
@@ -12,7 +13,10 @@
 
 namespace engine {
 
-GameSession::GameSession() : scene_(std::make_unique<Scene>()) {}
+GameSession::GameSession() : scene_(std::make_unique<Scene>()) {
+    // Development override: ENGINE_PHYSICS_VIEW=1 starts with the physics debug view (F3) on.
+    if (const char* v = std::getenv("ENGINE_PHYSICS_VIEW"); v != nullptr && v[0] == '1') physics_debug_view_ = true;
+}
 GameSession::~GameSession() { shutdown(); }
 
 bool GameSession::init(const GameSessionDesc& desc) {
@@ -482,6 +486,9 @@ void GameSession::build_render_world(RenderWorld& out) const {
         out.camera.far_plane = c.far_plane;
     }
     out.overlay_text = overlay_text_;
+    out.physics_debug_view = physics_debug_view_;
+    out.debug_lines = physics_debug_lines_.lines;
+    out.debug_lines_truncated = physics_debug_lines_.truncated;
 }
 
 SceneRenderAssets GameSession::render_assets() const {
@@ -517,7 +524,21 @@ SceneRenderAssets GameSession::render_assets() const {
         a.environment.data = env->environment;
     }
     if (const auto env = scene.registry().view<const EnvironmentSettings>(); !env.empty()) {
-        a.environment.exposure_ev = scene.registry().get<const EnvironmentSettings>(env.front()).exposure_ev;
+        const EnvironmentSettings& e = scene.registry().get<const EnvironmentSettings>(env.front());
+        a.environment.exposure_ev = e.exposure_ev;
+        a.environment.sky = e.atmosphere ? RenderSky::Atmosphere : RenderSky::Hdri;
+        a.environment.hdri_blend = e.hdri_blend;
+        a.environment.fog = {e.fog_density, e.fog_anisotropy, e.fog_height, e.fog_height_falloff,
+                             e.fog_albedo,  e.fog_ambient,    e.fog_range};
+    }
+    // The first enabled directional light (file order): the procedural sky's first lighting.
+    std::uint64_t first = ~0ull;
+    for (auto [e, l, t, id] : scene.registry().view<const Light, const Transform, const EntityId>().each()) {
+        (void)e;
+        if (l.type != LightType::Directional || !l.enabled || id.order >= first) continue;
+        first = id.order;
+        a.environment.has_sun_direction = true;
+        a.environment.sun_direction = glm::normalize(-glm::vec3(t.world()[2]));
     }
     return a;
 }

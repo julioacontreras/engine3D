@@ -147,6 +147,16 @@ struct EnvironmentSettings {
     std::string hdri;               // equirectangular .hdr, relative to the game folder; empty = built-in sky
     float rotation_degrees = 0.0f;  // about +Y, to place the sun of the HDRI
     float exposure_ev = 0.0f;       // exposure offset in EV stops
+    bool atmosphere = false;        // "sky": "atmosphere" (physically based sky lit by the sun)
+    float hdri_blend = 0.0f;        // atmosphere sky: weight of the hdri image blended in
+    // Volumetric height fog ("fog" object); density 0 = none.
+    float fog_density = 0.0f;
+    float fog_anisotropy = 0.6f;
+    float fog_height = 0.0f;
+    float fog_height_falloff = 0.0f;
+    glm::vec3 fog_albedo{1.0f};
+    float fog_ambient = 1.0f;
+    float fog_range = 0.0f;
 };
 
 // A Lua script attached to the entity. `properties` come from the scene file and are
