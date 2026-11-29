@@ -68,6 +68,7 @@ CascadeSetup compute_cascades(const CascadeView& view, const glm::vec3& light_di
         } else {
             radius = std::sqrt((f - zc) * (f - zc) + f * f * k2);
         }
+        radius *= settings.radius_scale[c];
         radius = std::ceil(radius * 16.0f) / 16.0f;  // no float jitter between frames
         const float texel = 2.0f * radius / res;
 

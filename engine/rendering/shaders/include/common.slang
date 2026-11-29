@@ -39,17 +39,10 @@ struct FrameData
     float4 aoParams;            // x SSAO enabled, y strength (power), z AO texture width, w height
     float4 fogParams;           // x volumetric fog on, y first slice depth (m), z last (m), w 1 / log(z / y)
     float4 fogGrid;             // xyz froxel grid size, w unused
-    float4 ssrParams;           // x SSR on (forward writes the SSR inputs), yzw unused
+    float4 ssrParams;           // x SSR on (forward writes the SSR inputs), y contact shadows on, zw unused
     Light lights[kMaxLights];
 };
 
-// Per drawn instance (b2): its transform this frame and the previous frame.
-struct InstanceData
-{
-    float4x4 model;        // model to world
-    float4x4 prevModel;    // previous frame's model to world (motion vectors)
-    float4x4 normalModel;  // inverse transpose of model's upper 3x3
-};
 
 // Screen-space motion from the current to the previous frame's position, in UV units
 // (x right, y down), from unjittered clip positions: previous uv = uv + motion.

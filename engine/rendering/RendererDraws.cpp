@@ -1,0 +1,494 @@
+// GPU-driven, instanced scene draws (Phase 6b; README "GPU-driven rendering"): batches,
+// level-of-detail selection, per-frame draw data, the GPU culling passes (two-phase Hi-Z
+// occlusion), the CPU culling fallback, batch recording, cascade caching and contact
+// shadows.
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <numeric>
+
+#include "core/Log.h"
+#include "core/Profiler.h"
+#include "rendering/Renderer.h"
+
+namespace engine {
+namespace {
+
+bool masked_kind(std::uint32_t kind) { return kind >= 2; }
+std::uint32_t groups_for(std::uint32_t size, std::uint32_t group) { return (size + group - 1) / group; }
+constexpr std::size_t kArgsBytes = sizeof(rhi::DrawIndexedIndirectArgs);
+constexpr std::uint32_t kCullFrustum = 1, kCullOcclusion = 2, kCullShadows = 4;
+
+// Grows a per-frame ring so `bytes` fit (x2 steps, logged: allocates in the frame loop).
+void grow_ring(rhi::Device& device, UniformRing& ring, std::size_t bytes, const char* what) {
+    if (bytes <= ring.capacity_per_frame()) return;
+    std::size_t size = std::max<std::size_t>(ring.capacity_per_frame(), 4096);
+    while (size < bytes) size *= 2;
+    ENGINE_LOG_WARN("Renderer: {} ring grows to {} KB per frame in flight (allocates in the frame loop)", what,
+                    size / 1024);
+    if (!ring.resize(device, size)) ENGINE_LOG_ERROR("Renderer: {} ring growth failed", what);
+}
+
+}  // namespace
+
+// ---- Batches (scene commit; may allocate) ------------------------------------------------------
+
+void Renderer::rebuild_batches() {
+    ENGINE_PROFILE_FUNCTION();
+    batch_info_.clear();
+    std::uint32_t next = 0;
+    for (std::uint32_t m = 0; m < models_.size(); ++m) {
+        GpuModel& model = models_[m];
+        for (std::uint32_t k = 0; k < model.items.size(); ++k) {
+            DrawItem& d = model.items[k];
+            d.batch = next;
+            for (std::uint32_t l = 0; l < d.lod_count; ++l) {
+                BatchInfo b;
+                b.model = m;
+                b.item = k;
+                b.lod = l;
+                b.first_index = d.lods[l].first_index;
+                b.index_count = d.lods[l].index_count;
+                b.material = d.material;
+                b.kind = d.kind;
+                batch_info_.push_back(b);
+                ++next;
+            }
+        }
+    }
+    batch_order_.resize(next);
+    std::iota(batch_order_.begin(), batch_order_.end(), 0u);
+    // Pipeline, then buffers, then material: fewest state changes when recording.
+    std::sort(batch_order_.begin(), batch_order_.end(), [this](std::uint32_t a, std::uint32_t b) {
+        const BatchInfo& x = batch_info_[a];
+        const BatchInfo& y = batch_info_[b];
+        if (x.kind != y.kind) return x.kind < y.kind;
+        if (x.model != y.model) return x.model < y.model;
+        if (x.material != y.material) return x.material < y.material;
+        return a < b;
+    });
+    batches_.begin(next);
+    cpu_counts_.assign(std::size_t{kDrawSets} * std::max(next, 1u), 0u);
+    lod_state_.clear();
+    lod_key_.clear();
+    shadow_cache_valid_ = 0;
+    for (DrawStatsSlot& s : draw_stats_) {
+        s.args = nullptr;
+        s.active.clear();
+        s.active.reserve(next);
+    }
+    grow_ring(*device_, args_ring_, std::size_t{kDrawSets} * std::max(next, 1u) * kArgsBytes + 256, "draw argument");
+    args_ring_.begin_frame(device_->frame_index());
+    ENGINE_LOG_INFO("Renderer: {} batches (model x draw item x LOD) for {} models", next, models_.size());
+}
+
+// Object count of this frame's instances (before LOD selection), for capacity checks.
+void Renderer::ensure_draw_capacity(std::size_t objects) {
+    const std::size_t n = std::max<std::size_t>(objects, 1);
+    grow_ring(*device_, instance_ring_, std::max<std::size_t>(instances_.size(), 1) * sizeof(gpu::InstanceData) + 256,
+              "instance");
+    grow_ring(*device_, object_ring_, n * sizeof(gpu::CullObject) + 256, "cull object");
+    grow_ring(*device_, entry_ring_, std::size_t{kDrawSets} * n * sizeof(std::uint32_t) + 256, "draw entry");
+    if (n > visibility_capacity_ || !visibility_buffer_.valid()) {
+        std::size_t capacity = std::max<std::size_t>(visibility_capacity_, 4096);
+        while (capacity < n) capacity *= 2;
+        if (visibility_buffer_.valid()) {
+            ENGINE_LOG_WARN("Renderer: occlusion visibility buffer grows to {} objects (allocates in the frame loop)",
+                            capacity);
+            device_->destroy(visibility_buffer_);
+        }
+        // Zero = not visible last frame: everything goes through phase 2 once.
+        const std::vector<std::uint32_t> zeros(capacity, 0u);
+        rhi::BufferDesc d;
+        d.size = capacity * sizeof(std::uint32_t);
+        d.usage = rhi::BufferUsage::Storage;
+        d.memory = rhi::MemoryType::GpuOnly;
+        d.debug_name = "Occlusion visibility";
+        visibility_buffer_ = device_->create_buffer(d, zeros.data());
+        visibility_capacity_ = visibility_buffer_.valid() ? capacity : 0;
+    }
+}
+
+// ---- Cascade cache -----------------------------------------------------------------------------
+
+std::uint32_t Renderer::cascade_update_mask() {
+    // Settings that change every cascade's content.
+    std::uint64_t key = 0;
+    auto mix = [&key](float v) {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        key = (key ^ bits) * 0x100000001B3ull;
+    };
+    mix(settings_.shadow_distance);
+    mix(settings_.split_lambda);
+    mix(settings_.depth_bias);
+    mix(settings_.slope_bias);
+    mix(settings_.shadow_cache ? 1.0f : 0.0f);
+    mix(static_cast<float>(render_width_));
+    if (key != shadow_cache_key_ || warming_up_) {
+        shadow_cache_key_ = key;
+        shadow_cache_valid_ = 0;
+    }
+    std::uint32_t mask = 0xFu;
+    if (settings_.shadow_cache) {
+        // Near cascades every frame; cascades 2 and 3 on alternate frames (one each frame,
+        // so the per-frame cost stays even).
+        mask = 0x3u | ((frame_counter_ & 1u) == 0 ? 0x4u : 0x8u);
+    }
+    mask |= ~shadow_cache_valid_ & 0xFu;  // never rendered (or invalidated): now
+    return mask;
+}
+
+// ---- Per-frame draw data -----------------------------------------------------------------------
+
+void Renderer::read_gpu_draw_stats() {
+    DrawStatsSlot& st = draw_stats_[device_->frame_index()];
+    if (warming_up_ || st.args == nullptr || st.batch_count != batch_info_.size()) return;
+    // The frame that last used this slot has completed (begin_frame waited for it).
+    std::uint32_t draws = 0, instances = 0, triangles = 0, shadow_draws = 0, shadow_instances = 0;
+    for (const std::uint32_t b : st.active) {
+        const std::uint32_t n = st.args[std::size_t{main_set_} * st.batch_count + b].instance_count;
+        if (n > 0) {
+            ++draws;
+            instances += n;
+            triangles += n * (batch_info_[b].index_count / 3);
+        }
+        for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
+            const std::uint32_t s = st.args[std::size_t{kSetShadow0 + c} * st.batch_count + b].instance_count;
+            if (s > 0) {
+                ++shadow_draws;
+                shadow_instances += s;
+            }
+        }
+    }
+    overlay_info_.draws = draws;
+    overlay_info_.instances = instances;
+    overlay_info_.shadow_draws = shadow_draws;
+    overlay_info_.shadow_instances = shadow_instances;
+    triangles_drawn_ = triangles;
+}
+
+void Renderer::build_draw_lists() {
+    ENGINE_PROFILE_SCOPE("Culling and draw lists");
+    gpu_draws_ = graph_built_.gpu_cull;
+    main_set_ = gpu_draws_ && graph_built_.occlusion ? kSetMain : kSetPrepass1;
+    if (gpu_draws_) read_gpu_draw_stats();
+    cull_enabled_ = settings_.frustum_culling && !warming_up_;
+    const bool shadows = frame_.shadow_params.w != 0.0f;
+    const auto batch_count = static_cast<std::uint32_t>(batch_info_.size());
+    objects_.clear();
+    batches_.begin(batch_count);
+    instances_alloc_ = objects_alloc_ = args_alloc_ = entries_alloc_ = cull_alloc_ = {};
+    overlay_info_.culling = gpu_draws_ ? (graph_built_.occlusion ? "GPU + occlusion" : "GPU") : "CPU";
+    if (instances_.empty() || batch_count == 0) {
+        overlay_info_.cull_objects = 0;
+        overlay_info_.draws = overlay_info_.instances = overlay_info_.shadow_draws = overlay_info_.shadow_instances = 0;
+        triangles_drawn_ = 0;
+        return;
+    }
+    instances_alloc_ = instance_ring_.allocate(instances_.size() * sizeof(gpu::InstanceData));
+    if (!instances_alloc_) return;
+    auto* instance_data = static_cast<gpu::InstanceData*>(instances_alloc_.cpu);
+
+    // Level of detail: projected error against a threshold in output pixels.
+    const bool use_lod = settings_.lod && !warming_up_;
+    const float proj_scale = lod_projection_scale(view_.fov_y, static_cast<float>(std::max(output_height_, 1u)));
+    const float threshold = lod_threshold_pixels(settings_.lod_bias);
+    const float hysteresis = std::clamp(settings_.lod_hysteresis, 0.0f, 0.9f);
+
+    for (std::uint32_t i = 0; i < instances_.size(); ++i) {
+        const FrameInstance& fi = instances_[i];
+        instance_data[i] = pack_instance(fi.world, fi.previous_world);
+        const GpuModel& model = models_[fi.model];
+        const bool whole = fi.mesh < 0;
+        const MeshInfo* mesh = whole ? nullptr : &model.meshes[static_cast<std::size_t>(fi.mesh)];
+        const std::uint32_t count = whole ? static_cast<std::uint32_t>(model.items.size()) : mesh->item_count;
+        // Models made of many parts (Sponza) are culled and LOD-selected per part.
+        const bool per_item = count > 1;
+        for (std::uint32_t k = 0; k < count; ++k) {
+            const std::uint32_t item = whole ? k : model.mesh_items[mesh->first_item + k];
+            const DrawItem& d = model.items[item];
+            Aabb box{fi.bounds_min, fi.bounds_max};
+            if (per_item) box = transform_aabb(fi.world, d.bounds_min, d.bounds_max);
+            const auto o = static_cast<std::uint32_t>(objects_.size());
+            std::uint32_t lod = 0;
+            if (use_lod && d.lod_count > 1) {
+                const std::uint64_t key = (std::uint64_t{fi.entity} << 32) | (std::uint64_t{fi.model} << 20) | item;
+                const bool known = o < lod_key_.size() && lod_key_[o] == key;
+                const float dist = distance_to_box(view_.position, box.min, box.max);
+                const float ppu =
+                    dist > 1e-4f ? proj_scale * fi.scale / dist : std::numeric_limits<float>::infinity();
+                const std::span<const float> errors(d.lod_errors.data(), d.lod_count);
+                // A new object starts at its plain selection (no hysteresis history yet).
+                lod = known ? select_lod(errors, ppu, threshold, lod_state_[o], hysteresis)
+                            : select_lod(errors, ppu, threshold, 0, 0.0f);
+                if (o >= lod_key_.size()) {
+                    lod_key_.push_back(key);  // grows only past the most objects so far
+                    lod_state_.push_back(lod);
+                } else {
+                    lod_key_[o] = key;
+                    lod_state_[o] = lod;
+                }
+            }
+            CpuObject obj;
+            obj.bounds_min = box.min;
+            obj.bounds_max = box.max;
+            obj.instance = i;
+            obj.batch = d.batch + lod;
+            obj.lod = lod;
+            obj.casts_shadows = fi.casts_shadows;
+            push_logged(objects_, obj, "cull objects");
+            batches_.add(obj.batch);
+        }
+    }
+    batches_.finish(batch_order_);
+    const auto n = static_cast<std::uint32_t>(objects_.size());
+    overlay_info_.cull_objects = n;
+    entries_alloc_ = entry_ring_.allocate(std::size_t{kDrawSets} * n * sizeof(std::uint32_t));
+    if (!entries_alloc_) return;
+    auto* entries = static_cast<std::uint32_t*>(entries_alloc_.cpu);
+
+    if (gpu_draws_) {
+        // GPU culling: the arguments (instance counts 0), the cull objects and CullData.
+        args_alloc_ = args_ring_.allocate(std::size_t{kDrawSets} * batch_count * kArgsBytes);
+        objects_alloc_ = object_ring_.allocate(std::size_t{n} * sizeof(gpu::CullObject));
+        if (!args_alloc_ || !objects_alloc_ || !visibility_buffer_.valid() || n > visibility_capacity_) {
+            args_alloc_ = {};
+            return;
+        }
+        auto* args = static_cast<rhi::DrawIndexedIndirectArgs*>(args_alloc_.cpu);
+        for (std::uint32_t s = 0; s < kDrawSets; ++s) {
+            for (const std::uint32_t b : batches_.active()) {
+                rhi::DrawIndexedIndirectArgs a;
+                a.index_count = batch_info_[b].index_count;
+                a.instance_count = 0;
+                a.first_index = batch_info_[b].first_index;
+                a.vertex_offset = 0;
+                a.first_instance = s * n + batches_.first(b);
+                args[std::size_t{s} * batch_count + b] = a;
+            }
+        }
+        auto* gpu_objects = static_cast<gpu::CullObject*>(objects_alloc_.cpu);
+        for (std::uint32_t o = 0; o < n; ++o) {
+            const CpuObject& c = objects_[o];
+            gpu::CullObject g;
+            g.bounds_min = c.bounds_min;
+            g.entry = pack_draw_entry(c.instance, c.lod);
+            g.bounds_max = c.bounds_max;
+            g.batch = c.batch | (c.casts_shadows ? 0x80000000u : 0u);
+            gpu_objects[o] = g;
+        }
+        gpu::CullData cd{};
+        cd.view_proj = frame_.unjittered_view_proj;
+        for (std::size_t p = 0; p < frustum_planes_.size(); ++p) cd.planes[p] = frustum_planes_[p];
+        for (std::uint32_t c = 0; c < kShadowCascades; ++c) cd.cascade_view_proj[c] = cascades_.view_proj[c];
+        const std::uint32_t flags = (cull_enabled_ ? kCullFrustum : 0u) |
+                                    (cull_enabled_ && graph_built_.occlusion && settings_.occlusion_culling
+                                         ? kCullOcclusion
+                                         : 0u) |
+                                    (shadows ? kCullShadows : 0u);
+        cd.counts = glm::uvec4(n, batch_count, flags, cascade_mask_);
+        cd.hiz = glm::vec4(static_cast<float>(render_width_), static_cast<float>(render_height_),
+                           static_cast<float>(cull_hiz_level_count_), 0.0f);
+        cull_alloc_ = uniforms_.push(cd);
+        DrawStatsSlot& st = draw_stats_[device_->frame_index()];
+        st.args = warming_up_ ? nullptr : args;
+        st.batch_count = batch_count;
+        st.active.assign(batches_.active().begin(), batches_.active().end());
+        return;
+    }
+
+    // CPU fallback: frustum and cascade tests here, entries written directly, plain
+    // instanced draws with the CPU's counts.
+    std::fill(cpu_counts_.begin(), cpu_counts_.end(), 0u);
+    std::uint32_t triangles = 0, instances = 0, shadow_instances = 0;
+    for (const CpuObject& c : objects_) {
+        const std::uint32_t entry = pack_draw_entry(c.instance, c.lod);
+        const std::uint32_t first = batches_.first(c.batch);
+        if (!cull_enabled_ || box_visible(frustum_planes_, c.bounds_min, c.bounds_max)) {
+            std::uint32_t& cnt = cpu_counts_[std::size_t{kSetPrepass1} * batch_count + c.batch];
+            entries[std::size_t{kSetPrepass1} * n + first + cnt++] = entry;
+            triangles += batch_info_[c.batch].index_count / 3;
+            ++instances;
+        }
+        if (!shadows || !c.casts_shadows) continue;
+        for (std::uint32_t k = 0; k < kShadowCascades; ++k) {
+            if ((cascade_mask_ >> k & 1u) == 0) continue;
+            if (cull_enabled_ && !cascade_overlaps(cascades_, k, c.bounds_min, c.bounds_max)) continue;
+            std::uint32_t& cnt = cpu_counts_[std::size_t{kSetShadow0 + k} * batch_count + c.batch];
+            entries[std::size_t{kSetShadow0 + k} * n + first + cnt++] = entry;
+            ++shadow_instances;
+        }
+    }
+    std::uint32_t draws = 0, shadow_draws = 0;
+    for (const std::uint32_t b : batches_.active()) {
+        if (cpu_counts_[std::size_t{kSetPrepass1} * batch_count + b] > 0) ++draws;
+        for (std::uint32_t k = 0; k < kShadowCascades; ++k) {
+            if (cpu_counts_[std::size_t{kSetShadow0 + k} * batch_count + b] > 0) ++shadow_draws;
+        }
+    }
+    overlay_info_.draws = draws;
+    overlay_info_.instances = instances;
+    overlay_info_.shadow_draws = shadow_draws;
+    overlay_info_.shadow_instances = shadow_instances;
+    triangles_drawn_ = triangles;
+}
+
+// ---- Recording ----------------------------------------------------------------------------------
+
+void Renderer::record_batches(rhi::CommandList& cmd, std::uint32_t set, BatchPass pass, std::uint32_t cascade) {
+    if (!instances_alloc_ || !entries_alloc_ || (gpu_draws_ && !args_alloc_)) return;
+    const auto batch_count = static_cast<std::uint32_t>(batch_info_.size());
+    const auto n = static_cast<std::uint32_t>(objects_.size());
+    const Environment& env = lighting_environment();
+    const bool ssr_targets = graph_built_.ssr;
+    const bool ssao = graph_built_.ssao && ssao_params_;
+    rhi::GraphicsPipelineHandle bound{};
+    bool bound_valid = false;
+    std::uint32_t bound_model = ~0u, last_material = ~0u;
+    for (const std::uint32_t b : batches_.active()) {
+        std::uint32_t count = 1;
+        if (!gpu_draws_) {
+            count = cpu_counts_[std::size_t{set} * batch_count + b];
+            if (count == 0) continue;
+        }
+        const BatchInfo& bi = batch_info_[b];
+        const GpuModel& model = models_[bi.model];
+        const auto kind = static_cast<std::uint32_t>(bi.kind);
+        const bool masked = masked_kind(kind);
+        rhi::GraphicsPipelineHandle pipeline;
+        switch (pass) {
+            case BatchPass::Depth: pipeline = prepass_pipelines_[kind]; break;
+            case BatchPass::Forward: pipeline = ssr_targets ? pbr_ssr_pipelines_[kind] : pbr_pipelines_[kind]; break;
+            case BatchPass::Shadow: pipeline = masked ? shadow_masked_pipeline_ : shadow_pipeline_; break;
+        }
+        if (!bound_valid || pipeline != bound) {
+            bound = pipeline;
+            bound_valid = true;
+            bound_model = last_material = ~0u;
+            cmd.set_pipeline(pipeline);
+            cmd.set_storage_buffer(8, instances_alloc_.buffer, instances_alloc_.offset);
+            cmd.set_storage_buffer(9, entries_alloc_.buffer, entries_alloc_.offset);
+            cmd.set_sampler(0, material_sampler_);
+            if (pass == BatchPass::Shadow) {
+                cmd.set_depth_bias(settings_.depth_bias, settings_.slope_bias, 0.0f);
+                cmd.set_uniform_buffer(0, shadow_allocs_[cascade].buffer, shadow_allocs_[cascade].offset);
+            } else {
+                cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
+            }
+            if (pass == BatchPass::Forward) {
+                cmd.set_texture(5, env.irradiance_cube());
+                cmd.set_texture(6, env.prefiltered_cube());
+                cmd.set_texture(7, env.brdf_lut());
+                cmd.set_texture(8, shadow_map_);
+                cmd.set_texture(9, ssao ? ssao_blurred_ : white_linear_);
+                cmd.set_texture(10, ssao ? ssao_depth_ : white_linear_);
+                cmd.set_texture(11, fog_volume_texture());
+                cmd.set_texture(12, graph_built_.contact && contact_shadows_.valid() ? contact_shadows_ : white_linear_);
+                cmd.set_sampler(1, linear_clamp_);
+                cmd.set_sampler(2, shadow_sampler_);
+                cmd.set_sampler(3, data_sampler_);
+            }
+        }
+        if (bi.model != bound_model) {
+            cmd.set_vertex_buffer(0, model.vertex_buffer);
+            cmd.set_index_buffer(model.index_buffer, rhi::IndexType::Uint32);
+            bound_model = bi.model;
+            last_material = ~0u;
+        }
+        if ((pass == BatchPass::Forward || masked) && bi.material != last_material) {
+            bind_material(cmd, model, model.materials[bi.material], pass == BatchPass::Forward);
+            last_material = bi.material;
+        }
+        if (gpu_draws_) {
+            cmd.draw_indexed_indirect(args_alloc_.buffer,
+                                      args_alloc_.offset + (std::size_t{set} * batch_count + b) * kArgsBytes);
+        } else {
+            cmd.draw_indexed(bi.index_count, count, bi.first_index, 0, set * n + batches_.first(b));
+        }
+    }
+}
+
+void Renderer::record_cull_phase1(rhi::CommandList& cmd) {
+    if (!gpu_draws_ || !args_alloc_ || !cull_alloc_) return;
+    ENGINE_PROFILE_SCOPE("Record GPU culling");
+    const auto n = static_cast<std::uint32_t>(objects_.size());
+    // Vulkan: the arguments were last read as indirect arguments by an earlier frame's
+    // passes in another region of the same buffer; the CPU wrote this frame's region.
+    cmd.buffer_barrier(args_alloc_.buffer, rhi::ResourceState::IndirectArgument, rhi::ResourceState::ShaderWrite);
+    cmd.buffer_barrier(entries_alloc_.buffer, rhi::ResourceState::ShaderRead, rhi::ResourceState::ShaderWrite);
+    cmd.begin_compute_pass("GPU culling (phase 1)", kTimingCull1);
+    cmd.set_compute_pipeline(cull_phase1_pipeline_);
+    cmd.set_uniform_buffer(0, cull_alloc_.buffer, cull_alloc_.offset);
+    cmd.set_texture(0, white_linear_);  // Hi-Z: phase 2 only
+    cmd.set_storage_buffer(8, objects_alloc_.buffer, objects_alloc_.offset);
+    cmd.set_storage_buffer(10, args_alloc_.buffer, args_alloc_.offset);
+    cmd.set_storage_buffer(11, entries_alloc_.buffer, entries_alloc_.offset);
+    cmd.set_storage_buffer(12, visibility_buffer_, 0);
+    cmd.dispatch(groups_for(n, 64));
+    cmd.end_compute_pass();
+    cmd.buffer_barrier(args_alloc_.buffer, rhi::ResourceState::ShaderWrite, rhi::ResourceState::IndirectArgument);
+    cmd.buffer_barrier(entries_alloc_.buffer, rhi::ResourceState::ShaderWrite, rhi::ResourceState::ShaderRead);
+}
+
+void Renderer::record_cull_hiz(rhi::CommandList& cmd, std::uint32_t level) {
+    if (!gpu_draws_ || level >= cull_hiz_level_count_) return;
+    cmd.begin_compute_pass("Hi-Z (culling)");
+    cmd.set_compute_pipeline(cull_hiz_pipeline_);
+    cmd.set_texture(0, level == 0 ? depth_ : cull_hiz_levels_[level - 1]);
+    cmd.set_storage_texture(1, cull_hiz_levels_[level]);
+    const std::uint32_t w = hiz_level_size(render_width_, level), h = hiz_level_size(render_height_, level);
+    cmd.dispatch(groups_for(w, 8), groups_for(h, 8));
+    cmd.end_compute_pass();
+}
+
+void Renderer::record_cull_phase2(rhi::CommandList& cmd) {
+    if (!gpu_draws_ || !args_alloc_ || !cull_alloc_) return;
+    const auto n = static_cast<std::uint32_t>(objects_.size());
+    cmd.buffer_barrier(args_alloc_.buffer, rhi::ResourceState::IndirectArgument, rhi::ResourceState::ShaderWrite);
+    cmd.buffer_barrier(entries_alloc_.buffer, rhi::ResourceState::ShaderRead, rhi::ResourceState::ShaderWrite);
+    cmd.begin_compute_pass("GPU culling (phase 2)", kTimingCull2);
+    cmd.set_compute_pipeline(cull_phase2_pipeline_);
+    cmd.set_uniform_buffer(0, cull_alloc_.buffer, cull_alloc_.offset);
+    cmd.set_texture(0, cull_hiz_);
+    cmd.set_storage_buffer(8, objects_alloc_.buffer, objects_alloc_.offset);
+    cmd.set_storage_buffer(10, args_alloc_.buffer, args_alloc_.offset);
+    cmd.set_storage_buffer(11, entries_alloc_.buffer, entries_alloc_.offset);
+    cmd.set_storage_buffer(12, visibility_buffer_, 0);
+    cmd.dispatch(groups_for(n, 64));
+    cmd.end_compute_pass();
+    cmd.buffer_barrier(args_alloc_.buffer, rhi::ResourceState::ShaderWrite, rhi::ResourceState::IndirectArgument);
+    cmd.buffer_barrier(entries_alloc_.buffer, rhi::ResourceState::ShaderWrite, rhi::ResourceState::ShaderRead);
+}
+
+void Renderer::record_depth_prepass2(rhi::CommandList& cmd) {
+    ENGINE_PROFILE_SCOPE("Record depth prepass (phase 2)");
+    rhi::RenderPassDesc pass;
+    pass.label = "Depth prepass (phase 2)";
+    pass.timing_slot = kTimingDepth2;
+    pass.depth = {depth_, rhi::LoadOp::Load, rhi::StoreOp::Store, 0.0f};
+    cmd.begin_render_pass(pass);
+    record_batches(cmd, kSetPrepass2, BatchPass::Depth, 0);
+    cmd.end_render_pass();
+}
+
+void Renderer::record_contact_shadows(rhi::CommandList& cmd) {
+    gpu::ContactShadowParams p;
+    const float w = static_cast<float>(render_width_), h = static_cast<float>(render_height_);
+    p.params = glm::vec4(settings_.contact_shadow_length, settings_.contact_shadow_thickness, 12.0f,
+                         static_cast<float>(frame_counter_ % 1024));
+    p.size = glm::vec4(w, h, 1.0f / w, 1.0f / h);
+    const UniformRing::Allocation a = uniforms_.push(p);
+    if (!a) return;
+    cmd.begin_compute_pass("Contact shadows", kTimingContact);
+    cmd.set_compute_pipeline(contact_pipeline_);
+    cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
+    cmd.set_uniform_buffer(1, a.buffer, a.offset);
+    cmd.set_texture(0, depth_);
+    cmd.set_storage_texture(1, contact_shadows_);
+    cmd.dispatch(groups_for(render_width_, 8), groups_for(render_height_, 8));
+    cmd.end_compute_pass();
+}
+
+}  // namespace engine

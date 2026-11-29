@@ -271,6 +271,8 @@ void DebugOverlay::build_stats_window(const FrameHistory& history, const Overlay
                     info.render_height, info.anti_aliasing);
         ImGui::Text("%u triangles | %u draws | %u shadow draws | %s", info.triangles, info.draws, info.shadow_draws,
                     info.camera);
+        ImGui::Text("Culling %s: %u objects, %u instances drawn, %u in shadows", info.culling, info.cull_objects,
+                    info.instances, info.shadow_instances);
         if (info.model[0] != '\0') ImGui::Text("%s", info.model);
         if (info.environment[0] != '\0') ImGui::Text("Environment: %s", info.environment);
         ImGui::Text("GPU memory %.0f MB (material textures %.0f MB, %s)", info.gpu_memory_mb,
@@ -388,10 +390,24 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::SliderFloat("Normal offset", &s.normal_offset, 0.0f, 5.0f, "%.2f texels");
         ImGui::SliderFloat("Depth bias", &s.depth_bias, -20.0f, 0.0f, "%.1f");
         ImGui::SliderFloat("Slope bias", &s.slope_bias, -10.0f, 0.0f, "%.2f");
+        ImGui::Checkbox("Cache far cascades", &s.shadow_cache);
+        ImGui::SameLine();
+        ImGui::Checkbox("Contact shadows", &s.contact_shadows);
+        ImGui::SliderFloat("Contact length", &s.contact_shadow_length, 0.02f, 1.0f, "%.2f m");
+        ImGui::SliderFloat("Contact thickness", &s.contact_shadow_thickness, 0.01f, 1.0f, "%.2f m");
+        ImGui::SeparatorText("Culling and LOD");
+        ImGui::Checkbox("GPU culling", &s.gpu_culling);
+        ImGui::SameLine();
+        ImGui::Checkbox("Occlusion", &s.occlusion_culling);
+        ImGui::SameLine();
+        ImGui::Checkbox("LOD", &s.lod);
+        ImGui::SliderFloat("LOD bias", &s.lod_bias, -3.0f, 4.0f, "%.1f");
+        ImGui::SliderFloat("LOD hysteresis", &s.lod_hysteresis, 0.0f, 0.75f, "%.2f");
         ImGui::SeparatorText("Debug");
         static const char* kViews[] = {"Lit",        "Base color", "Normals",     "Roughness / metallic",
                                        "Material AO", "Sun shadow", "SSAO",       "Combined AO",
-                                       "Motion vectors", "Screen-space reflections"};
+                                       "Motion vectors", "Screen-space reflections", "Level of detail",
+                                       "Contact shadows"};
         ImGui::Combo("View", &s.debug_view, kViews, IM_ARRAYSIZE(kViews));
         ImGui::Checkbox("Frustum culling", &s.frustum_culling);
         ImGui::SameLine();

@@ -5,6 +5,7 @@ add_library(engine STATIC
     assets/EnvironmentImage.cpp
     assets/GltfLoader.cpp
     assets/Image.cpp
+    assets/MeshLod.cpp
     assets/TextureLoader.cpp
     core/Application.cpp
     core/CommandLine.cpp
@@ -33,6 +34,7 @@ add_library(engine STATIC
     rendering/RenderGraph.cpp
     rendering/Renderer.cpp
     rendering/RendererAtmosphere.cpp
+    rendering/RendererDraws.cpp
     rendering/RendererPasses.cpp
     rendering/ScreenSpaceReflections.cpp
     rendering/ShaderHotReload.cpp
@@ -103,6 +105,10 @@ target_link_libraries(engine PRIVATE fastgltf::fastgltf stb::stb)
 find_package(Ktx REQUIRED CONFIG)
 find_package(mikktspace REQUIRED CONFIG)
 target_link_libraries(engine PRIVATE KTX::ktx mikktspace::mikktspace)
+# Phase 6b: meshoptimizer (`#include <meshoptimizer.h>`) for LOD generation and vertex
+# cache/fetch optimization at asset load (assets/MeshLod.cpp only). PRIVATE.
+find_package(meshoptimizer REQUIRED CONFIG)
+target_link_libraries(engine PRIVATE meshoptimizer::meshoptimizer)
 target_compile_definitions(engine PUBLIC GLM_FORCE_DEPTH_ZERO_TO_ONE GLM_FORCE_RADIANS)
 
 # Dear ImGui (docking branch) core comes from Conan; the platform/renderer backends ship
@@ -192,10 +198,13 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/atmosphere_skyview.slang
     rendering/shaders/atmosphere_transmittance.slang
     rendering/shaders/bloom.slang
+    rendering/shaders/contact_shadows.slang
+    rendering/shaders/cull_hiz.slang
     rendering/shaders/debug_lines.slang
     rendering/shaders/ibl_brdf_lut.slang
     rendering/shaders/ibl_convolve.slang
     rendering/shaders/fog_inject.slang
+    rendering/shaders/gpu_cull.slang
     rendering/shaders/fog_integrate.slang
     rendering/shaders/ibl_equirect.slang
     rendering/shaders/ibl_sky_capture.slang
@@ -222,6 +231,7 @@ set(ENGINE_SHADER_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/atmosphere.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/fog_apply.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/instancing.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ssao_common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ssr_common.slang)
 foreach(_shader IN LISTS ENGINE_SHADER_SOURCES)

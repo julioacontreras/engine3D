@@ -27,6 +27,10 @@ struct CascadeSettings {
     float split_lambda = 0.75f;  // 0 = uniform splits, 1 = logarithmic
     float first_split_near = 0.1f;  // near plane used for the split scheme
     std::uint32_t resolution = 2048;
+    // Scale on each cascade's bounding-sphere radius. A cascade that is not re-rendered every
+    // frame (Renderer: far cascades on alternate frames) keeps its previous matrix while the
+    // camera moves on; a few percent of margin keeps the moved view slice inside it.
+    std::array<float, 4> radius_scale{1.0f, 1.0f, 1.0f, 1.0f};
 };
 
 struct CascadeView {

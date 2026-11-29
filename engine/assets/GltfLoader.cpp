@@ -1,4 +1,5 @@
 #include "assets/GltfLoader.h"
+#include "assets/MeshLod.h"
 
 #include <algorithm>
 #include <atomic>
@@ -396,6 +397,7 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
             bmin = glm::min(bmin, p.bounds_min);
             bmax = glm::max(bmax, p.bounds_max);
             out.indices.insert(out.indices.end(), prim_indices.begin(), prim_indices.end());
+            p.lods[0] = ModelLod{p.first_index, p.index_count, 0.0f};
             out.primitives.push_back(p);
         }
     });
@@ -406,13 +408,20 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
     }
     out.bounds_min = bmin;
     out.bounds_max = bmax;
+    LodStats lod_stats;
+    if (options.generate_lods) {
+        ENGINE_PROFILE_SCOPE("Generate LODs");
+        lod_stats = generate_model_lods(out, LodOptions{}, options.parallel_for);
+    }
     std::size_t texture_bytes = 0;
     for (const TextureData& t : out.textures) texture_bytes += t.byte_size();
     ENGINE_LOG_INFO("glTF {}: {} vertices, {} triangles, {} primitives, {} materials, {} textures ({:.1f} MB), "
-                    "{} lights, tangents generated for {} primitives",
-                    path.filename().string(), out.vertices.size(), out.indices.size() / 3, out.primitives.size(),
+                    "{} lights, tangents generated for {} primitives, LODs for {} primitives (+{} triangles)",
+                    path.filename().string(), out.vertices.size(), out.indices.size() / 3 - lod_stats.lod_triangles,
+                    out.primitives.size(),
                     out.materials.size() - 1, out.textures.size(), static_cast<double>(texture_bytes) / (1024.0 * 1024.0),
-                    out.lights.size(), out.generated_tangent_primitives);
+                    out.lights.size(), out.generated_tangent_primitives, lod_stats.primitives_with_lods,
+                    lod_stats.lod_triangles);
     if (options.steps_done != nullptr) options.steps_done->fetch_add(1, std::memory_order_relaxed);
     return true;
 }
