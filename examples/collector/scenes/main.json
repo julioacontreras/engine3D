@@ -1,0 +1,377 @@
+{
+  "format_version": 1,
+  "name": "Collector",
+  "entities": [
+    {
+      "id": "sky",
+      "environment": {
+        "hdri": "assets/kloofendal_48d_partly_cloudy_2k.hdr",
+        "rotation": 105,
+        "exposure": 1.5
+      }
+    },
+    {
+      "id": "player",
+      "name": "Player",
+      "transform": {
+        "position": [
+          -9,
+          1.7,
+          0
+        ],
+        "rotation": [
+          0,
+          -90,
+          0
+        ]
+      },
+      "camera": {
+        "fov": 70,
+        "near": 0.05
+      },
+      "script": {
+        "path": "scripts/player.lua",
+        "properties": {
+          "move_speed": 3.5,
+          "run_multiplier": 2.0,
+          "look_speed": 0.1,
+          "eye_height": 1.7,
+          "min_x": -10.5,
+          "max_x": 10.5,
+          "min_z": -4.2,
+          "max_z": 4.2,
+          "autoplay": false
+        }
+      }
+    },
+    {
+      "id": "game",
+      "name": "Game",
+      "script": {
+        "path": "scripts/game.lua",
+        "properties": {
+          "win_message_seconds": 3.5
+        }
+      }
+    },
+    {
+      "id": "sponza",
+      "name": "Sponza",
+      "mesh_renderer": {
+        "model": "assets/Sponza/Sponza_ktx2.gltf"
+      }
+    },
+    {
+      "id": "bottle_01",
+      "name": "Bottle 1",
+      "tags": [
+        "collectible"
+      ],
+      "transform": {
+        "position": [
+          -8.5,
+          1.3,
+          -2.5
+        ],
+        "scale": 2.5
+      },
+      "mesh_renderer": {
+        "model": "assets/WaterBottle/WaterBottle.glb"
+      },
+      "script": {
+        "path": "scripts/bottle.lua",
+        "properties": {
+          "spin_degrees_per_second": 70,
+          "bob_height": 0.12,
+          "collect_distance": 1.7
+        }
+      }
+    },
+    {
+      "id": "bottle_02",
+      "name": "Bottle 2",
+      "tags": [
+        "collectible"
+      ],
+      "transform": {
+        "position": [
+          -8,
+          2.2,
+          2.8
+        ],
+        "scale": 2.5
+      },
+      "mesh_renderer": {
+        "model": "assets/WaterBottle/WaterBottle.glb"
+      },
+      "script": {
+        "path": "scripts/bottle.lua",
+        "properties": {
+          "spin_degrees_per_second": 70,
+          "bob_height": 0.12,
+          "collect_distance": 1.7
+        }
+      }
+    },
+    {
+      "id": "bottle_03",
+      "name": "Bottle 3",
+      "tags": [
+        "collectible"
+      ],
+      "transform": {
+        "position": [
+          -5.5,
+          1.0,
+          0.0
+        ],
+        "scale": 2.5
+      },
+      "mesh_renderer": {
+        "model": "assets/WaterBottle/WaterBottle.glb"
+      },
+      "script": {
+        "path": "scripts/bottle.lua",
+        "properties": {
+          "spin_degrees_per_second": 70,
+          "bob_height": 0.12,
+          "collect_distance": 1.7
+        }
+      }
+    },
+    {
+      "id": "bottle_04",
+      "name": "Bottle 4",
+      "tags": [
+        "collectible"
+      ],
+      "transform": {
+        "position": [
+          -4,
+          2.4,
+          -3.0
+        ],
+        "scale": 2.5
+      },
+      "mesh_renderer": {
+        "model": "assets/WaterBottle/WaterBottle.glb"
+      },
+      "script": {
+        "path": "scripts/bottle.lua",
+        "properties": {
+          "spin_degrees_per_second": 70,
+          "bob_height": 0.12,
+          "collect_distance": 1.7
+        }
+      }
+    },
+    {
+      "id": "bottle_05",
+      "name": "Bottle 5",
+      "tags": [
+        "collectible"
+      ],
+      "transform": {
+        "position": [
+          -2.5,
+          1.6,
+          3.0
+        ],
+        "scale": 2.5
+      },
+      "mesh_renderer": {
+        "model": "assets/WaterBottle/WaterBottle.glb"
+      },
+      "script": {
+        "path": "scripts/bottle.lua",
+        "properties": {
+          "spin_degrees_per_second": 70,
+          "bob_height": 0.12,
+          "collect_distance": 1.7
+        }
+      }
+    },
+    {
+      "id": "bottle_06",
+      "name": "Bottle 6",
+      "tags": [
+        "collectible"
+      ],
+      "transform": {
+        "position": [
+          -0.5,
+          2.3,
+          0.2
+        ],
+        "scale": 2.5
+      },
+      "mesh_renderer": {
+        "model": "assets/WaterBottle/WaterBottle.glb"
+      },
+      "script": {
+        "path": "scripts/bottle.lua",
+        "properties": {
+          "spin_degrees_per_second": 70,
+          "bob_height": 0.12,
+          "collect_distance": 1.7
+        }
+      }
+    },
+    {
+      "id": "bottle_07",
+      "name": "Bottle 7",
+      "tags": [
+        "collectible"
+      ],
+      "transform": {
+        "position": [
+          1.5,
+          1.1,
+          -2.6
+        ],
+        "scale": 2.5
+      },
+      "mesh_renderer": {
+        "model": "assets/WaterBottle/WaterBottle.glb"
+      },
+      "script": {
+        "path": "scripts/bottle.lua",
+        "properties": {
+          "spin_degrees_per_second": 70,
+          "bob_height": 0.12,
+          "collect_distance": 1.7
+        }
+      }
+    },
+    {
+      "id": "bottle_08",
+      "name": "Bottle 8",
+      "tags": [
+        "collectible"
+      ],
+      "transform": {
+        "position": [
+          3,
+          2.0,
+          2.4
+        ],
+        "scale": 2.5
+      },
+      "mesh_renderer": {
+        "model": "assets/WaterBottle/WaterBottle.glb"
+      },
+      "script": {
+        "path": "scripts/bottle.lua",
+        "properties": {
+          "spin_degrees_per_second": 70,
+          "bob_height": 0.12,
+          "collect_distance": 1.7
+        }
+      }
+    },
+    {
+      "id": "bottle_09",
+      "name": "Bottle 9",
+      "tags": [
+        "collectible"
+      ],
+      "transform": {
+        "position": [
+          4.5,
+          1.4,
+          -0.5
+        ],
+        "scale": 2.5
+      },
+      "mesh_renderer": {
+        "model": "assets/WaterBottle/WaterBottle.glb"
+      },
+      "script": {
+        "path": "scripts/bottle.lua",
+        "properties": {
+          "spin_degrees_per_second": 70,
+          "bob_height": 0.12,
+          "collect_distance": 1.7
+        }
+      }
+    },
+    {
+      "id": "bottle_10",
+      "name": "Bottle 10",
+      "tags": [
+        "collectible"
+      ],
+      "transform": {
+        "position": [
+          6.5,
+          2.4,
+          -3.0
+        ],
+        "scale": 2.5
+      },
+      "mesh_renderer": {
+        "model": "assets/WaterBottle/WaterBottle.glb"
+      },
+      "script": {
+        "path": "scripts/bottle.lua",
+        "properties": {
+          "spin_degrees_per_second": 70,
+          "bob_height": 0.12,
+          "collect_distance": 1.7
+        }
+      }
+    },
+    {
+      "id": "bottle_11",
+      "name": "Bottle 11",
+      "tags": [
+        "collectible"
+      ],
+      "transform": {
+        "position": [
+          8,
+          1.2,
+          2.2
+        ],
+        "scale": 2.5
+      },
+      "mesh_renderer": {
+        "model": "assets/WaterBottle/WaterBottle.glb"
+      },
+      "script": {
+        "path": "scripts/bottle.lua",
+        "properties": {
+          "spin_degrees_per_second": 70,
+          "bob_height": 0.12,
+          "collect_distance": 1.7
+        }
+      }
+    },
+    {
+      "id": "bottle_12",
+      "name": "Bottle 12",
+      "tags": [
+        "collectible"
+      ],
+      "transform": {
+        "position": [
+          9,
+          1.9,
+          -1.0
+        ],
+        "scale": 2.5
+      },
+      "mesh_renderer": {
+        "model": "assets/WaterBottle/WaterBottle.glb"
+      },
+      "script": {
+        "path": "scripts/bottle.lua",
+        "properties": {
+          "spin_degrees_per_second": 70,
+          "bob_height": 0.12,
+          "collect_distance": 1.7
+        }
+      }
+    }
+  ]
+}

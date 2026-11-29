@@ -1,0 +1,33 @@
+-- Keeps the score and the clock, shows the HUD, and ends the game.
+-- Properties: win_message_seconds.
+
+function on_start(self)
+  self.total = #scene.entities{ tag = "collectible" }
+  self.collected = 0
+  self.won = false
+  self.final_time = 0
+  log.info("bottles in the atrium:", self.total)
+end
+
+function on_message(self, name, payload)
+  if name == "collected" and not self.won then
+    self.collected = self.collected + 1
+    log.info("collected", payload.id, self.collected, "/", self.total, "at", time.elapsed())
+    if self.collected >= self.total then
+      self.won = true
+      self.final_time = time.elapsed()
+      log.info("all collected, final time", self.final_time)
+      timer.after(self.win_message_seconds, function() scene.load("scenes/win.json") end)
+    end
+  end
+end
+
+local function clock(t) return string.format("%d:%04.1f", math.floor(t / 60), t % 60) end
+
+function on_update(self, dt)
+  if self.won then
+    hud.text("You win!  All ", self.total, " bottles in ", clock(self.final_time))
+  else
+    hud.text("Bottles: ", self.collected, "/", self.total, "     Time: ", clock(time.elapsed()))
+  end
+end
