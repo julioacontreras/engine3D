@@ -1,0 +1,180 @@
+// GPU culling of cull objects (engine/rendering/DrawBatching.h, README "GPU-driven
+// rendering"): frustum and Hi-Z occlusion culling, two phases, plus shadow cascades.
+// One thread per cull object. A visible object's entry is appended to its batch's visible
+// list for a draw set, and the batch's indirect instance count is incremented:
+//   args[(set * batchCount + batch) * 5 + 1] += 1 (DrawIndexedIndirectArgs.instance_count)
+//   entries[args[... + 4] + slot] = entry       (first_instance, written by the CPU)
+//
+// Draw sets: 0 depth prepass phase 1 (visible last frame), 1 depth prepass phase 2 (newly
+// visible), 2 forward (everything visible this frame), 3..6 shadow cascades.
+//
+// cullPhase1 (before the shadow passes): frustum test; objects that were visible last frame
+// go to set 0; shadow casters overlapping each cascade rendered this frame go to 3 + c.
+// cullPhase2 (after the phase 1 depth prepass and the Hi-Z build from its depth): frustum +
+// occlusion against this frame's Hi-Z; set 2 gets everything drawn in phase 1 or visible
+// now, set 1 what is visible now but was not drawn in phase 1; the result becomes next
+// frame's visibility. An object hidden last frame that appears (camera turn, disocclusion)
+// is drawn in phase 2 of the same frame, so fast camera turns leave no holes.
+//
+// Bindings: b0 CullData; t0 Hi-Z (all levels; phase 2); storage slots 8 objects,
+// 10 args (RW), 11 entries (RW), 12 visibility (RW, persistent).
+
+
+struct CullData
+{
+    float4x4 viewProj;          // unjittered
+    float4 planes[6];           // frustum planes (inside: dot >= 0)
+    float4x4 cascadeViewProj[4];
+    uint4 counts;               // x objects, y batch count, z flags, w cascades rendered this frame (mask)
+    float4 hiz;                 // xy depth buffer size (pixels), z Hi-Z level count, w unused
+};
+
+struct CullObject
+{
+    float3 boundsMin;
+    uint entry;      // visible-list entry: instance | lod << 24; bit 31: casts shadows
+    float3 boundsMax;
+    uint batch;      // level-0 batch id (bits 0..21) | camera level << 22 | cascade c level << (24 + 2c)
+};
+
+uint cameraBatch(CullObject o) { return (o.batch & 0x3FFFFFu) + ((o.batch >> 22) & 3u); }
+uint cascadeBatch(CullObject o, uint c) { return (o.batch & 0x3FFFFFu) + ((o.batch >> (24u + 2u * c)) & 3u); }
+
+static const uint kFlagFrustum = 1u;
+static const uint kFlagOcclusion = 2u;
+static const uint kFlagShadows = 4u;
+
+static const uint kSetPrepass1 = 0u;
+static const uint kSetPrepass2 = 1u;
+static const uint kSetMain = 2u;
+static const uint kSetShadow0 = 3u;
+
+[[vk::binding(0)]] ConstantBuffer<CullData> cull : register(b0);
+[[vk::binding(16)]] Texture2D<float> hiz : register(t0);
+[[vk::binding(72)]] StructuredBuffer<CullObject> objects : register(t8, space1);
+[[vk::binding(74)]] RWStructuredBuffer<uint> args : register(u10, space1);
+[[vk::binding(75)]] RWStructuredBuffer<uint> entries : register(u11, space1);
+[[vk::binding(76)]] RWStructuredBuffer<uint> visibility : register(u12, space1);
+
+void append(uint set, uint batch, uint entry)
+{
+    uint a = (set * cull.counts.y + batch) * 5u;
+    uint slot;
+    InterlockedAdd(args[a + 1u], 1u, slot);
+    entries[args[a + 4u] + slot] = entry;
+}
+
+bool inFrustum(CullObject o)
+{
+    if ((cull.counts.z & kFlagFrustum) == 0u) return true;
+    [unroll]
+    for (int i = 0; i < 6; ++i)
+    {
+        float4 p = cull.planes[i];
+        float3 v = float3(p.x >= 0.0 ? o.boundsMax.x : o.boundsMin.x, p.y >= 0.0 ? o.boundsMax.y : o.boundsMin.y,
+                          p.z >= 0.0 ? o.boundsMax.z : o.boundsMin.z);
+        if (dot(p.xyz, v) + p.w < 0.0) return false;
+    }
+    return true;
+}
+
+float3 corner(CullObject o, uint i)
+{
+    return float3((i & 1u) != 0u ? o.boundsMax.x : o.boundsMin.x, (i & 2u) != 0u ? o.boundsMax.y : o.boundsMin.y,
+                  (i & 4u) != 0u ? o.boundsMax.z : o.boundsMin.z);
+}
+
+// Light-space xy overlap with cascade c (orthographic: casters anywhere along the light
+// direction cast into it; the depth range already covers the scene). Same test as
+// cascade_overlaps() in ShadowCascades.cpp.
+bool inCascade(CullObject o, uint c)
+{
+    float2 lo = float2(1e30, 1e30);
+    float2 hi = float2(-1e30, -1e30);
+    [unroll]
+    for (uint i = 0u; i < 8u; ++i)
+    {
+        float2 p = mul(cull.cascadeViewProj[c], float4(corner(o, i), 1.0)).xy;
+        lo = min(lo, p);
+        hi = max(hi, p);
+    }
+    return all(hi >= -1.0) && all(lo <= 1.0);
+}
+
+// True when the box is certainly hidden behind the Hi-Z depth (reverse Z: larger = nearer).
+// Hi-Z level m texel j covers depth pixels [j * 2^(m+1), (j+1) * 2^(m+1)) and holds their
+// minimum (farthest) depth; the last texel of a row also covers the row's remainder
+// (DrawBatching.h).
+bool occluded(CullObject o)
+{
+    float2 uvMin = float2(1e30, 1e30);
+    float2 uvMax = float2(-1e30, -1e30);
+    float nearest = 0.0;
+    [unroll]
+    for (uint i = 0u; i < 8u; ++i)
+    {
+        float4 clip = mul(cull.viewProj, float4(corner(o, i), 1.0));
+        if (clip.w <= 1e-4) return false;  // crosses the camera plane: assume visible
+        float3 ndc = clip.xyz / clip.w;
+        float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        uvMin = min(uvMin, uv);
+        uvMax = max(uvMax, uv);
+        nearest = max(nearest, ndc.z);
+    }
+    float2 size = cull.hiz.xy;
+    // One pixel of margin on each side: the depth was rendered with sub-pixel jitter.
+    int2 p0 = clamp(int2(floor(uvMin * size)) - 1, int2(0, 0), int2(size) - 1);
+    int2 p1 = clamp(int2(floor(uvMax * size)) + 1, int2(0, 0), int2(size) - 1);
+    uint2 q0 = uint2(p0);
+    uint2 q1 = uint2(p1);
+    uint level = 0u;
+    while (((q1.x >> (level + 1u)) - (q0.x >> (level + 1u))) > 1u || ((q1.y >> (level + 1u)) - (q0.y >> (level + 1u))) > 1u)
+        ++level;
+    if (level >= uint(cull.hiz.z)) return false;  // too large to test
+    uint2 levelSize = max(uint2(size) >> (level + 1u), uint2(1u, 1u));
+    uint2 t0 = min(q0 >> (level + 1u), levelSize - 1u);
+    uint2 t1 = min(q1 >> (level + 1u), levelSize - 1u);
+    float farthest = hiz.Load(int3(int2(t0), int(level)));
+    farthest = min(farthest, hiz.Load(int3(int2(t1.x, t0.y), int(level))));
+    farthest = min(farthest, hiz.Load(int3(int2(t0.x, t1.y), int(level))));
+    farthest = min(farthest, hiz.Load(int3(int2(t1), int(level))));
+    return nearest < farthest;
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cullPhase1(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= cull.counts.x) return;
+    CullObject o = objects[i];
+    uint entry = o.entry & 0x7FFFFFFFu;
+    bool occlusion = (cull.counts.z & kFlagOcclusion) != 0u;
+    if (inFrustum(o) && (!occlusion || visibility[i] != 0u)) append(kSetPrepass1, cameraBatch(o), entry);
+    if ((o.entry >> 31) != 0u && (cull.counts.z & kFlagShadows) != 0u)
+    {
+        for (uint c = 0u; c < 4u; ++c)
+        {
+            if (((cull.counts.w >> c) & 1u) != 0u && ((cull.counts.z & kFlagFrustum) == 0u || inCascade(o, c)))
+                append(kSetShadow0 + c, cascadeBatch(o, c), entry);
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cullPhase2(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= cull.counts.x) return;
+    CullObject o = objects[i];
+    uint batch = cameraBatch(o);
+    uint entry = o.entry & 0x7FFFFFFFu;
+    bool occlusion = (cull.counts.z & kFlagOcclusion) != 0u;
+    bool frustum = inFrustum(o);
+    bool drawn1 = frustum && (!occlusion || visibility[i] != 0u);
+    bool visible = frustum && (!occlusion || !occluded(o));
+    if (drawn1 || visible) append(kSetMain, batch, entry);
+    if (visible && !drawn1) append(kSetPrepass2, batch, entry);
+    visibility[i] = visible ? 1u : 0u;
+}

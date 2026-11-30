@@ -31,6 +31,7 @@ TEST_CASE("generated tangents match the tangents baked into WaterBottle", "[tang
         std::filesystem::path(ENGINE_SOURCE_DIR) / "examples/hello/assets/WaterBottle/WaterBottle.glb";
     GltfLoadOptions options;
     options.load_textures = false;
+    options.generate_lods = false;  // compares the level-0 mesh only (LODs append index lists)
     ModelData baked;
     std::string error;
     REQUIRE(load_gltf_model(path, options, baked, error));

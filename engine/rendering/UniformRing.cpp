@@ -4,13 +4,15 @@
 
 namespace engine {
 
-bool UniformRing::init(rhi::Device& device, std::size_t bytes_per_frame, std::string_view debug_name) {
+bool UniformRing::init(rhi::Device& device, std::size_t bytes_per_frame, std::string_view debug_name,
+                       rhi::BufferUsage usage) {
+    usage_ = usage;
     debug_name_ = debug_name;
     alignment_ = device.uniform_buffer_alignment();
     region_size_ = (bytes_per_frame + alignment_ - 1) / alignment_ * alignment_;
     rhi::BufferDesc desc;
     desc.size = region_size_ * device.frames_in_flight();
-    desc.usage = rhi::BufferUsage::Uniform;
+    desc.usage = usage_;
     desc.memory = rhi::MemoryType::Upload;
     desc.debug_name = debug_name;
     buffer_ = device.create_buffer(desc);
@@ -24,7 +26,7 @@ bool UniformRing::resize(rhi::Device& device, std::size_t bytes_per_frame) {
     if (buffer_.valid()) device.destroy(buffer_);  // deferred until the GPU is done with it
     buffer_ = {};
     base_ = nullptr;
-    return init(device, bytes_per_frame, debug_name_);
+    return init(device, bytes_per_frame, debug_name_, usage_);
 }
 
 void UniformRing::shutdown(rhi::Device& device) {

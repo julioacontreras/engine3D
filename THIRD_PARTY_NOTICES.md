@@ -25,6 +25,7 @@ dependencies) are not yet audited; this is tracked by the SBOM/license-check wor
 | Lua | 5.4.8 | MIT | Gameplay scripting runtime (Phase 4); built from source by Conan as a static C library. `sol2/3.5.0` pins Lua 5.4.6; `conanfile.py` forces 5.4.8 (same 5.4 API, bug fixes) |
 | sol2 | 3.5.0 | MIT | C++ binding for Lua (Phase 4); header-only, used only inside `engine/scripting/` |
 | Jolt Physics | 5.6.0 | MIT | Rigid bodies, collision, raycasts and characters (Phase 7); static library built by Conan without RTTI and exceptions, used only inside `engine/physics/` (no Jolt type in any other folder) |
+| meshoptimizer | 1.3 | MIT (Copyright (c) 2016-2026 Arseny Kapoulkine) | Level-of-detail simplification and vertex cache / vertex fetch optimization at asset load (Phase 6b); static library built by Conan, used only in `engine/assets/MeshLod.cpp`. Chosen because it is the de facto standard mesh simplifier (attribute-aware, border locking, error metric we use for screen-space LOD selection), is small, has no dependencies, and is MIT |
 
 Each library's full license text and copyright notice is available from its upstream
 repository and in the Conan package metadata (`conan inspect` / the package's `licenses` folder).

@@ -27,7 +27,7 @@ void read_render(const json::Value& render, GameConfig& cfg, json::Diagnostics& 
         diag.warn("render", std::format("expected an object, got {}; using the defaults", json::describe(render)));
         return;
     }
-    json::warn_unknown_keys(render, "render", {"anti_aliasing", "render_scale", "vsync", "show_debug_overlay"}, diag);
+    json::warn_unknown_keys(render, "render", {"anti_aliasing", "render_scale", "vsync", "show_debug_overlay", "lod_bias"}, diag);
     if (const auto it = render.find("anti_aliasing"); it != render.end()) {
         const std::string v = it->is_string() ? it->get<std::string>() : std::string();
         if (v == "taa") {
@@ -50,6 +50,15 @@ void read_render(const json::Value& render, GameConfig& cfg, json::Diagnostics& 
             diag.warn("render.render_scale", std::format("expected a number in [{}, 1], got {}; using the default",
                                                          GameConfig::kMinRenderScale,
                                                          it->is_number() ? it->dump() : json::describe(*it)));
+        }
+    }
+    if (const auto it = render.find("lod_bias"); it != render.end()) {
+        const double b = it->is_number() ? it->get<double>() : 1e9;
+        if (b >= -4.0 && b <= 6.0) {
+            cfg.lod_bias = static_cast<float>(b);
+        } else {
+            diag.warn("render.lod_bias", std::format("expected a number in [-4, 6], got {}; using the default",
+                                                     it->is_number() ? it->dump() : json::describe(*it)));
         }
     }
     if (const auto it = render.find("vsync"); it != render.end()) {

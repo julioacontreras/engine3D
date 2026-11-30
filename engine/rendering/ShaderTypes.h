@@ -41,7 +41,7 @@ struct FrameData {
     glm::vec4 ao_params;      // x SSAO on, y strength, zw AO texture size
     glm::vec4 fog_params;     // x volumetric fog on, y first slice depth, z last, w 1 / log(z / y)
     glm::vec4 fog_grid;       // xyz froxel grid size
-    glm::vec4 ssr_params;     // x SSR on
+    glm::vec4 ssr_params;     // x SSR on, y contact shadows on (t12 of the forward pass is valid)
     Light lights[kMaxLights];
 };
 
@@ -123,6 +123,31 @@ struct FogData {
     glm::vec4 atmosphere;          // rgb atmosphere scattering at the ground (1/m), w its extinction
 };
 
+// GPU culling (gpu_cull.slang, README "GPU-driven rendering").
+struct CullData {
+    glm::mat4 view_proj;  // unjittered
+    glm::vec4 planes[6];  // frustum planes (inside: dot >= 0)
+    glm::mat4 cascade_view_proj[kCascadeCount];
+    glm::uvec4 counts;  // x objects, y batch count, z flags (1 frustum, 2 occlusion, 4 shadows), w cascade mask
+    glm::vec4 hiz;      // xy depth buffer size (pixels), z Hi-Z level count
+};
+
+// One cull object (an instance's draw item) for the GPU: world bounds, its visible-list
+// entry (instance | lod << 24 | casts shadows << 31) and batch word (pack_cull_batch()).
+struct CullObject {
+    glm::vec3 bounds_min;
+    std::uint32_t entry;
+    glm::vec3 bounds_max;
+    std::uint32_t batch;
+};
+
+struct ContactShadowParams {
+    glm::vec4 params;  // x ray length (m), y thickness (m), z steps, w frame index
+    glm::vec4 size;    // xy internal resolution, zw reciprocal
+};
+
+static_assert(sizeof(CullObject) == 32);
+static_assert(sizeof(CullData) % 16 == 0);
 static_assert(sizeof(FrameData) % 16 == 0);
 static_assert(sizeof(AtmosphereData) % 16 == 0);
 static_assert(sizeof(FogData) % 16 == 0);

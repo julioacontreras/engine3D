@@ -16,11 +16,13 @@
 //
 // Entry points: vertexMain, fragmentForward, fragmentDepthMasked (prepass alpha test).
 // Bindings (engine/rendering/README.md):
-//   b0 FrameData, b1 MaterialData, b2 InstanceData (the drawn instance's transforms)
+//   b0 FrameData, b1 MaterialData; storage slots 8 instanceData, 9 drawEntries
+//   (include/instancing.slang: each draw is an instanced batch)
 //   t0 base color (sRGB), t1 metallic-roughness (G roughness, B metallic), t2 normal,
 //   t3 occlusion (R), t4 emissive (sRGB), t5 irradiance cube, t6 prefiltered specular (t11: integrated fog volume)
 //   cube, t7 BRDF LUT, t8 cascaded shadow map (2D array, reverse-Z depth), t9 SSAO (half
-//   resolution, blurred), t10 SSAO linear view depth (same size, for the bilateral upsample)
+//   resolution, blurred), t10 SSAO linear view depth (same size, for the bilateral upsample),
+//   t12 contact shadows (screen-space sun visibility, contact_shadows.slang; white when off)
 //   s0 detail sampler (trilinear, 8x anisotropic, repeat: base color, normal),
 //   s1 linear clamp, s2 shadow comparison sampler (GreaterEqual),
 //   s3 data sampler (trilinear, repeat: metallic-roughness, occlusion, emissive; anisotropic
@@ -28,6 +30,7 @@
 
 #include "include/common.slang"
 #include "include/fog_apply.slang"
+#include "include/instancing.slang"
 
 struct MaterialData
 {
@@ -38,7 +41,6 @@ struct MaterialData
 
 [[vk::binding(0)]] ConstantBuffer<FrameData> frame : register(b0);
 [[vk::binding(1)]] ConstantBuffer<MaterialData> material : register(b1);
-[[vk::binding(2)]] ConstantBuffer<InstanceData> instance : register(b2);
 [[vk::binding(16)]] Texture2D baseColorTexture : register(t0);
 [[vk::binding(17)]] Texture2D metallicRoughnessTexture : register(t1);
 [[vk::binding(18)]] Texture2D normalTexture : register(t2);
@@ -51,6 +53,7 @@ struct MaterialData
 [[vk::binding(25)]] Texture2D<float> ssaoTexture : register(t9);
 [[vk::binding(26)]] Texture2D<float> ssaoDepth : register(t10);
 [[vk::binding(27)]] Texture3D<float4> fogVolume : register(t11);
+[[vk::binding(28)]] Texture2D<float> contactShadows : register(t12);
 [[vk::binding(32)]] SamplerState materialSampler : register(s0);
 [[vk::binding(33)]] SamplerState linearClamp : register(s1);
 [[vk::binding(34)]] SamplerComparisonState shadowSampler : register(s2);
@@ -62,6 +65,8 @@ struct VSInput
     float3 normal   : NORMAL;
     float4 tangent  : TANGENT;
     float2 uv       : TEXCOORD0;
+    uint instanceId   : SV_InstanceID;
+    uint baseInstance : SV_StartInstanceLocation;
 };
 
 struct VSOutput
@@ -74,6 +79,7 @@ struct VSOutput
     float  viewDepth     : TEXCOORD1;
     float4 currentClip   : TEXCOORD2;  // unjittered, for motion vectors
     float4 previousClip  : TEXCOORD3;
+    nointerpolation uint lod : TEXCOORD4;  // level of detail (LOD debug view)
 };
 
 struct ForwardOutput
@@ -88,6 +94,9 @@ VSOutput vertexMain(VSInput input)
     // Node transforms of the glTF file are baked into the vertices at load time; the
     // instance's model matrix places it in the world.
     VSOutput output;
+    uint entry = drawEntry(input.instanceId, input.baseInstance);
+    InstanceData instance = entryInstance(entry);
+    output.lod = entryLod(entry);
     float4 local = float4(input.position, 1.0);
     float4 world = mul(instance.model, local);
     output.position = mul(frame.viewProj, world);
@@ -279,6 +288,10 @@ struct ReflectionInputs
     float3 specularWeight;  // what multiplies the prefiltered environment (without the IBL scale)
 };
 
+// LOD debug view: level 0 white, 1 green, 2 yellow, 3 red.
+static const float3 kLodColors[4] = { float3(0.9, 0.9, 0.9), float3(0.15, 0.8, 0.15), float3(0.9, 0.8, 0.1),
+                                      float3(0.9, 0.15, 0.1) };
+
 float4 shade(VSOutput input, bool frontFacing, out ReflectionInputs refl)
 {
     float4 baseColor = baseColorTexture.Sample(materialSampler, input.uv) * material.baseColorFactor;
@@ -322,6 +335,9 @@ float4 shade(VSOutput input, bool frontFacing, out ReflectionInputs refl)
     cascade = kCascadeCount;
     if (geomNoL > 0.0 || frame.debug.y != 0)
         shadow = sunShadow(input.worldPosition, geometricNormal, geomNoL, input.viewDepth, cascade);
+    // Contact shadows: small occluders the shadow map is too coarse for (screen space).
+    float contact = frame.ssrParams.y != 0.0 ? contactShadows.Load(int3(int2(input.position.xy), 0)) : 1.0;
+    shadow *= contact;
     float3 color = directLight(s, N, V, L, frame.sunColor.rgb * shadow);
 
     color += punctualLights(s, N, V, input.worldPosition);
@@ -356,6 +372,8 @@ float4 shade(VSOutput input, bool frontFacing, out ReflectionInputs refl)
     case 6: color = ssao.xxx; break;
     case 7: color = ao.xxx; break;
     case 9: color = 0.0; break;  // SSR view: ssr_composite.slang adds the raw reflections
+    case 10: color = kLodColors[min(input.lod, 3u)] * (0.25 + 0.75 * saturate(dot(N, L) * 0.5 + 0.5)); break;
+    case 11: color = contact.xxx; break;
     default: break;
     }
     if (frame.debug.y != 0 && cascade < kCascadeCount) color *= kCascadeColors[cascade];

@@ -67,7 +67,7 @@ glm::vec3 offset_direction(const glm::vec3& dir, float elevation_deg, float azim
 // Initial capacities of the per-frame lists. Growth past them is logged (it allocates in
 // the frame loop); scene load reserves more when the scene's models need it.
 constexpr std::size_t kInitialInstances = 512;
-constexpr std::size_t kInitialDraws = 2048;
+constexpr std::size_t kInitialObjects = 4096;  // cull objects (instances x draw items)
 
 float luminance(const glm::vec3& c) { return 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b; }
 
@@ -153,6 +153,23 @@ void apply_environment_overrides(RenderSettings& rs, StartupSettings& s) {
         rs.alias_transients = alias[0] != '0';
         ENGINE_LOG_INFO("ENGINE_RG_ALIAS={} (development override)", rs.alias_transients ? 1 : 0);
     }
+    auto flag = [](const char* name, bool& value) {
+        if (const char* v = std::getenv(name); v != nullptr) {
+            value = v[0] != '0';
+            ENGINE_LOG_INFO("{}={} (development override)", name, value ? 1 : 0);
+        }
+    };
+    // Phase 6b
+    flag("ENGINE_GPU_CULLING", rs.gpu_culling);
+    flag("ENGINE_OCCLUSION", rs.occlusion_culling);
+    flag("ENGINE_LOD", rs.lod);
+    flag("ENGINE_SHADOW_CACHE", rs.shadow_cache);
+    flag("ENGINE_CONTACT_SHADOWS", rs.contact_shadows);
+    flag("ENGINE_FRUSTUM_CULLING", rs.frustum_culling);
+    if (const char* b = std::getenv("ENGINE_LOD_BIAS"); b != nullptr) {
+        rs.lod_bias = std::clamp(std::strtof(b, nullptr), -4.0f, 6.0f);
+        ENGINE_LOG_INFO("ENGINE_LOD_BIAS={:.2f} (development override)", rs.lod_bias);
+    }
     if (const char* motion = std::getenv("ENGINE_CAMERA_MOTION"); motion != nullptr && motion[0] == '1') {
         rs.camera_motion_test = true;
         ENGINE_LOG_INFO("ENGINE_CAMERA_MOTION=1 (development override): camera orbits slowly");
@@ -178,6 +195,7 @@ bool Renderer::init(Window& window, const RendererDesc& desc) {
     allow_screenshots_ = desc.allow_screenshots;
     settings_.anti_aliasing = desc.anti_aliasing;
     settings_.render_scale = desc.render_scale;
+    settings_.lod_bias = desc.lod_bias;
     StartupSettings startup;
     startup.show_debug_overlay = desc.show_debug_overlay;
     apply_environment_overrides(settings_, startup);
@@ -215,12 +233,21 @@ bool Renderer::init(Window& window, const RendererDesc& desc) {
     if (!device_->create_swapchain(sd)) return false;
 
     if (!uniforms_.init(*device_, kUniformBytesPerFrame)) return false;
-    if (!instance_ring_.init(*device_, kInitialInstances * device_->uniform_buffer_alignment(), "Instance ring")) {
+    // GPU-driven draw data (RendererDraws.cpp): structured buffers and indirect arguments.
+    const rhi::BufferUsage draw_usage = rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect;
+    // (+256: room for the allocation's alignment, as ensure_draw_capacity() assumes.)
+    if (!instance_ring_.init(*device_, kInitialInstances * sizeof(gpu::InstanceData) + 256, "Instance ring",
+                             draw_usage) ||
+        !object_ring_.init(*device_, kInitialObjects * sizeof(gpu::CullObject) + 256, "Cull object ring", draw_usage) ||
+        !entry_ring_.init(*device_, kDrawSets * kInitialObjects * kMaxDrawLods * sizeof(std::uint32_t) + 256,
+                          "Draw entry ring",
+                          draw_usage) ||
+        !args_ring_.init(*device_, 64 * 1024, "Draw argument ring", draw_usage)) {
         return false;
     }
     instances_.reserve(kInitialInstances);
-    main_draws_.reserve(kInitialDraws);
-    for (auto& list : shadow_draws_) list.reserve(kInitialDraws);
+    objects_.reserve(kInitialObjects);
+    ensure_draw_capacity(kInitialObjects);
     if (!create_shadow_map()) return false;
     if (!create_pipelines()) return false;
     if (!atmosphere_.init(*device_, pipelines_, hdr_format_, motion_format_, depth_format_)) return false;
@@ -274,6 +301,11 @@ void Renderer::shutdown() {
     debug_lines_.shutdown(*device_);
     uniforms_.shutdown(*device_);
     instance_ring_.shutdown(*device_);
+    object_ring_.shutdown(*device_);
+    entry_ring_.shutdown(*device_);
+    args_ring_.shutdown(*device_);
+    if (visibility_buffer_.valid()) device_->destroy(visibility_buffer_);
+    visibility_buffer_ = {};
     uploads_.shutdown();  // waits for background work
     for (StagedModel& m : upload_.staged) unload_model(m.model);
     upload_.env.shutdown(*device_);
@@ -666,6 +698,26 @@ bool Renderer::create_pipelines() {
     ok = r.add(*device_, compute(ssao_depth, "SSAO depth"), ssao_depth_pipeline_) && ok;
     ok = r.add(*device_, compute(ssao_gtao, "GTAO"), ssao_gtao_pipeline_) && ok;
     ok = r.add(*device_, compute(ssao_blur, "SSAO blur"), ssao_blur_pipeline_) && ok;
+
+    // Phase 6b: GPU culling, its Hi-Z pyramid, contact shadows.
+    const rhi::ShaderLibraryHandle cull = r.load(*device_, "gpu_cull");
+    const rhi::ShaderLibraryHandle cull_hiz = r.load(*device_, "cull_hiz");
+    const rhi::ShaderLibraryHandle contact = r.load(*device_, "contact_shadows");
+    if (!cull.valid() || !cull_hiz.valid() || !contact.valid()) return false;
+    rhi::ComputePipelineDesc cd;
+    cd.thread_group_size = {64, 1, 1};
+    cd.compute = {cull, "cullPhase1"};
+    cd.debug_name = "GPU culling (phase 1)";
+    ok = r.add(*device_, cd, cull_phase1_pipeline_) && ok;
+    cd.compute = {cull, "cullPhase2"};
+    cd.debug_name = "GPU culling (phase 2)";
+    ok = r.add(*device_, cd, cull_phase2_pipeline_) && ok;
+    rhi::ComputePipelineDesc hd = compute(cull_hiz, "Hi-Z (culling)");
+    hd.compute = {cull_hiz, "hizCullMain"};
+    ok = r.add(*device_, hd, cull_hiz_pipeline_) && ok;
+    rhi::ComputePipelineDesc ct = compute(contact, "Contact shadows");
+    ct.compute = {contact, "contactShadowMain"};
+    ok = r.add(*device_, ct, contact_pipeline_) && ok;
     return ok;
 }
 
@@ -786,6 +838,12 @@ bool Renderer::prepare_model_tables(const RenderModelAsset& asset, StagedModel& 
         DrawItem d;
         d.first_index = p.first_index;
         d.index_count = p.index_count;
+        d.lod_count = std::clamp(p.lod_count, 1u, kMaxDrawLods);
+        for (std::uint32_t l = 0; l < d.lod_count; ++l) {
+            d.lods[l] = LodRange{p.lods[l].first_index, p.lods[l].index_count, p.lods[l].error};
+            d.lod_errors[l] = p.lods[l].error;
+        }
+        if (p.lod_count <= 1) d.lods[0] = LodRange{p.first_index, p.index_count, 0.0f};
         d.material = p.material;
         const bool masked = m.alpha_mode != AlphaMode::Opaque;
         d.kind = static_cast<PassKind>((masked ? 2 : 0) + (m.double_sided ? 1 : 0));
@@ -1058,11 +1116,9 @@ void Renderer::begin_scene_upload(const SceneRenderAssets& assets) {
         }
     }
     for (const GpuModel& m : models_) total_items += m.items.size();
-    // Draw lists: room for every item of every model a few times over before any growth
+    // Cull objects: room for every item of every model a few times over before any growth
     // (allocates here, at load time, not in the frame loop).
-    const std::size_t draws = std::max(kInitialDraws, total_items * 4);
-    main_draws_.reserve(draws);
-    for (auto& list : shadow_draws_) list.reserve(draws);
+    objects_.reserve(std::max(objects_.capacity(), total_items * 4));
     if (assets.models.empty() && !create_triangle()) ENGINE_LOG_ERROR("Test triangle creation failed");
 
     std::size_t new_textures = 0;
@@ -1218,6 +1274,7 @@ void Renderer::commit_scene_upload() {
         break;
     }
     update_model_labels();
+    rebuild_batches();
 
     settings_.exposure_ev = assets.environment.exposure_ev;
     history_valid_ = false;
@@ -1265,6 +1322,9 @@ void Renderer::push_logged(std::vector<T>& list, const T& value, const char* wha
     list.push_back(value);
 }
 
+template void Renderer::push_logged<Renderer::CpuObject>(std::vector<Renderer::CpuObject>&, const Renderer::CpuObject&,
+                                                        const char*);
+
 void Renderer::resolve_instances(const RenderWorld& world) {
     instances_.clear();
     bool have_bounds = false;
@@ -1284,6 +1344,7 @@ void Renderer::resolve_instances(const RenderWorld& world) {
         FrameInstance fi;
         fi.model = slot;
         fi.casts_shadows = m.casts_shadows;
+        fi.entity = m.entity;
         std::int32_t mesh = m.mesh_index;
         if (mesh < 0 && !m.mesh_name.empty()) {
             for (std::size_t k = 0; k < model.meshes.size(); ++k) {
@@ -1314,6 +1375,7 @@ void Renderer::resolve_instances(const RenderWorld& world) {
         fi.mesh = mesh;
         fi.world = m.world * unbake;
         fi.previous_world = m.previous_world * unbake;
+        fi.scale = max_axis_scale(fi.world);
         const Aabb box = transform_aabb(fi.world, lmin, lmax);
         fi.bounds_min = box.min;
         fi.bounds_max = box.max;
@@ -1494,13 +1556,15 @@ void Renderer::update_pass_timings() {
             shadows_valid = true;
         }
     }
+    auto sum = [](double a, double b) { return a < 0.0 ? b : b < 0.0 ? a : a + b; };
     const std::array<double, kPassGroups> groups = {
-        shadows_valid ? shadows : -1.0, ms[kTimingDepth],  ms[kTimingSsao],         ms[kTimingForward],
+        shadows_valid ? shadows : -1.0, sum(ms[kTimingDepth], ms[kTimingDepth2]), ms[kTimingSsao], ms[kTimingForward],
         ms[kTimingResolve],             ms[kTimingBloom], ms[kTimingOutput], ms[kTimingVolumetrics],
-        ms[kTimingSsr]};
+        ms[kTimingSsr],                 sum(ms[kTimingCull1], ms[kTimingCull2]), ms[kTimingContact]};
     const char* resolve = aa_mode_ == AaMode::Taa ? "TAA" : aa_mode_ == AaMode::Upscaler ? "upscale" : "resolve";
-    const std::array<const char*, kPassGroups> names = {"shadows", "depth", "SSAO", "forward", resolve,
-                                                        "bloom",   "output", "volumetrics", "SSR"};
+    const std::array<const char*, kPassGroups> names = {"shadows", "depth",       "SSAO", "forward",
+                                                        resolve,   "bloom",       "output", "volumetrics",
+                                                        "SSR",     "culling",     "contact"};
     // The overlay shows a moving average (single frames vary with the GPU's clock). A
     // negative value means the pass was not measured: Metal samples stage boundaries, so a
     // render pass without draws (an empty scene's depth prepass, empty shadow cascades)
@@ -1528,10 +1592,16 @@ GpuTimeSummary Renderer::take_gpu_summary() {
     if (pass_frames_ > 0) {
         const double n = pass_frames_;
         ENGINE_LOG_DEBUG("GPU passes (avg of {} frames): shadows {:.2f}, depth {:.2f}, SSAO {:.2f}, forward {:.2f}, "
-                         "{} {:.2f}, bloom {:.2f}, output {:.2f}, volumetrics {:.2f}, SSR {:.2f} ms",
+                         "{} {:.2f}, bloom {:.2f}, output {:.2f}, volumetrics {:.2f}, SSR {:.2f}, culling {:.2f}, "
+                         "contact {:.2f} ms",
                          pass_frames_, pass_sum_ms_[0] / n, pass_sum_ms_[1] / n, pass_sum_ms_[2] / n,
                          pass_sum_ms_[3] / n, overlay_info_.pass_names[4], pass_sum_ms_[4] / n, pass_sum_ms_[5] / n,
-                         pass_sum_ms_[6] / n, pass_sum_ms_[7] / n, pass_sum_ms_[8] / n);
+                         pass_sum_ms_[6] / n, pass_sum_ms_[7] / n, pass_sum_ms_[8] / n, pass_sum_ms_[9] / n,
+                         pass_sum_ms_[10] / n);
+        ENGINE_LOG_DEBUG("Draws (last frame, culling {}): main {} draws / {} instances / {} triangles, shadows {} draws "
+                         "/ {} instances, {} cull objects",
+                         overlay_info_.culling, overlay_info_.draws, overlay_info_.instances, overlay_info_.triangles,
+                         overlay_info_.shadow_draws, overlay_info_.shadow_instances, overlay_info_.cull_objects);
     }
     pass_sum_ms_ = {};
     pass_frames_ = 0;
@@ -1596,14 +1666,30 @@ void Renderer::update_frame_data(float aspect) {
     cv.forward = view_.forward;
     cv.fov_y = view_.fov_y;
     cv.aspect = aspect;
+    // Far cascades are re-rendered on alternate frames (settings_.shadow_cache): a cascade
+    // that is not rendered this frame keeps the matrix its map was rendered with, and a
+    // little margin keeps the moving view slice inside it.
+    if (settings_.shadow_cache) cs.radius_scale = {1.0f, 1.0f, 1.06f, 1.06f};
     cascades_ = compute_cascades(cv, sun_dir, shadow_bounds_min_, shadow_bounds_max_, cs);
+    // No shadows when the sun is below the horizon or its light has casts_shadows off.
+    const bool shadows = settings_.shadows && sun_casts_shadows_ && sun_dir.y < 0.0f;
+    if (!shadows) shadow_cache_valid_ = 0;
+    cascade_mask_ = cascade_update_mask();
+    for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
+        if ((cascade_mask_ >> c & 1u) != 0) {
+            cached_cascade_view_proj_[c] = cascades_.view_proj[c];
+            cached_cascade_texel_[c] = cascades_.texel_world[c];
+        } else {
+            cascades_.view_proj[c] = cached_cascade_view_proj_[c];
+            cascades_.texel_world[c] = cached_cascade_texel_[c];
+        }
+    }
+    if (shadows) shadow_cache_valid_ |= cascade_mask_;
     for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
         f.cascade_view_proj[c] = cascades_.view_proj[c];
         f.cascade_splits[static_cast<int>(c)] = cascades_.split_far[c];
         f.cascade_texel_size[static_cast<int>(c)] = cascades_.texel_world[c];
     }
-    // No shadows when the sun is below the horizon or its light has casts_shadows off.
-    const bool shadows = settings_.shadows && sun_casts_shadows_ && sun_dir.y < 0.0f;
     f.shadow_params = glm::vec4(settings_.normal_offset, settings_.cascade_blend,
                                 static_cast<float>(shadow_resolution_), shadows ? 1.0f : 0.0f);
     f.ibl_params = glm::vec4(settings_.ibl_intensity,
@@ -1621,6 +1707,7 @@ void Renderer::update_frame_data(float aspect) {
         f.lights[i].color *= light_scale_;  // candela -> environment units (calibrate_scene)
     }
     frustum_planes_ = frustum_planes(unjittered_view_proj);
+    f.ssr_params = glm::vec4(graph_built_.ssr ? 1.0f : 0.0f, graph_built_.contact ? 1.0f : 0.0f, 0.0f, 0.0f);
     f.fog_params = glm::vec4(0.0f);
     if (graph_built_.fog) {
         const float near = VolumetricFog::kNear, far = std::max(settings_.fog_range, 1.0f);
@@ -1637,66 +1724,14 @@ void Renderer::update_frame_data(float aspect) {
 }
 
 void Renderer::ensure_instance_capacity(std::size_t count) {
-    const std::size_t slot = instance_ring_.alignment();
-    if (count * slot <= instance_ring_.capacity_per_frame()) return;
-    std::size_t bytes = instance_ring_.capacity_per_frame();
-    while (bytes < count * slot) bytes *= 2;
-    ENGINE_LOG_WARN("Renderer: {} instances; the instance ring grows to {} per frame in flight ({} KB each; "
-                    "allocates in the frame loop)",
-                    count, bytes / slot, bytes / 1024);
-    if (!instance_ring_.resize(*device_, bytes)) ENGINE_LOG_ERROR("Renderer: instance ring growth failed");
-}
-
-void Renderer::build_draw_lists() {
-    ENGINE_PROFILE_SCOPE("Culling and draw lists");
-    main_draws_.clear();
-    for (auto& list : shadow_draws_) list.clear();
-    const bool cull = settings_.frustum_culling && !warming_up_;
-    const bool shadows = frame_.shadow_params.w != 0.0f;
-    std::uint32_t triangles = 0;
-    for (std::uint32_t i = 0; i < instances_.size(); ++i) {
-        FrameInstance& fi = instances_[i];
-        fi.data = {};
+    // Cull objects: every draw item of every instance (LOD selection does not change the count).
+    std::size_t objects = 0;
+    for (std::size_t i = 0; i < count && i < instances_.size(); ++i) {
+        const FrameInstance& fi = instances_[i];
         const GpuModel& model = models_[fi.model];
-        const bool in_view = !cull || box_visible(frustum_planes_, fi.bounds_min, fi.bounds_max);
-        std::array<bool, kShadowCascades> in_cascade{};
-        bool any = in_view;
-        for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
-            in_cascade[c] = shadows && fi.casts_shadows &&
-                            (!cull || cascade_overlaps(cascades_, c, fi.bounds_min, fi.bounds_max));
-            any = any || in_cascade[c];
-        }
-        if (!any) continue;
-        fi.data = instance_ring_.push(pack_instance(fi.world, fi.previous_world));
-        if (!fi.data) continue;
-
-        const bool whole = fi.mesh < 0;
-        const MeshInfo* mesh = whole ? nullptr : &model.meshes[static_cast<std::size_t>(fi.mesh)];
-        const std::uint32_t count = whole ? static_cast<std::uint32_t>(model.items.size()) : mesh->item_count;
-        // Models made of many parts (Sponza) are culled per part as well.
-        const bool per_item = cull && count > 1;
-        for (std::uint32_t k = 0; k < count; ++k) {
-            const std::uint32_t item = whole ? k : model.mesh_items[mesh->first_item + k];
-            const DrawItem& d = model.items[item];
-            Aabb box{fi.bounds_min, fi.bounds_max};
-            if (per_item) box = transform_aabb(fi.world, d.bounds_min, d.bounds_max);
-            const DrawRef ref{draw_sort_key(static_cast<std::uint32_t>(d.kind), fi.model, d.material, i), i, item};
-            if (in_view && (!per_item || box_visible(frustum_planes_, box.min, box.max))) {
-                push_logged(main_draws_, ref, "main-view draws");
-                triangles += d.index_count / 3;
-            }
-            for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
-                if (in_cascade[c] && (!per_item || cascade_overlaps(cascades_, c, box.min, box.max))) {
-                    push_logged(shadow_draws_[c], ref, "shadow draws");
-                }
-            }
-        }
+        objects += fi.mesh < 0 ? model.items.size() : model.meshes[static_cast<std::size_t>(fi.mesh)].item_count;
     }
-    // Pipeline, then buffers, then material: fewest state changes.
-    auto by_key = [](const DrawRef& a, const DrawRef& b) { return a.key < b.key; };
-    std::sort(main_draws_.begin(), main_draws_.end(), by_key);
-    for (auto& list : shadow_draws_) std::sort(list.begin(), list.end(), by_key);
-    triangles_drawn_ = triangles;
+    ensure_draw_capacity(objects);
 }
 
 void Renderer::warm_up() {
@@ -1742,6 +1777,9 @@ void Renderer::warm_up() {
     for (std::uint32_t i = 0; i < g_warm_up_frames; ++i) {
         uniforms_.begin_frame(0);  // the GPU is idle: frame 0's region is free
         instance_ring_.begin_frame(0);
+        object_ring_.begin_frame(0);
+        entry_ring_.begin_frame(0);
+        args_ring_.begin_frame(0);
         warming_up_ = true;
         rhi::CommandList& cmd = device_->begin_immediate();
         update_frame_data(static_cast<float>(render_width_) / static_cast<float>(std::max(render_height_, 1u)));
@@ -1821,6 +1859,9 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
     update_pass_timings();
     uniforms_.begin_frame(device_->frame_index());
     instance_ring_.begin_frame(device_->frame_index());
+    object_ring_.begin_frame(device_->frame_index());
+    entry_ring_.begin_frame(device_->frame_index());
+    args_ring_.begin_frame(device_->frame_index());
     overlay_.prepare(device_->frame_index(), uniforms_);
     debug_lines_.prepare(*device_, device_->frame_index(), world.debug_lines);
 

@@ -6,6 +6,7 @@ add_executable(engine_tests
     assets/EnvironmentTests.cpp
     assets/FormatTests.cpp
     assets/ImageTests.cpp
+    assets/MeshLodTests.cpp
     assets/Ktx2TranscodeTests.cpp
     assets/TangentTests.cpp
     core/CommandLineTests.cpp
@@ -19,6 +20,7 @@ add_executable(engine_tests
     platform/InputTests.cpp
     rendering/AtmosphereTests.cpp
     rendering/CameraTests.cpp
+    rendering/DrawBatchingTests.cpp
     rendering/RenderGraphTests.cpp
     rendering/ShadowCascadesTests.cpp
     rendering/StagingRingTests.cpp

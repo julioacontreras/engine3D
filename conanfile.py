@@ -37,6 +37,8 @@ class EngineConan(ConanFile):
         # Phase 7: physics
         # Debug engine builds: install it optimized, -s "joltphysics/*:build_type=Release" (README.md).
         self.requires("joltphysics/5.6.0")     # MIT (engine/physics only)
+        # Phase 6b: level of detail
+        self.requires("meshoptimizer/1.3")     # MIT (LOD simplification, vertex cache/fetch optimization; engine/assets only)
 
     def layout(self):
         # Produces build/<BuildType>/ with generators in build/<BuildType>/generators.

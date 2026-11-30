@@ -23,7 +23,10 @@ public:
         explicit operator bool() const { return cpu != nullptr; }
     };
 
-    bool init(rhi::Device& device, std::size_t bytes_per_frame, std::string_view debug_name = "Uniform ring");
+    // `usage`: Uniform for uniform data; Storage | Indirect for GPU-driven draw data (structured
+    // buffers and draw arguments the GPU may also write).
+    bool init(rhi::Device& device, std::size_t bytes_per_frame, std::string_view debug_name = "Uniform ring",
+              rhi::BufferUsage usage = rhi::BufferUsage::Uniform);
     void shutdown(rhi::Device& device);
     // Replaces the buffer with a larger one (contents are not kept); call begin_frame()
     // again afterwards. The old buffer is released by the device when the frames in flight
@@ -55,6 +58,7 @@ private:
     std::size_t alignment_ = 256;
     bool overflow_logged_ = false;
     std::string_view debug_name_;
+    rhi::BufferUsage usage_ = rhi::BufferUsage::Uniform;
 };
 
 }  // namespace engine

@@ -6,7 +6,8 @@ KTX2 textures, GPU pass timing; 3b: depth prepass, motion vectors, GTAO, TAA, Me
 temporal upscaling, bloom, shader hot reloading), Phase 5 rendering step (asynchronous scene
 upload: staging ring, background queue, IBL precomputation in bands), Phase 6a (render graph,
 physics debug lines, atmosphere and procedural sky, volumetric fog, screen-space
-reflections). Build wiring is in
+reflections), Phase 6b (GPU-driven instanced draws with two-phase occlusion culling, LODs,
+cascade cache, contact shadows). Build wiring is in
 `engine/CMakeLists.txt`.
 
 ## Layout
@@ -912,6 +913,126 @@ cutoff (`ENGINE_SSR_MAX_ROUGHNESS`, overlay).
 Render-graph port (A/B against a build of the commit before it, interleaved, same
 conditions): GPU median 13.37 / 13.90 ms before, 13.50 / 13.58 ms after; per pass within
 0.05 ms; no frame above 32 ms in either. Aliasing on or off: no difference measurable.
+
+## GPU-driven rendering (Phase 6b)
+
+`DrawBatching.h` (pure, tested), `RendererDraws.cpp`, `shaders/gpu_cull.slang`,
+`shaders/cull_hiz.slang`, `shaders/include/instancing.slang`.
+
+**Instancing.** Every scene draw is an instanced draw of a *batch* = (model, draw item, LOD):
+same buffers, index range, material and pipeline. A *cull object* is one draw item of one
+instance. Per frame the CPU writes, into per-frame-in-flight Upload rings: the `InstanceData`
+of every instance (structured buffer, storage slot 8), and the batch layout (`BatchTable`:
+objects counted per batch, ranges laid out in pipeline/model/material order). Each draw reads
+its instances through a *visible-entry list* (slot 9): entry = instance | LOD << 24; the
+draw's first instance is where the batch's entries start (`SV_InstanceID +
+SV_StartInstanceLocation` in Slang: Metal `instance_id - base_instance + base_instance`,
+Vulkan `InstanceIndex`). The per-instance 256-byte uniform slot and per-instance draw are gone.
+
+**Draw sets.** Lists and arguments exist per pass: 0 depth prepass (phase 1), 1 depth prepass
+phase 2, 2 forward, 3..6 shadow cascades. An object reserves one slot in every batch it may be
+drawn with (camera LOD and per-cascade shadow LODs).
+
+**GPU culling (default; overlay "GPU culling", `ENGINE_GPU_CULLING=0` for the CPU fallback).**
+The CPU writes the cull objects (world bounds, entry, batch word) and the indirect arguments
+(`DrawIndexedIndirectArgs`, instance count 0). Two-phase occlusion culling:
+
+1. `GPU culling (phase 1)` (compute, before the shadows): frustum test; objects visible last
+   frame (persistent GpuOnly visibility buffer) go to set 0; casters overlapping each cascade
+   rendered this frame go to 3 + c (same light-space test as `cascade_overlaps`). Atomic
+   increment of the batch's instance count, entry written at first_instance + slot.
+2. Shadows, depth prepass (set 0).
+3. `Hi-Z (culling)`: min-depth (reverse Z: farthest) pyramid of this frame's phase-1 depth, one
+   dispatch per level, level 0 = floor(size / 2), odd remainders folded into the last cell so
+   every pixel is covered at every level (`tests/rendering/DrawBatchingTests.cpp` checks this).
+4. `GPU culling (phase 2)`: frustum + Hi-Z test (8 projected corners, 1 px margin for jitter,
+   lowest level where the rectangle spans 2x2 texels, too-large rectangles pass). Set 2 =
+   drawn in phase 1 or visible now; set 1 = visible now but not drawn in phase 1; the result is
+   next frame's visibility. Newly visible objects (fast turns, disocclusion) are drawn in the
+   same frame, so there are no holes (checked with a 240 deg/s turn in the stress scene).
+5. Depth prepass phase 2 (set 1, depth loaded), then forward draws set 2.
+
+Shadows are frustum (cascade) culled only. Overlay counts in GPU mode are read back from the
+arguments of the frame that last used the slot (3 frames old). `ENGINE_OCCLUSION=0` turns off
+phase 2 (forward then draws set 0).
+
+**CPU fallback** (`gpu_culling` off): the same batches, lists and shaders; the CPU does the
+frustum and cascade tests, writes the entries and records `draw_indexed` with its counts
+(only non-empty batches).
+
+**Recording cost.** GPU mode records one indirect draw per non-empty batch per set, whatever
+the culling result (Metal has no draw count without indirect command buffers, and the
+per-batch material binding needs a draw boundary). Metal: `drawIndexedPrimitives:...
+indirectBuffer:indirectBufferOffset:` per batch. **Vulkan mapping:** storage buffers =
+`STORAGE_BUFFER` push descriptors at binding 64 + slot; `draw_indexed_indirect` =
+`vkCmdDrawIndexedIndirect`; consecutive batches that share pipeline, buffers and material can
+become one `vkCmdDrawIndexedIndirectCount` (with bindless materials, all batches of a pipeline
+can); `buffer_barrier` = `VkBufferMemoryBarrier2` (COMPUTE_SHADER SHADER_WRITE ->
+DRAW_INDIRECT INDIRECT_COMMAND_READ | VERTEX_SHADER SHADER_READ; the calls are already in
+`record_cull_phase1/2`); `SV_StartInstanceLocation` needs `shaderDrawParameters` (core 1.1);
+the visibility buffer is device local. Metal tracks all of these hazards itself.
+
+## Level of detail (Phase 6b)
+
+Generated at asset load on the job system (`engine/assets/MeshLod.h`, meshoptimizer 1.3,
+MIT): per primitive, LOD 0 is reordered for the vertex cache, up to 3 coarser levels are
+simplified from it (`meshopt_simplifyWithAttributes`, position + normal + UV, borders locked
+so neighbouring primitives keep shared edges, ~50% per level, a level that saves < 20% is
+dropped, primitives < 64 triangles get none), each cache-optimized, and the primitive's
+vertices are reordered for fetch locality over all levels. Each level keeps its geometric
+error (model units). Sponza: 78 of 103 primitives get LODs (+215k triangles of index data);
+the bottle 4510 -> ~2250/1130/560. Collision meshes still use LOD 0.
+
+Selection (`select_lod`, per cull object, on the CPU): the coarsest level whose error x
+instance scale, projected at the distance to the object's bounds, is at most
+`2^lod_bias` output pixels (game.json `render.lod_bias`, overlay "LOD bias",
+`ENGINE_LOD_BIAS`). Hysteresis 0.25: refine as soon as the current level exceeds the
+threshold, coarsen only below 0.75 x threshold, so objects at a boundary do not flip. With a
+1 px threshold transitions are below the pixel and TAA, so no dithered cross-fade was added
+(no popping seen at the default bias). Shadow casters use per cascade the coarsest level whose
+error is below half a shadow texel, never finer than the camera's (no distance dependence,
+so no hysteresis needed). Debug view "Level of detail" (10): white 0, green 1, yellow 2, red 3.
+
+## Shadows (Phase 6b)
+
+- **Cascade cache:** cascades 0 and 1 render every frame, cascades 2 and 3 on alternate frames
+  (one of them each frame, so the cost stays even). A cascade that is not rendered keeps the
+  matrix its map was made with (radius x 1.06 for those cascades, so the moving view slice stays
+  inside); the shadow map now starts each frame in ShaderRead. Invalidated (all four rendered)
+  on setting changes, resize, warm-up and when shadows were off. Overlay "Cache far cascades",
+  `ENGINE_SHADOW_CACHE=0`. Moving casters in the far cascades update at 30 Hz.
+- **Contact shadows** (`contact_shadows.slang`, after the depth prepass, internal resolution,
+  R16F): 12-step ray toward the sun through the depth buffer, 0.2 m (scaled 0.5-2x with
+  distance), occluder thickness 0.15 m, dithered per pixel and frame for TAA; the forward
+  pass multiplies the sun's shadow by it. Overlay toggle and length/thickness,
+  `ENGINE_CONTACT_SHADOWS=0`, debug view 11.
+- Point/spot light shadows: not done.
+
+## Reference measurements (Phase 6b)
+
+MacBook Pro M3 Pro **on battery, Low Power Mode on (60 Hz)**, Release, 2560x1440, TAA, vsync,
+overlay off, 10 s Tracy capture after 8 s (`phase6b/measure.sh` in the session scratch). A
+Virtualization VM used ~200% CPU; load average 5-9. Baseline = build of 206b08e. Stress scene
+= Sponza + 2000 WaterBottles in a 40x5x10 grid (scratch Lua spawner), camera in the arcade.
+In Low Power Mode the GPU clock governor lowers clocks until the frame just fits 16.7 ms, so
+GPU medians sit at 13-14 ms whenever the frame fits; per-pass times compare only roughly.
+
+| Scene | Interval mean / p99 / max | GPU median | shadows | depth | forward | culling | contact | CPU "Record scene" mean / max | Draws main (instances) / shadow (instances) |
+|---|---|---|---|---|---|---|---|---|---|
+| Sponza, baseline | 16.67 / 17.83 / 17.99 | 13.65 | 2.12 | 0.26 | 2.91 | - | - | 0.92 / 3.17 | ~75 / ~227 (one per item) |
+| Sponza, 6b (GPU + occlusion) | 16.67 / 17.58 / 19.41 | 14.02 | 0.96 | 0.24 | 2.59 | 0.29 | 2.19 | 1.06 / 3.64 | 75 (75) / 227 (227) |
+| Stress, baseline | 20.53 / 34.77 / 41.03 | 24.89 | 11.40 | 2.77 | 4.92 | - | - | 3.45 / 6.30 | ~2000+ per view |
+| Stress, 6b GPU + occlusion | 16.75 / 18.05 / 49.1 (one spike) | 14.07 | 2.46 | 0.28 | 2.16 | 0.58 | 1.98 | 1.21 / 2.33 | 81 (898) / 284 (5141) |
+| Stress, 6b CPU fallback | 16.67 / 17.72 / 18.46 | 13.00 | 3.06 | 0.59 | 2.20 | - | 1.06 | 1.02 / 1.76 | 92 (1923) / 284 (5140) |
+
+Reading these: the stress scene went from missing 60 Hz (baseline p99 35 ms, GPU 25 ms, shadows
+11 ms from ~10M shadow triangles) to fitting it: per-cascade shadow LODs and the cascade cache
+cut shadows ~4.5x, instancing cut CPU recording ~3x (3.45 -> 1.0-1.2 ms), occlusion culling
+halves the main-view instances (1923 -> 898) and triangles (2.4M -> 1.25M). Sponza is one
+instance of 103 items, so instancing cannot help there; GPU and CPU paths cost about the
+same. Contact shadows cost 1-2.2 ms at these lowered clocks: the first lever if a scene runs
+short (half resolution or 8 steps). Image vs baseline (Sponza, TAA): mean difference 0.12
+levels, p99 3 levels; stress: 0.19 / 4 (LOD + contact shadows).
 
 ## Shaders
 
