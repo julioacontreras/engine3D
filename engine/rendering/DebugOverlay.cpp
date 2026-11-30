@@ -235,10 +235,11 @@ void DebugOverlay::build_hud(std::string_view text, bool debug_windows) {
     ImGui::PopFont();
 }
 
-void DebugOverlay::build_physics_label(std::size_t lines, std::size_t drawn, bool truncated) {
+void DebugOverlay::build_physics_label(std::size_t lines, std::size_t drawn, bool truncated,
+                                       const DebugLineStats& stats, std::string_view legend) {
     const ImGuiIO& io = ImGui::GetIO();
     ImGui::SetNextWindowPos(ImVec2(10.0f, io.DisplaySize.y - 10.0f), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
-    ImGui::SetNextWindowBgAlpha(0.45f);
+    ImGui::SetNextWindowBgAlpha(0.6f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
@@ -251,6 +252,27 @@ void DebugOverlay::build_physics_label(std::size_t lines, std::size_t drawn, boo
             ImGui::Text("Physics view (F3): %zu lines (capped)", lines);
         } else {
             ImGui::Text("Physics view (F3): %zu lines", lines);
+        }
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.78f, 0.80f, 0.84f, 1.0f));
+        ImGui::Text("bodies %u (%u lines)   static: %u lines, %u triangles within %.0f m", stats.priority_bodies,
+                    stats.priority_lines, stats.static_lines, stats.static_triangles,
+                    static_cast<double>(stats.static_radius));
+        if (stats.static_triangles_over_budget > 0) {
+            ImGui::Text("%u near static triangles over the budget", stats.static_triangles_over_budget);
+        }
+        ImGui::Text("contacts %u   queries %u   build %.2f ms", stats.contacts, stats.queries,
+                    static_cast<double>(stats.build_ms));
+        ImGui::PopStyleColor();
+        if (!legend.empty()) {
+            ImGui::Separator();
+            const char* begin = legend.data();
+            const char* const end = begin + legend.size();
+            while (begin < end) {
+                const char* line_end = begin;
+                while (line_end < end && *line_end != '\n') ++line_end;
+                ImGui::TextUnformatted(begin, line_end);
+                begin = line_end + 1;
+            }
         }
     }
     ImGui::End();

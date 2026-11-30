@@ -64,13 +64,27 @@ struct EmitterDesc
 
 struct EmitterRecord
 {
-    float4x4 world;
+    float4x4 world;     // mul(world, v) = world * v; the origin is a column: emitterOrigin()
+    float4 follow[3];   // rows of the 3x4 local-space follow (last frame -> this frame)
+    float4 followSize;  // x size ratio of the follow
     float4 previous;    // xyz last frame's origin, w size scale
     float4 velocity;    // xyz emitter velocity, w intensity
     float4 tint;        // rgb color, a opacity
     uint4 info;         // x desc slot, y spawn count, z spawn sequence base, w draw offset
     uint4 info2;        // x budget, y splash slot (~0 none), z splash count, w flags
 };
+
+// The emitter's origin (translation of `world`). Note: world[3] would be the fourth ROW.
+float3 emitterOrigin(EmitterRecord e)
+{
+    return mul(e.world, float4(0.0, 0.0, 0.0, 1.0)).xyz;
+}
+
+// Last frame's world point (w = 1) or vector (w = 0) moved with a local-space emitter.
+float3 applyFollow(EmitterRecord e, float4 v)
+{
+    return float3(dot(e.follow[0], v), dot(e.follow[1], v), dot(e.follow[2], v));
+}
 
 // 64 bytes. `light`: half rgb ambient + punctual radiance, half sun visibility (lit emitters).
 struct Particle

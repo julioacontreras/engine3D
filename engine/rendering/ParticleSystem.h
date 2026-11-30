@@ -167,6 +167,7 @@ private:
         std::array<glm::vec3, fx::kMaxEmittersPerEffect> ribbon_last{};
         glm::mat4 world{1.0f};
         glm::vec3 previous_origin{0.0f};
+        fx::LocalFollow follow;   // last frame's transform -> this frame's (local-space emitters)
         glm::vec3 velocity{0.0f};
         glm::vec4 tint{1.0f};
         float intensity = 1.0f;

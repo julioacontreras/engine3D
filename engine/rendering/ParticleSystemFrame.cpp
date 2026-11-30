@@ -26,9 +26,7 @@ constexpr float kSortRange = 200.0f;  // m: depth range of the sort keys
 
 std::uint32_t groups_for(std::uint32_t n, std::uint32_t group) { return (n + group - 1) / group; }
 
-float max_axis_scale(const glm::mat4& m) {
-    return std::max({glm::length(glm::vec3(m[0])), glm::length(glm::vec3(m[1])), glm::length(glm::vec3(m[2])), 1e-4f});
-}
+float max_axis_scale(const glm::mat4& m) { return fx::largest_axis_scale(m); }
 
 // Smooth pseudo-random flicker in [-1, 1].
 float flicker_noise(float t, float seed) {
@@ -159,6 +157,7 @@ void ParticleSystem::step_instance(std::uint32_t index, const RenderEffectInstan
         }
         st.play_generation = in->play_generation;
         st.playing = in->playing;
+        st.follow = st.fresh ? fx::LocalFollow{} : fx::local_space_follow(st.world, in->world);
         st.world = in->world;
         st.tint = in->tint;
         st.intensity = in->intensity;
@@ -169,6 +168,7 @@ void ParticleSystem::step_instance(std::uint32_t index, const RenderEffectInstan
         }
     } else {
         st.previous_origin = old_origin;
+        st.follow = fx::LocalFollow{};
         st.velocity = glm::vec3(0.0f);
         st.playing = false;
     }
@@ -462,6 +462,14 @@ void ParticleSystem::prepare(rhi::Device& device, UniformRing& uniforms, const P
             const fx::EmitterDesc& em = e.desc->emitters[slot.emitter];
             const std::uint16_t d = e.desc_slots[slot.emitter];
             r.world = st.world;
+            if (em.local_space) {
+                const glm::mat4 t = glm::transpose(st.follow.transform);
+                r.follow = {t[0], t[1], t[2]};
+                r.follow_size = glm::vec4(st.follow.size_ratio, 0.0f, 0.0f, 0.0f);
+            } else {
+                r.follow = {glm::vec4(1, 0, 0, 0), glm::vec4(0, 1, 0, 0), glm::vec4(0, 0, 1, 0)};
+                r.follow_size = glm::vec4(1.0f, 0.0f, 0.0f, 0.0f);
+            }
             r.previous = glm::vec4(st.previous_origin, max_axis_scale(st.world));
             r.velocity = glm::vec4(st.velocity, st.intensity);
             r.tint = st.tint;

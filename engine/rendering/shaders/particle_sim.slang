@@ -216,10 +216,11 @@ Particle newParticle(EmitterRecord e, EmitterDesc d, uint slot, uint seed, float
     }
     else
     {
-        float3 origin = e.world[3].xyz;
         float3 world = mul(e.world, float4(local, 1.0)).xyz;
-        // Spread spawns of a moving emitter along its path this frame.
-        p.position = world + (e.previous.xyz - origin) * (1.0 - t);
+        // Spread spawns of a moving emitter along its path this frame (world space only: a
+        // local-space particle sits at its local position under this frame's transform).
+        p.position = world;
+        if (d.box.w == 0.0) p.position += (e.previous.xyz - emitterOrigin(e)) * (1.0 - t);
         p.velocity = mul(e.world, float4(dir * speed + d.velocity.xyz, 0.0)).xyz + e.velocity.xyz * d.offset.w;
     }
     p.age = 0.0;
@@ -440,9 +441,18 @@ void particleSimulate(uint3 id : SV_DispatchThreadID)
     uint slot = p.emitter;
     EmitterRecord e = emitters[slot];
     float dt = sim.camera.w;
+    // Spawned this frame (age 0): already placed under this frame's transform.
+    bool spawnedNow = p.age == 0.0;
     p.age += dt;
     bool dead = p.age >= p.lifetime || (e.info2.w & kEmitterActive) == 0u;
     EmitterDesc d = loadDesc(table, e.info.x);
+    if (!dead && d.box.w != 0.0 && !spawnedNow)
+    {
+        // Local space: carry the particle with the instance transform (move, rotate, scale).
+        p.position = applyFollow(e, float4(p.position, 1.0));
+        p.velocity = applyFollow(e, float4(p.velocity, 0.0));
+        p.size *= e.followSize.x;
+    }
     if (!dead)
     {
         // Forces.
@@ -456,7 +466,6 @@ void particleSimulate(uint3 id : SV_DispatchThreadID)
         float3 v = (p.velocity + accel * dt) * exp(-d.motion.w * dt);
         // The wind carries the particle by its influence (on top of its own velocity).
         float3 position = p.position + (v + sim.wind.xyz * d.accel.w) * dt;
-        if (d.box.w != 0.0) position += e.world[3].xyz - e.previous.xyz;  // local space: follow the emitter
         // Weather volume: wrap horizontally around the camera, die below it.
         if (d.volume.x > 0.0)
         {
@@ -690,7 +699,7 @@ void particleRibbon(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID)
     {
         float t = (float(j) + 1.0) / float(added);
         float3 origin = mul(e.world, float4(d.offset.xyz, 1.0)).xyz;
-        float3 previous = e.previous.xyz + (origin - e.world[3].xyz);
+        float3 previous = e.previous.xyz + (origin - emitterOrigin(e));
         pt.position = lerp(previous, origin, t);
         pt.age = (1.0 - t) * dt;
         pt.velocity = e.velocity.xyz * d.offset.w + mul(e.world, float4(d.velocity.xyz, 0.0)).xyz;

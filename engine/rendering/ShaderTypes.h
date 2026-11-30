@@ -4,6 +4,7 @@
 // shadow.slang, tonemap.slang and the ibl_*.slang files. Only float4x4, float4 and uint4
 // members, so the glm, Metal and std140 layouts agree (see engine/rendering/README.md).
 
+#include <array>
 #include <cstdint>
 
 #include <glm/glm.hpp>
@@ -168,8 +169,14 @@ struct ParticleEmitterDesc {
 };
 
 // One emitter instance this frame (per-frame ring, indexed by emitter slot).
+// `world` is column-major as glm stores it: in Slang, mul(world, v) is world * v and the
+// origin is the fourth column (emitterOrigin), not world[3] (a row there).
 struct ParticleEmitter {
     glm::mat4 world;
+    // Local-space follow (fx::local_space_follow) as the rows of a 3x4 affine matrix: last
+    // frame's world position -> this frame's. Identity for world-space emitters.
+    std::array<glm::vec4, 3> follow;
+    glm::vec4 follow_size;  // x size ratio (fx::LocalFollow::size_ratio), yzw unused
     glm::vec4 previous;   // xyz last frame's origin, w size scale (largest axis scale of world)
     glm::vec4 velocity;   // xyz emitter velocity (m/s), w intensity
     glm::vec4 tint;       // rgb color multiplier, a opacity multiplier
@@ -198,7 +205,7 @@ struct ParticleRenderParams {
 };
 
 static_assert(sizeof(ParticleEmitterDesc) == 256);
-static_assert(sizeof(ParticleEmitter) == 144);
+static_assert(sizeof(ParticleEmitter) == 208);
 static_assert(sizeof(ParticleSimParams) % 16 == 0);
 
 static_assert(sizeof(CullObject) == 32);

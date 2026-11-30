@@ -1,5 +1,6 @@
 // Phase 6c: the pure parts of the particle system (rendering/ParticleEffect.h,
-// rendering/ParticleLibrary.h): curves, spawn accounting, flipbook frames, pool budgets.
+// rendering/ParticleLibrary.h): curves, spawn accounting, flipbook frames, pool budgets,
+// the local-space follow transform.
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -163,4 +164,59 @@ TEST_CASE("Every built-in effect exists and is self-consistent", "[particles]") 
         }
     }
     CHECK(!fx::builtin_effect("nope").has_value());
+}
+
+namespace {
+
+glm::mat4 trs(const glm::vec3& t, float yaw_degrees, float scale) {
+    const float a = glm::radians(yaw_degrees);
+    glm::mat4 m(1.0f);
+    m[0] = glm::vec4(std::cos(a), 0.0f, -std::sin(a), 0.0f) * scale;
+    m[1] = glm::vec4(0.0f, 1.0f, 0.0f, 0.0f) * scale;
+    m[2] = glm::vec4(std::sin(a), 0.0f, std::cos(a), 0.0f) * scale;
+    m[3] = glm::vec4(t, 1.0f);
+    return m;
+}
+
+// What particle_sim.slang's applyFollow does with the rows ParticleSystem::prepare writes
+// (the transposed follow matrix: one dot product per row).
+glm::vec3 apply_rows(const glm::mat4& follow, const glm::vec4& v) {
+    const glm::mat4 rows = glm::transpose(follow);
+    return {glm::dot(rows[0], v), glm::dot(rows[1], v), glm::dot(rows[2], v)};
+}
+
+bool near(const glm::vec3& a, const glm::vec3& b) { return glm::length(a - b) < 1e-4f; }
+
+}  // namespace
+
+TEST_CASE("Local-space follow: a static instance leaves particles in place", "[particles]") {
+    const glm::mat4 w = trs({-3.0f, 1.0f, 0.0f}, 30.0f, 2.5f);
+    const fx::LocalFollow f = fx::local_space_follow(w, w);
+    const glm::vec3 p(-2.7f, 1.4f, 0.2f);
+    CHECK(near(apply_rows(f.transform, glm::vec4(p, 1.0f)), p));
+    CHECK(near(apply_rows(f.transform, glm::vec4(0.0f, 2.0f, 0.0f, 0.0f)), {0.0f, 2.0f, 0.0f}));
+    CHECK(f.size_ratio == Approx(1.0f));
+}
+
+TEST_CASE("Local-space follow: particles keep their local position under move, rotation and scale",
+          "[particles]") {
+    const glm::mat4 before = trs({2.0f, 1.0f, 0.0f}, 0.0f, 1.0f);
+    const glm::mat4 after = trs({2.5f, 1.2f, -0.3f}, 40.0f, 1.5f);
+    const fx::LocalFollow f = fx::local_space_follow(before, after);
+    const glm::vec3 local(0.4f, -0.1f, 0.3f);
+    const glm::vec3 was = glm::vec3(before * glm::vec4(local, 1.0f));
+    CHECK(near(apply_rows(f.transform, glm::vec4(was, 1.0f)), glm::vec3(after * glm::vec4(local, 1.0f))));
+    // Velocities rotate and scale but do not translate.
+    const glm::vec3 v(0.0f, 0.0f, 1.0f);
+    CHECK(near(apply_rows(f.transform, glm::vec4(v, 0.0f)), glm::vec3(after * glm::vec4(v, 0.0f))));
+    CHECK(f.size_ratio == Approx(1.5f));
+    CHECK(fx::largest_axis_scale(after) == Approx(1.5f));
+}
+
+TEST_CASE("Local-space follow: a zero-scale previous transform follows the translation only", "[particles]") {
+    const glm::mat4 before = trs({1.0f, 0.0f, 0.0f}, 0.0f, 0.0f);
+    const glm::mat4 after = trs({1.0f, 2.0f, 0.0f}, 0.0f, 1.0f);
+    const fx::LocalFollow f = fx::local_space_follow(before, after);
+    CHECK(near(apply_rows(f.transform, glm::vec4(1.0f, 0.5f, 0.0f, 1.0f)), {1.0f, 2.5f, 0.0f}));
+    CHECK(f.size_ratio == Approx(1.0f));
 }
