@@ -8,7 +8,7 @@ Gameplay scripting in Lua 5.4, with sol2 bindings. The Lua and sol2 types stay i
 | `ScriptHost.h/.cpp` | One sandboxed Lua state per scene: lifecycle, error policy, `require`, hot reload. |
 | `ScriptHostImpl.h` | Internal state that the binding files share (sol2 types). |
 | `bindings/Bindings.h` | Internal: the `bind_*` functions, `LuaEntity`, and the conversions between Lua values and `PropertyValue`. |
-| `bindings/<Area>.cpp` | One file for each API area: `Log`, `Math`, `Time`, `Input`, `Entity`, `Components` (components and tags), `Scene`, `Messages` (`entity:script()`, `scene.send`), `Timer`, `Random`, `Hud`, `Physics` (`physics.*`, entity physics methods). |
+| `bindings/<Area>.cpp` | One file for each API area: `Log`, `Math`, `Time`, `Input`, `Entity`, `Components` (components and tags), `Scene`, `Messages` (`entity:script()`, `scene.send`), `Timer`, `Random`, `Hud`, `Physics` (`physics.*`, entity physics methods), `Effects` (`effects.*`, entity effect methods, `scene.set_wind`). |
 
 The `GameSession` (`engine/runtime/`) owns the host. A new host is created for each scene.
 
@@ -91,6 +91,7 @@ pitch about X (positive looks up). Time is in seconds.
 | `hud` | `text` |
 | `log`, `print` | logging |
 | `physics` | `raycast`, `sphere_cast`, `gravity`, `set_gravity`, `layers`; entity methods for velocity, forces and characters |
+| `effects` | `spawn`; entity methods `play`, `stop`, `emit`, `set_effect_rate`, `set_effect_tint`, `set_effect_intensity`, `effect_playing`; `scene.set_wind` |
 | `require` | modules from `scripts/` |
 
 ### Entities
@@ -145,8 +146,8 @@ Which components an entity has (an entity always has a transform):
 
 | Method | Returns |
 |---|---|
-| `e:has_mesh_renderer()`, `e:has_camera()`, `e:has_light()`, `e:has_script()`, `e:has_environment()` | boolean |
-| `e:has_component(name)` | boolean. `name`: `"mesh_renderer"`, `"camera"`, `"light"`, `"script"`, `"environment"`. Error for another name. |
+| `e:has_mesh_renderer()`, `e:has_camera()`, `e:has_light()`, `e:has_script()`, `e:has_environment()`, `e:has_particles()` | boolean |
+| `e:has_component(name)` | boolean. `name`: `"mesh_renderer"`, `"camera"`, `"light"`, `"script"`, `"environment"`, `"particles"`, or a physics component (`"rigid_body"`, `"collider"`, `"character"`). Error for another name. |
 
 Mesh renderer (error if the entity has none; check with `has_mesh_renderer()`):
 
@@ -222,6 +223,8 @@ if player and player.health < 10 then ... end
 | `scene.load_progress()` | number | Progress of the pending `scene.load`, 0 to 1 (1 when nothing loads). For loading screens. |
 | `scene.send(target, name, [payload])` | boolean | See "Messages". |
 | `scene.broadcast(name, [payload])` | | See "Messages". |
+| `scene.set_wind(v)` | | `v`: vec3, the world-space wind velocity in m/s that particles follow (by each emitter's `wind` factor). The scene starts with `environment.wind` from the scene file. |
+| `scene.wind()` | vec3 | The current wind. |
 
 ```lua
 -- Carry the result to the next scene, and show it there.
@@ -521,6 +524,50 @@ function on_trigger_enter(self, other)
   scene.send("game", "coin_collected", { value = 1 })
   self.entity:destroy()
 end
+```
+
+### Effects: `effects.*` and entity methods
+
+Particle effects (fire, smoke, rain, sparks, magic). An effect is `"builtin:<name>"`
+(`fire`, `smoke`, `rain`, `snow`, `sparks`, `dust_motes`, `magic_orb`, `magic_impact`) or a file
+such as `"effects/hit.json"`; the files and the built-ins are described in `docs/effects.md`.
+
+**Effects load with the scene.** An effect that a script spawns must be used by a `particles`
+component of the scene file or be listed in the scene file's top-level `"preload_effects"`
+(`"preload_effects": ["builtin:magic_impact", "effects/hit.json"]`). `effects.spawn` of an
+effect that was not loaded is a Lua error that says so (nothing loads during play). A scene
+entity from `scene.spawn` may have a `particles` table too, under the same rule.
+
+| Function | Returns | Notes |
+|---|---|---|
+| `effects.spawn(effect, where, [opts])` | entity | Creates an entity with a `particles` component and starts the effect. `where`: a vec3 (world position, the entity is at the top level) or an entity (the effect is attached: a child that moves with it and is destroyed with it). `opts` keys, all optional: `rotation` (vec3 Euler degrees, local to the entity when attached), `scale` (number, uniform, default 1), `offset` (vec3, local offset from the position or entity origin), `tint` (vec3 or `{r, g, b, [a]}`, multiplies colors; `a` is opacity), `intensity` (number, glow and light, default 1), `rate_scale` (number, default 1), `loop` (boolean, forces looping on or off; default: the effect's own), `play` (boolean, default true; false spawns it stopped), `auto_destroy` (boolean, default true). An unknown key, a wrong type or an out-of-range value is an error. |
+| `e:play()` | | Starts the effect from its beginning (bursts fire again), also when it is already playing. |
+| `e:stop()` | | No new particles; the ones alive finish. |
+| `e:emit(n)` | | `n` extra particles at once on every emitter (not on trails), a whole number from 0 to 100000. Works on stopped effects too. |
+| `e:set_effect_rate(x)` | | `x >= 0`: multiplies every emitter's rate (rain and snow intensity). |
+| `e:set_effect_tint(color, [opacity])` | | `color`: vec3 or `{r, g, b, [a]}` of linear values, each 0 or more; `opacity` (0 or more) replaces the alpha. |
+| `e:set_effect_intensity(x)` | | `x >= 0`: glow (bloom) and light. |
+| `e:effect_playing()` | boolean | |
+| `e:has_particles()` | boolean | |
+
+The `e:` methods work on any entity with a `particles` component (also one from the scene
+file) and are errors on others. With `auto_destroy` (the default of `effects.spawn`) the entity
+is destroyed when a one-shot effect is done (its last spawn plus its longest particle life);
+a looping effect is never done, and when you `stop()` it the entity is destroyed once the
+particles it made have died. Without `auto_destroy` the entity stays until you destroy it.
+The effect is drawn at the entity's transform, so moving the entity moves it (trails need that).
+
+```lua
+-- Sparks where a bottle is collected; the effect removes itself.
+effects.spawn("builtin:sparks", bottle:world_position(), { loop = false, scale = 0.8 })
+
+-- A torch in the player's hand, dimmed in the rain.
+local torch = effects.spawn("effects/torch.json", scene.find("player"), { offset = vec3(0.3, 1.2, -0.4) })
+torch:set_effect_intensity(0.6)
+
+-- A burst on demand from a stopped effect.
+local puff = effects.spawn("builtin:smoke", self.entity:world_position(), { play = false })
+puff:emit(30)
 ```
 
 ### Log: `log.info(...)`, `log.warn(...)`, `log.error(...)`, `print(...)`

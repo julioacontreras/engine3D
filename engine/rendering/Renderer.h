@@ -43,7 +43,6 @@
 #include "assets/TextureLoader.h"
 #include "rendering/Environment.h"
 #include "rendering/ParticleSystem.h"
-#include "rendering/ParticleTestHook.h"
 #include "rendering/RenderGraph.h"
 #include "rendering/ScreenSpaceReflections.h"
 #include "rendering/RenderWorld.h"
@@ -614,8 +613,6 @@ private:
 
     // ---- Particles (Phase 6c; README "Particles", RendererParticles.cpp) -----------------------
     ParticleSystem particles_;
-    ParticleTestHook particle_test_;  // TEMPORARY: ENGINE_TEST_EFFECTS (ParticleTestHook.h)
-    std::vector<RenderEffectInstance> particle_test_instances_;
     std::vector<DebugLine> particle_lines_;  // physics lines + emitter gizmos when both are on
     float particle_time_ = 0.0f;
     rhi::TextureHandle particle_copy_;      // graph transient (distortion)

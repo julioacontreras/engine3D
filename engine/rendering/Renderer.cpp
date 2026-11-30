@@ -272,8 +272,6 @@ bool Renderer::init(Window& window, const RendererDesc& desc) {
                                         rhi::BufferUsage::Storage)) {
             return false;
         }
-        particle_test_.init();  // TEMPORARY: ENGINE_TEST_EFFECTS (ParticleTestHook.h)
-        particle_test_instances_.reserve(64);
         if (const char* g = std::getenv("ENGINE_PARTICLE_GIZMOS"); g != nullptr && g[0] == '1') {
             settings_.particle_gizmos = true;
         }
@@ -1303,7 +1301,7 @@ void Renderer::commit_scene_upload() {
     update_model_labels();
     rebuild_batches();
     // Particle effects: descriptions into the effect table (the built-in test effects too).
-    particles_.set_effects(assets.effects, particle_test_.assets());
+    particles_.set_effects(assets.effects);
     particles_.invalidate_occlusion();
     occlusion_counts_.assign(batch_info_.size(), 0u);
     occlusion_first_.assign(batch_info_.size(), 0u);

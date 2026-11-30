@@ -24,4 +24,15 @@ struct EnvironmentHandle {
     bool operator==(const EnvironmentHandle&) const = default;
 };
 
+// Handle to a particle effect (a file in effects/ or "builtin:<name>") registered with the
+// AssetManager. Indexes the same slot table as ModelHandle; the index is also the effect's
+// id in SceneRenderAssets::effects.
+struct EffectHandle {
+    static constexpr std::uint32_t kInvalid = ~0u;
+    std::uint32_t index = kInvalid;
+
+    bool valid() const { return index != kInvalid; }
+    bool operator==(const EffectHandle&) const = default;
+};
+
 }  // namespace engine

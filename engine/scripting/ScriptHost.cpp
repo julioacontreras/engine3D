@@ -295,6 +295,7 @@ bool ScriptHost::init(Scene& scene, ScriptContext context) {
     bindings::bind_timer(h);
     bindings::bind_random(h);
     bindings::bind_physics(h);
+    bindings::bind_effects(h);
 
     for (auto [e, s] : scene.registry().view<Script>().each()) {
         s.instance = Script::kNoInstance;

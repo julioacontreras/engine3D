@@ -16,20 +16,13 @@ void Renderer::update_particles(const RenderWorld& world, float dt) {
     particles_.enabled = settings_.particles;
     particles_.debug_view = settings_.particle_gizmos;
     particle_time_ += dt;
-    std::span<const RenderEffectInstance> extra;
-    glm::vec3 wind = world.wind;
-    if (particle_test_.active()) {  // TEMPORARY: ENGINE_TEST_EFFECTS
-        particle_test_.instances(particle_time_, particle_test_instances_);
-        extra = particle_test_instances_;
-        wind += particle_test_.wind();
-    }
     ParticleSystem::ViewInfo v;
     v.position = view_.position;
     v.forward = view_.forward;
     v.right = glm::normalize(glm::vec3(view_.view[0][0], view_.view[1][0], view_.view[2][0]));
     v.up = glm::normalize(glm::vec3(view_.view[0][1], view_.view[1][1], view_.view[2][1]));
     v.near_plane = view_.near_plane;
-    particles_.update(world.effects, extra, wind, dt, v, frame_counter_);
+    particles_.update(world.effects, {}, world.wind, dt, v, frame_counter_);
 }
 
 void Renderer::prepare_particles() {

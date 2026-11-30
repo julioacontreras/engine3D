@@ -40,6 +40,7 @@
 
 #include "assets/AssetHandle.h"
 #include "assets/TextureLoader.h"
+#include "rendering/ParticleEffect.h"  // plain data (effect descriptions)
 
 namespace engine {
 
@@ -58,6 +59,8 @@ std::string normalize_game_path(std::string_view relative);
 // Shared between the manager (main thread) and the worker running the load.
 struct AssetLoadTask {
     std::filesystem::path absolute;
+    std::filesystem::path game_folder;  // effects: resolves "extends"
+    std::string key;                    // effects: "builtin:fire" or "effects/x.json"
     float rotation_degrees = 0.0f;  // environments
     TranscodeTarget transcode_target = TranscodeTarget::RGBA8;  // models
     JobSystem* jobs = nullptr;
@@ -70,13 +73,15 @@ struct AssetLoadTask {
     std::string warning;
     std::shared_ptr<const ModelData> model;
     std::shared_ptr<const EnvironmentData> environment;
+    std::shared_ptr<const fx::EffectDesc> effect;
+    std::string soft_errors;  // effects: non-fatal errors of a loaded file, one per line
     std::int64_t start_ns = 0;
     std::int64_t end_ns = 0;
 
     float progress() const;
 };
 
-enum class AssetKind : std::uint8_t { Model, Environment };
+enum class AssetKind : std::uint8_t { Model, Environment, Effect };
 
 struct AssetSlot {
     AssetKind kind = AssetKind::Model;
@@ -89,6 +94,7 @@ struct AssetSlot {
     std::string error;
     std::shared_ptr<const ModelData> model;              // until release_cpu_data()
     std::shared_ptr<const EnvironmentData> environment;  // until release_cpu_data()
+    std::shared_ptr<const fx::EffectDesc> effect;        // effects: kept while the slot lives (small)
     std::shared_ptr<AssetLoadTask> task;                 // load in flight
     bool reload_after_task = false;   // a file change arrived during the load
     double last_load_ms = 0.0;
@@ -128,6 +134,21 @@ public:
     void release_environment(EnvironmentHandle h);
     const AssetSlot* environment(EnvironmentHandle h) const;
 
+    // ---- Effects ("builtin:<name>" or a JSON file such as "effects/campfire.json") --------
+    // Same rules as models: a reference is added, the load runs on the job system (a
+    // built-in is made at once). Invalid handle + `error` for a bad path or an unknown
+    // built-in name. A file that parses with errors loads (the errors are logged); one that
+    // cannot be read or whose "extends" fails leaves the slot failed (version 0).
+    EffectHandle acquire_effect(std::string_view reference, std::string& error);
+    void add_reference(EffectHandle h);
+    void release_effect(EffectHandle h);
+    // Handle of an already registered effect, or invalid; adds no reference.
+    EffectHandle find_effect(std::string_view reference) const;
+    const AssetSlot* effect(EffectHandle h) const;
+    // Hot reload: reloads every effect in use (an effect file may extend another one).
+    // Returns how many reloads started.
+    std::size_t reload_effects();
+
     // ---- Loading ----------------------------------------------------------------------
     // Main thread, once per frame: collects finished loads. Returns how many finished.
     std::size_t update();
@@ -142,8 +163,10 @@ public:
     // tools; never in the frame loop).
     void wait_all();
     // Progress of a set of assets in [0, 1] (1 when every one is settled).
-    float progress(std::span<const ModelHandle> models, std::span<const EnvironmentHandle> environments) const;
-    bool settled(std::span<const ModelHandle> models, std::span<const EnvironmentHandle> environments) const;
+    float progress(std::span<const ModelHandle> models, std::span<const EnvironmentHandle> environments,
+                   std::span<const EffectHandle> effects = {}) const;
+    bool settled(std::span<const ModelHandle> models, std::span<const EnvironmentHandle> environments,
+                 std::span<const EffectHandle> effects = {}) const;
 
     // Drops the manager's reference to the decoded CPU data of one slot (after its GPU
     // upload). Data of assets still waiting for their upload (a pending scene) stays.

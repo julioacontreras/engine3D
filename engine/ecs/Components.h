@@ -157,6 +157,9 @@ struct EnvironmentSettings {
     glm::vec3 fog_albedo{1.0f};
     float fog_ambient = 1.0f;
     float fog_range = 0.0f;
+    // World-space wind velocity (m/s) that particles follow by their emitters' `wind` factor.
+    // The starting value of the scene's wind; scripts change it with scene.set_wind.
+    glm::vec3 wind{0.0f};
 };
 
 // A Lua script attached to the entity. `properties` come from the scene file and are
@@ -166,6 +169,34 @@ struct Script {
     std::string path;  // relative to the game folder, for example "scripts/rotate.lua"
     PropertyValue properties = PropertyValue(PropertyValue::Object{});
     std::uint32_t instance = kNoInstance;
+};
+
+// A particle effect (Phase 6c; docs/effects.md): an effect file ("effects/campfire.json") or a
+// built-in ("builtin:fire"), played at the entity's transform. Plain data from the scene file
+// ("particles") plus the runtime state of the instance (`playing`, `play_generation`, ...).
+struct Particles {
+    // How the "loop" key overrides the effect's own looping.
+    enum class LoopOverride : std::uint8_t { Effect, On, Off };
+
+    std::string effect;             // reference, as written in the scene file
+    bool play_on_start = true;
+    LoopOverride loop = LoopOverride::Effect;
+    float rate_scale = 1.0f;        // multiplies every emitter's rate
+    glm::vec4 tint{1.0f};           // rgb multiplies the color, a the opacity
+    float intensity = 1.0f;         // multiplies emissive intensity and the effect's light
+    float scale = 1.0f;             // uniform scale of the effect (shapes, speeds, sizes), on top of the transform
+    glm::vec3 offset{0.0f};         // local offset from the entity's origin
+    // Destroy the entity when a one-shot effect has no particles left (never for a looping
+    // one). Scripts' effects.spawn turns it on by default; scene entities leave it off.
+    bool auto_destroy = false;
+
+    // Runtime state (not in the scene file).
+    EffectHandle handle;            // resolved when the scene's assets are
+    bool playing = true;
+    std::uint32_t play_generation = 1;  // changes when the effect restarts
+    std::uint32_t emit_pending = 0;     // extra particles requested for the next frame (e:emit)
+    float age = 0.0f;               // seconds since the effect (re)started playing
+    float idle_time = 0.0f;         // seconds since it was stopped (auto_destroy waits for the particles to die)
 };
 
 // ---- Physics (Phase 7) ------------------------------------------------------------------

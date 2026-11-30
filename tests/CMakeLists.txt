@@ -3,6 +3,7 @@ include(Catch)
 add_executable(engine_tests
     assets/AssetManagerTests.cpp
     assets/AssetPipelineTests.cpp
+    assets/EffectFileTests.cpp
     assets/EnvironmentTests.cpp
     assets/FormatTests.cpp
     assets/ImageTests.cpp
@@ -26,9 +27,12 @@ add_executable(engine_tests
     rendering/ShadowCascadesTests.cpp
     rendering/StagingRingTests.cpp
     rendering/TemporalJitterTests.cpp
+    runtime/EffectsSessionTests.cpp
     runtime/GameSessionTests.cpp
+    scene/ParticlesComponentTests.cpp
     scene/PhysicsComponentTests.cpp
     scene/SceneSerializerTests.cpp
+    scripting/EffectsScriptTests.cpp
     scripting/PhysicsScriptTests.cpp
     scripting/ScriptApiTests.cpp
     scripting/ScriptHostTests.cpp

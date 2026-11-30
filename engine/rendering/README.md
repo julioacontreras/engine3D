@@ -1040,8 +1040,9 @@ Files: `ParticleEffect.h` (data model, pure helpers; no GPU types), `ParticleLib
 (built-in effects), `ParticleSystem.h`, `ParticleSystem.cpp` (resources, registration),
 `ParticleSystemFrame.cpp` (per frame), `RendererParticles.cpp` (renderer glue, top-down
 occlusion map), `shaders/particle_sim.slang`, `particle_render.slang`,
-`particle_textures.slang`, `shaders/include/particle_common.slang`. TEMPORARY:
-`ParticleTestHook.h/.cpp` (see below).
+`particle_textures.slang`, `shaders/include/particle_common.slang`. The effect files, the
+`particles` scene component and the Lua API that fill `RenderWorld::effects` are documented in
+`docs/effects.md`.
 
 ### Interface for the effect files, the scene component and Lua (engine-tooling)
 
@@ -1153,10 +1154,6 @@ GPU groups "particle sim" and "particles"; Rendering window: "Particles" (off: n
 spawns or draws) and "Emitter gizmos" (shapes and weather volumes as lines; also
 `ENGINE_PARTICLE_GIZMOS=1`). `ENGINE_PARTICLE_LOG=1` logs per-emitter GPU counts every 120
 frames. `ENGINE_SUN_ELEVATION_OFFSET` / `ENGINE_SUN_AZIMUTH_OFFSET` (degrees) steer the sun.
-
-TEMPORARY test hook (remove when the scene component and Lua API exist):
-`ENGINE_TEST_EFFECTS="fire@x,y,z;smoke@..;sparks@..;dust_motes@..;magic@..;rain;snow"`,
-`ENGINE_TEST_WIND="x,y,z"`, `ENGINE_TEST_RATE=k` (ParticleTestHook.h).
 
 GPU timing: the simulation is timed on its "finish" pass; the optional sort and ribbon
 passes after it are untimed (charged to the next timed group). A counter sample on the
