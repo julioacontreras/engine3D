@@ -55,7 +55,7 @@ in this folder: only `JoltCommon.h` (internal) and the `.cpp` files that include
   same steps bit for bit on one platform and build (Jolt's cross-platform determinism mode
   is off in the Conan package).
 
-## Physics view (F3)
+## Physics view (U)
 
 `PhysicsWorld::collect_debug_lines` / `ScenePhysics::collect_debug_lines` fill a
 `DebugLineList` (DebugLines.h: the legend, the colors, the parameters) once per frame while

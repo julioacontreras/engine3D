@@ -247,11 +247,11 @@ void DebugOverlay::build_physics_label(std::size_t lines, std::size_t drawn, boo
                                    ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoInputs;
     if (ImGui::Begin("Physics view", nullptr, flags)) {
         if (drawn < lines) {
-            ImGui::Text("Physics view (F3): %zu of %zu%s lines", drawn, lines, truncated ? "+" : "");
+            ImGui::Text("Physics view (U): %zu of %zu%s lines", drawn, lines, truncated ? "+" : "");
         } else if (truncated) {
-            ImGui::Text("Physics view (F3): %zu lines (capped)", lines);
+            ImGui::Text("Physics view (U): %zu lines (capped)", lines);
         } else {
-            ImGui::Text("Physics view (F3): %zu lines", lines);
+            ImGui::Text("Physics view (U): %zu lines", lines);
         }
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.78f, 0.80f, 0.84f, 1.0f));
         ImGui::Text("bodies %u (%u lines)   static: %u lines, %u triangles within %.0f m", stats.priority_bodies,

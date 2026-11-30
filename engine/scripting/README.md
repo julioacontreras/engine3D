@@ -378,7 +378,7 @@ Names ignore case, `_` and spaces. Key names: `"a"`-`"z"`, `"0"`-`"9"`, `"f1"`-`
 `engine/platform/InputTypes.cpp`. An unknown name is a Lua error that names it.
 A headless or unattended run (`--frames N`) has no input, so scripts must also work when nothing is pressed.
 
-The development build quits on Escape (`ApplicationConfig::exit_on_escape`), and F1, F2 and F3 are
+The development build quits on Escape (`ApplicationConfig::exit_on_escape`), and F1, F2 and U are
 used by the engine (see "HUD and debug overlay"), so do not bind them.
 
 ```lua
@@ -609,7 +609,7 @@ reloads.
   (which starts from the scene camera's view). The scene camera always drives the view otherwise;
   the engine never moves it, so scripts can use the mouse and keys freely. Without a camera in
   the scene, the orbit camera is used.
-- **F3** toggles the physics debug view: wireframes of the colliders within 25 m of the camera
+- **U** toggles the physics debug view: wireframes of the colliders within 25 m of the camera
   (static green, dynamic orange, sleeping blue, kinematic purple, triggers yellow, characters cyan).
   The engine builds the lines; drawing them in the overlay is still to come in the renderer.
 

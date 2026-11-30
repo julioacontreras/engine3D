@@ -15,7 +15,7 @@
 namespace engine {
 
 GameSession::GameSession() : scene_(std::make_unique<Scene>()) {
-    // Development override: ENGINE_PHYSICS_VIEW=1 starts with the physics debug view (F3) on.
+    // Development override: ENGINE_PHYSICS_VIEW=1 starts with the physics debug view (U) on.
     if (const char* v = std::getenv("ENGINE_PHYSICS_VIEW"); v != nullptr && v[0] == '1') physics_debug_view_ = true;
 }
 GameSession::~GameSession() { shutdown(); }
@@ -580,9 +580,9 @@ void GameSession::fixed_update(double step_seconds) {
 
 void GameSession::update(double dt, double alpha) {
     ENGINE_PROFILE_SCOPE("Game update");
-    if (desc_.input != nullptr && desc_.input->key_pressed(Key::F3)) {
+    if (desc_.input != nullptr && desc_.input->key_pressed(Key::U)) {
         physics_debug_view_ = !physics_debug_view_;
-        ENGINE_LOG_INFO("Physics debug view {}", physics_debug_view_ ? "on (F3)" : "off (F3)");
+        ENGINE_LOG_INFO("Physics debug view {}", physics_debug_view_ ? "on (U)" : "off (U)");
     }
     if (physics_) physics_->interpolate(static_cast<float>(alpha));
     time_.delta = dt;

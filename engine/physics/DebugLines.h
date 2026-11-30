@@ -1,10 +1,10 @@
 #pragma once
 
 // Debug visualization of the physics world as plain line segments in world space, for
-// the renderer's debug overlay (the physics view, F3). No physics-library types: rendering
+// the renderer's debug overlay (the physics view, U). No physics-library types: rendering
 // can include this.
 //
-// Producer: ScenePhysics::collect_debug_lines (GameSession, when F3 has turned the
+// Producer: ScenePhysics::collect_debug_lines (GameSession, when U has turned the
 // physics view on). Consumer: the renderer draws each line from `from` to `to` in
 // `color` (display sRGB RGBA, 8 bits per channel, packed as 0xAABBGGRR, the layout of
 // ImGui's IM_COL32), after tonemapping. The list is rebuilt every frame into the same

@@ -394,7 +394,7 @@ private:
 
     UniformRing uniforms_;
     DebugOverlay overlay_;
-    DebugLineRenderer debug_lines_;  // physics view (F3)
+    DebugLineRenderer debug_lines_;  // physics view (U)
     float content_scale_ = 1.0f;     // output pixels per window point
     FrameHistory history_;
     OrbitCamera camera_;
