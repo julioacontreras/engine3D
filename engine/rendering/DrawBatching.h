@@ -15,6 +15,7 @@
 //   instances read their InstanceData through a list of visible entries.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <span>
@@ -123,6 +124,31 @@ private:
 inline constexpr std::uint32_t kEntryInstanceMask = 0xFFFFFFu;
 inline std::uint32_t pack_draw_entry(std::uint32_t instance, std::uint32_t lod) {
     return (instance & kEntryInstanceMask) | ((lod & 0xFu) << 24);
+}
+
+// Shadow casters use their own level per cascade: the coarsest level whose error stays
+// below `fraction` of the cascade's texel (the shadow map cannot resolve finer detail),
+// but never finer than the camera's level (so a caster never has more detail in the
+// shadow than on screen). Shadow-map texels have a fixed world size per cascade, so this
+// does not change with distance and needs no hysteresis.
+inline std::uint32_t shadow_lod(std::span<const float> errors, float instance_scale, float texel_world,
+                                float fraction, std::uint32_t camera_lod) {
+    std::uint32_t l = 0;
+    for (std::uint32_t i = 1; i < errors.size(); ++i) {
+        if (errors[i] * instance_scale <= fraction * texel_world) l = i;
+    }
+    return std::max(l, camera_lod);
+}
+
+// Batch word of a GPU cull object (gpu_cull.slang): the draw item's level-0 batch id
+// (bits 0..21), the camera's level (bits 22..23) and each cascade's level (2 bits per
+// cascade from bit 24). Batch id of a level = level-0 id + level.
+inline constexpr std::uint32_t kMaxBatchIds = 1u << 22;
+inline std::uint32_t pack_cull_batch(std::uint32_t base_batch, std::uint32_t camera_lod,
+                                     const std::array<std::uint8_t, 4>& cascade_lods) {
+    std::uint32_t w = (base_batch & (kMaxBatchIds - 1)) | ((camera_lod & 3u) << 22);
+    for (std::uint32_t c = 0; c < 4; ++c) w |= (cascade_lods[c] & 3u) << (24 + 2 * c);
+    return w;
 }
 
 // ---- Hi-Z footprint (occlusion culling) --------------------------------------------------------

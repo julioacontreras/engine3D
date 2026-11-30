@@ -299,3 +299,16 @@ TEST_CASE("draw entries pack the instance and the LOD", "[instancing]") {
     REQUIRE((e & kEntryInstanceMask) == 123456);
     REQUIRE(((e >> 24) & 0xFu) == 3);
 }
+
+TEST_CASE("shadow casters use the coarsest level below half a cascade texel, never finer than the camera's",
+          "[lod][shadows]") {
+    const std::array<float, 4> errors = {0.0f, 0.001f, 0.004f, 0.02f};
+    REQUIRE(shadow_lod(errors, 1.0f, 0.002f, 0.5f, 0) == 1);  // half texel = 1 mm
+    REQUIRE(shadow_lod(errors, 1.0f, 0.05f, 0.5f, 0) == 3);   // far cascade: coarsest
+    REQUIRE(shadow_lod(errors, 2.0f, 0.002f, 0.5f, 0) == 0);  // scaled-up instance: errors double
+    REQUIRE(shadow_lod(errors, 1.0f, 0.002f, 0.5f, 2) == 2);  // camera already coarser
+    const std::uint32_t w = pack_cull_batch(1234, 2, {0, 1, 2, 3});
+    REQUIRE((w & (kMaxBatchIds - 1)) == 1234);
+    REQUIRE(((w >> 22) & 3u) == 2);
+    for (std::uint32_t c = 0; c < 4; ++c) REQUIRE(((w >> (24 + 2 * c)) & 3u) == c);
+}

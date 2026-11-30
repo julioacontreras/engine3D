@@ -105,6 +105,7 @@ bool Application::init_renderer() {
         case GameConfig::AntiAliasing::Off: desc.anti_aliasing = AntiAliasing::Off; break;
     }
     if (game_config_.render_scale) desc.render_scale = *game_config_.render_scale;
+    if (game_config_.lod_bias) desc.lod_bias = *game_config_.lod_bias;
     // ENGINE_AA, ENGINE_RENDER_SCALE and ENGINE_VSYNC still override these (Renderer::init).
     desc.vsync = game_config_.vsync && config_.frame_rate_limit >= 0.0;  // --no-frame-limit turns vsync off too
     desc.show_debug_overlay = game_config_.show_debug_overlay;  // ENGINE_DEBUG_OVERLAY still overrides (Renderer::init)

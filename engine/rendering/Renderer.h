@@ -69,6 +69,7 @@ struct RendererDesc {
     // Internal resolution as a fraction of the output resolution, used with the temporal
     // upscaler (TAA and "off" render at native resolution). 0.67 = 1715 x 965 for 1440p.
     float render_scale = 0.67f;
+    float lod_bias = 0.0f;  // game.json render.lod_bias (DrawBatching.h lod_threshold_pixels)
     bool vsync = true;
     bool allow_screenshots = false;  // makes the swapchain readable (slightly slower)
     // Debug overlay (stats and "Rendering" windows) visible at start; F1 toggles it. The
@@ -480,8 +481,10 @@ private:
     struct CpuObject {
         glm::vec3 bounds_min{0.0f}, bounds_max{0.0f};
         std::uint32_t instance = 0;
-        std::uint32_t batch = 0;
+        std::uint32_t batch = 0;       // camera's level: base_batch + lod
+        std::uint32_t base_batch = 0;  // the draw item's level-0 batch
         std::uint32_t lod = 0;
+        std::array<std::uint8_t, kShadowCascades> shadow_lods{};  // level per cascade (shadow_lod())
         bool casts_shadows = true;
     };
     UniformRing instance_ring_;          // InstanceData array (structured buffer)
