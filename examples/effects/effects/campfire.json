@@ -1,0 +1,10 @@
+{
+  "extends": "builtin:fire",
+  "name": "campfire",
+  "light": { "intensity": 40, "radius": 9, "flicker": 0.35 },
+  "emitters": [
+    { "name": "flames", "spawn": { "rate": 90 } },
+    { "name": "embers", "spawn": { "rate": 12 } },
+    { "name": "smoke", "spawn": { "rate": 5 }, "motion": { "wind": 1 } }
+  ]
+}

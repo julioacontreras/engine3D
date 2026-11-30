@@ -1,0 +1,8 @@
+{
+  "extends": "builtin:magic_impact",
+  "name": "win_magic",
+  "emitters": [
+    { "name": "burst", "spawn": { "bursts": [ { "time": 0, "count": 160 } ] },
+      "motion": { "gravity": 0.4 } }
+  ]
+}

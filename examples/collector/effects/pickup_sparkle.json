@@ -1,0 +1,13 @@
+{
+  "name": "pickup_sparkle",
+  "emitters": [
+    { "name": "stars",
+      "shape": { "type": "sphere", "radius": 0.2, "thickness": 0.25 },
+      "spawn": { "rate": 6, "max_particles": 16 },
+      "motion": { "lifetime": [0.9, 1.5], "speed": [0.0, 0.05], "acceleration": [0, 0.05, 0], "turbulence": 0.3 },
+      "appearance": { "size": [0.018, 0.03], "spin": [-90, 90],
+                      "color": [[0, [0.6, 0.85, 1.0]], [1, [0.5, 0.7, 1.0]]],
+                      "opacity": [[0, 0], [0.25, 0.9], [1, 0]], "emissive_intensity": 3 },
+      "render": { "texture": "magic_star", "soft_fade": 0, "camera_fade": 1.5 } }
+  ]
+}

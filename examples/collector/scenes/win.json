@@ -1,6 +1,9 @@
 {
   "format_version": 1,
   "name": "Win",
+  "preload_effects": [
+    "effects/win_magic.json"
+  ],
   "entities": [
     {
       "id": "sky",

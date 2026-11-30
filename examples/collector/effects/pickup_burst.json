@@ -1,0 +1,176 @@
+{
+  "extends": "builtin:sparks",
+  "name": "pickup_burst",
+  "emitters": [
+    {
+      "name": "sparks",
+      "shape": {
+        "radius": 0.08
+      },
+      "spawn": {
+        "loop": false,
+        "bursts": [
+          {
+            "time": 0,
+            "count": 45
+          }
+        ]
+      },
+      "motion": {
+        "speed": [
+          1.2,
+          3.2
+        ],
+        "lifetime": [
+          0.5,
+          1.0
+        ]
+      },
+      "appearance": {
+        "color": [
+          [
+            0,
+            [
+              0.8,
+              0.95,
+              1.0
+            ]
+          ],
+          [
+            1,
+            [
+              0.35,
+              0.6,
+              1.0
+            ]
+          ]
+        ],
+        "emissive_intensity": 3.5
+      }
+    },
+    {
+      "name": "stars",
+      "shape": {
+        "type": "sphere",
+        "radius": 0.1
+      },
+      "spawn": {
+        "rate": 0,
+        "loop": false,
+        "bursts": [
+          {
+            "time": 0,
+            "count": 14
+          }
+        ]
+      },
+      "motion": {
+        "lifetime": [
+          0.6,
+          1.1
+        ],
+        "speed": [
+          0.3,
+          1.1
+        ],
+        "drag": 2
+      },
+      "appearance": {
+        "size": [
+          0.03,
+          0.06
+        ],
+        "spin": [
+          -180,
+          180
+        ],
+        "color": [
+          [
+            0,
+            [
+              1.0,
+              1.0,
+              1.0
+            ]
+          ],
+          [
+            1,
+            [
+              0.5,
+              0.75,
+              1.0
+            ]
+          ]
+        ],
+        "opacity": [
+          [
+            0,
+            1
+          ],
+          [
+            1,
+            0
+          ]
+        ],
+        "emissive_intensity": 2.5
+      },
+      "render": {
+        "texture": "magic_star",
+        "soft_fade": 0
+      }
+    },
+    {
+      "name": "flash",
+      "shape": {
+        "type": "point"
+      },
+      "spawn": {
+        "rate": 0,
+        "loop": false,
+        "bursts": [
+          {
+            "time": 0,
+            "count": 1
+          }
+        ]
+      },
+      "motion": {
+        "lifetime": 0.25,
+        "speed": 0
+      },
+      "appearance": {
+        "size": 0.4,
+        "color": [
+          0.6,
+          0.85,
+          1.0
+        ],
+        "opacity": [
+          [
+            0,
+            1
+          ],
+          [
+            1,
+            0
+          ]
+        ],
+        "emissive_intensity": 2.5,
+        "size_over_life": [
+          [
+            0,
+            0.4
+          ],
+          [
+            1,
+            1.2
+          ]
+        ]
+      },
+      "render": {
+        "texture": "magic_glow",
+        "soft_fade": 0
+      }
+    }
+  ]
+}

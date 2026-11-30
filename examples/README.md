@@ -19,6 +19,11 @@ and common errors.
   clock, then a win scene. Only JSON scenes and Lua scripts. **Needs
   `python3 -I tools/fetch_test_assets.py` first** (it copies Sponza, the sky and the bottle into
   the gitignored `collector/assets/`; run it after `--ktx` to get the KTX2 Sponza).
+- `effects/`: the particle effects showcase (Phase 6c): Sponza with a campfire, torches, chimney
+  smoke, forge sparks, a magic bolt with trail and impact bursts, and rain or snow and wind on
+  keys (R, T, G, F). Effect files in `effects/`, scripts in `scripts/`. **Needs
+  `python3 -I tools/fetch_test_assets.py` first** (copies Sponza and the sky into the gitignored
+  `effects/assets/`).
 
 ## Test assets (not in the repository)
 

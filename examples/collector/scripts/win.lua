@@ -1,4 +1,4 @@
--- Win scene: a slow, calm sweep along the atrium and the final time. R or gamepad A
+-- Win scene: a slow, calm sweep along the atrium, magic bursts and the final time. R or gamepad A
 -- (south) plays again. Properties: turn_degrees_per_second, sway.
 -- scene.data() holds what game.lua passed to scene.load: final_time and bottles.
 
@@ -9,6 +9,13 @@ function on_start(self)
   self.result = scene.data()
   self.base_yaw = self.entity:rotation().y
   self.base = self.entity:position()
+  -- Magic bursts over the atrium: a first volley, then one every second or so.
+  local function burst()
+    local at = vec3(random.range(-4.5, 1), random.range(1.3, 3.2), random.range(-2.2, 2.2))
+    effects.spawn("effects/win_magic.json", at, { scale = 1.6, tint = vec3(random.range(0.6, 1), random.range(0.6, 1), 1) })
+  end
+  for i = 0, 3 do timer.after(0.2 + i * 0.3, burst) end
+  timer.every(1.1, burst)
 end
 
 function on_update(self, dt)
