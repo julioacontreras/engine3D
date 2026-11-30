@@ -85,6 +85,13 @@ public:
     virtual void set_compute_pipeline(ComputePipelineHandle pipeline) = 0;
     // Dispatches thread groups (not threads); the group size is the pipeline's.
     virtual void dispatch(std::uint32_t groups_x, std::uint32_t groups_y = 1, std::uint32_t groups_z = 1) = 0;
+    // Dispatch whose thread group counts (3 x uint32: x, y, z) the GPU reads from `args` at
+    // `offset` (a multiple of 4), e.g. written by an earlier compute pass. `args` needs
+    // BufferUsage::Indirect and, when a shader wrote it, a buffer_barrier() ShaderWrite ->
+    // IndirectArgument first. Metal: dispatchThreadgroupsWithIndirectBuffer:
+    // indirectBufferOffset:threadsPerThreadgroup:. Vulkan: vkCmdDispatchIndirect
+    // (VkDispatchIndirectCommand has the same layout).
+    virtual void dispatch_indirect(BufferHandle args, std::size_t offset) = 0;
 
     // Fills mips 1..n-1 of every layer from mip 0 with a box filter. Outside passes; the
     // texture must be in CopyDst state and is left in CopyDst state.

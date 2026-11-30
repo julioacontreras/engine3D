@@ -42,6 +42,9 @@ Renderer::GraphKey Renderer::graph_key() const {
     k.gpu_cull = settings_.gpu_culling && !models_.empty();
     k.occlusion = k.gpu_cull && settings_.occlusion_culling;
     k.contact = settings_.contact_shadows && settings_.shadows && !models_.empty();
+    k.particles = particles_.has_effects();
+    k.particle_distortion = k.particles && particles_.uses_distortion();
+    k.particle_occlusion = k.particles && particles_.uses_occlusion_map();
     return k;
 }
 
@@ -156,6 +159,23 @@ bool Renderer::build_frame_graph() {
         rg_fog_prev_ = g.import_texture("Fog scattering (previous)", S::ShaderRead, S::ShaderRead);
         fog_integrated = g.create_texture("Fog integrated", fog_volume_.volume_desc());
     }
+    // Particles: the top-down occlusion map persists (re-rendered at a low frequency); the
+    // scene color copy is the heat haze's source.
+    rg_particle_occlusion_ = RenderGraph::kInvalid;
+    Id particle_copy = RenderGraph::kInvalid;
+    if (key.particle_occlusion) {
+        rg_particle_occlusion_ = g.import_texture("Particle occlusion map", S::ShaderRead, S::ShaderRead);
+    }
+    Id particle_reactive = RenderGraph::kInvalid;
+    if (key.particles) {
+        particle_reactive = g.create_texture("Particle reactive mask (TAA)",
+                                             texture_2d(render_width_, render_height_, ParticleSystem::kReactiveFormat,
+                                                        U::RenderTarget | U::Sampled));
+    }
+    if (key.particle_distortion) {
+        particle_copy = g.create_texture("Scene color copy (distortion)",
+                                         texture_2d(render_width_, render_height_, hdr_format_, U::RenderTarget | U::Sampled));
+    }
     Id sky_view = RenderGraph::kInvalid;
     if (key.atmosphere) {
         rhi::TextureDesc d = texture_2d(Atmosphere::kSkyViewWidth, Atmosphere::kSkyViewHeight, rhi::Format::RGBA16Float,
@@ -172,6 +192,10 @@ bool Renderer::build_frame_graph() {
     for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
         const P p = g.add_pass("Shadow cascade", [this, c](rhi::CommandList& cmd) { record_shadow_cascade(cmd, c); });
         g.write(p, shadow, S::DepthWrite);
+    }
+    if (key.particle_occlusion) {
+        const P p = g.add_pass("Particle occlusion map", [this](rhi::CommandList& cmd) { record_particle_occlusion(cmd); });
+        g.write(p, rg_particle_occlusion_, S::DepthWrite);
     }
     {
         const P p = g.add_pass("Depth prepass", [this](rhi::CommandList& cmd) { record_depth_prepass(cmd); });
@@ -196,6 +220,15 @@ bool Renderer::build_frame_graph() {
         const P p = g.add_pass("Contact shadows", [this](rhi::CommandList& cmd) { record_contact_shadows(cmd); });
         g.read(p, depth, S::DepthRead);
         g.write(p, contact, S::ShaderWrite);
+    }
+    if (key.particles) {
+        // Spawn, simulate (collision against this frame's depth, lighting through this
+        // frame's cascades), sort; writes the particle buffers and indirect draws (side effect).
+        const P p = g.add_pass("Particle simulation", [this](rhi::CommandList& cmd) { record_particle_simulation(cmd); },
+                               true);
+        g.read(p, depth, S::DepthRead);
+        g.read(p, shadow, S::ShaderRead);
+        if (key.particle_occlusion) g.read(p, rg_particle_occlusion_, S::ShaderRead);
     }
     if (key.atmosphere) {
         const P p = g.add_pass("Atmosphere sky-view LUT", [this](rhi::CommandList& cmd) {
@@ -290,12 +323,33 @@ bool Renderer::build_frame_graph() {
         if (key.fog) g.read(p, fog_integrated, S::ShaderRead);
         g.write(p, hdr, S::RenderTarget);  // blends onto (loads) the forward result
     }
+    if (key.particles) {
+        // After the opaque scene and its reflections, before TAA / upscaling (particles are
+        // anti-aliased and upscaled with the scene; they write no motion vectors).
+        if (key.particle_distortion) {
+            const P p = g.add_pass("Scene color copy (distortion)",
+                                   [this](rhi::CommandList& cmd) { particles_.record_copy(cmd, hdr_color_, particle_copy_); });
+            g.read(p, hdr, S::ShaderRead);
+            g.write(p, particle_copy, S::RenderTarget);
+        }
+        const P p = g.add_pass("Particles", [this](rhi::CommandList& cmd) {
+            particles_.record_draw(cmd, frame_alloc_, hdr_color_, particle_reactive_, depth_, fog_volume_texture(),
+                                   particle_copy_,
+                                   linear_clamp_, kTimingParticleDraw);
+        });
+        g.write(p, hdr, S::RenderTarget);  // blends onto (loads) the scene
+        g.write(p, particle_reactive, S::RenderTarget);
+        g.read(p, depth, S::DepthRead);    // sampled: soft particles and the depth test
+        if (key.fog) g.read(p, fog_integrated, S::ShaderRead);
+        if (key.particle_distortion) g.read(p, particle_copy, S::ShaderRead);
+    }
     if (key.aa == AaMode::Taa) {
         const P p = g.add_pass("TAA", [this](rhi::CommandList& cmd) { record_taa(cmd); });
         g.read(p, hdr, S::ShaderRead);
         g.read(p, rg_taa_prev_, S::ShaderRead);
         g.read(p, motion, S::ShaderRead);
         g.read(p, depth, S::DepthRead);
+        if (key.particles) g.read(p, particle_reactive, S::ShaderRead);
         g.write(p, rg_taa_out_, S::RenderTarget);
     } else if (key.aa == AaMode::Upscaler) {
         P p = g.add_pass("Exposure", [this](rhi::CommandList& cmd) { record_exposure(cmd); });
@@ -355,6 +409,9 @@ bool Renderer::build_frame_graph() {
         cull_hiz_levels_[m] = g.texture(cull_hiz_levels[m]);
     }
     contact_shadows_ = key.contact ? g.texture(contact) : rhi::TextureHandle{};
+    particle_copy_ = key.particle_distortion ? g.texture(particle_copy) : rhi::TextureHandle{};
+    particle_reactive_ = key.particles ? g.texture(particle_reactive) : rhi::TextureHandle{};
+    if (key.particle_occlusion) g.bind(rg_particle_occlusion_, particles_.occlusion_map());
     ssao_depth_ = key.ssao ? g.texture(ssao_depth) : rhi::TextureHandle{};
     ssao_raw_ = key.ssao ? g.texture(ssao_raw) : rhi::TextureHandle{};
     ssao_blurred_ = key.ssao ? g.texture(ssao_blurred) : rhi::TextureHandle{};
@@ -576,6 +633,8 @@ void Renderer::record_taa(rhi::CommandList& cmd) {
         cmd.set_texture(1, previous);
         cmd.set_texture(2, motion_);
         cmd.set_texture(3, depth_);
+        cmd.set_texture(4, graph_built_.particles && particle_reactive_.valid() ? particle_reactive_
+                                                                                 : particles_.black_texture());
         cmd.set_sampler(0, linear_clamp_);
         cmd.draw(3);
     }

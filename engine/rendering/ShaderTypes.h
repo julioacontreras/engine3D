@@ -146,6 +146,61 @@ struct ContactShadowParams {
     glm::vec4 size;    // xy internal resolution, zw reciprocal
 };
 
+// ---- Particles (Phase 6c; shaders/include/particle_common.slang, README "Particles") ---------
+// One emitter description in the persistent table (ParticleSystem::set_effects), 16 float4.
+struct ParticleEmitterDesc {
+    glm::vec4 shape;       // x type (fx::EmitterShape), y radius, z thickness, w cone half angle (rad)
+    glm::vec4 box;         // xyz box half extents, w local space (0/1)
+    glm::vec4 offset;      // xyz local shape offset, w inherit velocity
+    glm::vec4 velocity;    // xyz local start velocity, w unused
+    glm::vec4 speed_life;  // x speed min, y speed max, z lifetime min, w lifetime max
+    glm::vec4 size_rot;    // x size min, y size max, z rotation min (rad), w rotation max
+    glm::vec4 motion;      // x spin min (rad/s), y spin max, z gravity (m/s^2 down), w drag (1/s)
+    glm::vec4 accel;       // xyz acceleration (world), w wind influence
+    glm::vec4 turbulence;  // x strength, y frequency, z speed, w color variation
+    glm::vec4 render;      // x mode, y blend, z texture (fx::BuiltinTexture), w soft fade (m)
+    glm::vec4 flipbook;    // x columns, y rows, z frame count, w frame rate (0 = over lifetime)
+    glm::vec4 flipbook2;   // x random start, y blend frames, z stretch (s), w camera fade (m)
+    glm::vec4 lighting;    // x lit, y wrap, z translucency, w emissive intensity
+    glm::vec4 collision;   // x mode, y bounce, z friction, w kill on hit
+    glm::vec4 volume;      // xyz camera volume half extents (0 = no volume), w height offset
+    glm::vec4 misc;        // x distortion, y texture rgb holds normals, z ribbon width, w ribbon lifetime
+};
+
+// One emitter instance this frame (per-frame ring, indexed by emitter slot).
+struct ParticleEmitter {
+    glm::mat4 world;
+    glm::vec4 previous;   // xyz last frame's origin, w size scale (largest axis scale of world)
+    glm::vec4 velocity;   // xyz emitter velocity (m/s), w intensity
+    glm::vec4 tint;       // rgb color multiplier, a opacity multiplier
+    glm::uvec4 info;      // x description slot, y particles to spawn, z spawn sequence base, w draw-list offset
+    glm::uvec4 info2;     // x budget, y splash target slot (~0 = none), z splash count, w flags
+};
+
+// Simulation parameters (b1 of particle_sim.slang).
+struct ParticleSimParams {
+    glm::mat4 occlusion_view_proj;  // top-down occlusion map (height map collision, roofs)
+    glm::vec4 camera;      // xyz camera position, w dt (s)
+    glm::vec4 wind;        // xyz wind (m/s), w time (s, wrapped to an hour)
+    glm::uvec4 counts;     // x pool size, y alive list read this frame (0/1), z emitter slots, w sort count
+    glm::uvec4 counts2;    // x ribbon count, y spawn list count, z frame index, w flags (1 occlusion map valid)
+    glm::vec4 depth;       // xy render size, z proj[2][2], w proj[3][2] (view depth = w / (d + z))
+    glm::vec4 occlusion;   // x map bottom (m), y map top (m), z resolution, w unused
+    glm::vec4 forward;     // xyz camera forward, w sort distance range (m)
+};
+
+// Rendering parameters (b1 of particle_render.slang).
+struct ParticleRenderParams {
+    glm::vec4 depth;       // xy render size, z proj[2][2], w proj[3][2]
+    glm::vec4 camera_right;  // xyz (world), w near plane
+    glm::vec4 camera_up;     // xyz (world), w distortion on
+    glm::vec4 camera_forward;  // xyz (world), w time (s)
+};
+
+static_assert(sizeof(ParticleEmitterDesc) == 256);
+static_assert(sizeof(ParticleEmitter) == 144);
+static_assert(sizeof(ParticleSimParams) % 16 == 0);
+
 static_assert(sizeof(CullObject) == 32);
 static_assert(sizeof(CullData) % 16 == 0);
 static_assert(sizeof(FrameData) % 16 == 0);

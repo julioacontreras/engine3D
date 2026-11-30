@@ -7,7 +7,7 @@ temporal upscaling, bloom, shader hot reloading), Phase 5 rendering step (asynch
 upload: staging ring, background queue, IBL precomputation in bands), Phase 6a (render graph,
 physics debug lines, atmosphere and procedural sky, volumetric fog, screen-space
 reflections), Phase 6b (GPU-driven instanced draws with two-phase occlusion culling, LODs,
-cascade cache, contact shadows). Build wiring is in
+cascade cache, contact shadows), Phase 6c (GPU particles and visual effects, see "Particles"). Build wiring is in
 `engine/CMakeLists.txt`.
 
 ## Layout
@@ -1033,6 +1033,148 @@ instance of 103 items, so instancing cannot help there; GPU and CPU paths cost a
 same. Contact shadows cost 1-2.2 ms at these lowered clocks: the first lever if a scene runs
 short (half resolution or 8 steps). Image vs baseline (Sponza, TAA): mean difference 0.12
 levels, p99 3 levels; stress: 0.19 / 4 (LOD + contact shadows).
+
+## Particles (Phase 6c)
+
+Files: `ParticleEffect.h` (data model, pure helpers; no GPU types), `ParticleLibrary.h/.cpp`
+(built-in effects), `ParticleSystem.h`, `ParticleSystem.cpp` (resources, registration),
+`ParticleSystemFrame.cpp` (per frame), `RendererParticles.cpp` (renderer glue, top-down
+occlusion map), `shaders/particle_sim.slang`, `particle_render.slang`,
+`particle_textures.slang`, `shaders/include/particle_common.slang`. TEMPORARY:
+`ParticleTestHook.h/.cpp` (see below).
+
+### Interface for the effect files, the scene component and Lua (engine-tooling)
+
+Everything the scene runtime fills is plain data in `ParticleEffect.h` and `RenderWorld.h`:
+
+- `fx::EffectDesc { name; std::vector<fx::EmitterDesc> emitters (<= 8); fx::LightDesc light; }`.
+  `fx::EmitterDesc` = `ShapeDesc` (Point, Sphere, Hemisphere, Cone, Box, Disc; radius,
+  thickness, cone angle, box half extents, offset), `SpawnDesc` (rate/s, bursts
+  `{time, count, cycles (0 = forever), interval}`, duration, loop, start_delay,
+  max_particles), `MotionDesc` (lifetime and speed ranges, local start velocity,
+  inherit_velocity, gravity in g, world acceleration, drag 1/s, wind 0..1, curl-noise
+  turbulence strength/frequency/speed), `AppearanceDesc` (start size/rotation/spin ranges in
+  m and degrees; curves over normalized age: `color` (Gradient, linear, HDR allowed),
+  `opacity`, `size` (x start size), `rotation` (degrees added), `emissive` (x
+  `emissive_intensity` for unlit, x `emission` for lit); `color_variation`), `RenderDesc`
+  (mode Billboard / Stretched / Ribbon; blend Additive / Alpha / Premultiplied;
+  `fx::BuiltinTexture`; flipbook columns/rows/frames, frame_rate (0 = once over the
+  lifetime), random_start, blend_frames; stretch; soft_fade and camera_fade in m; lighting
+  Unlit / Lit with lit_wrap and lit_translucency; distortion; sort; draw_order),
+  `RibbonDesc` (points/s, width, lifetime, min_distance), `CollisionDesc` (None, Depth,
+  HeightMap; bounce, friction, kill, splash_emitter index + splash_count),
+  `CameraVolumeDesc` (weather around the camera), `local_space`.
+  Curves: `fx::Curve::from({{t, v}, ...})` (<= 8 keys), `fx::Gradient::from({{t, {r,g,b}}, ...})`.
+  Built-in flipbook textures (Smoke, Fire) always use their own 4 x 4 layout.
+- `fx::builtin_effect(name)` / `fx::builtin_effect_names()`: fire, smoke, rain, snow, sparks,
+  dust_motes, magic_orb, magic_impact. A JSON file can start from one of these.
+- Registration: `SceneRenderAssets::effects` (`RenderEffectAsset {id, name, version,
+  shared_ptr<const fx::EffectDesc> desc}`), uploaded with the scene (commit_scene_upload
+  writes the descriptions into a persistent table; unchanged (id, name, version, desc)
+  entries keep their slots, changed ones get new slots and the old are freed after the
+  frames in flight). Every effect an instance may reference must be listed: spawning at
+  runtime then creates nothing (no pipeline, buffer or texture).
+- Per frame: `RenderWorld::effects` (`RenderEffectInstance {id (stable, unique, != 0),
+  effect, world, playing, play_generation (change = restart the timeline), rate_scale
+  (rain/snow intensity), tint (rgb, a = opacity), intensity (emission and light), emit (extra
+  particles this frame, Lua e:emit(n))}`) and `RenderWorld::wind`. An instance that
+  disappears stops spawning; its particles live out their lifetime.
+- `fx::effect_total_duration(desc)`: when a one-shot instance can be removed (CPU, no readback).
+- `fx::advance_spawn`, `fx::flipbook_frame`, `fx::allocate_budgets`, `fx::bake` are the
+  CPU halves of what the GPU does (unit tested in `tests/rendering/ParticleTests.cpp`).
+
+### GPU simulation
+
+One pool (default 262144 particles, 64 B each, 20 MB with the lists; `ENGINE_PARTICLE_POOL`),
+a dead list, two alive lists (ping-pong), per emitter instance ("slot", up to 1024) a draw
+range of the pool and an indirect draw (`DrawIndexedIndirectArgs`, a 6-index quad, one
+instance per particle). Budgets: every slot asks for its `max_particles`; when the sum
+exceeds the pool they are scaled down proportionally (`fx::allocate_budgets`); the GPU also
+refuses spawns past a slot's budget or when the dead list is empty (counted as dropped).
+Spawn counts are computed on the CPU (deterministic clocks; seeds from the spawn sequence),
+so the GPU never decides how many particles an emitter makes. Per frame, each its own
+compute pass: begin, emit (pop dead, init, append to the input list), arguments (the
+simulate dispatch size; new RHI call `CommandList::dispatch_indirect`), simulate (age,
+gravity, acceleration, drag, wind, curl noise; collision against this frame's depth or the
+height map with bounce, friction, kill and queued splash requests; lighting of lit
+emitters; survivors into the output list and their slot's draw range), splash (pops only:
+no concurrent push/pop on the dead list), finish (draw arguments, per-slot counts,
+statistics into a Readback buffer read 3 frames later), sort, ribbons. Nothing is allocated
+and no pipeline is created per frame; per-frame data goes through two Upload rings
+(emitter records, lists).
+
+### Rendering and ordering
+
+Graph: "Particle occlusion map" (after the shadows; only re-rendered when needed),
+"Particle simulation" (after the depth prepass, reads depth, cascades, occlusion map),
+then after the opaque scene and SSR composite: "Scene color copy (distortion)" and
+"Particles" (HDR color, loaded; TAA reactive mask, cleared), then TAA / upscaling, bloom,
+tone mapping. Particles are anti-aliased and upscaled with the scene, and their HDR values
+feed bloom (emissive > 1).
+
+- One blend state (One, OneMinusSrcAlpha) serves all modes: additive writes alpha 0, alpha
+  and premultiplied write their coverage.
+- Ordering: emitter instances are drawn far to near by instance origin (weather volumes
+  last), `draw_order` within an effect; inside an alpha/premultiplied emitter the GPU sorts
+  the draw range back to front (bitonic sort in threadgroup memory, up to 4096 particles per
+  emitter; past that the rest is drawn unsorted). Additive emitters are never sorted.
+  Chosen over weighted-blended OIT: smoke needs real back-to-front compositing to stay
+  dense and lit, and emitters rarely exceed 4096 particles; OIT would also need two extra
+  targets and a resolve every frame. There is no transparent geometry pass yet; when one
+  exists, its objects must be sorted with the effect instances on the CPU (same key).
+- Soft particles: the scene depth is sampled (no depth attachment), so the fade is also the
+  depth test; near-camera fade too.
+- Lit: per particle in the simulation (sun visibility through the cascades with two
+  comparison taps, sky irradiance up/down/side, punctual lights), per pixel a sphere normal
+  (or the smoke flipbook's normals) with wrap lighting and forward scattering. Effect
+  lights (`fx::LightDesc`, flicker) are added to the frame's punctual lights while slots
+  are free (8 lights in total).
+- Fog: color x T + S of the integrated volume at the particle's depth (additive: x T only).
+- Distortion (heat haze): emitters with `distortion` > 0 draw first and replace the scene
+  behind them with a refracted copy (offsets from the smoke flipbook's normals).
+- Ribbons: a ring of 64 points per ribbon emitter (up to 64 ribbons), added at a rate while
+  the emitter moves, simulated like particles, drawn as 63 camera-facing segments.
+- TAA: particles write no motion vectors; they write a reactive mask (max blend: 1.0 for
+  stretched, 0.8 ribbons, 0.35 billboards, x coverage) that raises TAA's current-frame
+  weight, so rain and sparks do not leave history trails. The temporal upscaler (MetalFX)
+  does not get the mask yet.
+- Weather: `CameraVolumeDesc` spawns anywhere in a box around the camera and wraps
+  particles horizontally; `CollisionMode::HeightMap` kills (rain, with splashes) or rests
+  (snow) particles at the top-down occlusion map: 1024^2 D16 over 64 m around the camera,
+  orthographic from above, rendered with the shadow pipelines when an effect needs it and
+  the camera moved 16 m from its centre, every ~10 s, or after a scene change.
+- Built-in textures: generated by compute at init (two RGBA8 arrays with mips: flipbooks
+  1024^2 x 2 = smoke (normals + density) and fire; sprites 256^2 x 7).
+
+### Debug
+
+Overlay: "Particles alive / pool | effects, emitters | dropped" (GPU counts 2-3 frames old),
+GPU groups "particle sim" and "particles"; Rendering window: "Particles" (off: nothing
+spawns or draws) and "Emitter gizmos" (shapes and weather volumes as lines; also
+`ENGINE_PARTICLE_GIZMOS=1`). `ENGINE_PARTICLE_LOG=1` logs per-emitter GPU counts every 120
+frames. `ENGINE_SUN_ELEVATION_OFFSET` / `ENGINE_SUN_AZIMUTH_OFFSET` (degrees) steer the sun.
+
+TEMPORARY test hook (remove when the scene component and Lua API exist):
+`ENGINE_TEST_EFFECTS="fire@x,y,z;smoke@..;sparks@..;dust_motes@..;magic@..;rain;snow"`,
+`ENGINE_TEST_WIND="x,y,z"`, `ENGINE_TEST_RATE=k` (ParticleTestHook.h).
+
+GPU timing: the simulation is timed on its "finish" pass; the optional sort and ribbon
+passes after it are untimed (charged to the next timed group). A counter sample on the
+ribbon encoder cost a real 5.5 ms of GPU time on the M3 Pro whenever two effect lights were
+active (fire + magic orb: 20.9 ms -> 15.7 ms GPU frame after moving the sample). Cause not
+understood; keep timing samples off tiny compute encoders that end a group of passes.
+
+### Vulkan mapping
+
+`dispatch_indirect` = vkCmdDispatchIndirect; the buffer barriers recorded around the passes
+(counters ShaderWrite <-> IndirectArgument, lists and pool ShaderWrite -> ShaderRead) are
+the ones Vulkan needs; Metal tracks them. Threadgroup memory of the sort: 16 KB.
+
+### Not done
+
+Mesh-surface emission; collision against physics shapes; custom flipbooks from PNG/KTX2;
+per-effect GPU timing in the overlay (only totals); reactive mask for MetalFX; warm-up does
+not draw a particle (pipelines are created at init, but their first GPU use is in the loop).
 
 ## Shaders
 

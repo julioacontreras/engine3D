@@ -42,6 +42,8 @@
 #include "rendering/DrawCulling.h"
 #include "assets/TextureLoader.h"
 #include "rendering/Environment.h"
+#include "rendering/ParticleSystem.h"
+#include "rendering/ParticleTestHook.h"
 #include "rendering/RenderGraph.h"
 #include "rendering/ScreenSpaceReflections.h"
 #include "rendering/RenderWorld.h"
@@ -341,6 +343,9 @@ private:
         bool gpu_cull = false;     // GPU culling passes (phase 1 before the shadows)
         bool occlusion = false;    // two-phase occlusion culling (Hi-Z, phase 2, second prepass)
         bool contact = false;      // contact shadow pass
+        bool particles = false;           // particle simulation and draw passes
+        bool particle_distortion = false;  // scene color copy for the heat haze
+        bool particle_occlusion = false;   // top-down occlusion map pass
         friend bool operator==(const GraphKey&, const GraphKey&) = default;
     };
     GraphKey graph_key() const;
@@ -607,6 +612,24 @@ private:
     std::uint32_t light_count_ = 0;
     bool warned_lights_ = false;
 
+    // ---- Particles (Phase 6c; README "Particles", RendererParticles.cpp) -----------------------
+    ParticleSystem particles_;
+    ParticleTestHook particle_test_;  // TEMPORARY: ENGINE_TEST_EFFECTS (ParticleTestHook.h)
+    std::vector<RenderEffectInstance> particle_test_instances_;
+    std::vector<DebugLine> particle_lines_;  // physics lines + emitter gizmos when both are on
+    float particle_time_ = 0.0f;
+    rhi::TextureHandle particle_copy_;      // graph transient (distortion)
+    rhi::TextureHandle particle_reactive_;  // graph transient: TAA reactive mask
+    RenderGraph::ResourceId rg_particle_occlusion_ = RenderGraph::kInvalid;
+    // Top-down occlusion map draw: every object, entries per batch (Upload ring, per frame).
+    UniformRing occlusion_entry_ring_;
+    UniformRing::Allocation occlusion_entries_;
+    std::vector<std::uint32_t> occlusion_counts_, occlusion_first_;
+    void update_particles(const RenderWorld& world, float dt);
+    void prepare_particles();
+    void record_particle_occlusion(rhi::CommandList& cmd);
+    void record_particle_simulation(rhi::CommandList& cmd);
+
     // ---- GPU pass timing ----------------------------------------------------------------------
     // Timing slots: one per shadow cascade, then the other passes. Only the last pass of a
     // multi-pass group is timed: exclusive accounting charges it the untimed passes before it.
@@ -623,9 +646,11 @@ private:
     static constexpr std::uint32_t kTimingCull2 = kShadowCascades + 9;   // Hi-Z + phase 2
     static constexpr std::uint32_t kTimingDepth2 = kShadowCascades + 10;  // second depth prepass
     static constexpr std::uint32_t kTimingContact = kShadowCascades + 11;
+    static constexpr std::uint32_t kTimingParticleSim = kShadowCascades + 12;   // simulation (all dispatches)
+    static constexpr std::uint32_t kTimingParticleDraw = kShadowCascades + 13;  // copy + draws
     // shadows, depth, SSAO, forward, resolve, bloom, output, volumetrics (sky-view LUT + fog), SSR,
-    // culling (GPU culling + Hi-Z), contact shadows
-    static constexpr std::size_t kPassGroups = 11;
+    // culling (GPU culling + Hi-Z), contact shadows, particle simulation, particle draws
+    static constexpr std::size_t kPassGroups = 13;
     std::array<double, kPassGroups> pass_sum_ms_{};
     std::uint32_t pass_frames_ = 0;
     std::array<float, kPassGroups> pass_smoothed_ms_{};  // overlay: moving average (~0.5 s)

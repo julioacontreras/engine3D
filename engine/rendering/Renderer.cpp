@@ -174,6 +174,13 @@ void apply_environment_overrides(RenderSettings& rs, StartupSettings& s) {
         rs.camera_motion_test = true;
         ENGINE_LOG_INFO("ENGINE_CAMERA_MOTION=1 (development override): camera orbits slowly");
     }
+    // Sun offsets in degrees (the overlay's "Sun elevation / azimuth offset"), for light tests.
+    if (const char* e = std::getenv("ENGINE_SUN_ELEVATION_OFFSET"); e != nullptr) {
+        rs.sun_elevation_offset = std::clamp(std::strtof(e, nullptr), -60.0f, 60.0f);
+    }
+    if (const char* a = std::getenv("ENGINE_SUN_AZIMUTH_OFFSET"); a != nullptr) {
+        rs.sun_azimuth_offset = std::clamp(std::strtof(a, nullptr), -180.0f, 180.0f);
+    }
 }
 
 constexpr float kMinRenderScale = 0.34f;  // MetalFX supports up to 3x per axis
@@ -253,6 +260,24 @@ bool Renderer::init(Window& window, const RendererDesc& desc) {
     if (!atmosphere_.init(*device_, pipelines_, hdr_format_, motion_format_, depth_format_)) return false;
     if (!fog_volume_.init(*device_, pipelines_)) return false;
     if (!ssr_.init(*device_, pipelines_, hdr_format_)) return false;
+    {
+        // Particles (README "Particles"): pool, pipelines and built-in textures, all at init.
+        std::uint32_t pool = ParticleSystem::kDefaultPoolSize;
+        if (const char* p = std::getenv("ENGINE_PARTICLE_POOL"); p != nullptr) {
+            pool = static_cast<std::uint32_t>(std::max(std::atoi(p), 0));
+            ENGINE_LOG_INFO("ENGINE_PARTICLE_POOL={} (development override)", pool);
+        }
+        if (!particles_.init(*device_, pipelines_, hdr_format_, pool)) return false;
+        if (!occlusion_entry_ring_.init(*device_, 64 * 1024, "Particle occlusion map entries",
+                                        rhi::BufferUsage::Storage)) {
+            return false;
+        }
+        particle_test_.init();  // TEMPORARY: ENGINE_TEST_EFFECTS (ParticleTestHook.h)
+        particle_test_instances_.reserve(64);
+        if (const char* g = std::getenv("ENGINE_PARTICLE_GIZMOS"); g != nullptr && g[0] == '1') {
+            settings_.particle_gizmos = true;
+        }
+    }
     if (!create_default_textures()) return false;
     if (!uploads_.init(*device_, kStagingRingBytes)) return false;
     if (!ibl_.create(*device_)) return false;
@@ -314,6 +339,8 @@ void Renderer::shutdown() {
     atmosphere_.shutdown(*device_);
     fog_volume_.shutdown(*device_);
     ssr_.shutdown(*device_);
+    particles_.shutdown(*device_);
+    occlusion_entry_ring_.shutdown(*device_);
     ibl_.destroy(*device_);
     for (GpuModel& m : models_) unload_model(m);
     models_.clear();
@@ -1275,6 +1302,11 @@ void Renderer::commit_scene_upload() {
     }
     update_model_labels();
     rebuild_batches();
+    // Particle effects: descriptions into the effect table (the built-in test effects too).
+    particles_.set_effects(assets.effects, particle_test_.assets());
+    particles_.invalidate_occlusion();
+    occlusion_counts_.assign(batch_info_.size(), 0u);
+    occlusion_first_.assign(batch_info_.size(), 0u);
 
     settings_.exposure_ev = assets.environment.exposure_ev;
     history_valid_ = false;
@@ -1528,6 +1560,13 @@ void Renderer::apply_world(const RenderWorld& world, const Input& input, float d
         view_.near_plane = camera_.near_plane();
         view_.far_plane = 0.0f;
     }
+    // Particles: instances, spawn clocks and the effects' lights (into the free light slots).
+    update_particles(world, dt);
+    for (const ParticleSystem::EffectLight& l : particles_.lights()) {
+        if (light_count_ >= gpu::kMaxLights) break;
+        lights_[light_count_++] = make_gpu_light(l.position, glm::vec3(0.0f, -1.0f, 0.0f), l.color, l.range, false,
+                                                 0.0f, 0.785398f);
+    }
 }
 
 void Renderer::resize(std::uint32_t width, std::uint32_t height, float content_scale) {
@@ -1560,11 +1599,13 @@ void Renderer::update_pass_timings() {
     const std::array<double, kPassGroups> groups = {
         shadows_valid ? shadows : -1.0, sum(ms[kTimingDepth], ms[kTimingDepth2]), ms[kTimingSsao], ms[kTimingForward],
         ms[kTimingResolve],             ms[kTimingBloom], ms[kTimingOutput], ms[kTimingVolumetrics],
-        ms[kTimingSsr],                 sum(ms[kTimingCull1], ms[kTimingCull2]), ms[kTimingContact]};
+        ms[kTimingSsr],                 sum(ms[kTimingCull1], ms[kTimingCull2]), ms[kTimingContact],
+        ms[kTimingParticleSim],         ms[kTimingParticleDraw]};
     const char* resolve = aa_mode_ == AaMode::Taa ? "TAA" : aa_mode_ == AaMode::Upscaler ? "upscale" : "resolve";
     const std::array<const char*, kPassGroups> names = {"shadows", "depth",       "SSAO", "forward",
                                                         resolve,   "bloom",       "output", "volumetrics",
-                                                        "SSR",     "culling",     "contact"};
+                                                        "SSR",     "culling",     "contact",
+                                                        "particle sim", "particles"};
     // The overlay shows a moving average (single frames vary with the GPU's clock). A
     // negative value means the pass was not measured: Metal samples stage boundaries, so a
     // render pass without draws (an empty scene's depth prepass, empty shadow cascades)
@@ -1593,11 +1634,11 @@ GpuTimeSummary Renderer::take_gpu_summary() {
         const double n = pass_frames_;
         ENGINE_LOG_DEBUG("GPU passes (avg of {} frames): shadows {:.2f}, depth {:.2f}, SSAO {:.2f}, forward {:.2f}, "
                          "{} {:.2f}, bloom {:.2f}, output {:.2f}, volumetrics {:.2f}, SSR {:.2f}, culling {:.2f}, "
-                         "contact {:.2f} ms",
+                         "contact {:.2f}, particle sim {:.2f}, particles {:.2f} ms",
                          pass_frames_, pass_sum_ms_[0] / n, pass_sum_ms_[1] / n, pass_sum_ms_[2] / n,
                          pass_sum_ms_[3] / n, overlay_info_.pass_names[4], pass_sum_ms_[4] / n, pass_sum_ms_[5] / n,
                          pass_sum_ms_[6] / n, pass_sum_ms_[7] / n, pass_sum_ms_[8] / n, pass_sum_ms_[9] / n,
-                         pass_sum_ms_[10] / n);
+                         pass_sum_ms_[10] / n, pass_sum_ms_[11] / n, pass_sum_ms_[12] / n);
         ENGINE_LOG_DEBUG("Draws (last frame, culling {}): main {} draws / {} instances / {} triangles, shadows {} draws "
                          "/ {} instances, {} cull objects",
                          overlay_info_.culling, overlay_info_.draws, overlay_info_.instances, overlay_info_.triangles,
@@ -1721,6 +1762,7 @@ void Renderer::update_frame_data(float aspect) {
         shadow_allocs_[c] = uniforms_.push(gpu::ShadowPassData{cascades_.view_proj[c]});
     }
     build_draw_lists();
+    prepare_particles();
 }
 
 void Renderer::ensure_instance_capacity(std::size_t count) {
@@ -1863,7 +1905,21 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
     entry_ring_.begin_frame(device_->frame_index());
     args_ring_.begin_frame(device_->frame_index());
     overlay_.prepare(device_->frame_index(), uniforms_);
-    debug_lines_.prepare(*device_, device_->frame_index(), world.debug_lines);
+    {
+        // Physics view lines, plus the particle emitter gizmos when that debug view is on.
+        std::span<const DebugLine> lines = world.debug_lines;
+        const std::span<const DebugLine> gizmos = particles_.debug_lines();
+        if (!gizmos.empty()) {
+            if (lines.empty()) {
+                lines = gizmos;
+            } else {
+                particle_lines_.assign(lines.begin(), lines.end());  // debug views only
+                particle_lines_.insert(particle_lines_.end(), gizmos.begin(), gizmos.end());
+                lines = particle_lines_;
+            }
+        }
+        debug_lines_.prepare(*device_, device_->frame_index(), lines);
+    }
 
     const std::uint32_t width = device_->swapchain_width(), height = device_->swapchain_height();
     if (width != output_width_ || height != output_height_ || settings_.anti_aliasing != applied_aa_ ||

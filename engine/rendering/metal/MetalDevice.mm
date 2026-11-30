@@ -264,6 +264,7 @@ public:
     void end_compute_pass() override;
     void set_compute_pipeline(ComputePipelineHandle pipeline) override;
     void dispatch(std::uint32_t x, std::uint32_t y, std::uint32_t z) override;
+    void dispatch_indirect(BufferHandle args, std::size_t offset) override;
     void generate_mips(TextureHandle texture) override;
     void draw(std::uint32_t vertex_count, std::uint32_t instance_count, std::uint32_t first_vertex,
               std::uint32_t first_instance) override;
@@ -743,6 +744,14 @@ void MetalCommandList::set_compute_pipeline(ComputePipelineHandle handle) {
 void MetalCommandList::dispatch(std::uint32_t x, std::uint32_t y, std::uint32_t z) {
     if (compute_ == nil || compute_pipeline_ == nullptr) return;
     [compute_ dispatchThreadgroups:MTLSizeMake(x, y, z) threadsPerThreadgroup:compute_pipeline_->thread_group_size];
+}
+
+void MetalCommandList::dispatch_indirect(BufferHandle args, std::size_t offset) {
+    const MetalBuffer* b = device_.buffer(args);
+    if (compute_ == nil || compute_pipeline_ == nullptr || b == nullptr) return;
+    [compute_ dispatchThreadgroupsWithIndirectBuffer:b->buffer
+                                indirectBufferOffset:offset
+                               threadsPerThreadgroup:compute_pipeline_->thread_group_size];
 }
 
 void MetalCommandList::generate_mips(TextureHandle handle) {

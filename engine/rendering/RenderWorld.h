@@ -20,12 +20,14 @@
 #include <filesystem>
 #include <memory>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
 #include <glm/glm.hpp>
 
 #include "physics/DebugLines.h"  // plain data (no physics-library types)
+#include "rendering/ParticleEffect.h"  // plain data (effect descriptions)
 
 namespace engine {
 
@@ -81,9 +83,20 @@ struct RenderEnvironment {
     std::shared_ptr<const EnvironmentData> data;
 };
 
+// A particle effect the scene may spawn (Phase 6c; README "Particles"). Every effect a
+// scene's instances reference must be listed here: effects are uploaded with the scene,
+// so spawning an instance at runtime costs nothing (no pipeline, buffer or texture is made).
+struct RenderEffectAsset {
+    fx::EffectId id = fx::kInvalidEffect;  // what RenderEffectInstance::effect refers to
+    std::string name;            // file path or built-in name (identity, labels)
+    std::uint64_t version = 0;   // a changed description (hot reload) has a new version
+    std::shared_ptr<const fx::EffectDesc> desc;  // null = not loaded (instances are skipped)
+};
+
 struct SceneRenderAssets {
     std::vector<RenderModelAsset> models;  // each model once, however many entities use it
     RenderEnvironment environment;
+    std::vector<RenderEffectAsset> effects;  // each effect once
 };
 
 // One drawn instance of a model (MeshRenderer + Transform).
@@ -120,6 +133,24 @@ struct RenderLight {
     bool casts_shadows = true;
 };
 
+// One playing particle effect this frame (a `particles` component, or an effect spawned
+// from Lua). The renderer keeps the GPU state of an instance (its particles, spawn clock)
+// by `id`: keep the id stable while the instance lives. An instance that disappears from
+// the list stops spawning; its particles live out their lifetimes.
+struct RenderEffectInstance {
+    std::uint64_t id = 0;  // stable and unique per instance (entity id, Lua handle); 0 = invalid
+    fx::EffectId effect = fx::kInvalidEffect;  // SceneRenderAssets::effects id
+    glm::mat4 world{1.0f};  // emitter transform; its scale scales shapes, speeds and sizes
+    bool playing = true;     // false: no new particles (existing ones finish)
+    // Restarts the effect's timeline (bursts fire again) when it changes, and when
+    // `playing` goes from false to true.
+    std::uint32_t play_generation = 0;
+    float rate_scale = 1.0f;    // multiplies every emitter's rate (rain/snow intensity)
+    glm::vec4 tint{1.0f};       // rgb multiplies the color, a the opacity
+    float intensity = 1.0f;     // multiplies emissive intensity and the effect's light
+    std::uint32_t emit = 0;     // extra particles this frame on every non-ribbon emitter (e:emit(n))
+};
+
 struct RenderWorld {
     std::vector<RenderMeshInstance> meshes;
     std::vector<RenderLight> lights;
@@ -135,6 +166,10 @@ struct RenderWorld {
     std::span<const DebugLine> debug_lines;
     bool physics_debug_view = false;
     bool debug_lines_truncated = false;
+    // Particle effects (Phase 6c). `wind`: world-space wind velocity (m/s) that particles
+    // follow by their emitters' `wind` factor (the Phase 9 wind will drive it).
+    std::vector<RenderEffectInstance> effects;
+    glm::vec3 wind{0.0f};
 
     void clear() {  // keeps capacity
         meshes.clear();
@@ -144,6 +179,8 @@ struct RenderWorld {
         debug_lines = {};
         physics_debug_view = false;
         debug_lines_truncated = false;
+        effects.clear();
+        wind = glm::vec3(0.0f);
     }
 };
 
