@@ -76,6 +76,12 @@ struct RendererDesc {
     // Debug overlay (stats and "Rendering" windows) visible at start; F1 toggles it. The
     // game HUD (hud.text) is drawn either way. ENGINE_DEBUG_OVERLAY=0|1 overrides it.
     bool show_debug_overlay = true;
+    // Headless (init_headless): output size in pixels and pixels per point. Scale 2 with
+    // 2560x1440 matches a 1280x720-point window on a Retina display, so the overlay and HUD
+    // are laid out as in a windowed run (the application picks width / 1280).
+    std::uint32_t offscreen_width = 2560;
+    std::uint32_t offscreen_height = 1440;
+    float offscreen_scale = 2.0f;
 };
 
 // Per-second GPU timing summary for the application's frame log.
@@ -93,6 +99,10 @@ public:
     Renderer& operator=(const Renderer&) = delete;
 
     bool init(Window& window, const RendererDesc& desc);
+    // No window: renders into an offscreen swapchain of desc.offscreen_width x height (the
+    // same frame graph; screenshots read it back). Nothing presents, so frames run as fast as
+    // the GPU allows, at most frames-in-flight ahead; vsync is off.
+    bool init_headless(const RendererDesc& desc);
     void shutdown();
 
     // True when presentation waits for the display (vsync): the application's frame
@@ -143,6 +153,8 @@ public:
     GpuTimeSummary take_gpu_summary();
 
 private:
+    bool init_impl(Window* window, const RendererDesc& desc);  // window == nullptr: headless
+
     enum class PassKind : std::uint8_t { Opaque, OpaqueDoubleSided, Masked, MaskedDoubleSided, Count };
 
     // One glTF primitive of a loaded model.

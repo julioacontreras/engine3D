@@ -63,5 +63,27 @@ jobs:
           fi
           echo "No etcdec symbols in the engine binary"
 
+      # Headless smoke test: no window, the GPU renders examples/hello offscreen and the last
+      # frame is saved. The environment map is not in the repository, so the scene falls back
+      # to the built-in sky. Fails if the run fails or the PNG is missing or nearly empty.
+      - name: Headless run and screenshot (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          ./build/Release/engine/engine examples/hello --headless --frames 60 --size 1280x720 --screenshot "$RUNNER_TEMP/hello.png"
+          size=$(stat -f %z "$RUNNER_TEMP/hello.png")
+          echo "Screenshot: $size bytes"
+          if [ "$size" -lt 20000 ]; then
+            echo "::error::The headless screenshot is missing or nearly empty ($size bytes)"
+            exit 1
+          fi
+
+      - name: Upload headless screenshot
+        if: runner.os == 'macOS' && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: headless-hello
+          path: ${{ runner.temp }}/hello.png
+          if-no-files-found: ignore
+
       - name: Run
         run: ./build/Release/engine/engine

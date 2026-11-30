@@ -6,6 +6,8 @@
 //   frame's command buffer; begin_frame() waits for frame N - frames_in_flight.
 // - Swapchain: CAMetalLayer with displaySyncEnabled (vsync) and 3 drawables. The current
 //   drawable's texture lives in a reserved texture slot for the duration of the frame.
+//   Offscreen (headless, SwapchainDesc::native_surface == nullptr): one private render
+//   target per frame in flight takes the drawable's place; nothing is presented.
 // - Bindings: uniform slot N -> [[buffer(N)]], texture slot N -> [[texture(N)]], sampler
 //   slot N -> [[sampler(N)]], bound to both the vertex and fragment stage. Vertex buffer
 //   slot N -> [[buffer(30 - N)]] so it never collides with uniform slots.
@@ -469,6 +471,10 @@ private:
     std::uint32_t swapchain_height_ = 0;
     TextureHandle swapchain_texture_;  // reserved slot, re-pointed at each drawable
     id<CAMetalDrawable> drawable_ = nil;
+    // Offscreen swapchain (no layer): the frame slot's texture stands in for a drawable.
+    bool offscreen_ = false;
+    std::array<id<MTLTexture>, kMaxFramesInFlight> offscreen_textures_{};
+    bool create_offscreen_textures(std::uint32_t width, std::uint32_t height);
 
     // Frames
     MetalCommandList cmd_;
@@ -956,6 +962,7 @@ MetalDevice::~MetalDevice() {
     if (background_submitted_ > 0) wait_background(background_submitted_);
     background_cbs_ = {};
     drawable_ = nil;
+    offscreen_textures_ = {};
     frame_cbs_ = {};
     current_cb_ = nil;
     upscalers_.clear();
@@ -1714,16 +1721,47 @@ GraphicsPipelineHandle MetalDevice::create_graphics_pipeline(const GraphicsPipel
     }
 }
 
-bool MetalDevice::create_swapchain(const SwapchainDesc& desc) {
-    @autoreleasepool {
-        if (desc.native_surface == nullptr) {
-            ENGINE_LOG_ERROR("Metal: swapchain needs a CAMetalLayer");
+bool MetalDevice::create_offscreen_textures(std::uint32_t width, std::uint32_t height) {
+    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:to_mtl_pixel(swapchain_format_)
+                                                                                  width:width
+                                                                                 height:height
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    for (std::uint32_t i = 0; i < frames_in_flight_; ++i) {
+        id<MTLTexture> t = [device_ newTextureWithDescriptor:td];
+        if (t == nil) {
+            ENGINE_LOG_ERROR("Metal: offscreen swapchain texture creation failed ({}x{})", width, height);
             return false;
         }
+        t.label = @"Offscreen swapchain";
+        offscreen_textures_[i] = t;
+    }
+    return true;
+}
+
+bool MetalDevice::create_swapchain(const SwapchainDesc& desc) {
+    @autoreleasepool {
         if (desc.format != Format::BGRA8Srgb && desc.format != Format::BGRA8Unorm &&
             desc.format != Format::RGBA16Float) {
             ENGINE_LOG_ERROR("Metal: unsupported swapchain format {}", format_name(desc.format));
             return false;
+        }
+        if (desc.native_surface == nullptr) {
+            // Headless: render targets of the requested size instead of drawables. Nothing
+            // presents, so nothing paces the loop except the frame slots (frames in flight).
+            if (desc.width == 0 || desc.height == 0) {
+                ENGINE_LOG_ERROR("Metal: an offscreen swapchain needs a size");
+                return false;
+            }
+            offscreen_ = true;
+            swapchain_format_ = desc.format;
+            if (!create_offscreen_textures(desc.width, desc.height)) return false;
+            swapchain_width_ = desc.width;
+            swapchain_height_ = desc.height;
+            ENGINE_LOG_INFO("Metal offscreen swapchain: {}x{} px, {}, {} textures (headless, nothing presented)",
+                            swapchain_width_, swapchain_height_, format_name(desc.format), frames_in_flight_);
+            return true;
         }
         layer_ = (__bridge CAMetalLayer*)desc.native_surface;
         layer_.device = device_;
@@ -1744,6 +1782,18 @@ bool MetalDevice::create_swapchain(const SwapchainDesc& desc) {
 }
 
 void MetalDevice::resize_swapchain(std::uint32_t width, std::uint32_t height, float content_scale) {
+    if (offscreen_) {
+        // Not called in steady state (headless runs have no window to resize). Frames in
+        // flight may still render into the old textures: the command buffers retain them.
+        if (width == 0 || height == 0 || (width == swapchain_width_ && height == swapchain_height_)) return;
+        @autoreleasepool {
+            if (create_offscreen_textures(width, height)) {
+                swapchain_width_ = width;
+                swapchain_height_ = height;
+            }
+        }
+        return;
+    }
     if (layer_ == nil || width == 0 || height == 0) return;
     if (width == swapchain_width_ && height == swapchain_height_ && layer_.contentsScale == content_scale) return;
     layer_.contentsScale = content_scale;
@@ -1767,6 +1817,11 @@ CommandList& MetalDevice::begin_frame() {
         }
         // The command buffer that last used this slot has completed: read its GPU time.
         if (id<MTLCommandBuffer> done = frame_cbs_[frame_index_]; done != nil) {
+            // Headless frames are GPU-bound: the frame event fires at the end of the command
+            // buffer, a few microseconds before Metal marks it completed and sets its GPU
+            // times. Wait for that, or no headless frame would report a GPU time. (With a
+            // window the display wait leaves time for it; not waiting there keeps pacing as is.)
+            if (offscreen_ && done.status < MTLCommandBufferStatusCompleted) [done waitUntilCompleted];
             if (done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime) {
                 last_gpu_ms_ = (done.GPUEndTime - done.GPUStartTime) * 1000.0;
             } else if (done.status == MTLCommandBufferStatusError) {
@@ -1786,11 +1841,16 @@ CommandList& MetalDevice::begin_frame() {
 TextureHandle MetalDevice::acquire_swapchain_texture() {
     @autoreleasepool {
         ENGINE_PROFILE_SCOPE("rhi::acquire_swapchain_texture");
-        if (layer_ == nil || !in_frame_) return {};
-        if (drawable_ == nil) drawable_ = [layer_ nextDrawable];
-        if (drawable_ == nil) return {};
+        if (!in_frame_) return {};
         MetalTexture* t = textures_.get(swapchain_texture_);
-        t->texture = drawable_.texture;
+        if (offscreen_) {
+            t->texture = offscreen_textures_[frame_index_];
+        } else {
+            if (layer_ == nil) return {};
+            if (drawable_ == nil) drawable_ = [layer_ nextDrawable];
+            if (drawable_ == nil) return {};
+            t->texture = drawable_.texture;
+        }
         t->desc.width = static_cast<std::uint32_t>(t->texture.width);
         t->desc.height = static_cast<std::uint32_t>(t->texture.height);
         t->desc.format = swapchain_format_;

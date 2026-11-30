@@ -25,7 +25,7 @@ void FrameTimer::tick(std::int64_t now_ns) {
     }
     // A non-monotonic timestamp (should not happen with steady_clock) yields 0.
     raw_delta_ns_ = std::max<std::int64_t>(0, now_ns - last_ns_);
-    delta_ns_ = std::min(raw_delta_ns_, max_delta_ns_);
+    delta_ns_ = fixed_delta_ns_ > 0 ? fixed_delta_ns_ : std::min(raw_delta_ns_, max_delta_ns_);
     last_ns_ = now_ns;
     total_ns_ += delta_ns_;
     ++frame_count_;

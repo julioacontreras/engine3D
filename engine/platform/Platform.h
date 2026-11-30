@@ -12,6 +12,15 @@ class EventDispatcher;
 class Input;
 class Window;
 
+// How the process presents itself to the user (see Application.h, "Run modes").
+enum class RunMode : std::uint8_t {
+    Interactive,  // a normal window: activates the app, takes focus, delivers input
+    Background,   // quiet window for automated runs: the app does not activate (macOS:
+                  // accessory activation policy, no Dock icon), the window never takes
+                  // focus, no keyboard, mouse or gamepad input is delivered
+    Headless,     // no window and no video subsystem; only OS events (quit) are pumped
+};
+
 // Owns the OS/SDL session: subsystem init and shutdown, the event pump and the
 // gamepad connections. One instance per process, created before any Window and
 // shut down after the last one is destroyed.
@@ -22,14 +31,17 @@ public:
     Platform(const Platform&) = delete;
     Platform& operator=(const Platform&) = delete;
 
-    // Starts video and gamepad support. Returns false (and logs why) on failure.
-    bool init();
+    // Starts video and gamepad support (Interactive), video only (Background) or only the
+    // event subsystem (Headless). Returns false (and logs why) on failure.
+    bool init(RunMode mode = RunMode::Interactive);
+    RunMode mode() const { return mode_; }
     void shutdown();
     bool is_initialized() const { return initialized_; }
 
     // Drains the OS event queue. Each event is translated to an engine event
     // (platform/Events.h), handed to `input` first and then published on `events`,
-    // so listeners already see the updated input state. Window events for other
+    // so listeners already see the updated input state. Background and Headless modes
+    // deliver no keyboard, mouse or gamepad events. Window events for other
     // windows are ignored. Several resize notifications in one pump are coalesced
     // into a single WindowResizedEvent, published after the queue is drained.
     // Does not allocate, except when a gamepad connects or disconnects.
@@ -59,6 +71,7 @@ private:
 
     std::array<GamepadSlot, kMaxGamepads> gamepads_{};
     bool initialized_ = false;
+    RunMode mode_ = RunMode::Interactive;
     bool minimized_ = false;
     bool window_exposed_ = false;
     bool relative_motion_seen_ = false;  // a relative-mode motion arrived since it turned on
