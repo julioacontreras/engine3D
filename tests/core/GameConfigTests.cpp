@@ -10,7 +10,7 @@ TEST_CASE("Reads name, window title and size", "[gameconfig]") {
         "name": "Hello",
         "start_scene": "scenes/main.json",
         "window": { "title": "Hello Engine", "width": 1600, "height": 900 },
-        "render": { "anti_aliasing": "upscaler", "render_scale": 0.5, "vsync": false }
+        "render": { "anti_aliasing": "upscaler", "render_scale": 0.5, "vsync": false, "lod_bias": 1.5 }
     })");
     REQUIRE(r.ok());
     REQUIRE(r.warnings.empty());
@@ -24,6 +24,7 @@ TEST_CASE("Reads name, window title and size", "[gameconfig]") {
     REQUIRE(r.config.start_scene == "scenes/main.json");
     REQUIRE(r.config.anti_aliasing == GameConfig::AntiAliasing::Upscaler);
     REQUIRE(r.config.render_scale == 0.5f);
+    REQUIRE(r.config.lod_bias == 1.5f);
     REQUIRE_FALSE(r.config.vsync);
     REQUIRE(r.config.show_debug_overlay);
 }

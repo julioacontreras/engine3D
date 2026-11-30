@@ -133,7 +133,7 @@ struct CullData {
 };
 
 // One cull object (an instance's draw item) for the GPU: world bounds, its visible-list
-// entry (instance | lod << 24) and batch id (| casts shadows << 31).
+// entry (instance | lod << 24 | casts shadows << 31) and batch word (pack_cull_batch()).
 struct CullObject {
     glm::vec3 bounds_min;
     std::uint32_t entry;

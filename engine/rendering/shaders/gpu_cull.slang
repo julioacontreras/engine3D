@@ -32,10 +32,13 @@ struct CullData
 struct CullObject
 {
     float3 boundsMin;
-    uint entry;      // instance | lod << 24
+    uint entry;      // visible-list entry: instance | lod << 24; bit 31: casts shadows
     float3 boundsMax;
-    uint batch;      // batch id | casts shadows << 31
+    uint batch;      // level-0 batch id (bits 0..21) | camera level << 22 | cascade c level << (24 + 2c)
 };
+
+uint cameraBatch(CullObject o) { return (o.batch & 0x3FFFFFu) + ((o.batch >> 22) & 3u); }
+uint cascadeBatch(CullObject o, uint c) { return (o.batch & 0x3FFFFFu) + ((o.batch >> (24u + 2u * c)) & 3u); }
 
 static const uint kFlagFrustum = 1u;
 static const uint kFlagOcclusion = 2u;
@@ -145,15 +148,15 @@ void cullPhase1(uint3 id : SV_DispatchThreadID)
     uint i = id.x;
     if (i >= cull.counts.x) return;
     CullObject o = objects[i];
-    uint batch = o.batch & 0x7FFFFFFFu;
+    uint entry = o.entry & 0x7FFFFFFFu;
     bool occlusion = (cull.counts.z & kFlagOcclusion) != 0u;
-    if (inFrustum(o) && (!occlusion || visibility[i] != 0u)) append(kSetPrepass1, batch, o.entry);
-    if ((o.batch >> 31) != 0u && (cull.counts.z & kFlagShadows) != 0u)
+    if (inFrustum(o) && (!occlusion || visibility[i] != 0u)) append(kSetPrepass1, cameraBatch(o), entry);
+    if ((o.entry >> 31) != 0u && (cull.counts.z & kFlagShadows) != 0u)
     {
         for (uint c = 0u; c < 4u; ++c)
         {
             if (((cull.counts.w >> c) & 1u) != 0u && ((cull.counts.z & kFlagFrustum) == 0u || inCascade(o, c)))
-                append(kSetShadow0 + c, batch, o.entry);
+                append(kSetShadow0 + c, cascadeBatch(o, c), entry);
         }
     }
 }
@@ -165,12 +168,13 @@ void cullPhase2(uint3 id : SV_DispatchThreadID)
     uint i = id.x;
     if (i >= cull.counts.x) return;
     CullObject o = objects[i];
-    uint batch = o.batch & 0x7FFFFFFFu;
+    uint batch = cameraBatch(o);
+    uint entry = o.entry & 0x7FFFFFFFu;
     bool occlusion = (cull.counts.z & kFlagOcclusion) != 0u;
     bool frustum = inFrustum(o);
     bool drawn1 = frustum && (!occlusion || visibility[i] != 0u);
     bool visible = frustum && (!occlusion || !occluded(o));
-    if (drawn1 || visible) append(kSetMain, batch, o.entry);
-    if (visible && !drawn1) append(kSetPrepass2, batch, o.entry);
+    if (drawn1 || visible) append(kSetMain, batch, entry);
+    if (visible && !drawn1) append(kSetPrepass2, batch, entry);
     visibility[i] = visible ? 1u : 0u;
 }

@@ -19,6 +19,8 @@ bool masked_kind(std::uint32_t kind) { return kind >= 2; }
 std::uint32_t groups_for(std::uint32_t size, std::uint32_t group) { return (size + group - 1) / group; }
 constexpr std::size_t kArgsBytes = sizeof(rhi::DrawIndexedIndirectArgs);
 constexpr std::uint32_t kCullFrustum = 1, kCullOcclusion = 2, kCullShadows = 4;
+// Shadow casters use the coarsest level whose error is below this fraction of a texel.
+constexpr float kShadowLodTexelFraction = 0.5f;
 
 // Grows a per-frame ring so `bytes` fit (x2 steps, logged: allocates in the frame loop).
 void grow_ring(rhi::Device& device, UniformRing& ring, std::size_t bytes, const char* what) {
@@ -57,6 +59,10 @@ void Renderer::rebuild_batches() {
             }
         }
     }
+    if (next > kMaxBatchIds) {
+        ENGINE_LOG_ERROR("Renderer: {} batches exceed the GPU culling limit of {}; the scene is drawn incompletely",
+                         next, kMaxBatchIds);
+    }
     batch_order_.resize(next);
     std::iota(batch_order_.begin(), batch_order_.end(), 0u);
     // Pipeline, then buffers, then material: fewest state changes when recording.
@@ -89,7 +95,10 @@ void Renderer::ensure_draw_capacity(std::size_t objects) {
     grow_ring(*device_, instance_ring_, std::max<std::size_t>(instances_.size(), 1) * sizeof(gpu::InstanceData) + 256,
               "instance");
     grow_ring(*device_, object_ring_, n * sizeof(gpu::CullObject) + 256, "cull object");
-    grow_ring(*device_, entry_ring_, std::size_t{kDrawSets} * n * sizeof(std::uint32_t) + 256, "draw entry");
+    // Entry slots: each object reserves one slot in every batch (level) it may be drawn with:
+    // the camera's level and its cascades' levels, at most kMaxDrawLods distinct ones.
+    grow_ring(*device_, entry_ring_, std::size_t{kDrawSets} * n * kMaxDrawLods * sizeof(std::uint32_t) + 256,
+              "draw entry");
     if (n > visibility_capacity_ || !visibility_buffer_.valid()) {
         std::size_t capacity = std::max<std::size_t>(visibility_capacity_, 4096);
         while (capacity < n) capacity *= 2;
@@ -235,17 +244,35 @@ void Renderer::build_draw_lists() {
             obj.bounds_min = box.min;
             obj.bounds_max = box.max;
             obj.instance = i;
+            obj.base_batch = d.batch;
             obj.batch = d.batch + lod;
             obj.lod = lod;
             obj.casts_shadows = fi.casts_shadows;
-            push_logged(objects_, obj, "cull objects");
+            // The batch ranges hold every level the object may be drawn with in any set: the
+            // camera's and, for casters, each cascade's (coarser where the shadow map's texels
+            // are larger than the level's error).
             batches_.add(obj.batch);
+            std::uint32_t added = 1u << lod;
+            for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
+                std::uint32_t sl = lod;
+                if (use_lod && fi.casts_shadows && d.lod_count > 1) {
+                    sl = shadow_lod(std::span<const float>(d.lod_errors.data(), d.lod_count), fi.scale,
+                                    cascades_.texel_world[c], kShadowLodTexelFraction, lod);
+                }
+                obj.shadow_lods[c] = static_cast<std::uint8_t>(sl);
+                if (fi.casts_shadows && (added >> sl & 1u) == 0) {
+                    batches_.add(d.batch + sl);
+                    added |= 1u << sl;
+                }
+            }
+            push_logged(objects_, obj, "cull objects");
         }
     }
     batches_.finish(batch_order_);
     const auto n = static_cast<std::uint32_t>(objects_.size());
+    const std::uint32_t slots = batches_.total();  // entries per set (objects x levels used)
     overlay_info_.cull_objects = n;
-    entries_alloc_ = entry_ring_.allocate(std::size_t{kDrawSets} * n * sizeof(std::uint32_t));
+    entries_alloc_ = entry_ring_.allocate(std::size_t{kDrawSets} * std::max(slots, 1u) * sizeof(std::uint32_t));
     if (!entries_alloc_) return;
     auto* entries = static_cast<std::uint32_t*>(entries_alloc_.cpu);
 
@@ -265,7 +292,7 @@ void Renderer::build_draw_lists() {
                 a.instance_count = 0;
                 a.first_index = batch_info_[b].first_index;
                 a.vertex_offset = 0;
-                a.first_instance = s * n + batches_.first(b);
+                a.first_instance = s * slots + batches_.first(b);
                 args[std::size_t{s} * batch_count + b] = a;
             }
         }
@@ -274,9 +301,9 @@ void Renderer::build_draw_lists() {
             const CpuObject& c = objects_[o];
             gpu::CullObject g;
             g.bounds_min = c.bounds_min;
-            g.entry = pack_draw_entry(c.instance, c.lod);
+            g.entry = pack_draw_entry(c.instance, c.lod) | (c.casts_shadows ? 0x80000000u : 0u);
             g.bounds_max = c.bounds_max;
-            g.batch = c.batch | (c.casts_shadows ? 0x80000000u : 0u);
+            g.batch = pack_cull_batch(c.base_batch, c.lod, c.shadow_lods);
             gpu_objects[o] = g;
         }
         gpu::CullData cd{};
@@ -305,10 +332,9 @@ void Renderer::build_draw_lists() {
     std::uint32_t triangles = 0, instances = 0, shadow_instances = 0;
     for (const CpuObject& c : objects_) {
         const std::uint32_t entry = pack_draw_entry(c.instance, c.lod);
-        const std::uint32_t first = batches_.first(c.batch);
         if (!cull_enabled_ || box_visible(frustum_planes_, c.bounds_min, c.bounds_max)) {
             std::uint32_t& cnt = cpu_counts_[std::size_t{kSetPrepass1} * batch_count + c.batch];
-            entries[std::size_t{kSetPrepass1} * n + first + cnt++] = entry;
+            entries[std::size_t{kSetPrepass1} * slots + batches_.first(c.batch) + cnt++] = entry;
             triangles += batch_info_[c.batch].index_count / 3;
             ++instances;
         }
@@ -316,8 +342,9 @@ void Renderer::build_draw_lists() {
         for (std::uint32_t k = 0; k < kShadowCascades; ++k) {
             if ((cascade_mask_ >> k & 1u) == 0) continue;
             if (cull_enabled_ && !cascade_overlaps(cascades_, k, c.bounds_min, c.bounds_max)) continue;
-            std::uint32_t& cnt = cpu_counts_[std::size_t{kSetShadow0 + k} * batch_count + c.batch];
-            entries[std::size_t{kSetShadow0 + k} * n + first + cnt++] = entry;
+            const std::uint32_t sb = c.base_batch + c.shadow_lods[k];
+            std::uint32_t& cnt = cpu_counts_[std::size_t{kSetShadow0 + k} * batch_count + sb];
+            entries[std::size_t{kSetShadow0 + k} * slots + batches_.first(sb) + cnt++] = entry;
             ++shadow_instances;
         }
     }
@@ -340,7 +367,7 @@ void Renderer::build_draw_lists() {
 void Renderer::record_batches(rhi::CommandList& cmd, std::uint32_t set, BatchPass pass, std::uint32_t cascade) {
     if (!instances_alloc_ || !entries_alloc_ || (gpu_draws_ && !args_alloc_)) return;
     const auto batch_count = static_cast<std::uint32_t>(batch_info_.size());
-    const auto n = static_cast<std::uint32_t>(objects_.size());
+    const std::uint32_t slots = batches_.total();
     const Environment& env = lighting_environment();
     const bool ssr_targets = graph_built_.ssr;
     const bool ssao = graph_built_.ssao && ssao_params_;
@@ -405,7 +432,7 @@ void Renderer::record_batches(rhi::CommandList& cmd, std::uint32_t set, BatchPas
             cmd.draw_indexed_indirect(args_alloc_.buffer,
                                       args_alloc_.offset + (std::size_t{set} * batch_count + b) * kArgsBytes);
         } else {
-            cmd.draw_indexed(bi.index_count, count, bi.first_index, 0, set * n + batches_.first(b));
+            cmd.draw_indexed(bi.index_count, count, bi.first_index, 0, set * slots + batches_.first(b));
         }
     }
 }

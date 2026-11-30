@@ -195,6 +195,7 @@ bool Renderer::init(Window& window, const RendererDesc& desc) {
     allow_screenshots_ = desc.allow_screenshots;
     settings_.anti_aliasing = desc.anti_aliasing;
     settings_.render_scale = desc.render_scale;
+    settings_.lod_bias = desc.lod_bias;
     StartupSettings startup;
     startup.show_debug_overlay = desc.show_debug_overlay;
     apply_environment_overrides(settings_, startup);
@@ -238,7 +239,8 @@ bool Renderer::init(Window& window, const RendererDesc& desc) {
     if (!instance_ring_.init(*device_, kInitialInstances * sizeof(gpu::InstanceData) + 256, "Instance ring",
                              draw_usage) ||
         !object_ring_.init(*device_, kInitialObjects * sizeof(gpu::CullObject) + 256, "Cull object ring", draw_usage) ||
-        !entry_ring_.init(*device_, kDrawSets * kInitialObjects * sizeof(std::uint32_t) + 256, "Draw entry ring",
+        !entry_ring_.init(*device_, kDrawSets * kInitialObjects * kMaxDrawLods * sizeof(std::uint32_t) + 256,
+                          "Draw entry ring",
                           draw_usage) ||
         !args_ring_.init(*device_, 64 * 1024, "Draw argument ring", draw_usage)) {
         return false;
