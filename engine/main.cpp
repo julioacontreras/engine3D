@@ -4,7 +4,8 @@
 #include "core/CommandLine.h"
 #include "core/Log.h"
 
-// The engine runtime: `engine [game-folder] [--frames N] [--screenshot PATH] [--log-level LEVEL] [--no-frame-limit]`.
+// The engine runtime: `engine [game-folder] [--frames N] [--screenshot PATH] [--headless [--size WxH]]
+// [--background | --foreground] [--fixed-dt DT] [--log-level LEVEL] [--no-frame-limit]`.
 // Exit codes: 0 success, 1 startup failure, 2 bad command line.
 int main(int argc, char** argv) {
     engine::log::init();
@@ -28,6 +29,14 @@ int main(int argc, char** argv) {
     config.max_frames = cl.options.max_frames;
     config.screenshot_path = cl.options.screenshot_path;
     if (cl.options.no_frame_limit) config.frame_rate_limit = -1.0;
+    if (cl.options.headless) {
+        config.run_mode = engine::RunMode::Headless;
+        config.headless_width = cl.options.headless_width();
+        config.headless_height = cl.options.headless_height();
+    } else if (cl.options.quiet_window()) {
+        config.run_mode = engine::RunMode::Background;
+    }
+    config.fixed_dt = cl.options.effective_fixed_dt();
 
     int exit_code = 1;
     {

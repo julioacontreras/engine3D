@@ -42,19 +42,26 @@ public:
     // Ends the current frame at `now_ns`. Increments the frame counter.
     void tick(std::int64_t now_ns);
 
-    std::int64_t delta_ns() const { return delta_ns_; }          // clamped
-    std::int64_t raw_delta_ns() const { return raw_delta_ns_; }  // unclamped
+    std::int64_t delta_ns() const { return delta_ns_; }          // clamped, or the fixed delta
+    std::int64_t raw_delta_ns() const { return raw_delta_ns_; }  // unclamped wall-clock time
     std::int64_t total_ns() const { return total_ns_; }          // sum of clamped deltas
     double delta_seconds() const { return ns_to_seconds(delta_ns_); }
     double total_seconds() const { return ns_to_seconds(total_ns_); }
     std::uint64_t frame_count() const { return frame_count_; }   // ticks since reset
-    bool was_clamped() const { return raw_delta_ns_ > delta_ns_; }
+    bool was_clamped() const { return fixed_delta_ns_ == 0 && raw_delta_ns_ > delta_ns_; }
 
     std::int64_t max_delta_ns() const { return max_delta_ns_; }
     void set_max_delta_ns(std::int64_t ns) { max_delta_ns_ = ns; }
 
+    // Simulated time (headless runs): every tick advances delta_ns() and total_ns() by
+    // exactly `ns`, whatever the wall clock says, so game time is repeatable. raw_delta_ns()
+    // still measures the wall clock (frame statistics). 0 = measured time (the default).
+    void set_fixed_delta_ns(std::int64_t ns) { fixed_delta_ns_ = ns > 0 ? ns : 0; }
+    std::int64_t fixed_delta_ns() const { return fixed_delta_ns_; }
+
 private:
     std::int64_t max_delta_ns_;
+    std::int64_t fixed_delta_ns_ = 0;
     std::int64_t last_ns_ = 0;
     std::int64_t delta_ns_ = 0;
     std::int64_t raw_delta_ns_ = 0;

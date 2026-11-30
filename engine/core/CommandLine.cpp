@@ -1,6 +1,8 @@
 #include "core/CommandLine.h"
 
 #include <charconv>
+#include <cmath>
+#include <cstdlib>
 #include <format>
 
 namespace engine {
@@ -29,7 +31,51 @@ Flag split_flag(std::string_view arg) {
     return {arg.substr(0, eq), arg.substr(eq + 1)};
 }
 
+// A finite non-negative decimal number covering all of `s` ("60", "0.0166", "1e-2").
+std::optional<double> parse_number(std::string_view s) {
+    if (s.empty() || s.size() > 31 || s.front() == '-' || s.front() == '+') return std::nullopt;
+    char buf[32];
+    s.copy(buf, s.size());
+    buf[s.size()] = '\0';
+    char* end = nullptr;
+    const double v = std::strtod(buf, &end);
+    if (end != buf + s.size() || !std::isfinite(v)) return std::nullopt;
+    return v;
+}
+
+std::optional<std::uint32_t> parse_u32(std::string_view s) {
+    std::uint32_t n = 0;
+    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), n);
+    if (s.empty() || ec != std::errc{} || ptr != s.data() + s.size()) return std::nullopt;
+    return n;
+}
+
 }  // namespace
+
+std::optional<double> parse_frame_duration(std::string_view text) {
+    std::optional<double> seconds;
+    if (const auto slash = text.find('/'); slash != std::string_view::npos) {
+        const auto num = parse_number(text.substr(0, slash));
+        const auto den = parse_number(text.substr(slash + 1));
+        if (num && den && *den > 0.0) seconds = *num / *den;
+    } else if (text.ends_with("ms")) {
+        if (const auto ms = parse_number(text.substr(0, text.size() - 2))) seconds = *ms / 1000.0;
+    } else {
+        seconds = parse_number(text);
+    }
+    if (!seconds || !(*seconds > 0.0) || *seconds > 0.25) return std::nullopt;
+    return seconds;
+}
+
+std::optional<std::pair<std::uint32_t, std::uint32_t>> parse_size(std::string_view text) {
+    const auto x = text.find('x');
+    if (x == std::string_view::npos) return std::nullopt;
+    const auto w = parse_u32(text.substr(0, x));
+    const auto h = parse_u32(text.substr(x + 1));
+    constexpr std::uint32_t kMin = 16, kMax = 16384;
+    if (!w || !h || *w < kMin || *h < kMin || *w > kMax || *h > kMax) return std::nullopt;
+    return std::pair{*w, *h};
+}
 
 CommandLineResult parse_command_line(int argc, const char* const* argv) {
     CommandLineResult result;
@@ -74,6 +120,31 @@ CommandLineResult parse_command_line(int argc, const char* const* argv) {
                     return result;
                 }
                 opt.no_frame_limit = true;
+            } else if (flag.name == "--headless" || flag.name == "--background" || flag.name == "--foreground") {
+                if (flag.value) {
+                    result.error = std::format("{} takes no value", flag.name);
+                    return result;
+                }
+                if (flag.name == "--headless") opt.headless = true;
+                if (flag.name == "--background") opt.background = true;
+                if (flag.name == "--foreground") opt.foreground = true;
+            } else if (flag.name == "--size") {
+                const auto value = take_value();
+                const auto size = value ? parse_size(*value) : std::nullopt;
+                if (!size) {
+                    result.error = "--size expects WIDTHxHEIGHT in pixels, e.g. 2560x1440 (16 to 16384 each)";
+                    return result;
+                }
+                opt.width = size->first;
+                opt.height = size->second;
+            } else if (flag.name == "--fixed-dt") {
+                const auto value = take_value();
+                const auto dt = value ? parse_frame_duration(*value) : std::nullopt;
+                if (!dt) {
+                    result.error = "--fixed-dt expects seconds per frame, e.g. 1/60, 0.02 or 16.6ms (at most 0.25 s)";
+                    return result;
+                }
+                opt.fixed_dt = *dt;
             } else if (flag.name == "--log-level") {
                 const auto value = take_value();
                 const auto level = value ? parse_level(*value) : std::nullopt;
@@ -94,8 +165,17 @@ CommandLineResult parse_command_line(int argc, const char* const* argv) {
         }
         opt.game_folder = std::string(arg);
     }
-    if (!opt.screenshot_path.empty() && opt.max_frames == 0 && !opt.show_help) {
+    if (opt.show_help) return result;
+    if (!opt.screenshot_path.empty() && opt.max_frames == 0) {
         result.error = "--screenshot needs --frames N (the last of the N frames is saved)";
+    } else if (opt.headless && opt.max_frames == 0) {
+        result.error = "--headless needs --frames N (nothing can close a run without a window)";
+    } else if (opt.width != 0 && !opt.headless) {
+        result.error = "--size needs --headless (a window's size comes from game.json)";
+    } else if (opt.headless && (opt.background || opt.foreground)) {
+        result.error = "--headless opens no window: --background and --foreground do not apply";
+    } else if (opt.background && opt.foreground) {
+        result.error = "--background and --foreground exclude each other";
     }
     return result;
 }
@@ -105,6 +185,12 @@ std::string_view command_line_usage() {
            "  game-folder          folder with game.json (defaults are used if omitted)\n"
            "  --frames N           run N frames, then exit with code 0\n"
            "  --screenshot PATH    with --frames: save the last frame (with the debug overlay) as PNG\n"
+           "  --headless           no window (needs --frames): render offscreen on the GPU, for automated checks\n"
+           "  --size WxH           with --headless: output size in pixels (default 2560x1440)\n"
+           "  --fixed-dt DT        game time per frame (1/60, 0.02 or 16.6ms); default 1/60 with --headless\n"
+           "  --background         quiet window: no focus, behind other windows, mouse never captured, input\n"
+           "                       ignored (the default with --frames when not --headless)\n"
+           "  --foreground         with --frames: a normal window that takes focus (frame-pacing measurements)\n"
            "  --log-level LEVEL    trace, debug, info, warn, error, critical or off\n"
            "  --no-frame-limit     for measurements: turn off the frame limiter and vsync (frames run as fast as possible)\n"
            "  -h, --help           show this help\n";

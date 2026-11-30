@@ -135,3 +135,30 @@ TEST_CASE("FrameStats reports average, best and worst per window", "[time]") {
     REQUIRE(life.worst_ms == Catch::Approx(50.0));
     REQUIRE(life.average_ms == Catch::Approx(30.0));
 }
+
+TEST_CASE("A fixed delta makes game time independent of the wall clock (headless)", "[time]") {
+    const std::int64_t dt = seconds_to_ns(1.0 / 60.0);
+    FrameTimer timer;
+    timer.set_fixed_delta_ns(dt);
+    FixedTimestep fixed(1.0 / 60.0);
+    timer.reset(0);
+    // Wall-clock frames of very different lengths (headless frames run as fast as the GPU
+    // allows, with occasional long ones), including one past the 100 ms clamp.
+    const std::int64_t wall[] = {ms(1), ms(3), ms(250), ms(2), ms(40), ms(1), ms(7), ms(16), ms(0), ms(5)};
+    std::int64_t now = 0;
+    for (const std::int64_t w : wall) {
+        now += w;
+        timer.tick(now);
+        REQUIRE(timer.delta_ns() == dt);
+        REQUIRE(timer.raw_delta_ns() == w);  // statistics still see the wall clock
+        REQUIRE_FALSE(timer.was_clamped());
+        REQUIRE(fixed.advance(timer.delta_ns()) == 1);  // exactly one 60 Hz step per frame
+        REQUIRE(fixed.alpha() == 0.0);
+    }
+    REQUIRE(timer.total_ns() == 10 * dt);
+    REQUIRE(fixed.total_steps() == 10);
+
+    timer.set_fixed_delta_ns(0);  // back to measured time
+    timer.tick(now + ms(5));
+    REQUIRE(timer.delta_ns() == ms(5));
+}
