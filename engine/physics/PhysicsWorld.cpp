@@ -97,6 +97,10 @@ public:
         // every triangle it overlaps at every step (measured: 3-4 ms per step for twelve
         // spheres resting against Sponza's floor and columns), for events nobody uses.
         if ((trigger_of(a) && static_of(b)) || (trigger_of(b) && static_of(a))) return false;
+        // Triggers do not detect other triggers either: overlapping pickup zones (e.g. the
+        // collector's bottles) would otherwise generate pairs and enter/exit events for
+        // nothing. A game that needs zone-vs-zone overlap can use a non-trigger kinematic body.
+        if (trigger_of(a) && trigger_of(b)) return false;
         return (mask_of(a) & (1u << layer_of(b))) != 0 && (mask_of(b) & (1u << layer_of(a))) != 0;
     }
 };

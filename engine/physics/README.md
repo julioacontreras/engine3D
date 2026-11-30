@@ -39,7 +39,9 @@ in this folder: only `JoltCommon.h` (internal) and the `.cpp` files that include
   Triggers detect dynamic and kinematic bodies and characters, never static bodies: the
   pair is filtered out by object layer (a trigger bit next to the static bit), so a moving
   trigger that overlaps a static triangle mesh costs nothing (before: 3-4 ms per step for
-  the collector's twelve bottles against Sponza).
+  the collector's twelve bottles against Sponza). Triggers also never detect other
+  triggers, so overlapping pickup zones produce no pairs or events; a game that needs
+  zone-vs-zone overlap can use a non-trigger kinematic body.
 - **Layers.** 8 layers. Jolt's 16-bit object layer holds the mask (8 bits), the layer (3 bits)
   and a static bit; two broad-phase layers (static, moving).
 - **Memory.** Allocation happens when the world is built (bodies, a 16 MB temp allocator,
