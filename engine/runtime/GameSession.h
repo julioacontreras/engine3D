@@ -36,7 +36,7 @@
 //
 // Physics (Phase 7): each active scene has a ScenePhysics (engine/physics/). Model
 // colliders ("collider": { "mesh": true }) are cooked on the workers between steps 2
-// and 3 above (CollisionMeshCache), so the swap also waits for them. F3 toggles the
+// and 3 above (CollisionMeshCache), so the swap also waits for them. U toggles the
 // physics debug view: physics_debug_lines() then holds the wireframes for the renderer.
 
 #include <cstdint>
@@ -136,7 +136,7 @@ public:
     const PropertyValue& scene_data() const { return scene_data_; }
     ScenePhysics* physics() { return physics_.get(); }  // null before the first scene starts
 
-    // Physics debug view (F3): wireframes of the bodies near the camera, rebuilt every
+    // Physics debug view (U): wireframes of the bodies near the camera, rebuilt every
     // update while it is on; empty while it is off.
     bool physics_debug_view() const { return physics_debug_view_; }
     void set_physics_debug_view(bool on) { physics_debug_view_ = on; }

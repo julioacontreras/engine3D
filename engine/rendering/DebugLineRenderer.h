@@ -1,6 +1,6 @@
 #pragma once
 
-// Draws RenderWorld::debug_lines (the physics view, F3) in world space over the tone-mapped
+// Draws RenderWorld::debug_lines (the physics view, U) in world space over the tone-mapped
 // image: one instanced screen-space quad per line (shaders/debug_lines.slang), alpha
 // blended into the sRGB output, on top of everything (default) or depth-tested against the
 // scene depth with hidden parts faded.

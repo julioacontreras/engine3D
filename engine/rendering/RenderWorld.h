@@ -159,9 +159,9 @@ struct RenderWorld {
     // Text that scripts put on screen this frame (hud.text); lines separated by '\n'.
     // Points into the scene runtime's buffer; valid until the next frame is built.
     std::string_view overlay_text;
-    // Physics debug view (F3): world-space line segments drawn over the scene after tone
+    // Physics debug view (U): world-space line segments drawn over the scene after tone
     // mapping, colors 0xAABBGGRR display sRGB. Points into the scene runtime's list; valid
-    // until the next frame is built. `physics_debug_view` shows the "Physics view (F3)"
+    // until the next frame is built. `physics_debug_view` shows the "Physics view (U)"
     // label even when there are no lines; `debug_lines_truncated`: the producer dropped lines.
     std::span<const DebugLine> debug_lines;
     bool physics_debug_view = false;

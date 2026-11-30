@@ -211,7 +211,7 @@ TEST_CASE("Dynamic bodies are interpolated between steps; scripts can teleport t
     frames(session, 120);
     lua(session, R"(assert(math.abs(scene.find("crate"):position().y - 0.5) < 0.05, "crate on the floor"))");
 
-    // The F3 view's lines.
+    // The U view's lines.
     session.set_physics_debug_view(true);
     session.update(kStep, 1.0);
     REQUIRE(session.physics_debug_lines().lines.size() > 12);

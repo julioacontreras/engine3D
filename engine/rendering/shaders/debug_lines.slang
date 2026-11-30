@@ -1,4 +1,4 @@
-// World-space debug lines (physics view, F3), drawn in the output pass after tone mapping
+// World-space debug lines (physics view, U), drawn in the output pass after tone mapping
 // into the sRGB swapchain. One instance per line (per-instance vertex data: from, to,
 // color); each instance is a screen-space quad of 6 vertices, `params.x` pixels wide with
 // a one-pixel anti-aliased edge, clipped against the near plane.

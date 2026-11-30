@@ -139,7 +139,7 @@ struct RenderSettings {
     float ssr_max_roughness = 0.8f;  // rougher surfaces keep the IBL only (Sponza's floor is ~0.7)
     float ssr_intensity = 1.0f;
     float ssr_thickness = 0.25f;     // m assumed behind a depth sample
-    // Physics view (F3) lines: on top of everything (default), or depth-tested against the
+    // Physics view (U) lines: on top of everything (default), or depth-tested against the
     // scene with hidden parts faded.
     bool physics_lines_depth_tested = false;
     // Particles (Phase 6c; README "Particles").
@@ -174,7 +174,7 @@ public:
     // moves below the stats window if they would overlap. Does nothing for empty text.
     // Call after build_stats_window().
     void build_hud(std::string_view text, bool debug_windows);
-    // Small "Physics view (F3)" label at the bottom left with the line count (`drawn` <
+    // Small "Physics view (U)" label at the bottom left with the line count (`drawn` <
     // `lines` when the renderer's cap was hit; `truncated`: the producer dropped lines),
     // the producer's statistics of its last build and, below, the color legend (one entry
     // per line of `legend`; nothing when empty).

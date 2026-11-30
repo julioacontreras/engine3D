@@ -25,7 +25,7 @@ cascade cache, contact shadows), Phase 6c (GPU particles and visual effects, see
 | `ShaderTypes.h` | C++ mirrors of the shader uniform structs. |
 | `RenderGraph.h/.cpp` | Render graph: passes with texture accesses, culling, transient lifetimes and aliasing, barriers (Phase 6). |
 | `RendererPasses.cpp` | The frame's graph declaration and pass bodies. |
-| `DebugLineRenderer.h/.cpp` | Physics view (F3) lines. |
+| `DebugLineRenderer.h/.cpp` | Physics view (U) lines. |
 | `Atmosphere.h/.cpp`, `RendererAtmosphere.cpp` | Procedural sky: LUTs, sky-view pass, IBL from the sky, CPU reference model. |
 | `VolumetricFog.h/.cpp` | Froxel volumetric fog. |
 | `ScreenSpaceReflections.h/.cpp` | Hi-Z screen-space reflections. |
@@ -98,7 +98,7 @@ Bracketed passes exist when their feature is on; the render graph (below) is reb
 feature is toggled. GPU timing groups: shadows, depth, SSAO, forward, TAA/upscale, bloom,
 output, volumetrics (sky-view LUT + fog), SSR (all four passes).
 
-## Physics debug lines (F3)
+## Physics debug lines (U)
 
 `RenderWorld::debug_lines` (a span into the session's `DebugLineList`, rebuilt every frame
 without allocating) is drawn by `DebugLineRenderer` in the output pass, after tone mapping and
@@ -110,7 +110,7 @@ target stores exactly the given value. Default: on top of everything; the overla
 "Physics lines depth-tested" samples the scene depth and draws hidden parts at 30% opacity.
 The 5.6 MB-per-frame line buffer (Upload memory, 200000 lines, the producer's cap) is created
 the first time lines are drawn; lines past the cap are dropped and counted. A small label
-"Physics view (F3): N lines" sits at the bottom left, with the producer's statistics of its
+"Physics view (U): N lines" sits at the bottom left, with the producer's statistics of its
 last build (`DebugLineStats`: bodies, static lines and triangles within the radius used,
 contacts, queries, build time) and the color legend (`DebugLineList::legend`) below it. `ENGINE_PHYSICS_VIEW=1` starts with the
 view on. In the collector, Sponza's triangle mesh within 25 m of the camera alone fills the

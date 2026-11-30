@@ -106,7 +106,7 @@ public:
     bool sphere_cast(const glm::vec3& origin, float radius, const glm::vec3& direction, float max_distance,
                      std::uint8_t layers, entt::entity ignore, SceneRayHit& hit) const;
 
-    // The physics view (F3), once per frame while it is on: the world's lines (see
+    // The physics view (U), once per frame while it is on: the world's lines (see
     // PhysicsWorld::collect_debug_lines and DebugLines.h), then the raycasts and sphere
     // casts of the last params.query_frames calls (made from Lua: physics.raycast and
     // physics.sphere_cast). Sets out.stats.build_ms.
