@@ -27,7 +27,8 @@ warns if it is a Debug build. For release use `Release` and the `release` preset
 
 ## Run
 
-    engine [game-folder] [--frames N] [--screenshot PATH.png] [--log-level LEVEL] [--no-frame-limit] [--help]
+    engine [game-folder] [--frames N] [--screenshot PATH.png] [--headless [--size WxH]]
+           [--fixed-dt DT] [--background | --foreground] [--log-level LEVEL] [--no-frame-limit] [--help]
 
 - `game-folder`: a folder with a `game.json`, `scenes/` (JSON), `scripts/` (Lua) and `assets/`
   (see "Game Project Structure" in `docs/plan.md`). `game.json` gives the name, the window,
@@ -36,8 +37,18 @@ warns if it is a Debug build. For release use `Release` and the `release` preset
   [engine/scripting/README.md](engine/scripting/README.md). To make a game, start with
   [docs/making-a-game.md](docs/making-a-game.md). Scenes and scripts reload while the
   game runs. Without a folder, or without a `game.json`, the engine runs with defaults (1280x720).
-- `--frames N`: run N frames, then exit with code 0 (for automated runs).
+- `--frames N`: run N frames, then exit with code 0 (for automated runs). The window opens
+  quietly: behind other windows, without activating the app or taking focus, and input is
+  ignored (`--foreground` gives a normal window, for frame-pacing measurements).
 - `--screenshot PATH.png`: with `--frames`, save the last frame as a PNG.
+- `--headless`: with `--frames`, no window at all: the GPU renders into an offscreen image
+  (`--size WxH`, default 2560x1440; the overlay is laid out for a 1280-point-wide window), frames run as fast as the GPU allows (3 in
+  flight), and game time advances a fixed `--fixed-dt` (default 1/60 s) per frame, so runs are
+  repeatable. This is the way for agents and scripts to check a game:
+  `engine my-game --headless --frames 120 --screenshot /tmp/shot.png`. Frame pacing still
+  needs a real window to measure.
+- `--fixed-dt DT`: game time per frame (`1/60`, `0.02`, `16.6ms`); also usable with a window.
+- `--background`: the quiet window without `--frames`.
 - `--no-frame-limit`: for measurements: no frame limiter and no vsync.
 - `--log-level`: trace, debug, info (default), warn, error, critical or off. At debug level
   the engine also logs single frames that take more than twice the frame period.

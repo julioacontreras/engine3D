@@ -30,6 +30,12 @@ struct ApplicationConfig {
     // value the limiter is only used when no renderer paces frames: with the renderer
     // (vsync present), the limiter is turned off.
     double frame_rate_limit = 0.0;
+    // Run mode (see "Run modes" below). main() picks Background for --frames runs.
+    RunMode run_mode = RunMode::Interactive;
+    std::uint32_t headless_width = 2560;   // Headless: offscreen output size in pixels
+    std::uint32_t headless_height = 1440;
+    // Game time per frame in seconds; 0 = measured wall-clock time. Headless runs use 1/60.
+    double fixed_dt = 0.0;
 };
 
 // Engine lifecycle: init() brings up the platform and the window, run() executes
@@ -41,6 +47,18 @@ struct ApplicationConfig {
 // responsive) without drawing. Once the scene is active and uploaded, the window is shown
 // and its activation (about 30-50 ms of Cocoa work on macOS, measured) is absorbed before
 // the first timed frame, so gameplay never starts with a hitch.
+//
+// Run modes (platform/Platform.h RunMode):
+// - Interactive: the behaviour above; the window takes focus and the startup phase waits
+//   for it (focus gain has its own Cocoa costs).
+// - Background (quiet window, the default for --frames runs): the app does not activate,
+//   the window opens behind the other windows and never takes focus, input is ignored,
+//   input.set_mouse_captured() does nothing, and the startup phase does not wait for focus.
+// - Headless (--headless): no window. The renderer draws into an offscreen swapchain of
+//   headless_width x headless_height; nothing paces frames but the GPU (3 frames in flight).
+//   Display defaults: 60 Hz for the hitch threshold, scale 2 for the overlay.
+// With fixed_dt (default 1/60 s when headless) every frame advances game time by exactly
+// fixed_dt, so N frames always simulate the same N fixed steps.
 //
 // One frame of run():
 //   1. timer.tick          (delta, clamped against hitches)
@@ -75,7 +93,7 @@ public:
     // Ends the loop after the current frame.
     void request_quit() { quit_requested_ = true; }
 
-    Window& window() { return window_; }
+    Window& window() { return window_; }  // not open in Headless mode
     Renderer* renderer() { return renderer_.get(); }  // nullptr when disabled
     GameSession* session() { return session_.get(); }
     Input& input() { return input_; }
@@ -88,6 +106,7 @@ public:
 
 private:
     bool load_game_config();
+    bool headless() const { return config_.run_mode == RunMode::Headless; }
     void subscribe_core_events();
     void pace_frame();
     bool init_renderer();

@@ -188,14 +188,18 @@ constexpr float kMinRenderScale = 0.34f;  // MetalFX supports up to 3x per axis
 
 }  // namespace
 
-bool Renderer::init(Window& window, const RendererDesc& desc) {
+bool Renderer::init(Window& window, const RendererDesc& desc) { return init_impl(&window, desc); }
+
+bool Renderer::init_headless(const RendererDesc& desc) { return init_impl(nullptr, desc); }
+
+bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
     ENGINE_PROFILE_FUNCTION();
-    window_ = &window;
-    vsync_ = desc.vsync;
+    window_ = window;
+    vsync_ = window != nullptr && desc.vsync;
     // Development override: ENGINE_VSYNC=0 runs uncapped, so the GPU stays saturated and its
     // clock governor at the highest level; that gives comparable per-pass costs (with vsync
     // the governor lowers clocks until the frame just fits, which scales every pass time).
-    if (const char* v = std::getenv("ENGINE_VSYNC"); v != nullptr && v[0] == '0') {
+    if (const char* v = std::getenv("ENGINE_VSYNC"); v != nullptr && v[0] == '0' && window != nullptr) {
         vsync_ = false;
         ENGINE_LOG_INFO("ENGINE_VSYNC=0 (development override): presenting without vsync");
     }
@@ -224,15 +228,23 @@ bool Renderer::init(Window& window, const RendererDesc& desc) {
     if (!device_) return false;
     settings_.upscaler_available = device_->temporal_upscaler() != rhi::UpscalerKind::None;
 
-    void* layer = window.metal_layer();
-    if (layer == nullptr) return false;
-    const Extent2D px = window.pixel_size();
-    const Extent2D pt = window.size();
-    const float scale = pt.width > 0 ? static_cast<float>(px.width) / static_cast<float>(pt.width) : 1.0f;
     rhi::SwapchainDesc sd;
-    sd.native_surface = layer;
-    sd.width = static_cast<std::uint32_t>(px.width);
-    sd.height = static_cast<std::uint32_t>(px.height);
+    float scale = 1.0f;
+    if (window != nullptr) {
+        void* layer = window->metal_layer();
+        if (layer == nullptr) return false;
+        const Extent2D px = window->pixel_size();
+        const Extent2D pt = window->size();
+        scale = pt.width > 0 ? static_cast<float>(px.width) / static_cast<float>(pt.width) : 1.0f;
+        sd.native_surface = layer;
+        sd.width = static_cast<std::uint32_t>(px.width);
+        sd.height = static_cast<std::uint32_t>(px.height);
+    } else {
+        scale = desc.offscreen_scale > 0.0f ? desc.offscreen_scale : 1.0f;
+        sd.native_surface = nullptr;  // offscreen swapchain
+        sd.width = desc.offscreen_width;
+        sd.height = desc.offscreen_height;
+    }
     sd.content_scale = scale;
     sd.format = output_format_;
     sd.vsync = vsync_;
@@ -1858,7 +1870,13 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
 
     {
         ENGINE_PROFILE_SCOPE("Build UI and camera");
-        const Extent2D pt = window_->size();
+        // Window size in points; headless: the offscreen size divided by its scale.
+        const Extent2D pt = window_ != nullptr
+                                ? window_->size()
+                                : Extent2D{static_cast<std::int32_t>(static_cast<float>(device_->swapchain_width()) /
+                                                                     content_scale_),
+                                           static_cast<std::int32_t>(static_cast<float>(device_->swapchain_height()) /
+                                                                     content_scale_)};
         overlay_.begin_frame(input, dt, static_cast<float>(pt.width), static_cast<float>(pt.height),
                              static_cast<float>(device_->swapchain_width()),
                              static_cast<float>(device_->swapchain_height()));
