@@ -86,4 +86,4 @@ jobs:
           if-no-files-found: ignore
 
       - name: Run
-        run: ./build/Release/engine/engine
+        run: ./build/Release/engine/engine --headless --frames 10
