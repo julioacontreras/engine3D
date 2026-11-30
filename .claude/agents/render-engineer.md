@@ -18,7 +18,7 @@ How to work:
 - The RHI is designed against both Metal and Vulkan. No Metal or Vulkan type may appear outside its backend folder.
 - Slang is the only shader language.
 - Compile shaders and pipelines ahead of time, never on first use during gameplay. Do not allocate memory inside the render loop.
-- After a change that affects the image, run the engine headless with a screenshot (`engine <game> --headless --frames N --screenshot out.png`) and look at the result; headless runs open no window and do not disturb the user. After a change that affects performance, measure frame times with Tracy and report the numbers before and after; frame pacing needs a real window, so measure it with a windowed run (`--frames N --foreground`), never headless.
+- After a change that affects the image, run the engine headless with a screenshot (`engine <game> --headless --frames N --screenshot out.png`) and look at the result; headless runs open no window and do not disturb the user. After a change that affects performance, measure frame times with Tracy and report the numbers before and after; frame pacing needs a real window, so measure it with a windowed run (`--frames N`, a quiet window that stays in the background and never takes focus), never headless. Never use `--foreground`; the user does not want engine windows to come to the front. If a background window distorts the measurement, say so in your report.
 - Leave the project in a state that compiles. Do not write placeholder code that pretends to work.
 
 If a task needs a change outside rendering (build files, ECS, asset loading, game folders), do not make it yourself. Describe the change you need in your final report so that the main session can assign it.
