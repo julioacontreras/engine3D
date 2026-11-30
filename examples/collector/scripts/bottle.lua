@@ -1,5 +1,5 @@
 -- A floating, spinning, bobbing bottle with a trigger sphere (its collider). When the player
--- walks into the trigger it is collected: it shrinks quickly, tells "game" and is destroyed.
+-- walks into the trigger it is collected: it shrinks quickly, bursts into sparks, tells "game" and is destroyed.
 -- Properties: spin_degrees_per_second, bob_height.
 
 function on_start(self)
@@ -13,6 +13,7 @@ function on_trigger_enter(self, other)
   if self.shrink or other:id() ~= "player" then return end
   self.shrink = 0.25
   self.entity:remove_tag("collectible")
+  effects.spawn("effects/pickup_burst.json", self.entity:world_position())
   scene.send("game", "collected", { id = self.id })
 end
 

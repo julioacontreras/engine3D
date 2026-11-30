@@ -1,0 +1,8 @@
+{
+  "extends": "builtin:sparks",
+  "name": "forge_sparks",
+  "emitters": [
+    { "name": "sparks", "spawn": { "bursts": [ { "time": 0, "count": 40 } ] },
+      "motion": { "speed": [2, 4.5] } }
+  ]
+}

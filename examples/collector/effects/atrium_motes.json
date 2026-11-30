@@ -1,0 +1,9 @@
+{
+  "extends": "builtin:dust_motes",
+  "name": "atrium_motes",
+  "emitters": [
+    { "name": "motes",
+      "shape": { "half_extents": [6, 2.5, 4.5] },
+      "spawn": { "rate": 80, "max_particles": 1200 } }
+  ]
+}

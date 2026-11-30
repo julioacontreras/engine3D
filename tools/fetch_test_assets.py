@@ -175,6 +175,18 @@ def place_collector_assets():
     print("placed examples/collector/assets/")
 
 
+def place_effects_assets():
+    """examples/effects/assets/ gets Sponza and the sky (gitignored)."""
+    dest = ROOT / "examples/effects/assets"
+    sponza = dest / "Sponza"
+    sponza.mkdir(parents=True, exist_ok=True)
+    for src in SPONZA_DIR.iterdir():
+        if src.is_file():
+            shutil.copy2(src, sponza / src.name)
+    shutil.copy2(ROOT / "examples/sponza/assets/kloofendal_48d_partly_cloudy_2k.hdr", dest)
+    print("placed examples/effects/assets/")
+
+
 def build_ktx2(ktx):
     gltf_path = SPONZA_DIR / "Sponza.gltf"
     gltf = json.loads(gltf_path.read_text())
@@ -236,6 +248,7 @@ def main():
     if args.ktx:
         build_ktx2(args.ktx)
     place_collector_assets()
+    place_effects_assets()
     return 0
 
 

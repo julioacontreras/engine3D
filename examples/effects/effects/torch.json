@@ -1,0 +1,10 @@
+{
+  "extends": "builtin:fire",
+  "name": "torch",
+  "light": { "intensity": 12, "radius": 4 },
+  "emitters": [
+    { "name": "smoke", "remove": true },
+    { "name": "heat haze", "remove": true },
+    { "name": "embers", "spawn": { "rate": 3 } }
+  ]
+}

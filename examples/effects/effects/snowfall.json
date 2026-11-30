@@ -1,0 +1,7 @@
+{
+  "extends": "builtin:snow",
+  "name": "snowfall",
+  "emitters": [
+    { "name": "flakes", "appearance": { "size": [0.05, 0.08] } }
+  ]
+}

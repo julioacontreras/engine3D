@@ -1,0 +1,11 @@
+{
+  "extends": "builtin:smoke",
+  "name": "chimney_smoke",
+  "emitters": [
+    { "name": "smoke",
+      "shape": { "radius": 0.12 },
+      "spawn": { "rate": 6, "max_particles": 120 },
+      "motion": { "acceleration": [0, 0.35, 0], "wind": 1 },
+      "appearance": { "size": [0.3, 0.45], "color": [0.22, 0.22, 0.24] } }
+  ]
+}
