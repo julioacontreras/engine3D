@@ -4,7 +4,9 @@
 #include <cmath>
 #include <format>
 
+#include "assets/EffectFile.h"
 #include "ecs/TransformSystem.h"
+#include "rendering/ParticleLibrary.h"
 
 namespace engine::scene_json {
 namespace {
@@ -241,12 +243,13 @@ void read_light(const Value& v, std::string_view path, Diagnostics& diag, Scene&
 void read_environment(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
     if (!expect_object(v, path, diag)) return;
     EnvironmentSettings env;
-    each_field(v, path, {"hdri", "rotation", "exposure", "sky", "hdri_blend", "fog"}, diag,
+    each_field(v, path, {"hdri", "rotation", "exposure", "sky", "hdri_blend", "fog", "wind"}, diag,
                [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "hdri") read_game_path(f, p, diag, env.hdri, "assets/sky.hdr");
                    if (key == "rotation") read_number(f, p, diag, env.rotation_degrees, -360.0f, 360.0f, " of degrees");
                    if (key == "exposure") read_number(f, p, diag, env.exposure_ev, -20.0f, 20.0f, " of EV stops");
                    if (key == "hdri_blend") read_number(f, p, diag, env.hdri_blend, 0.0f, 1.0f, "");
+                   if (key == "wind") read_vec3(f, p, diag, env.wind);
                    if (key == "sky") {
                        if (f.is_string() && (f.get<std::string>() == "atmosphere" || f.get<std::string>() == "hdri")) {
                            env.atmosphere = f.get<std::string>() == "atmosphere";
@@ -276,6 +279,50 @@ void read_environment(const Value& v, std::string_view path, Diagnostics& diag, 
         return;
     }
     scene.registry().emplace<EnvironmentSettings>(e, std::move(env));
+}
+
+void read_particles(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
+    if (!expect_object(v, path, diag)) return;
+    Particles pc;
+    bool has_effect = false;
+    each_field(v, path, {"effect", "play_on_start", "loop", "rate_scale", "tint", "intensity", "scale", "offset", "auto_destroy"},
+               diag, [&](const std::string& key, const Value& f, const std::string& p) {
+                   if (key == "effect") has_effect = read_effect_reference(f, p, diag, pc.effect);
+                   if (key == "play_on_start") read_bool(f, p, diag, pc.play_on_start);
+                   if (key == "auto_destroy") read_bool(f, p, diag, pc.auto_destroy);
+                   if (key == "loop") {
+                       bool loop = true;
+                       if (read_bool(f, p, diag, loop)) {
+                           pc.loop = loop ? Particles::LoopOverride::On : Particles::LoopOverride::Off;
+                       }
+                   }
+                   if (key == "rate_scale") read_number(f, p, diag, pc.rate_scale, 0.0f, 1000.0f, "");
+                   if (key == "intensity") read_number(f, p, diag, pc.intensity, 0.0f, 1000.0f, "");
+                   if (key == "scale") read_number(f, p, diag, pc.scale, 0.001f, 1000.0f, "");
+                   if (key == "offset") read_vec3(f, p, diag, pc.offset);
+                   if (key == "tint") {
+                       const bool ok = f.is_array() && (f.size() == 3 || f.size() == 4) &&
+                                       std::all_of(f.begin(), f.end(), [](const Value& x) {
+                                           return x.is_number() && std::isfinite(x.get<double>()) && x.get<double>() >= 0.0;
+                                       });
+                       if (!ok) {
+                           diag.error(p, std::format("expected [r, g, b] or [r, g, b, opacity], numbers of 0 or more, "
+                                                     "got {}; using white",
+                                                     f.is_array() ? std::format("an array of {} values (or a bad value)", f.size())
+                                                                  : got(f)));
+                       } else {
+                           pc.tint = glm::vec4(f[0].get<float>(), f[1].get<float>(), f[2].get<float>(),
+                                               f.size() == 4 ? f[3].get<float>() : 1.0f);
+                       }
+                   }
+               });
+    if (!has_effect) {
+        if (!v.contains("effect")) diag.error(path, "missing \"effect\": a path such as \"effects/campfire.json\" or \"builtin:fire\"; component skipped");
+        else diag.error(json::join(path, "effect"), "component skipped");
+        return;
+    }
+    pc.playing = pc.play_on_start;
+    scene.registry().emplace<Particles>(e, std::move(pc));
 }
 
 void read_tags(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
@@ -680,7 +727,7 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
 
     each_field(v, path,
                {"id", "name", "parent", "transform", "mesh_renderer", "camera", "light", "environment", "script", "tags",
-                "rigid_body", "collider", "character"},
+                "rigid_body", "collider", "character", "particles"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "tags") {
                        read_tags(f, p, diag, scene, e);
@@ -706,6 +753,8 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
                        read_environment(f, p, diag, scene, e);
                    } else if (key == "script") {
                        read_script(f, p, diag, scene, e);
+                   } else if (key == "particles") {
+                       read_particles(f, p, diag, scene, e);
                    } else if (key == "rigid_body") {
                        read_rigid_body(f, p, diag, scene, e);
                    } else if (key == "collider") {
@@ -828,6 +877,25 @@ void write_physics(const entt::registry& reg, entt::entity e, Value& out) {
 
 }  // namespace
 
+// An effect reference: "builtin:<name>" or a path to an effect file relative to the game folder.
+bool read_effect_reference(const json::Value& v, std::string_view path, json::Diagnostics& diag, std::string& out) {
+    std::string ref;
+    if (!read_string(v, path, diag, ref, "effects/campfire.json")) return false;
+    if (fx::is_builtin_reference(ref)) {
+        const std::string_view name = std::string_view(ref).substr(fx::kBuiltinPrefix.size());
+        if (!fx::builtin_effect(name)) {
+            std::string list;
+            for (std::string_view n : fx::builtin_effect_names()) list += (list.empty() ? "" : ", ") + std::string(n);
+            diag.error(path, std::format("there is no built-in effect \"{}\"; expected \"builtin:\" and one of: {}",
+                                         name, list));
+            return false;
+        }
+        out = std::move(ref);
+        return true;
+    }
+    return read_game_path(v, path, diag, out, "effects/campfire.json");
+}
+
 Value write_entity(const Scene& scene, entt::entity e) {
     const auto& reg = scene.registry();
     Value out = Value::object();
@@ -909,7 +977,25 @@ Value write_entity(const Scene& scene, entt::entity e) {
             fj["range"] = json::tidy(env->fog_range);
             ej["fog"] = std::move(fj);
         }
+        if (env->wind != glm::vec3(0.0f)) ej["wind"] = vec3_json(env->wind);
         out["environment"] = std::move(ej);
+    }
+    if (const Particles* pc = reg.try_get<Particles>(e)) {
+        Value pj = Value::object();
+        pj["effect"] = pc->effect;
+        if (!pc->play_on_start) pj["play_on_start"] = false;
+        if (pc->loop != Particles::LoopOverride::Effect) pj["loop"] = pc->loop == Particles::LoopOverride::On;
+        if (pc->rate_scale != 1.0f) pj["rate_scale"] = json::tidy(pc->rate_scale);
+        if (pc->tint != glm::vec4(1.0f)) {
+            Value tj = vec3_json(glm::vec3(pc->tint));
+            if (pc->tint.a != 1.0f) tj.push_back(json::tidy(pc->tint.a));
+            pj["tint"] = std::move(tj);
+        }
+        if (pc->intensity != 1.0f) pj["intensity"] = json::tidy(pc->intensity);
+        if (pc->scale != 1.0f) pj["scale"] = json::tidy(pc->scale);
+        if (pc->offset != glm::vec3(0.0f)) pj["offset"] = vec3_json(pc->offset);
+        if (pc->auto_destroy) pj["auto_destroy"] = true;
+        out["particles"] = std::move(pj);
     }
     if (const Script* sc = reg.try_get<Script>(e)) {
         Value sj = Value::object();

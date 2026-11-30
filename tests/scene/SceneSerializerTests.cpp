@@ -214,7 +214,7 @@ TEST_CASE("Warnings: unknown keys (typos), missing version, second environment",
     REQUIRE(r.clean());
     const auto& w = r.warnings;
     REQUIRE(has_message(w, "s.json: format_version: missing; assuming 1"));
-    REQUIRE(has_message(w, "s.json: entitis: unknown key, ignored (known keys: format_version, name, entities)"));
+    REQUIRE(has_message(w, "s.json: entitis: unknown key, ignored (known keys: format_version, name, preload_effects, entities)"));
     REQUIRE(has_message(w, "entities[0] (id \"a\").tranform: unknown key"));
     REQUIRE(has_message(w, "entities[0] (id \"a\").transform.postion: unknown key, ignored (known keys: position, "
                            "rotation, scale)"));

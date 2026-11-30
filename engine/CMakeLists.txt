@@ -2,6 +2,7 @@
 # adds its sources to this list. engine-systems: add new .cpp files here.
 add_library(engine STATIC
     assets/AssetManager.cpp
+    assets/EffectFile.cpp
     assets/EnvironmentImage.cpp
     assets/GltfLoader.cpp
     assets/Image.cpp
@@ -34,7 +35,6 @@ add_library(engine STATIC
     rendering/ParticleLibrary.cpp
     rendering/ParticleSystem.cpp
     rendering/ParticleSystemFrame.cpp
-    rendering/ParticleTestHook.cpp
     rendering/RenderGraph.cpp
     rendering/Renderer.cpp
     rendering/RendererAtmosphere.cpp
@@ -55,6 +55,7 @@ add_library(engine STATIC
     scene/SceneSerializer.cpp
     scripting/ScriptHost.cpp
     scripting/bindings/Components.cpp
+    scripting/bindings/Effects.cpp
     scripting/bindings/Entity.cpp
     scripting/bindings/Hud.cpp
     scripting/bindings/Input.cpp

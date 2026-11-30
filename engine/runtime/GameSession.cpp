@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <format>
 
+#include "assets/EffectFile.h"
 #include "core/Log.h"
 #include "core/Profiler.h"
 #include "core/Time.h"
@@ -42,7 +43,8 @@ bool GameSession::init(const GameSessionDesc& desc) {
         started_ = true;
     } else {
         assets_.update();
-        if (assets_.settled(pending_models(), std::span(&pending_->environment, 1)) &&
+        const std::vector<EffectHandle> effects = effects_of(*pending_->scene, pending_->preload_effects);
+        if (assets_.settled(pending_models(), std::span(&pending_->environment, 1), effects) &&
             collision_meshes_.prepare(*pending_->scene, assets_, desc_.jobs)) {
             activate_pending();
         }
@@ -50,7 +52,7 @@ bool GameSession::init(const GameSessionDesc& desc) {
 
     if (desc.hot_reload && !desc.game_folder.empty()) {
         FileWatcher::Config wc;
-        wc.folders = {desc.game_folder / "scenes", desc.game_folder / "scripts"};
+        wc.folders = {desc.game_folder / "scenes", desc.game_folder / "scripts", desc.game_folder / "effects"};
         wc.extensions = {".json", ".lua"};
         wc.interval_ms = 250;
         watcher_.start(std::move(wc));
@@ -59,7 +61,7 @@ bool GameSession::init(const GameSessionDesc& desc) {
         ac.extensions = {".gltf", ".glb", ".bin", ".png", ".jpg", ".jpeg", ".ktx2", ".hdr"};
         ac.interval_ms = 500;
         asset_watcher_.start(std::move(ac));
-        ENGINE_LOG_INFO("Hot reload: watching scenes/, scripts/ and assets/");
+        ENGINE_LOG_INFO("Hot reload: watching scenes/, scripts/, effects/ and assets/");
     }
     return true;
 }
@@ -70,7 +72,10 @@ void GameSession::shutdown() {
     drop_pending();
     scripts_.shutdown();
     physics_.reset();
-    if (scene_) release_assets(*scene_);
+    if (scene_) {
+        release_assets(*scene_);
+        release_effects(*scene_, preload_effects_);
+    }
     assets_.release_environment(environment_);
     environment_ = {};
     assets_.collect_unused();
@@ -95,6 +100,16 @@ void GameSession::start_scripts() {
         if (physics_) physics_->add_entity(e);
     };
     ctx.physics = physics_.get();
+    read_scene_wind();
+    ctx.wind = &wind_;
+    ctx.effect_available = [this](const std::string& reference, std::string& error) {
+        if (assets_.find_effect(reference).valid()) return true;
+        error = std::format("the effect \"{}\" is not loaded by this scene; effects load with the scene, so list it in "
+                            "the scene file's \"preload_effects\" (for example \"preload_effects\": [\"{}\"]) or give an "
+                            "entity a \"particles\" component that uses it",
+                            reference, reference);
+        return false;
+    };
     scripts_.init(*scene_, std::move(ctx));
     // Build the instances and run on_start now, while the scene is being activated, not in
     // the first update: compiling a dozen scripts takes milliseconds, and an on_start that
@@ -151,7 +166,138 @@ void GameSession::update_physics_debug_lines() {
     physics_->collect_debug_lines(physics_debug_lines_, params);
 }
 
+void GameSession::read_scene_wind() {
+    wind_ = glm::vec3(0.0f);
+    if (const auto env = scene_->registry().view<const EnvironmentSettings>(); !env.empty()) {
+        wind_ = scene_->registry().get<const EnvironmentSettings>(env.front()).wind;
+    }
+}
+
+void GameSession::acquire_effects(Scene& scene, std::string_view file, std::vector<EffectHandle>& preload) {
+    std::string error;
+    for (auto [e, pc] : scene.registry().view<Particles>().each()) {
+        if (pc.handle.valid()) continue;
+        pc.handle = assets_.acquire_effect(pc.effect, error);
+        if (!pc.handle.valid()) {
+            ENGINE_LOG_ERROR("{}: entity \"{}\": particles.effect: {}; the effect is not drawn", file, scene.id_of(e),
+                             error);
+        }
+    }
+    for (const std::string& ref : scene.preload_effects) {
+        const EffectHandle h = assets_.acquire_effect(ref, error);
+        if (h.valid()) {
+            preload.push_back(h);
+        } else {
+            ENGINE_LOG_ERROR("{}: preload_effects: \"{}\": {}", file, ref, error);
+        }
+    }
+}
+
+void GameSession::release_effects(Scene& scene, std::vector<EffectHandle>& preload) {
+    for (auto [e, pc] : scene.registry().view<Particles>().each()) {
+        (void)e;
+        assets_.release_effect(pc.handle);
+        pc.handle = {};
+    }
+    for (EffectHandle h : preload) assets_.release_effect(h);
+    preload.clear();
+}
+
+std::vector<EffectHandle> GameSession::effects_of(const Scene& scene, const std::vector<EffectHandle>& preload) const {
+    std::vector<EffectHandle> out = preload;
+    for (auto [e, pc] : scene.registry().view<const Particles>().each()) {
+        (void)e;
+        if (pc.handle.valid() && std::find(out.begin(), out.end(), pc.handle) == out.end()) out.push_back(pc.handle);
+    }
+    return out;
+}
+
+std::shared_ptr<const fx::EffectDesc> GameSession::effect_desc(EffectHandle h, Particles::LoopOverride loop) const {
+    const AssetSlot* slot = assets_.effect(h);
+    if (slot == nullptr || !slot->effect) return nullptr;
+    if (loop == Particles::LoopOverride::Effect) return slot->effect;
+    for (const EffectVariant& v : effect_variants_) {
+        if (v.slot == h.index && v.version == slot->version && v.loop == loop) return v.desc;
+    }
+    if (effect_variants_.size() >= 64) effect_variants_.erase(effect_variants_.begin());  // old versions
+    effect_variants_.push_back({h.index, slot->version, loop,
+                                std::make_shared<const fx::EffectDesc>(
+                                    fx::with_loop_override(*slot->effect, loop == Particles::LoopOverride::On))});
+    return effect_variants_.back().desc;
+}
+
+namespace {
+
+// Ids of an effect in SceneRenderAssets::effects: the asset slot, plus the loop override in the
+// top byte (0 = the effect's own looping, 1 = forced on, 2 = forced off).
+fx::EffectId render_effect_id(std::uint32_t slot, Particles::LoopOverride loop) {
+    return slot | (static_cast<std::uint32_t>(loop) << 24);
+}
+
+struct LoopKinds {
+    bool loops = false;     // some emitter loops
+    bool one_shot = false;  // some emitter does not
+};
+
+LoopKinds loop_kinds(const fx::EffectDesc& d) {
+    LoopKinds k;
+    for (const fx::EmitterDesc& e : d.emitters) (e.spawn.loop ? k.loops : k.one_shot) = true;
+    return k;
+}
+
+// The override that changes something; the others use the effect's own entry.
+Particles::LoopOverride effective_loop(const fx::EffectDesc& d, Particles::LoopOverride requested) {
+    const LoopKinds k = loop_kinds(d);
+    if (requested == Particles::LoopOverride::On && !k.one_shot) return Particles::LoopOverride::Effect;
+    if (requested == Particles::LoopOverride::Off && !k.loops) return Particles::LoopOverride::Effect;
+    return requested;
+}
+
+float longest_particle_life(const fx::EffectDesc& d) {
+    float t = 0.0f;
+    for (const fx::EmitterDesc& e : d.emitters) {
+        t = std::max(t, e.render.mode == fx::RenderMode::Ribbon ? e.ribbon.lifetime : e.motion.lifetime_max);
+    }
+    return t;
+}
+
+}  // namespace
+
+void GameSession::update_effects(double dt) {
+    auto& reg = scene_->registry();
+    for (auto [e, pc] : reg.view<Particles>().each()) {
+        if (pc.playing) {
+            pc.age += static_cast<float>(dt);
+        } else {
+            pc.idle_time += static_cast<float>(dt);
+        }
+        if (!pc.auto_destroy || !scene_->alive(e)) continue;
+        const std::shared_ptr<const fx::EffectDesc> desc = effect_desc(pc.handle, pc.loop);
+        if (!desc) {  // the effect failed to load: nothing to wait for
+            scene_->destroy(e);
+            continue;
+        }
+        // A one-shot is done after its last spawn and the longest particle life; a stopped
+        // effect when the particles it already made have died.
+        if (pc.playing ? pc.age > fx::effect_total_duration(*desc) + 0.1f
+                       : pc.idle_time > longest_particle_life(*desc) + 0.1f) {
+            scene_->destroy(e);
+        }
+    }
+}
+
 void GameSession::acquire_assets(Scene& scene, entt::entity e, std::string_view file) {
+    if (Particles* pc = scene.registry().try_get<Particles>(e); pc != nullptr && !pc->handle.valid() && file == "scene.spawn") {
+        // During play: only effects the scene loaded (no loading mid-frame).
+        pc->handle = assets_.find_effect(pc->effect);
+        if (pc->handle.valid()) {
+            assets_.add_reference(pc->handle);
+        } else {
+            ENGINE_LOG_ERROR("scene.spawn: entity \"{}\": particles.effect \"{}\" is not loaded by the scene; list it "
+                             "in the scene file's \"preload_effects\"",
+                             scene.id_of(e), pc->effect);
+        }
+    }
     MeshRenderer* m = scene.registry().try_get<MeshRenderer>(e);
     if (m == nullptr || m->handle.valid()) return;
     std::string error;
@@ -240,6 +386,7 @@ bool GameSession::begin_load(const std::string& path, PropertyValue data) {
     next->start_ns = start;
     next->error_count = result.errors.size();
     acquire_assets(*next->scene, rel);
+    acquire_effects(*next->scene, rel, next->preload_effects);
     next->environment = acquire_environment(*next->scene, rel);
     drop_pending();
     pending_ = std::move(next);
@@ -252,6 +399,7 @@ void GameSession::drop_pending() {
     if (!pending_) return;
     if (pending_->uploading) ++serial_;  // the renderer's upload of it is stale
     release_assets(*pending_->scene);
+    release_effects(*pending_->scene, pending_->preload_effects);
     assets_.release_environment(pending_->environment);
     pending_.reset();
     assets_.collect_unused();  // cancels loads nobody needs any more
@@ -264,10 +412,12 @@ void GameSession::activate_pending() {
     scripts_.shutdown();  // on_destroy for the old scene's instances
     physics_.reset();
     release_assets(*scene_);
+    release_effects(*scene_, preload_effects_);
     assets_.release_environment(environment_);
     assets_.collect_unused();
 
     scene_ = std::move(p->scene);
+    preload_effects_ = std::move(p->preload_effects);
     environment_ = p->environment;
     scene_path_ = p->path;
     scene_data_ = std::move(p->data);
@@ -276,7 +426,7 @@ void GameSession::activate_pending() {
     start_physics();
     start_scripts();
     started_ = true;
-    requested_versions_ = uploaded ? std::move(p->versions) : asset_versions(*scene_, environment_);
+    requested_versions_ = uploaded ? std::move(p->versions) : asset_versions(*scene_, environment_, preload_effects_);
     ENGINE_LOG_INFO("Scene {} active {:.1f} ms after the request: {} entities, {} models ({} assets alive, {:.1f} MB "
                     "decoded data waiting for upload), {} scripts{}",
                     scene_path_, ns_to_ms(Clock::now_ns() - p->start_ns), scene_->entity_count(),
@@ -302,7 +452,8 @@ void GameSession::request_scene(const std::string& path, PropertyValue data) {
 float GameSession::load_progress() const {
     if (!pending_) return requested_scene_.empty() ? 1.0f : 0.0f;
     // Parsing counts as done; the rest is the assets' own progress.
-    return assets_.progress(pending_models(), std::span(&pending_->environment, 1));
+    return assets_.progress(pending_models(), std::span(&pending_->environment, 1),
+                            effects_of(*pending_->scene, pending_->preload_effects));
 }
 
 const std::string& GameSession::loading_path() const {
@@ -316,7 +467,11 @@ void GameSession::handle_file_changes() {
     if (watcher_.poll(changed_files_)) {
         for (const auto& abs : changed_files_) {
             const std::string rel = abs.lexically_relative(desc_.game_folder).generic_string();
-            if (rel.ends_with(".lua")) {
+            if (rel.starts_with("effects/") && rel.ends_with(".json")) {
+                // An effect file may extend another one: reload every effect in use.
+                const std::size_t n = assets_.reload_effects();
+                ENGINE_LOG_INFO("Hot reload: {} changed; reloading {} effect{} in the background", rel, n, n == 1 ? "" : "s");
+            } else if (rel.ends_with(".lua")) {
                 const std::size_t n = scripts_.reload_script(rel);
                 ENGINE_LOG_INFO("Hot reload: {} changed; {} script instance{} reloaded", rel, n, n == 1 ? "" : "s");
             } else if (rel == scene_path_) {
@@ -345,8 +500,8 @@ void GameSession::handle_file_changes() {
     }
 }
 
-std::vector<std::pair<std::uint32_t, std::uint64_t>> GameSession::asset_versions(const Scene& scene,
-                                                                                 EnvironmentHandle environment) const {
+std::vector<std::pair<std::uint32_t, std::uint64_t>> GameSession::asset_versions(
+    const Scene& scene, EnvironmentHandle environment, const std::vector<EffectHandle>& preload) const {
     std::vector<std::pair<std::uint32_t, std::uint64_t>> out;
     for (auto [e, m] : scene.registry().view<const MeshRenderer>().each()) {
         (void)e;
@@ -356,6 +511,9 @@ std::vector<std::pair<std::uint32_t, std::uint64_t>> GameSession::asset_versions
         if (!listed) out.emplace_back(m.handle.index, s->version);
     }
     if (const AssetSlot* s = assets_.environment(environment)) out.emplace_back(environment.index, s->version);
+    for (EffectHandle h : effects_of(scene, preload)) {
+        if (const AssetSlot* s = assets_.effect(h)) out.emplace_back(h.index, s->version);
+    }
     return out;
 }
 
@@ -386,7 +544,8 @@ bool GameSession::apply_pending() {
     if (pending_) {
         assets_.update();  // inline loads (no job system) finished in begin_load
         // Assets decoded and physics collision meshes cooked (both on workers).
-        if (assets_.settled(pending_models(), std::span(&pending_->environment, 1)) &&
+        if (assets_.settled(pending_models(), std::span(&pending_->environment, 1),
+                            effects_of(*pending_->scene, pending_->preload_effects)) &&
             collision_meshes_.prepare(*pending_->scene, assets_, desc_.jobs)) {
             ++serial_;
             if (!desc_.swap_after_upload) {
@@ -396,14 +555,14 @@ bool GameSession::apply_pending() {
             // Loaded: the renderer uploads it while the current scene keeps running; the
             // swap happens in render_assets_uploaded().
             pending_->uploading = true;
-            pending_->versions = asset_versions(*pending_->scene, pending_->environment);
+            pending_->versions = asset_versions(*pending_->scene, pending_->environment, pending_->preload_effects);
             ENGINE_LOG_INFO("Scene {} loaded {:.1f} ms after the request; uploading to the GPU", pending_->path,
                             ns_to_ms(Clock::now_ns() - pending_->start_ns));
             return true;
         }
     }
     if (started_ && current_assets_changed()) {
-        requested_versions_ = asset_versions(*scene_, environment_);
+        requested_versions_ = asset_versions(*scene_, environment_, preload_effects_);
         ++serial_;
         return true;
     }
@@ -431,6 +590,7 @@ void GameSession::update(double dt, double alpha) {
     ++time_.frame;
     overlay_text_.clear();  // keeps capacity
     scripts_.update(dt);
+    update_effects(dt);
     if (scene_->has_pending_destroy()) {
         scene_->flush_destroyed([this](entt::entity e) {
             scripts_.on_entity_destroyed(e);
@@ -438,6 +598,10 @@ void GameSession::update(double dt, double alpha) {
             if (MeshRenderer* m = scene_->registry().try_get<MeshRenderer>(e)) {
                 assets_.release_model(m->handle);
                 m->handle = {};
+            }
+            if (Particles* pc = scene_->registry().try_get<Particles>(e)) {
+                assets_.release_effect(pc->handle);
+                pc->handle = {};
             }
         });
     }
@@ -489,6 +653,26 @@ void GameSession::build_render_world(RenderWorld& out) const {
         out.camera.near_plane = c.near_plane;
         out.camera.far_plane = c.far_plane;
     }
+    // Particle effects. The emit counts of e:emit are consumed here (the scene's registry is
+    // reachable through the pointer even in this const function).
+    for (auto [e, pc, t, id] : scene_->registry().view<Particles, const Transform, const EntityId>().each()) {
+        (void)e;
+        const std::uint32_t emit = std::exchange(pc.emit_pending, 0u);
+        if (!pc.handle.valid()) continue;
+        const AssetSlot* slot = assets_.effect(pc.handle);
+        if (slot == nullptr || !slot->effect) continue;  // not loaded (reported when it failed)
+        RenderEffectInstance& r = out.effects.emplace_back();
+        r.id = id.order + 1;
+        r.effect = render_effect_id(pc.handle.index, effective_loop(*slot->effect, pc.loop));
+        r.world = glm::scale(glm::translate(t.world(), pc.offset), glm::vec3(pc.scale));
+        r.playing = pc.playing;
+        r.play_generation = pc.play_generation;
+        r.rate_scale = pc.rate_scale;
+        r.tint = pc.tint;
+        r.intensity = pc.intensity;
+        r.emit = emit;
+    }
+    out.wind = wind_;
     out.overlay_text = overlay_text_;
     out.physics_debug_view = physics_debug_view_;
     out.debug_lines = physics_debug_lines_.lines;
@@ -499,6 +683,7 @@ SceneRenderAssets GameSession::render_assets() const {
     const bool pending = pending_ && pending_->uploading;
     const Scene& scene = pending ? *pending_->scene : *scene_;
     const EnvironmentHandle environment = pending ? pending_->environment : environment_;
+    const std::vector<EffectHandle>& preload = pending ? pending_->preload_effects : preload_effects_;
     SceneRenderAssets a;
     // Models in the order the scene's entities first use them, so "the first model" is
     // the first mesh_renderer in the file.
@@ -520,6 +705,19 @@ SceneRenderAssets GameSession::render_assets() const {
         const AssetSlot* m = assets_.model(ModelHandle{index});
         if (m == nullptr) continue;  // version 0 = failed to load (reported): the renderer skips it
         a.models.push_back({index, m->absolute, m->version, m->model});
+    }
+    for (EffectHandle h : effects_of(scene, preload)) {
+        const AssetSlot* s = assets_.effect(h);
+        if (s == nullptr || !s->effect) continue;  // failed to load (reported): its instances are skipped
+        a.effects.push_back({render_effect_id(h.index, Particles::LoopOverride::Effect), s->path, s->version, s->effect});
+        // The loop overrides that change the effect get their own entries (scripts may use them).
+        const LoopKinds k = loop_kinds(*s->effect);
+        for (const auto& [wanted, applies, label] :
+             {std::tuple{Particles::LoopOverride::Off, k.loops, " (loop off)"},
+              std::tuple{Particles::LoopOverride::On, k.one_shot, " (loop on)"}}) {
+            if (!applies) continue;
+            a.effects.push_back({render_effect_id(h.index, wanted), s->path + label, s->version, effect_desc(h, wanted)});
+        }
     }
     if (const AssetSlot* env = assets_.environment(environment)) {
         a.environment.hdri = env->absolute;

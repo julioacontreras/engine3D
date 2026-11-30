@@ -30,6 +30,10 @@ entt::entity read_entity(Scene& scene, const json::Value& value, std::string_vie
 // Resolves "parent" references (errors for unknown ids and cycles: the entity stays a root).
 void resolve_parents(Scene& scene, const std::vector<PendingParent>& parents, json::Diagnostics& diag);
 
+// An effect reference ("builtin:<name>" or a game-relative path to an effect file), as in
+// particles.effect and the scene's preload_effects. Reports a bad value in `diag`.
+bool read_effect_reference(const json::Value& v, std::string_view path, json::Diagnostics& diag, std::string& out);
+
 json::Value write_entity(const Scene& scene, entt::entity e);
 
 PropertyValue to_property(const json::Value& v);

@@ -5,6 +5,8 @@
 #include <system_error>
 #include <thread>
 
+#include "assets/EffectFile.h"
+#include "rendering/ParticleLibrary.h"
 #include "assets/EnvironmentImage.h"
 #include "assets/GltfLoader.h"
 #include "core/JobSystem.h"
@@ -39,6 +41,16 @@ void run_load(AssetKind kind, AssetLoadTask& task) {
         auto data = std::make_shared<ModelData>();
         task.ok = load_gltf_model(task.absolute, options, *data, task.error);
         if (task.ok) task.model = std::move(data);
+    } else if (kind == AssetKind::Effect) {
+        ENGINE_PROFILE_SCOPE("Load effect");
+        fx::EffectParseResult r = fx::load_effect(task.game_folder, task.key);
+        for (const std::string& w : r.warnings) task.warning += (task.warning.empty() ? "" : "\n") + w;
+        for (const std::string& e : r.errors) {
+            (r.ok() ? task.soft_errors : task.error) += ((r.ok() ? task.soft_errors : task.error).empty() ? "" : "\n") + e;
+        }
+        task.steps_done.store(1, std::memory_order_relaxed);
+        task.ok = r.ok();
+        if (r.ok()) task.effect = std::make_shared<const fx::EffectDesc>(std::move(*r.effect));
     } else {
         ENGINE_PROFILE_SCOPE("Load environment");
         auto data = std::make_shared<EnvironmentData>();
@@ -127,6 +139,8 @@ void AssetManager::start_load(std::uint32_t index) {
     }
     auto task = std::make_shared<AssetLoadTask>();
     task->absolute = s.absolute;
+    task->game_folder = game_folder_;
+    task->key = s.path;
     task->rotation_degrees = s.rotation_degrees;
     task->transcode_target = transcode_target_;
     task->jobs = jobs_;
@@ -147,6 +161,7 @@ void AssetManager::finish_load(std::uint32_t index) {
     const double ms = ns_to_ms(task->end_ns - task->start_ns);
     s.last_load_ms = ms;
     if (!task->warning.empty()) ENGINE_LOG_WARN("{}", task->warning);
+    if (!task->soft_errors.empty()) ENGINE_LOG_ERROR("{}", task->soft_errors);
     const bool cancelled = !task->ok && task->cancel.load(std::memory_order_relaxed);
     if (s.references == 0) {
         // Nobody wants it any more (cancelled or not): free the slot.
@@ -169,6 +184,10 @@ void AssetManager::finish_load(std::uint32_t index) {
                             s.version > 1 ? std::format(", version {}", s.version) : std::string());
             retire(std::move(s.model), nullptr);  // a previous version not uploaded yet
             s.model = std::move(task->model);
+        } else if (s.kind == AssetKind::Effect) {
+            ENGINE_LOG_INFO("Effect {} loaded in {:.1f} ms{}", s.path, ms,
+                            s.version > 1 ? std::format(", version {}", s.version) : std::string());
+            s.effect = std::move(task->effect);
         } else {
             ENGINE_LOG_INFO("Environment {} (rotation {}) prepared in {:.1f} ms on the job system",
                             s.path.empty() ? "built-in sky" : s.path, s.rotation_degrees, ms);
@@ -262,6 +281,72 @@ const AssetSlot* AssetManager::environment(EnvironmentHandle h) const {
     return s.kind == AssetKind::Environment ? &s : nullptr;
 }
 
+EffectHandle AssetManager::acquire_effect(std::string_view reference, std::string& error) {
+    const bool builtin = fx::is_builtin_reference(reference);
+    const std::string key = builtin ? std::string(reference) : normalize_game_path(reference);
+    if (const std::uint32_t i = find_slot(AssetKind::Effect, key, 0.0f); i != ~0u) {
+        ++slots_[i].references;
+        return EffectHandle{i};
+    }
+    std::filesystem::path absolute;
+    if (builtin) {
+        const std::string_view name = reference.substr(fx::kBuiltinPrefix.size());
+        if (!fx::builtin_effect(name)) {
+            std::string list;
+            for (std::string_view n : fx::builtin_effect_names()) list += (list.empty() ? "" : ", ") + std::string(n);
+            error = std::format("there is no built-in effect \"{}\"; the built-in effects are: {}", name, list);
+            return {};
+        }
+    } else {
+        if (!resolve_game_path(game_folder_, reference, absolute, error)) return {};
+        if (absolute.extension() != ".json") {
+            error = std::format("\"{}\" is not an effect file (.json)", reference);
+            return {};
+        }
+    }
+    const std::uint32_t i = new_slot();
+    AssetSlot& s = slots_[i];
+    s = AssetSlot{};
+    s.kind = AssetKind::Effect;
+    s.path = key;
+    s.absolute = absolute;
+    s.references = 1;
+    start_load(i);
+    return EffectHandle{i};
+}
+
+void AssetManager::add_reference(EffectHandle h) {
+    if (h.valid() && h.index < slots_.size()) ++slots_[h.index].references;
+}
+
+void AssetManager::release_effect(EffectHandle h) {
+    if (h.valid() && h.index < slots_.size() && slots_[h.index].references > 0) --slots_[h.index].references;
+}
+
+EffectHandle AssetManager::find_effect(std::string_view reference) const {
+    const std::string key = fx::is_builtin_reference(reference) ? std::string(reference) : normalize_game_path(reference);
+    const std::uint32_t i = find_slot(AssetKind::Effect, key, 0.0f);
+    return i == ~0u ? EffectHandle{} : EffectHandle{i};
+}
+
+const AssetSlot* AssetManager::effect(EffectHandle h) const {
+    if (!h.valid() || h.index >= slots_.size()) return nullptr;
+    const AssetSlot& s = slots_[h.index];
+    return s.kind == AssetKind::Effect && !s.path.empty() ? &s : nullptr;
+}
+
+std::size_t AssetManager::reload_effects() {
+    std::size_t n = 0;
+    for (std::uint32_t i = 0; i < slots_.size(); ++i) {
+        if (slots_[i].kind == AssetKind::Effect && !slots_[i].path.empty() && slots_[i].references > 0 &&
+            !fx::is_builtin_reference(slots_[i].path)) {
+            start_load(i);
+            ++n;
+        }
+    }
+    return n;
+}
+
 std::size_t AssetManager::update() {
     std::size_t finished = 0;
     for (std::uint32_t i = 0; i < slots_.size(); ++i) {
@@ -306,8 +391,8 @@ void AssetManager::wait_all() {
     }
 }
 
-float AssetManager::progress(std::span<const ModelHandle> models,
-                             std::span<const EnvironmentHandle> environments) const {
+float AssetManager::progress(std::span<const ModelHandle> models, std::span<const EnvironmentHandle> environments,
+                             std::span<const EffectHandle> effects) const {
     float sum = 0.0f;
     std::size_t count = 0;
     auto add = [&](std::uint32_t index) {
@@ -318,15 +403,19 @@ float AssetManager::progress(std::span<const ModelHandle> models,
     };
     for (ModelHandle h : models) add(h.index);
     for (EnvironmentHandle h : environments) add(h.index);
+    for (EffectHandle h : effects) add(h.index);
     return count == 0 ? 1.0f : sum / static_cast<float>(count);
 }
 
-bool AssetManager::settled(std::span<const ModelHandle> models,
-                           std::span<const EnvironmentHandle> environments) const {
+bool AssetManager::settled(std::span<const ModelHandle> models, std::span<const EnvironmentHandle> environments,
+                           std::span<const EffectHandle> effects) const {
     for (ModelHandle h : models) {
         if (h.index < slots_.size() && !slots_[h.index].settled()) return false;
     }
     for (EnvironmentHandle h : environments) {
+        if (h.index < slots_.size() && !slots_[h.index].settled()) return false;
+    }
+    for (EffectHandle h : effects) {
         if (h.index < slots_.size() && !slots_[h.index].settled()) return false;
     }
     return true;

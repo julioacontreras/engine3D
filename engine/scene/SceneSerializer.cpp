@@ -40,7 +40,7 @@ SceneLoadResult parse_scene(std::string_view text, std::string_view file) {
                                    json::describe(root)));
         return finish(std::move(result), diag, file);
     }
-    json::warn_unknown_keys(root, "", {"format_version", "name", "entities"}, diag);
+    json::warn_unknown_keys(root, "", {"format_version", "name", "preload_effects", "entities"}, diag);
 
     if (const auto it = root.find("format_version"); it == root.end()) {
         diag.warn("format_version", std::format("missing; assuming {}. Add \"format_version\": {} at the top",
@@ -65,6 +65,23 @@ SceneLoadResult parse_scene(std::string_view text, std::string_view file) {
             scene->name = it->get<std::string>();
         } else {
             diag.error("name", std::format("expected a string, got {}; ignored", json::describe(*it)));
+        }
+    }
+
+    if (const auto it = root.find("preload_effects"); it != root.end()) {
+        if (!it->is_array()) {
+            diag.error("preload_effects", std::format("expected a list of effect references such as [\"builtin:sparks\", "
+                                                      "\"effects/hit.json\"], got {}; ignored",
+                                                      json::describe(*it)));
+        } else {
+            for (std::size_t i = 0; i < it->size(); ++i) {
+                std::string ref;
+                if (scene_json::read_effect_reference((*it)[i], json::join("preload_effects", i), diag, ref) &&
+                    std::find(scene->preload_effects.begin(), scene->preload_effects.end(), ref) ==
+                        scene->preload_effects.end()) {
+                    scene->preload_effects.push_back(std::move(ref));
+                }
+            }
         }
     }
 
@@ -102,6 +119,11 @@ std::string serialize_scene(const Scene& scene) {
     json::Value root = json::Value::object();
     root["format_version"] = kSceneFormatVersion;
     if (!scene.name.empty()) root["name"] = scene.name;
+    if (!scene.preload_effects.empty()) {
+        json::Value list = json::Value::array();
+        for (const std::string& r : scene.preload_effects) list.push_back(r);
+        root["preload_effects"] = std::move(list);
+    }
     std::vector<std::pair<std::uint64_t, entt::entity>> order;
     for (auto [e, id] : scene.registry().view<const EntityId>().each()) {
         if (!scene.registry().all_of<PendingDestroy>(e)) order.emplace_back(id.order, e);

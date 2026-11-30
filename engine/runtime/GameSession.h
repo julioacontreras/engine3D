@@ -98,6 +98,7 @@ public:
     void fixed_update(double step_seconds);
     // `alpha`: how far the frame is between the last two fixed steps (FixedTimestep::alpha()).
     void update(double dt_seconds, double alpha = 1.0);
+    // Also fills the particle effect instances; the one-shot emit counts (e:emit) are consumed.
     void build_render_world(RenderWorld& out) const;
 
     // Models and environment with their decoded CPU data, for the renderer's upload: of
@@ -147,6 +148,7 @@ private:
         std::string path;
         std::unique_ptr<Scene> scene;
         EnvironmentHandle environment;
+        std::vector<EffectHandle> preload_effects;  // Scene::preload_effects, resolved
         PropertyValue data;
         std::int64_t start_ns = 0;
         std::size_t error_count = 0;
@@ -162,6 +164,16 @@ private:
     void acquire_assets(Scene& scene, std::string_view file);
     void acquire_assets(Scene& scene, entt::entity e, std::string_view file);
     void release_assets(Scene& scene);
+    // Particle effects (Phase 6c): the `particles` components' and the scene's preload_effects
+    // are acquired with the scene, so every effect is uploaded with it.
+    void acquire_effects(Scene& scene, std::string_view file, std::vector<EffectHandle>& preload);
+    void release_effects(Scene& scene, std::vector<EffectHandle>& preload);
+    std::vector<EffectHandle> effects_of(const Scene& scene, const std::vector<EffectHandle>& preload) const;
+    // The description an instance uses: the effect's, with the component's loop override applied
+    // (cached per effect version).
+    std::shared_ptr<const fx::EffectDesc> effect_desc(EffectHandle h, Particles::LoopOverride loop) const;
+    void update_effects(double dt);
+    void read_scene_wind();
     EnvironmentHandle acquire_environment(const Scene& scene, std::string_view file);
     void start_scripts();
     void start_physics();
@@ -170,13 +182,23 @@ private:
     void handle_file_changes();
     bool current_assets_changed();
     std::vector<std::pair<std::uint32_t, std::uint64_t>> asset_versions(const Scene& scene,
-                                                                        EnvironmentHandle environment) const;
+                                                                        EnvironmentHandle environment,
+                                                                        const std::vector<EffectHandle>& preload) const;
 
     GameSessionDesc desc_;
     std::unique_ptr<Scene> scene_;
     std::string scene_path_;  // game-relative; empty = no scene file
     PropertyValue scene_data_;  // scene.load data the current scene started with
     EnvironmentHandle environment_;
+    std::vector<EffectHandle> preload_effects_;  // the current scene's Scene::preload_effects
+    glm::vec3 wind_{0.0f};                       // scene.set_wind; starts as environment.wind
+    struct EffectVariant {
+        std::uint32_t slot = 0;
+        std::uint64_t version = 0;
+        Particles::LoopOverride loop = Particles::LoopOverride::Effect;
+        std::shared_ptr<const fx::EffectDesc> desc;
+    };
+    mutable std::vector<EffectVariant> effect_variants_;
     AssetManager assets_;
     ScriptHost scripts_;
     ScriptTime time_;

@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include <entt/entity/registry.hpp>
 
@@ -60,6 +61,10 @@ public:
     std::size_t entity_count() const;
 
     std::string name;  // "name" in the scene file; may be empty
+    // "preload_effects" in the scene file: effects that only scripts spawn (effects.spawn). The
+    // effects of `particles` components are always loaded; every effect must be loaded with
+    // the scene (the renderer uploads them then). References as in particles.effect.
+    std::vector<std::string> preload_effects;
 
 private:
     void unlink(entt::entity child);
