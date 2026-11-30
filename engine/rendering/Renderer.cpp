@@ -1895,7 +1895,8 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
         if (world.physics_debug_view) {
             const std::size_t lines = world.debug_lines.size();
             overlay_.build_physics_label(lines, std::min<std::size_t>(lines, DebugLineRenderer::kMaxLines),
-                                         world.debug_lines_truncated);
+                                         world.debug_lines_truncated, world.debug_line_stats,
+                                         world.debug_lines_legend);
         }
     }
     ensure_instance_capacity(instances_.size());

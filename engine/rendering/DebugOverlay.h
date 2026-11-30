@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "physics/DebugLines.h"  // plain data (no physics-library types)
 #include "rendering/UniformRing.h"
 #include "rendering/rhi/Device.h"
 
@@ -174,8 +175,11 @@ public:
     // Call after build_stats_window().
     void build_hud(std::string_view text, bool debug_windows);
     // Small "Physics view (F3)" label at the bottom left with the line count (`drawn` <
-    // `lines` when the renderer's cap was hit; `truncated`: the producer dropped lines).
-    void build_physics_label(std::size_t lines, std::size_t drawn, bool truncated);
+    // `lines` when the renderer's cap was hit; `truncated`: the producer dropped lines),
+    // the producer's statistics of its last build and, below, the color legend (one entry
+    // per line of `legend`; nothing when empty).
+    void build_physics_label(std::size_t lines, std::size_t drawn, bool truncated, const DebugLineStats& stats,
+                             std::string_view legend);
 
     // Finishes the ImGui frame and copies vertices/indices into this frame's region.
     // Call after Device::begin_frame() and before recording.

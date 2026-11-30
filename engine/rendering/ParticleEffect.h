@@ -168,8 +168,8 @@ enum class CollisionMode : std::uint8_t {
 // one texture array; flipbooks pack their frames in a grid inside the layer.
 enum class BuiltinTexture : std::uint8_t {
     SoftCircle,  // round soft sprite (1x1)
-    Smoke,       // smoke puff flipbook (8x8, 64 frames, evolving)
-    Fire,        // flame flipbook (8x8, 64 frames)
+    Smoke,       // smoke puff flipbook (4x4, 16 frames of 256^2, evolving)
+    Fire,        // flame flipbook (4x4, 16 frames of 256^2, looping)
     Spark,       // bright core with falloff, for stretched sparks (1x1)
     RainStreak,  // thin vertical streak (1x1)
     Snowflake,   // soft six-armed flake (1x1)
@@ -311,7 +311,12 @@ struct EmitterDesc {
     RibbonDesc ribbon;      // RenderMode::Ribbon only
     CollisionDesc collision;
     CameraVolumeDesc camera_volume;
-    bool local_space = false;  // particles follow the emitter transform (orb cores)
+    // Local space (orb cores, sparkles around a moving object): live particles follow the
+    // instance transform every frame - translation, rotation and scale (fx::local_space_follow).
+    // Positions and velocities are carried by the full transform; sizes are multiplied by the
+    // instance's largest axis scale at spawn (as for every emitter) and then follow changes of
+    // that scale. World-space emitters (the default) leave particles where they spawned.
+    bool local_space = false;
 };
 
 struct EffectDesc {
@@ -444,6 +449,33 @@ inline glm::vec4 flipbook_rect(const FlipbookDesc& f, std::uint32_t frame) {
     const std::uint32_t cols = std::max(1u, f.columns), rows = std::max(1u, f.rows);
     const float sx = 1.0f / static_cast<float>(cols), sy = 1.0f / static_cast<float>(rows);
     return {static_cast<float>(frame % cols) * sx, static_cast<float>((frame / cols) % rows) * sy, sx, sy};
+}
+
+// How a local-space emitter's live particles move from one frame to the next: `transform`
+// maps last frame's world position to this frame's (current * inverse(previous)) and applies
+// to velocities with w = 0; `size_ratio` multiplies particle sizes (ratio of the largest axis
+// scales). A degenerate previous transform (zero scale) falls back to following the
+// translation only.
+struct LocalFollow {
+    glm::mat4 transform{1.0f};
+    float size_ratio = 1.0f;
+};
+
+inline float largest_axis_scale(const glm::mat4& m) {
+    return std::max({glm::length(glm::vec3(m[0])), glm::length(glm::vec3(m[1])), glm::length(glm::vec3(m[2])),
+                     1e-4f});
+}
+
+inline LocalFollow local_space_follow(const glm::mat4& previous, const glm::mat4& current) {
+    LocalFollow f;
+    const float det = glm::determinant(glm::mat3(previous));
+    if (std::abs(det) > 1e-9f) {
+        f.transform = current * glm::inverse(previous);
+        f.size_ratio = largest_axis_scale(current) / largest_axis_scale(previous);
+    } else {
+        f.transform[3] = glm::vec4(glm::vec3(current[3]) - glm::vec3(previous[3]), 1.0f);
+    }
+    return f;
 }
 
 // Splits a pool of `pool` particles among emitter instances that ask for `requested[i]`.

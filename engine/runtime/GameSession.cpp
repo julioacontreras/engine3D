@@ -677,6 +677,8 @@ void GameSession::build_render_world(RenderWorld& out) const {
     out.physics_debug_view = physics_debug_view_;
     out.debug_lines = physics_debug_lines_.lines;
     out.debug_lines_truncated = physics_debug_lines_.truncated;
+    out.debug_lines_legend = physics_debug_lines_.legend;
+    out.debug_line_stats = physics_debug_lines_.stats;
 }
 
 SceneRenderAssets GameSession::render_assets() const {

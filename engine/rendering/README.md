@@ -110,7 +110,9 @@ target stores exactly the given value. Default: on top of everything; the overla
 "Physics lines depth-tested" samples the scene depth and draws hidden parts at 30% opacity.
 The 5.6 MB-per-frame line buffer (Upload memory, 200000 lines, the producer's cap) is created
 the first time lines are drawn; lines past the cap are dropped and counted. A small label
-"Physics view (F3): N lines" sits at the bottom left. `ENGINE_PHYSICS_VIEW=1` starts with the
+"Physics view (F3): N lines" sits at the bottom left, with the producer's statistics of its
+last build (`DebugLineStats`: bodies, static lines and triangles within the radius used,
+contacts, queries, build time) and the color legend (`DebugLineList::legend`) below it. `ENGINE_PHYSICS_VIEW=1` starts with the
 view on. In the collector, Sponza's triangle mesh within 25 m of the camera alone fills the
 producer's 200000-line cap, so the list is truncated (the ceiling and arches come first in
 Jolt's order; the floor and the bottles' triggers can be missing): for the physics side to
@@ -1065,6 +1067,13 @@ Everything the scene runtime fills is plain data in `ParticleEffect.h` and `Rend
   `RibbonDesc` (points/s, width, lifetime, min_distance), `CollisionDesc` (None, Depth,
   HeightMap; bounce, friction, kill, splash_emitter index + splash_count),
   `CameraVolumeDesc` (weather around the camera), `local_space`.
+  Instance transform: shape positions, start velocities and offsets go through the
+  instance's world matrix; particle sizes (and ribbon widths) are multiplied by its largest
+  axis scale at spawn. World-space emitters (default) then leave particles where they are;
+  a moving world-space emitter spreads its spawns along this frame's path. Local-space
+  emitters carry their live particles with the instance every frame - position and velocity
+  through `current * inverse(previous)` (move, rotate, scale), size by the ratio of the
+  largest axis scales (`fx::local_space_follow`) - and spawn without the path spread.
   Curves: `fx::Curve::from({{t, v}, ...})` (<= 8 keys), `fx::Gradient::from({{t, {r,g,b}}, ...})`.
   Built-in flipbook textures (Smoke, Fire) always use their own 4 x 4 layout.
 - `fx::builtin_effect(name)` / `fx::builtin_effect_names()`: fire, smoke, rain, snow, sparks,
@@ -1081,7 +1090,8 @@ Everything the scene runtime fills is plain data in `ParticleEffect.h` and `Rend
   particles this frame, Lua e:emit(n))}`) and `RenderWorld::wind`. An instance that
   disappears stops spawning; its particles live out their lifetime.
 - `fx::effect_total_duration(desc)`: when a one-shot instance can be removed (CPU, no readback).
-- `fx::advance_spawn`, `fx::flipbook_frame`, `fx::allocate_budgets`, `fx::bake` are the
+- `fx::advance_spawn`, `fx::flipbook_frame`, `fx::allocate_budgets`, `fx::bake`,
+  `fx::local_space_follow` are the
   CPU halves of what the GPU does (unit tested in `tests/rendering/ParticleTests.cpp`).
 
 ### GPU simulation

@@ -166,6 +166,10 @@ struct RenderWorld {
     std::span<const DebugLine> debug_lines;
     bool physics_debug_view = false;
     bool debug_lines_truncated = false;
+    // Shown under the label: the color legend (static text, DebugLineList::legend) and what
+    // the producer's last build drew.
+    std::string_view debug_lines_legend;
+    DebugLineStats debug_line_stats;
     // Particle effects (Phase 6c). `wind`: world-space wind velocity (m/s) that particles
     // follow by their emitters' `wind` factor (the Phase 9 wind will drive it).
     std::vector<RenderEffectInstance> effects;
@@ -179,6 +183,8 @@ struct RenderWorld {
         debug_lines = {};
         physics_debug_view = false;
         debug_lines_truncated = false;
+        debug_lines_legend = {};
+        debug_line_stats = {};
         effects.clear();
         wind = glm::vec3(0.0f);
     }
