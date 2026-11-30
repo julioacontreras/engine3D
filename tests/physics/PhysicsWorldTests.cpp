@@ -426,6 +426,54 @@ TEST_CASE("Triggers ignore static bodies but still see moving ones", "[physics]"
     REQUIRE(ball_enters == 1);
 }
 
+TEST_CASE("Triggers ignore other triggers but still see moving bodies", "[physics]") {
+    // Overlapping pickup zones (the collector's bottles) must not report each other.
+    PhysicsWorld w;
+    PhysicsWorldDesc desc;
+    desc.gravity = glm::vec3(0.0f);
+    REQUIRE(w.init(desc));
+    std::string error;
+    auto make_trigger = [&](glm::vec3 position, std::uint64_t user) {
+        BodyDesc t;
+        t.type = RigidBodyType::Kinematic;
+        t.shape.type = ShapeType::Sphere;
+        t.shape.radius = 1.25f;
+        t.position = position;
+        t.is_trigger = true;
+        t.layer = kLayerTrigger;
+        t.user_data = user;
+        return w.create_body(t, error);
+    };
+    const BodyId a = make_trigger({0, 1, 0}, 40);
+    const BodyId b = make_trigger({1, 1, 0}, 41);  // overlaps a
+    REQUIRE(a.valid());
+    REQUIRE(b.valid());
+
+    BodyDesc ball;
+    ball.type = RigidBodyType::Dynamic;
+    ball.shape.type = ShapeType::Sphere;
+    ball.shape.radius = 0.25f;
+    ball.position = {-5, 1, 0};
+    ball.linear_velocity = {6, 0, 0};
+    ball.linear_damping = 0.0f;
+    ball.user_data = 42;
+    REQUIRE(w.create_body(ball, error).valid());
+
+    int ball_enters_a = 0;
+    for (int i = 0; i < 90; ++i) {
+        const float t = static_cast<float>(i) * kStep;
+        w.move_kinematic(a, {0, 1.0f + 0.1f * std::sin(t * 2.0f), 0}, glm::quat(1, 0, 0, 0), kStep);
+        w.move_kinematic(b, {1, 1.0f + 0.1f * std::cos(t * 2.0f), 0}, glm::quat(1, 0, 0, 0), kStep);
+        w.step(kStep);
+        for (const PhysicsEvent& e : w.events()) {
+            const bool trigger_pair = (e.user_a == 40 && e.user_b == 41) || (e.user_a == 41 && e.user_b == 40);
+            REQUIRE_FALSE(trigger_pair);
+        }
+        ball_enters_a += has_event(w, PhysicsEventType::TriggerEnter, 40, 42) ? 1 : 0;
+    }
+    REQUIRE(ball_enters_a == 1);
+}
+
 TEST_CASE("Forces and impulses move dynamic bodies", "[physics]") {
     PhysicsWorld w;
     PhysicsWorldDesc desc;
