@@ -67,8 +67,11 @@ struct OverlayInfo {
     const char* camera = "";          // which camera drives the view
     double gpu_memory_mb = 0.0;       // Device::allocated_memory_bytes()
     double texture_memory_mb = 0.0;   // material textures
+    // Particles (Phase 6c): GPU counts are 2-3 frames old.
+    std::uint32_t particles_alive = 0, particle_pool = 0, particle_instances = 0, particle_emitters = 0;
+    std::uint32_t particle_dropped = 0, particle_effects = 0;
     // GPU time per pass group, moving average over ~0.5 s (ms, < 0 = not measured).
-    static constexpr std::size_t kMaxPassGroups = 12;
+    static constexpr std::size_t kMaxPassGroups = 16;
     std::array<const char*, kMaxPassGroups> pass_names{};
     std::array<float, kMaxPassGroups> pass_ms{};
     std::size_t pass_count = 0;
@@ -138,6 +141,9 @@ struct RenderSettings {
     // Physics view (F3) lines: on top of everything (default), or depth-tested against the
     // scene with hidden parts faded.
     bool physics_lines_depth_tested = false;
+    // Particles (Phase 6c; README "Particles").
+    bool particles = true;          // off: nothing spawns or draws (state is kept)
+    bool particle_gizmos = false;   // emitter shapes and weather volumes as lines
     float physics_line_width = 1.5f;  // output pixels
 };
 

@@ -273,6 +273,10 @@ void DebugOverlay::build_stats_window(const FrameHistory& history, const Overlay
                     info.camera);
         ImGui::Text("Culling %s: %u objects, %u instances drawn, %u in shadows", info.culling, info.cull_objects,
                     info.instances, info.shadow_instances);
+        if (info.particle_effects > 0) {
+            ImGui::Text("Particles %u / %u | %u effects, %u emitters | %u dropped", info.particles_alive,
+                        info.particle_pool, info.particle_instances, info.particle_emitters, info.particle_dropped);
+        }
         if (info.model[0] != '\0') ImGui::Text("%s", info.model);
         if (info.environment[0] != '\0') ImGui::Text("Environment: %s", info.environment);
         ImGui::Text("GPU memory %.0f MB (material textures %.0f MB, %s)", info.gpu_memory_mb,
@@ -375,6 +379,9 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::SliderFloat("SSR max roughness", &s.ssr_max_roughness, 0.05f, 1.0f, "%.2f");
         ImGui::SliderFloat("SSR intensity", &s.ssr_intensity, 0.0f, 1.0f, "%.2f");
         ImGui::SliderFloat("SSR thickness", &s.ssr_thickness, 0.01f, 2.0f, "%.2f m", ImGuiSliderFlags_Logarithmic);
+        ImGui::Checkbox("Particles", &s.particles);
+        ImGui::SameLine();
+        ImGui::Checkbox("Emitter gizmos", &s.particle_gizmos);
         ImGui::SeparatorText("Lighting");
         ImGui::SliderFloat("IBL intensity", &s.ibl_intensity, 0.0f, 4.0f, "%.2f");
         ImGui::SliderFloat("Sun intensity", &s.sun_intensity, 0.0f, 4.0f, "%.2f");

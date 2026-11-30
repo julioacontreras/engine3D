@@ -1,0 +1,710 @@
+// GPU particle simulation (Phase 6c; README "Particles"). One global pool of particles,
+// a dead list (free slots), two alive lists (ping-pong: this frame's simulation reads one
+// and writes the other) and per emitter instance ("slot") a draw range and an indirect
+// draw. Every frame, each in its own compute pass (dependent dispatches):
+//   particleBegin    reset this frame's per-slot draw counts and the output alive count
+//   particleEmit     new particles (CPU-computed counts per slot): pop the dead list,
+//                    initialize, append to the input alive list (simulated this frame)
+//   particleArgs     the simulate dispatch size from the input alive count
+//   particleSimulate age, forces (gravity, drag toward the wind, curl-noise turbulence),
+//                    collision (scene depth or the top-down height map), lighting of lit
+//                    emitters (sun through the cascades, sky, punctual lights); survivors go
+//                    to the output alive list and their slot's draw range, the dead to the
+//                    dead list; collisions may queue splash requests
+//   particleSplash   splash particles from the queue (pops only: no concurrent pushes)
+//   particleFinish   per slot: alive count (next frame's budget check), indirect draw
+//                    arguments, statistics for the CPU
+//   particleSort     back-to-front sort of a slot's draw range (alpha emitters)
+//   particleRibbon   trail points of ribbon emitters (a ring of kRibbonPoints per ribbon)
+// particleInit fills the dead list once.
+//
+// Bindings: b0 FrameData, b1 ParticleSimParams; t0 scene depth, t1 cascaded shadow map,
+// t2 irradiance cube, t3 top-down occlusion map; s0 linear clamp, s1 shadow comparison;
+// storage 8 table (descriptions + curves), 9 emitter records, 10 frame lists,
+// 11 particles (RW), 12 index lists (RW), 13 counters + draw arguments (RW),
+// 14 statistics (RW, CPU-readable), 15 ribbon points (RW).
+
+#include "include/common.slang"
+#include "include/particle_common.slang"
+
+struct SimParams
+{
+    float4x4 occlusionViewProj;
+    float4 camera;      // xyz position, w dt
+    float4 wind;        // xyz wind, w time
+    uint4 counts;       // x pool size, y alive list read this frame, z emitter slots, w sort count
+    uint4 counts2;      // x ribbon count, y spawn list count, z frame index, w flags (1 occlusion map valid)
+    float4 depth;       // xy render size, z proj[2][2], w proj[3][2]
+    float4 occlusion;   // x map bottom (m), y map top (m), z resolution
+    float4 forward;     // xyz camera forward, w sort distance range
+};
+
+[[vk::binding(0)]] ConstantBuffer<FrameData> frame : register(b0);
+[[vk::binding(1)]] ConstantBuffer<SimParams> sim : register(b1);
+[[vk::binding(16)]] Texture2D<float> sceneDepth : register(t0);
+[[vk::binding(17)]] Texture2DArray<float> shadowMap : register(t1);
+[[vk::binding(18)]] TextureCube irradianceMap : register(t2);
+[[vk::binding(19)]] Texture2D<float> occlusionMap : register(t3);
+[[vk::binding(32)]] SamplerState linearClamp : register(s0);
+[[vk::binding(33)]] SamplerComparisonState shadowSampler : register(s1);
+[[vk::binding(72)]] StructuredBuffer<float4> table : register(t8, space1);
+[[vk::binding(73)]] StructuredBuffer<EmitterRecord> emitters : register(t9, space1);
+[[vk::binding(74)]] StructuredBuffer<uint> lists : register(t10, space1);
+[[vk::binding(75)]] RWStructuredBuffer<Particle> particles : register(u11, space1);
+[[vk::binding(76)]] RWStructuredBuffer<uint> indices : register(u12, space1);
+[[vk::binding(77)]] RWStructuredBuffer<uint> counters : register(u13, space1);
+[[vk::binding(78)]] RWStructuredBuffer<uint> stats : register(u14, space1);
+[[vk::binding(79)]] RWStructuredBuffer<RibbonPoint> ribbons : register(u15, space1);
+
+uint pool() { return sim.counts.x; }
+uint deadBase() { return 0u; }
+uint aliveBase(uint list) { return pool() * (1u + list); }
+uint drawBase() { return pool() * 3u; }
+uint splashBase() { return pool() * 4u; }
+uint listIn() { return sim.counts.y; }
+uint listOut() { return 1u - sim.counts.y; }
+
+// ---- Lighting (lit emitters) -------------------------------------------------------------------
+float sunVisibility(float3 p, float viewDepth)
+{
+    if (frame.shadowParams.w == 0.0) return 1.0;
+    uint cascade = kCascadeCount;
+    for (uint c = 0; c < kCascadeCount; ++c)
+    {
+        if (viewDepth < frame.cascadeSplits[c]) { cascade = c; break; }
+    }
+    if (cascade >= kCascadeCount) return 1.0;
+    float4 clip = mul(frame.cascadeViewProj[cascade], float4(p, 1.0));
+    float2 uv = clip.xy * float2(0.5, -0.5) + 0.5;
+    if (any(uv < 0.0) || any(uv > 1.0) || clip.z < 0.0 || clip.z > 1.0) return 1.0;
+    // Two taps half a texel apart: a little softer than one bilinear comparison.
+    float t = 0.5 / frame.shadowParams.z;
+    float a = shadowMap.SampleCmpLevelZero(shadowSampler, float3(uv + float2(t, t), float(cascade)), clip.z);
+    float b = shadowMap.SampleCmpLevelZero(shadowSampler, float3(uv - float2(t, t), float(cascade)), clip.z);
+    return 0.5 * (a + b);
+}
+
+// rgb: sky + punctual radiance reaching an omnidirectional particle (albedo multiplies it in
+// the fragment shader), a: sun visibility.
+float4 particleLight(float3 p)
+{
+    float viewDepth = -mul(frame.view, float4(p, 1.0)).z;
+    float vis = sunVisibility(p, viewDepth);
+    float3 up = irradianceMap.SampleLevel(linearClamp, float3(0.0, 1.0, 0.0), 0).rgb;
+    float3 down = irradianceMap.SampleLevel(linearClamp, float3(0.0, -1.0, 0.0), 0).rgb;
+    float3 side = irradianceMap.SampleLevel(linearClamp, normalize(p - frame.cameraPosition.xyz + 1e-4), 0).rgb;
+    float3 ambient = (0.35 * up + 0.25 * down + 0.4 * side) * frame.iblParams.x;
+    float3 punctual = 0.0;
+    uint count = min(frame.debug.z, kMaxLights);
+    for (uint i = 0; i < count; ++i)
+    {
+        Light light = frame.lights[i];
+        float3 toLight = light.positionRange.xyz - p;
+        float d2 = max(dot(toLight, toLight), 1e-2);
+        float attenuation = 1.0 / d2;
+        float range = light.positionRange.w;
+        if (range > 0.0)
+        {
+            float r = d2 / (range * range);
+            float w = saturate(1.0 - r * r);
+            attenuation *= w * w;
+        }
+        if (light.directionType.w > 0.5)
+        {
+            float cd = dot(light.directionType.xyz, -toLight * rsqrt(d2));
+            float a = saturate(cd * light.spot.x + light.spot.y);
+            attenuation *= a * a;
+        }
+        punctual += light.color.rgb * attenuation;
+    }
+    return float4(ambient + punctual * (1.0 / PI), vis);
+}
+
+void storeLight(inout Particle p, float4 light)
+{
+    light.rgb = min(light.rgb, 60000.0);  // half range
+    p.lightRG = packHalf2(light.r, light.g);
+    p.lightBA = packHalf2(light.b, light.a);
+}
+
+// ---- Curl noise (Bridson et al. 2007): the curl of a smooth vector potential is a
+// divergence-free velocity field, so particles swirl without bunching up. The potential is
+// a sum of rotated sine products (cheap, smooth, non-repeating over a scene).
+float3 potential(float3 p)
+{
+    float3 q = float3(p.y + 1.7 * sin(0.63 * p.z), p.z + 1.3 * sin(0.71 * p.x), p.x + 1.1 * sin(0.57 * p.y));
+    float3 a = float3(sin(q.x) * cos(1.3 * q.y), sin(q.y + 2.1) * cos(1.1 * q.z), sin(q.z + 4.2) * cos(0.9 * q.x));
+    float3 r = float3(2.03 * p.z + 3.1, 2.11 * p.x + 1.7, 1.97 * p.y + 5.3);
+    float3 b = float3(sin(r.x) * cos(1.7 * r.y), sin(r.y) * cos(1.9 * r.z), sin(r.z) * cos(1.5 * r.x));
+    return a + 0.5 * b;
+}
+
+float3 curlNoise(float3 p)
+{
+    const float e = 0.1;
+    float3 dx = potential(p + float3(e, 0, 0)) - potential(p - float3(e, 0, 0));
+    float3 dy = potential(p + float3(0, e, 0)) - potential(p - float3(0, e, 0));
+    float3 dz = potential(p + float3(0, 0, e)) - potential(p - float3(0, 0, e));
+    return float3(dy.z - dz.y, dz.x - dx.z, dx.y - dy.x) * (1.0 / (2.0 * e));
+}
+
+// ---- Shapes --------------------------------------------------------------------------------------
+float3 randomDirection(uint seed, uint stream)
+{
+    float z = random01(seed, stream) * 2.0 - 1.0;
+    float a = random01(seed, stream + 1u) * 2.0 * PI;
+    float r = sqrt(max(1.0 - z * z, 0.0));
+    return float3(r * cos(a), z, r * sin(a));
+}
+
+// Local position and direction of a new particle.
+void sampleShape(EmitterDesc d, uint seed, out float3 position, out float3 direction)
+{
+    uint type = uint(d.shape.x);
+    float radius = d.shape.y;
+    float thickness = saturate(d.shape.z);
+    float u = random01(seed, 10u);
+    position = 0.0;
+    direction = float3(0.0, 1.0, 0.0);
+    if (type == 0u)  // point
+    {
+        direction = randomDirection(seed, 11u);
+    }
+    else if (type == 1u || type == 2u)  // sphere, hemisphere
+    {
+        direction = randomDirection(seed, 11u);
+        if (type == 2u) direction.y = abs(direction.y);
+        float inner = pow(1.0 - thickness, 3.0);
+        position = direction * radius * pow(lerp(inner, 1.0, u), 1.0 / 3.0);
+    }
+    else if (type == 3u)  // cone
+    {
+        float cosA = cos(d.shape.w);
+        float c = lerp(1.0, cosA, random01(seed, 12u));
+        float s = sqrt(max(1.0 - c * c, 0.0));
+        float phi = random01(seed, 13u) * 2.0 * PI;
+        direction = float3(s * cos(phi), c, s * sin(phi));
+        float r = radius * sqrt(u);
+        position = float3(cos(phi) * r, 0.0, sin(phi) * r);
+    }
+    else if (type == 4u)  // box
+    {
+        position = (float3(u, random01(seed, 12u), random01(seed, 13u)) * 2.0 - 1.0) * d.box.xyz;
+    }
+    else  // disc
+    {
+        float inner = (1.0 - thickness) * (1.0 - thickness);
+        float r = radius * sqrt(lerp(inner, 1.0, u));
+        float phi = random01(seed, 13u) * 2.0 * PI;
+        position = float3(cos(phi) * r, 0.0, sin(phi) * r);
+    }
+    position += d.offset.xyz;
+}
+
+Particle newParticle(EmitterRecord e, EmitterDesc d, uint slot, uint seed, float t)
+{
+    Particle p;
+    float3 local, dir;
+    sampleShape(d, seed, local, dir);
+    float speed = lerp(d.speedLife.x, d.speedLife.y, random01(seed, 1u));
+    if (d.volume.x > 0.0)
+    {
+        // Weather volume around the camera (anywhere in it: steady density from the first frame).
+        float3 r = float3(random01(seed, 20u), random01(seed, 21u), random01(seed, 22u)) * 2.0 - 1.0;
+        p.position = sim.camera.xyz + float3(0.0, d.volume.w, 0.0) + r * d.volume.xyz;
+        p.velocity = (d.velocity.xyz + dir * speed) * e.previous.w;
+    }
+    else
+    {
+        float3 origin = e.world[3].xyz;
+        float3 world = mul(e.world, float4(local, 1.0)).xyz;
+        // Spread spawns of a moving emitter along its path this frame.
+        p.position = world + (e.previous.xyz - origin) * (1.0 - t);
+        p.velocity = mul(e.world, float4(dir * speed + d.velocity.xyz, 0.0)).xyz + e.velocity.xyz * d.offset.w;
+    }
+    p.age = 0.0;
+    p.lifetime = max(lerp(d.speedLife.z, d.speedLife.w, random01(seed, 2u)), 1e-3);
+    p.size = lerp(d.sizeRot.x, d.sizeRot.y, random01(seed, 3u)) * e.previous.w;
+    p.rotation = lerp(d.sizeRot.z, d.sizeRot.w, random01(seed, 4u));
+    p.spin = lerp(d.motion.x, d.motion.y, random01(seed, 5u));
+    p.emitter = slot;
+    p.seed = seed;
+    p.startFrame = random01(seed, 6u);
+    p.lightRG = 0u;
+    p.lightBA = packHalf2(0.0, 1.0);
+    if (d.lighting.x != 0.0 && t < 1.0) storeLight(p, particleLight(p.position));
+    return p;
+}
+
+// Reserves room for one more particle of `slot` within its budget.
+bool reserveBudget(uint slot, uint budget)
+{
+    uint prev;
+    InterlockedAdd(counters[kCounterSlotAlive + slot], 1u, prev);
+    if (prev < budget) return true;
+    InterlockedAdd(counters[kCounterSlotAlive + slot], 0xFFFFFFFFu);
+    return false;
+}
+
+// Pops a free particle index; false when the pool is exhausted.
+bool popDead(out uint index)
+{
+    uint old;
+    InterlockedAdd(counters[kCounterDead], 0xFFFFFFFFu, old);
+    if (old == 0u || old > pool())
+    {
+        InterlockedAdd(counters[kCounterDead], 1u);
+        index = 0u;
+        return false;
+    }
+    index = indices[deadBase() + old - 1u];
+    return true;
+}
+
+void appendAlive(uint list, uint index)
+{
+    uint pos;
+    InterlockedAdd(counters[kCounterAlive0 + list], 1u, pos);
+    indices[aliveBase(list) + pos] = index;
+}
+
+// ---- Kernels --------------------------------------------------------------------------------------
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void particleInit(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i < pool()) indices[deadBase() + i] = pool() - 1u - i;  // pops take low indices first
+    if (i < kCounterArgs + 5u * kMaxEmitterSlots) counters[i] = 0u;
+    if (i == kCounterDead) counters[i] = pool();
+    if (i < kMaxRibbons * kRibbonPoints) ribbons[i].lifetime = -1.0;
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void particleBegin(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i < sim.counts.z) counters[kCounterSlotDraw + i] = 0u;
+    if (i == 0u)
+    {
+        counters[kCounterAlive0 + listOut()] = 0u;
+        counters[kCounterSpawned] = 0u;
+        counters[kCounterDropped] = 0u;
+        counters[kCounterSplash] = 0u;
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void particleEmit(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID)
+{
+    uint slot = lists[kListSpawn + group.y];
+    EmitterRecord e = emitters[slot];
+    uint i = group.x * 64u + local.x;
+    uint count = e.info.y;
+    if (i >= count) return;
+    if (!reserveBudget(slot, e.info2.x))
+    {
+        InterlockedAdd(counters[kCounterDropped], 1u);
+        return;
+    }
+    uint index;
+    if (!popDead(index))
+    {
+        InterlockedAdd(counters[kCounterSlotAlive + slot], 0xFFFFFFFFu);
+        InterlockedAdd(counters[kCounterDropped], 1u);
+        return;
+    }
+    EmitterDesc d = loadDesc(table, e.info.x);
+    uint seed = pcgHash((e.info.z + i) * 0x2545F491u ^ pcgHash(slot * 0x68E31DA4u + 1u));
+    float t = (float(i) + 0.5) / float(count);
+    particles[index] = newParticle(e, d, slot, seed, t);
+    appendAlive(listIn(), index);
+    InterlockedAdd(counters[kCounterSpawned], 1u);
+}
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void particleArgs(uint3 id : SV_DispatchThreadID)
+{
+    uint n = counters[kCounterAlive0 + listIn()];
+    counters[kCounterDispatch + 0u] = (n + 63u) / 64u;
+    counters[kCounterDispatch + 1u] = 1u;
+    counters[kCounterDispatch + 2u] = 1u;
+}
+
+// Octahedral normal in 16 bits (8 + 8).
+uint packNormal16(float3 n)
+{
+    n /= abs(n.x) + abs(n.y) + abs(n.z);
+    float2 p = n.xy;
+    if (n.z < 0.0) p = (1.0 - abs(n.yx)) * select(n.xy >= 0.0, 1.0, -1.0);
+    uint2 q = uint2(saturate(p * 0.5 + 0.5) * 255.0 + 0.5);
+    return q.x | (q.y << 8u);
+}
+
+float3 unpackNormal16(uint v)
+{
+    float2 p = float2(float(v & 0xFFu), float((v >> 8u) & 0xFFu)) / 255.0 * 2.0 - 1.0;
+    float3 n = float3(p, 1.0 - abs(p.x) - abs(p.y));
+    float t = saturate(-n.z);
+    n.xy += select(n.xy >= 0.0, -t, t);
+    return normalize(n);
+}
+
+float3 reconstructWorld(int2 pixel, float depth)
+{
+    float2 uv = (float2(pixel) + 0.5) * frame.renderSize.zw;
+    float4 ndc = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    float4 w = mul(frame.invViewProj, ndc);
+    return w.xyz / w.w;
+}
+
+// Screen-space collision against the scene depth. Returns true on a hit with the surface
+// point and normal.
+bool depthCollision(float3 position, float3 velocity, float size, float dt, out float3 hit, out float3 normal)
+{
+    hit = position;
+    normal = float3(0.0, 1.0, 0.0);
+    float4 clip = mul(frame.viewProj, float4(position, 1.0));
+    if (clip.w <= 0.05) return false;
+    float2 ndc = clip.xy / clip.w;
+    if (any(abs(ndc) >= 1.0)) return false;
+    float2 uv = ndc * float2(0.5, -0.5) + 0.5;
+    int2 px = int2(uv * sim.depth.xy);
+    float d = sceneDepth.Load(int3(px, 0));
+    if (d <= 0.0) return false;  // sky
+    float sceneDist = sim.depth.w / (d + sim.depth.z);
+    float thickness = max(max(0.25, size * 2.0), length(velocity) * dt * 2.0);
+    if (clip.w < sceneDist || clip.w > sceneDist + thickness) return false;
+    float3 p0 = reconstructWorld(px, d);
+    int2 maxPx = int2(sim.depth.xy) - 1;
+    int2 px1 = int2(min(px.x + 1, maxPx.x), px.y);
+    int2 py1 = int2(px.x, min(px.y + 1, maxPx.y));
+    if (px1.x == px.x) px1.x = px.x - 1;
+    if (py1.y == px.y) py1.y = px.y - 1;
+    float3 p1 = reconstructWorld(px1, sceneDepth.Load(int3(px1, 0)));
+    float3 p2 = reconstructWorld(py1, sceneDepth.Load(int3(py1, 0)));
+    float3 n = cross(p1 - p0, p2 - p0);
+    float len = length(n);
+    n = len > 1e-8 ? n / len : float3(0.0, 1.0, 0.0);
+    if (dot(n, frame.cameraPosition.xyz - p0) < 0.0) n = -n;
+    hit = p0;
+    normal = n;
+    return true;
+}
+
+// Height of the top-down occlusion map (highest surface) at a world position; false outside it.
+bool occlusionHeight(float3 position, out float height)
+{
+    height = -1e30;
+    if ((sim.counts2.w & 1u) == 0u) return false;
+    float4 clip = mul(sim.occlusionViewProj, float4(position, 1.0));
+    float2 uv = clip.xy * float2(0.5, -0.5) + 0.5;
+    if (any(uv <= 0.0) || any(uv >= 1.0)) return false;
+    int2 px = int2(uv * sim.occlusion.z);
+    float d = occlusionMap.Load(int3(px, 0));  // reverse Z: 1 = top of the map, 0 = nothing
+    if (d <= 0.0) return false;
+    height = lerp(sim.occlusion.x, sim.occlusion.y, d);
+    return true;
+}
+
+void queueSplash(float3 position, float3 normal, uint target, uint count)
+{
+    uint q;
+    InterlockedAdd(counters[kCounterSplash], 1u, q);
+    if (q >= kMaxSplashes) return;
+    uint b = splashBase() + q * 4u;
+    indices[b + 0u] = asuint(position.x);
+    indices[b + 1u] = asuint(position.y);
+    indices[b + 2u] = asuint(position.z);
+    indices[b + 3u] = target | (min(count, 63u) << 10u) | (packNormal16(normal) << 16u);
+}
+
+void appendDraw(uint slot, EmitterRecord e, uint index)
+{
+    uint k;
+    InterlockedAdd(counters[kCounterSlotDraw + slot], 1u, k);
+    if (k < e.info2.x) indices[drawBase() + e.info.w + k] = index;
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void particleSimulate(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= counters[kCounterAlive0 + listIn()]) return;
+    uint index = indices[aliveBase(listIn()) + i];
+    Particle p = particles[index];
+    uint slot = p.emitter;
+    EmitterRecord e = emitters[slot];
+    float dt = sim.camera.w;
+    p.age += dt;
+    bool dead = p.age >= p.lifetime || (e.info2.w & kEmitterActive) == 0u;
+    EmitterDesc d = loadDesc(table, e.info.x);
+    if (!dead)
+    {
+        // Forces.
+        float3 accel = d.accel.xyz - float3(0.0, d.motion.z, 0.0);
+        if (d.turbulence.x > 0.0)
+        {
+            float3 q = p.position * d.turbulence.y + float3(0.0, sim.wind.w * d.turbulence.z, 0.0) +
+                       float3(float(p.seed & 7u) * 0.37, 0.0, 0.0);
+            accel += curlNoise(q) * d.turbulence.x;
+        }
+        float3 v = (p.velocity + accel * dt) * exp(-d.motion.w * dt);
+        // The wind carries the particle by its influence (on top of its own velocity).
+        float3 position = p.position + (v + sim.wind.xyz * d.accel.w) * dt;
+        if (d.box.w != 0.0) position += e.world[3].xyz - e.previous.xyz;  // local space: follow the emitter
+        // Weather volume: wrap horizontally around the camera, die below it.
+        if (d.volume.x > 0.0)
+        {
+            float3 c = sim.camera.xyz + float3(0.0, d.volume.w, 0.0);
+            float3 rel = position - c;
+            float2 span = 2.0 * d.volume.xz;
+            rel.xz -= span * floor(rel.xz / span + 0.5);
+            position = c + rel;
+            if (rel.y < -d.volume.y) dead = true;
+        }
+        // Collision.
+        uint mode = uint(d.collision.x);
+        bool hit = false;
+        float3 hitPoint = position, normal = float3(0.0, 1.0, 0.0);
+        if (!dead && mode == kCollisionDepth)
+        {
+            hit = depthCollision(position, v, p.size, dt, hitPoint, normal);
+        }
+        else if (!dead && mode == kCollisionHeightMap)
+        {
+            float h;
+            if (occlusionHeight(position, h) && position.y < h)
+            {
+                hit = true;
+                hitPoint = float3(position.x, h, position.z);
+            }
+        }
+        if (hit)
+        {
+            if (e.info2.y != 0xFFFFFFFFu && e.info2.z > 0u) queueSplash(hitPoint, normal, e.info2.y, e.info2.z);
+            if (d.collision.w != 0.0)
+            {
+                dead = true;
+            }
+            else
+            {
+                float vn = dot(v, normal);
+                if (vn < 0.0)
+                {
+                    float3 vt = v - vn * normal;
+                    v = vt * (1.0 - d.collision.z) - vn * normal * d.collision.y;
+                }
+                position = hitPoint + normal * 0.01;
+            }
+        }
+        p.position = position;
+        p.velocity = v;
+        p.rotation += p.spin * dt;
+        if (!dead && d.lighting.x != 0.0) storeLight(p, particleLight(position));
+    }
+    if (dead)
+    {
+        uint pos;
+        InterlockedAdd(counters[kCounterDead], 1u, pos);
+        indices[deadBase() + pos] = index;
+        return;
+    }
+    particles[index] = p;
+    appendAlive(listOut(), index);
+    appendDraw(slot, e, index);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void particleSplash(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= min(counters[kCounterSplash], kMaxSplashes)) return;
+    uint b = splashBase() + i * 4u;
+    float3 position = float3(asfloat(indices[b]), asfloat(indices[b + 1u]), asfloat(indices[b + 2u]));
+    uint w = indices[b + 3u];
+    uint slot = w & 0x3FFu;
+    uint count = (w >> 10u) & 63u;
+    float3 normal = unpackNormal16(w >> 16u);
+    EmitterRecord e = emitters[slot];
+    if ((e.info2.w & kEmitterActive) == 0u) return;
+    EmitterDesc d = loadDesc(table, e.info.x);
+    float3 t, bt;
+    basis(normal, t, bt);
+    for (uint k = 0; k < count; ++k)
+    {
+        if (!reserveBudget(slot, e.info2.x)) return;
+        uint index;
+        if (!popDead(index))
+        {
+            InterlockedAdd(counters[kCounterSlotAlive + slot], 0xFFFFFFFFu);
+            return;
+        }
+        uint seed = pcgHash((sim.counts2.z * kMaxSplashes + i) * 0x9E3779B9u + k * 0x85EBCA6Bu);
+        Particle p = newParticle(e, d, slot, seed, 1.0);
+        // Up from the surface in a cone, plus the shape's local spread.
+        float3 dir;
+        float3 local;
+        sampleShape(d, seed, local, dir);
+        float3 dirWorld = normalize(t * dir.x + bt * dir.z + normal * dir.y);
+        float speed = lerp(d.speedLife.x, d.speedLife.y, random01(seed, 1u));
+        p.position = position + normal * 0.02 + (t * local.x + bt * local.z) * e.previous.w;
+        p.velocity = dirWorld * speed;
+        if (d.lighting.x != 0.0) storeLight(p, particleLight(p.position));
+        particles[index] = p;
+        appendAlive(listOut(), index);
+        appendDraw(slot, e, index);
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void particleFinish(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = id.x;
+    if (slot < sim.counts.z)
+    {
+        EmitterRecord e = emitters[slot];
+        uint n = min(counters[kCounterSlotDraw + slot], e.info2.x);
+        counters[kCounterSlotAlive + slot] = n;
+        uint a = kCounterArgs + slot * 5u;
+        counters[a + 0u] = 6u;
+        counters[a + 1u] = n;
+        counters[a + 2u] = 0u;
+        counters[a + 3u] = 0u;
+        counters[a + 4u] = e.info.w;
+        stats[16u + slot] = n;
+    }
+    if (slot == 0u)
+    {
+        stats[0] = counters[kCounterAlive0 + listOut()];
+        stats[1] = counters[kCounterDead];
+        stats[2] = counters[kCounterSpawned];
+        stats[3] = counters[kCounterDropped];
+        stats[4] = counters[kCounterSplash];
+    }
+}
+
+// ---- Sorting: bitonic sort of up to kSortCapacity draw entries in threadgroup memory -------------
+groupshared uint sortKeys[kSortCapacity];
+
+[shader("compute")]
+[numthreads(512, 1, 1)]
+void particleSort(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID)
+{
+    uint slot = lists[kListSort + group.x];
+    EmitterRecord e = emitters[slot];
+    uint n = min(min(counters[kCounterSlotDraw + slot], e.info2.x), kSortCapacity);
+    if (n < 2u) return;
+    uint size = 2u;
+    while (size < n) size <<= 1u;
+    uint base = drawBase() + e.info.w;
+    float range = max(sim.forward.w, 1.0);
+    for (uint i = local.x; i < size; i += 512u)
+    {
+        uint key = 0u;
+        if (i < n)
+        {
+            float3 p = particles[indices[base + i]].position;
+            float dist = length(p - sim.camera.xyz);
+            key = (uint(saturate(dist / range) * 1048575.0) << 12u) | i;
+        }
+        sortKeys[i] = key;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    // Descending: farthest first (drawn first).
+    for (uint k = 2u; k <= size; k <<= 1u)
+    {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u)
+        {
+            for (uint i = local.x; i < size; i += 512u)
+            {
+                uint ixj = i ^ j;
+                if (ixj > i)
+                {
+                    uint a = sortKeys[i];
+                    uint b = sortKeys[ixj];
+                    bool descending = (i & k) == 0u;
+                    if (descending ? (a < b) : (a > b))
+                    {
+                        sortKeys[i] = b;
+                        sortKeys[ixj] = a;
+                    }
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+    // Every thread reads the entries it will write before anyone writes (in-place permutation).
+    uint gathered[kSortCapacity / 512u];
+    for (uint m = 0u; m < kSortCapacity / 512u; ++m)
+    {
+        uint i = local.x + m * 512u;
+        gathered[m] = i < n ? indices[base + (sortKeys[i] & 0xFFFu)] : 0u;
+    }
+    AllMemoryBarrierWithGroupSync();
+    for (uint m = 0u; m < kSortCapacity / 512u; ++m)
+    {
+        uint i = local.x + m * 512u;
+        if (i < n) indices[base + i] = gathered[m];
+    }
+}
+
+// ---- Ribbons: one thread group per ribbon, one thread per ring point ------------------------------
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void particleRibbon(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID)
+{
+    uint b = kListRibbon + group.x * 4u;
+    uint slot = lists[b + 0u];
+    uint ribbon = lists[b + 1u];
+    uint head = lists[b + 2u];
+    uint w = lists[b + 3u];
+    uint added = w & 0xFFFFu;
+    bool reset = (w & 0x80000000u) != 0u;
+    uint r = local.x;
+    uint index = ribbon * kRibbonPoints + r;
+    EmitterRecord e = emitters[slot];
+    EmitterDesc d = loadDesc(table, e.info.x);
+    float dt = sim.camera.w;
+    RibbonPoint pt = ribbons[index];
+    if (reset) pt.lifetime = -1.0;
+    // The newest sequence number stored at ring index r.
+    bool fresh = false;
+    uint j = 0u;
+    if (head > r)
+    {
+        uint seq = head - 1u - ((head - 1u - r) % kRibbonPoints);
+        if (seq + added >= head)
+        {
+            fresh = true;
+            j = seq + added - head;  // 0 = oldest new point
+        }
+    }
+    if (fresh)
+    {
+        float t = (float(j) + 1.0) / float(added);
+        float3 origin = mul(e.world, float4(d.offset.xyz, 1.0)).xyz;
+        float3 previous = e.previous.xyz + (origin - e.world[3].xyz);
+        pt.position = lerp(previous, origin, t);
+        pt.age = (1.0 - t) * dt;
+        pt.velocity = e.velocity.xyz * d.offset.w + mul(e.world, float4(d.velocity.xyz, 0.0)).xyz;
+        pt.lifetime = d.misc.w;
+    }
+    else if (pt.lifetime >= 0.0)
+    {
+        pt.age += dt;
+        float3 accel = d.accel.xyz - float3(0.0, d.motion.z, 0.0);
+        if (d.turbulence.x > 0.0)
+            accel += curlNoise(pt.position * d.turbulence.y + sim.wind.w * d.turbulence.z) * d.turbulence.x;
+        float3 v = (pt.velocity + accel * dt) * exp(-d.motion.w * dt);
+        pt.velocity = v;
+        pt.position += (v + sim.wind.xyz * d.accel.w) * dt;
+    }
+    ribbons[index] = pt;
+}

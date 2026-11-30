@@ -31,10 +31,15 @@ add_library(engine STATIC
     rendering/DebugLineRenderer.cpp
     rendering/DebugOverlay.cpp
     rendering/Environment.cpp
+    rendering/ParticleLibrary.cpp
+    rendering/ParticleSystem.cpp
+    rendering/ParticleSystemFrame.cpp
+    rendering/ParticleTestHook.cpp
     rendering/RenderGraph.cpp
     rendering/Renderer.cpp
     rendering/RendererAtmosphere.cpp
     rendering/RendererDraws.cpp
+    rendering/RendererParticles.cpp
     rendering/RendererPasses.cpp
     rendering/ScreenSpaceReflections.cpp
     rendering/ShaderHotReload.cpp
@@ -209,6 +214,9 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/ibl_equirect.slang
     rendering/shaders/ibl_sky_capture.slang
     rendering/shaders/imgui.slang
+    rendering/shaders/particle_render.slang
+    rendering/shaders/particle_sim.slang
+    rendering/shaders/particle_textures.slang
     rendering/shaders/pbr.slang
     rendering/shaders/shadow.slang
     rendering/shaders/sky.slang
@@ -232,6 +240,7 @@ set(ENGINE_SHADER_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/fog_apply.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/instancing.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/particle_common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ssao_common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ssr_common.slang)
 foreach(_shader IN LISTS ENGINE_SHADER_SOURCES)

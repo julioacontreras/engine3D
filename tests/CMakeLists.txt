@@ -21,6 +21,7 @@ add_executable(engine_tests
     rendering/AtmosphereTests.cpp
     rendering/CameraTests.cpp
     rendering/DrawBatchingTests.cpp
+    rendering/ParticleTests.cpp
     rendering/RenderGraphTests.cpp
     rendering/ShadowCascadesTests.cpp
     rendering/StagingRingTests.cpp

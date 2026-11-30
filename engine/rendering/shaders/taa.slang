@@ -19,7 +19,12 @@
 // All filtering happens on exposure-scaled colors compressed by 1 / (1 + luma) (Karis
 // 2014), so single bright samples do not dominate and the history is invertible.
 //
-// Bindings: b0 TaaParams, t0 current color, t1 history, t2 motion, t3 depth, s0 linear clamp.
+// 6. Particles (no motion vectors) write a reactive mask (t4, particle_render.slang): where
+//    it is set the current frame's weight rises to it, so fast particles (rain, sparks) do not
+//    leave history trails.
+//
+// Bindings: b0 TaaParams, t0 current color, t1 history, t2 motion, t3 depth, t4 particle
+// reactive mask (black when there are no particles), s0 linear clamp.
 
 #include "include/common.slang"
 
@@ -35,6 +40,7 @@ struct TaaParams
 [[vk::binding(17)]] Texture2D historyColor : register(t1);
 [[vk::binding(18)]] Texture2D<float2> motionTexture : register(t2);
 [[vk::binding(19)]] Texture2D<float> depthTexture : register(t3);
+[[vk::binding(20)]] Texture2D<float> reactiveTexture : register(t4);
 [[vk::binding(32)]] SamplerState linearClamp : register(s0);
 
 struct VSOutput
@@ -194,6 +200,7 @@ float4 fragmentMain(VSOutput input) : SV_Target
     float contrast = (boxMax.x - boxMin.x) / max(mean.x, 1e-3);
     weight *= lerp(1.0, 0.5, saturate(contrast * params.params.z) * saturate(1.0 - motionPixels));
 
+    weight = max(weight, reactiveTexture.Load(int3(p, 0)));
     float3 result = lerp(clipped, filtered, saturate(weight));
     return float4(decompress(yCoCgToRgb(result)), 1.0);
 }
