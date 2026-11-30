@@ -18,6 +18,7 @@
 // (every texture uses trilinear + anisotropic repeat), and the extensions beyond those
 // above (transmission, clearcoat, ...), which render as plain metallic-roughness.
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -61,14 +62,27 @@ struct ModelMaterial {
     std::string name;
 };
 
-struct ModelPrimitive {
+// One level of detail of a primitive: a range of ModelData::indices over the primitive's
+// vertices (assets/MeshLod.h). Level 0 is the full mesh.
+struct ModelLod {
     std::uint32_t first_index = 0;
+    std::uint32_t index_count = 0;
+    float error = 0.0f;  // geometric error in model-space units (0 for level 0)
+};
+inline constexpr std::uint32_t kMaxModelLods = 4;
+
+struct ModelPrimitive {
+    std::uint32_t first_index = 0;  // level 0 (full detail)
     std::uint32_t index_count = 0;
     std::uint32_t material = 0;  // index into ModelData::materials
     glm::vec3 bounds_min{0.0f};  // world space
     glm::vec3 bounds_max{0.0f};
     std::uint32_t mesh = 0;  // glTF mesh index
     std::uint32_t node = 0;  // glTF node index that instanced the mesh (its transform is baked in)
+    // Levels of detail, finest first; lods[0] equals (first_index, index_count). Filled by
+    // generate_model_lods() (GltfLoadOptions::generate_lods); otherwise one level.
+    std::array<ModelLod, kMaxModelLods> lods{};
+    std::uint32_t lod_count = 1;
 };
 
 // A glTF mesh: its name and the first node of the default scene that uses it. The renderer
@@ -112,6 +126,9 @@ struct GltfLoadOptions {
     TranscodeTarget transcode_target = TranscodeTarget::RGBA8;  // for KTX2 / Basis textures
     bool force_generate_tangents = false;  // ignore file tangents (tests compare both paths)
     bool load_textures = true;
+    // Simplified levels of detail and vertex cache/fetch order (assets/MeshLod.h), on
+    // `parallel_for` like the textures.
+    bool generate_lods = true;
     // Runs body(i) for i in [0, count), possibly in parallel, and returns when all are
     // done (the asset pipeline passes JobSystem::parallel_for). Null = serial.
     std::function<void(std::uint32_t count, const std::function<void(std::uint32_t)>& body)> parallel_for;

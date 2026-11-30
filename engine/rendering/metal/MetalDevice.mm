@@ -270,6 +270,9 @@ public:
     void draw_indexed(std::uint32_t index_count, std::uint32_t instance_count, std::uint32_t first_index,
                       std::int32_t vertex_offset, std::uint32_t first_instance) override;
     void barrier(TextureHandle, ResourceState, ResourceState) override {}  // automatic hazard tracking
+    void buffer_barrier(BufferHandle, ResourceState, ResourceState) override {}  // tracked buffers
+    void draw_indexed_indirect(BufferHandle args, std::size_t offset) override;
+    void set_storage_buffer(std::uint32_t slot, BufferHandle buffer, std::size_t offset) override;
     void upscale(UpscalerHandle upscaler, const UpscaleParams& params) override;
     void copy_texture_to_buffer(TextureHandle src, BufferHandle dst, std::size_t dst_offset,
                                 std::size_t row_pitch) override;
@@ -654,6 +657,18 @@ void MetalCommandList::set_uniform_buffer(std::uint32_t slot, BufferHandle handl
     [encoder_ setFragmentBuffer:b->buffer offset:offset atIndex:slot];
 }
 
+void MetalCommandList::set_storage_buffer(std::uint32_t slot, BufferHandle handle, std::size_t offset) {
+    const MetalBuffer* b = device_.buffer(handle);
+    if (b == nullptr || slot < kFirstStorageBufferSlot || slot >= kMaxStorageBufferSlots) return;
+    if (compute_ != nil) {
+        [compute_ setBuffer:b->buffer offset:offset atIndex:slot];
+        return;
+    }
+    if (encoder_ == nil) return;
+    [encoder_ setVertexBuffer:b->buffer offset:offset atIndex:slot];
+    [encoder_ setFragmentBuffer:b->buffer offset:offset atIndex:slot];
+}
+
 void MetalCommandList::set_texture(std::uint32_t slot, TextureHandle handle) {
     const MetalTexture* t = device_.texture(handle);
     if (t == nullptr || slot >= kMaxTextures) return;
@@ -763,6 +778,17 @@ void MetalCommandList::draw_indexed(std::uint32_t index_count, std::uint32_t ins
                       instanceCount:instance_count
                          baseVertex:vertex_offset
                        baseInstance:first_instance];
+}
+
+void MetalCommandList::draw_indexed_indirect(BufferHandle args, std::size_t offset) {
+    const MetalBuffer* b = device_.buffer(args);
+    if (pipeline_ == nullptr || index_buffer_ == nil || b == nullptr || encoder_ == nil) return;
+    [encoder_ drawIndexedPrimitives:pipeline_->primitive
+                          indexType:index_type_
+                        indexBuffer:index_buffer_
+                  indexBufferOffset:index_offset_
+                     indirectBuffer:b->buffer
+               indirectBufferOffset:offset];
 }
 
 void MetalCommandList::copy_texture_to_buffer(TextureHandle src, BufferHandle dst, std::size_t dst_offset,

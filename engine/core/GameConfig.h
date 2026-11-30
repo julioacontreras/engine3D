@@ -50,6 +50,9 @@ struct GameConfig {
 
     AntiAliasing anti_aliasing = AntiAliasing::Default;  // Default = the renderer's choice
     std::optional<float> render_scale;                    // empty = the renderer's default
+    // Level-of-detail bias: log2 of the screen-space error threshold in pixels (0 = 1 px,
+    // +1 = coarser levels at half the distance). "render": { "lod_bias": 0.5 }, in [-4, 6].
+    std::optional<float> lod_bias;
     bool vsync = true;
     bool show_debug_overlay = true;
 };

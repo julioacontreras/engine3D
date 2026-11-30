@@ -13,7 +13,6 @@
 namespace engine {
 namespace {
 
-bool is_masked(std::uint32_t kind) { return kind >= 2; }
 std::uint32_t groups_for(std::uint32_t size, std::uint32_t group) { return (size + group - 1) / group; }
 
 rhi::TextureDesc texture_2d(std::uint32_t w, std::uint32_t h, rhi::Format format, rhi::TextureUsage usage,
@@ -40,6 +39,9 @@ Renderer::GraphKey Renderer::graph_key() const {
     k.fog = settings_.fog && settings_.fog_density > 0.0f;
     // SSR reflects last frame's resolved image: needs TAA or the upscaler.
     k.ssr = settings_.ssr && aa_mode_ != AaMode::Off && !models_.empty();
+    k.gpu_cull = settings_.gpu_culling && !models_.empty();
+    k.occlusion = k.gpu_cull && settings_.occlusion_culling;
+    k.contact = settings_.contact_shadows && settings_.shadows && !models_.empty();
     return k;
 }
 
@@ -60,8 +62,33 @@ bool Renderer::build_frame_graph() {
                                                                   U::RenderTarget | U::Sampled));
     const Id motion = g.create_texture("Motion vectors", texture_2d(render_width_, render_height_, motion_format_,
                                                                     U::RenderTarget | U::Sampled));
-    // The shadow map's contents are rebuilt every frame (Undefined at the start).
-    const Id shadow = g.import_texture("Cascaded shadow map", S::Undefined, S::ShaderRead);
+    // The shadow map keeps its contents between frames: far cascades are re-rendered on
+    // alternate frames (cascade cache), so it starts and ends each frame in ShaderRead.
+    const Id shadow = g.import_texture("Cascaded shadow map", S::ShaderRead, S::ShaderRead);
+    // Hi-Z for occlusion culling (phase 2), from the phase 1 depth.
+    Id cull_hiz = RenderGraph::kInvalid;
+    std::array<Id, kMaxCullHizLevels> cull_hiz_levels{};
+    cull_hiz_level_count_ = 0;
+    if (key.occlusion) {
+        cull_hiz_level_count_ = hiz_level_count(render_width_, render_height_, kMaxCullHizLevels);
+        cull_hiz = g.create_texture("Hi-Z (culling)",
+                                    texture_2d(hiz_level_size(render_width_, 0), hiz_level_size(render_height_, 0),
+                                               rhi::Format::R32Float, U::Storage | U::Sampled, cull_hiz_level_count_));
+        static constexpr std::array<std::string_view, kMaxCullHizLevels> kNames = {
+            "Hi-Z (culling) 0", "Hi-Z (culling) 1", "Hi-Z (culling) 2", "Hi-Z (culling) 3",
+            "Hi-Z (culling) 4", "Hi-Z (culling) 5", "Hi-Z (culling) 6", "Hi-Z (culling) 7",
+            "Hi-Z (culling) 8", "Hi-Z (culling) 9", "Hi-Z (culling) 10", "Hi-Z (culling) 11"};
+        for (std::uint32_t m = 0; m < cull_hiz_level_count_; ++m) {
+            rhi::TextureViewDesc v;
+            v.base_mip = m;
+            cull_hiz_levels[m] = g.create_view(kNames[m], cull_hiz, v);
+        }
+    }
+    Id contact = RenderGraph::kInvalid;
+    if (key.contact) {
+        contact = g.create_texture("Contact shadows", texture_2d(render_width_, render_height_, rhi::Format::R16Float,
+                                                                 U::Storage | U::Sampled));
+    }
     Id ssao_depth = RenderGraph::kInvalid, ssao_raw = RenderGraph::kInvalid, ssao_blurred = RenderGraph::kInvalid;
     if (key.ssao) {
         const rhi::TextureUsage su = U::Storage | U::Sampled;
@@ -138,6 +165,10 @@ bool Renderer::build_frame_graph() {
 
     // ---- Passes --------------------------------------------------------------------------------
     using P = RenderGraph::PassId;
+    if (key.gpu_cull) {
+        // Writes this frame's indirect arguments and visible lists (buffers: side effect).
+        g.add_pass("GPU culling (phase 1)", [this](rhi::CommandList& cmd) { record_cull_phase1(cmd); }, true);
+    }
     for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
         const P p = g.add_pass("Shadow cascade", [this, c](rhi::CommandList& cmd) { record_shadow_cascade(cmd, c); });
         g.write(p, shadow, S::DepthWrite);
@@ -145,6 +176,26 @@ bool Renderer::build_frame_graph() {
     {
         const P p = g.add_pass("Depth prepass", [this](rhi::CommandList& cmd) { record_depth_prepass(cmd); });
         g.write(p, depth, S::DepthWrite);
+    }
+    if (key.occlusion) {
+        for (std::uint32_t m = 0; m < cull_hiz_level_count_; ++m) {
+            const P p = g.add_pass("Hi-Z (culling)", [this, m](rhi::CommandList& cmd) { record_cull_hiz(cmd, m); });
+            if (m == 0) {
+                g.read(p, depth, S::DepthRead);
+            } else {
+                g.read(p, cull_hiz_levels[m - 1], S::ShaderRead);
+            }
+            g.write(p, cull_hiz_levels[m], S::ShaderWrite);
+        }
+        P p = g.add_pass("GPU culling (phase 2)", [this](rhi::CommandList& cmd) { record_cull_phase2(cmd); }, true);
+        for (std::uint32_t m = 0; m < cull_hiz_level_count_; ++m) g.read(p, cull_hiz_levels[m], S::ShaderRead);
+        p = g.add_pass("Depth prepass (phase 2)", [this](rhi::CommandList& cmd) { record_depth_prepass2(cmd); });
+        g.write(p, depth, S::DepthWrite);
+    }
+    if (key.contact) {
+        const P p = g.add_pass("Contact shadows", [this](rhi::CommandList& cmd) { record_contact_shadows(cmd); });
+        g.read(p, depth, S::DepthRead);
+        g.write(p, contact, S::ShaderWrite);
     }
     if (key.atmosphere) {
         const P p = g.add_pass("Atmosphere sky-view LUT", [this](rhi::CommandList& cmd) {
@@ -190,6 +241,7 @@ bool Renderer::build_frame_graph() {
             g.read(p, ssao_blurred, S::ShaderRead);
             g.read(p, ssao_depth, S::ShaderRead);
         }
+        if (key.contact) g.read(p, contact, S::ShaderRead);
         if (key.ssr) {
             g.write(p, ssr_normals, S::RenderTarget);
             g.write(p, ssr_reflection, S::RenderTarget);
@@ -297,6 +349,12 @@ bool Renderer::build_frame_graph() {
     for (std::uint32_t m = 0; key.ssr && m < ssr_.hiz_mips(); ++m) ssr_hiz_mips_[m] = g.texture(hiz_mips[m]);
     ssr_history_valid_ = false;
     fog_history_valid_ = false;
+    cull_hiz_ = key.occlusion ? g.texture(cull_hiz) : rhi::TextureHandle{};
+    cull_hiz_levels_ = {};
+    for (std::uint32_t m = 0; key.occlusion && m < cull_hiz_level_count_; ++m) {
+        cull_hiz_levels_[m] = g.texture(cull_hiz_levels[m]);
+    }
+    contact_shadows_ = key.contact ? g.texture(contact) : rhi::TextureHandle{};
     ssao_depth_ = key.ssao ? g.texture(ssao_depth) : rhi::TextureHandle{};
     ssao_raw_ = key.ssao ? g.texture(ssao_raw) : rhi::TextureHandle{};
     ssao_blurred_ = key.ssao ? g.texture(ssao_blurred) : rhi::TextureHandle{};
@@ -341,7 +399,6 @@ void Renderer::bind_frame_graph(rhi::TextureHandle backbuffer) {
 
 void Renderer::record_scene(rhi::CommandList& cmd) {
     bind_frame_graph({});
-    overlay_info_.shadow_draws = 0;
     prepare_fog();
     prepare_ssr();
     graph_.execute(cmd, 0, output_pass_);
@@ -365,53 +422,16 @@ void Renderer::record_output(rhi::CommandList& cmd, rhi::TextureHandle backbuffe
 // ---- Pass bodies --------------------------------------------------------------------------------
 
 void Renderer::record_shadow_cascade(rhi::CommandList& cmd, std::uint32_t c) {
+    // Cached cascade (not re-rendered this frame): its map and matrix stay as they are.
+    if ((cascade_mask_ >> c & 1u) == 0) return;
     ENGINE_PROFILE_SCOPE("Record shadow cascade");
     rhi::RenderPassDesc pass;
     pass.label = "Shadow cascade";
     pass.timing_slot = kTimingShadowFirst + c;
     pass.depth = {shadow_layers_[c], rhi::LoadOp::Clear, rhi::StoreOp::Store, 0.0f};
     cmd.begin_render_pass(pass);
-    const std::vector<DrawRef>& list = shadow_draws_[c];
-    std::uint32_t draws = 0;
-    if (!list.empty() && shadow_allocs_[c]) {
-        bool masked_bound = false;
-        cmd.set_pipeline(shadow_pipeline_);
-        cmd.set_depth_bias(settings_.depth_bias, settings_.slope_bias, 0.0f);
-        cmd.set_uniform_buffer(0, shadow_allocs_[c].buffer, shadow_allocs_[c].offset);
-        std::uint32_t bound_model = ~0u, bound_instance = ~0u, last_material = ~0u;
-        for (const DrawRef& r : list) {
-            const FrameInstance& fi = instances_[r.instance];
-            const GpuModel& model = models_[fi.model];
-            const DrawItem& d = model.items[r.item];
-            const bool masked = is_masked(static_cast<std::uint32_t>(d.kind));
-            if (masked && !masked_bound) {
-                cmd.set_pipeline(shadow_masked_pipeline_);
-                cmd.set_depth_bias(settings_.depth_bias, settings_.slope_bias, 0.0f);
-                cmd.set_uniform_buffer(0, shadow_allocs_[c].buffer, shadow_allocs_[c].offset);
-                cmd.set_sampler(0, material_sampler_);
-                masked_bound = true;
-                bound_model = bound_instance = last_material = ~0u;
-            }
-            if (fi.model != bound_model) {
-                cmd.set_vertex_buffer(0, model.vertex_buffer);
-                cmd.set_index_buffer(model.index_buffer, rhi::IndexType::Uint32);
-                bound_model = fi.model;
-                last_material = ~0u;
-            }
-            if (r.instance != bound_instance) {
-                cmd.set_uniform_buffer(2, fi.data.buffer, fi.data.offset);
-                bound_instance = r.instance;
-            }
-            if (masked && d.material != last_material) {
-                bind_material(cmd, model, model.materials[d.material], false);
-                last_material = d.material;
-            }
-            cmd.draw_indexed(d.index_count, 1, d.first_index, 0, 0);
-            ++draws;
-        }
-    }
+    if (frame_.shadow_params.w != 0.0f && shadow_allocs_[c]) record_batches(cmd, kSetShadow0 + c, BatchPass::Shadow, c);
     cmd.end_render_pass();
-    overlay_info_.shadow_draws += draws;
 }
 
 void Renderer::record_depth_prepass(rhi::CommandList& cmd) {
@@ -421,36 +441,7 @@ void Renderer::record_depth_prepass(rhi::CommandList& cmd) {
     pass.timing_slot = kTimingDepth;
     pass.depth = {depth_, rhi::LoadOp::Clear, rhi::StoreOp::Store, 0.0f};
     cmd.begin_render_pass(pass);
-    PassKind bound = PassKind::Count;
-    std::uint32_t bound_model = ~0u, bound_instance = ~0u, last_material = ~0u;
-    for (const DrawRef& r : main_draws_) {
-        const FrameInstance& fi = instances_[r.instance];
-        const GpuModel& model = models_[fi.model];
-        const DrawItem& d = model.items[r.item];
-        const bool masked = is_masked(static_cast<std::uint32_t>(d.kind));
-        if (d.kind != bound) {
-            bound = d.kind;
-            bound_model = bound_instance = last_material = ~0u;
-            cmd.set_pipeline(prepass_pipelines_[static_cast<std::size_t>(d.kind)]);
-            cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
-            if (masked) cmd.set_sampler(0, material_sampler_);
-        }
-        if (fi.model != bound_model) {
-            cmd.set_vertex_buffer(0, model.vertex_buffer);
-            cmd.set_index_buffer(model.index_buffer, rhi::IndexType::Uint32);
-            bound_model = fi.model;
-            last_material = ~0u;
-        }
-        if (r.instance != bound_instance) {
-            cmd.set_uniform_buffer(2, fi.data.buffer, fi.data.offset);
-            bound_instance = r.instance;
-        }
-        if (masked && d.material != last_material) {
-            bind_material(cmd, model, model.materials[d.material], false);
-            last_material = d.material;
-        }
-        cmd.draw_indexed(d.index_count, 1, d.first_index, 0, 0);
-    }
+    record_batches(cmd, kSetPrepass1, BatchPass::Depth, 0);
     cmd.end_render_pass();
 }
 
@@ -522,56 +513,9 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
     pass.depth = {depth_, rhi::LoadOp::Load, rhi::StoreOp::Store, 0.0f};
     cmd.begin_render_pass(pass);
 
-    std::uint32_t draws = 0;
-    const Environment& env = lighting_environment();
-    const bool ssao = graph_built_.ssao && ssao_params_;
-    const rhi::TextureHandle ao = ssao ? ssao_blurred_ : white_linear_;
-    const rhi::TextureHandle ao_depth = ssao ? ssao_depth_ : white_linear_;
-    if (!main_draws_.empty()) {
-        cmd.push_debug_group("Scene");
-        PassKind bound = PassKind::Count;
-        std::uint32_t bound_model = ~0u, bound_instance = ~0u, last_material = ~0u;
-        for (const DrawRef& r : main_draws_) {
-            const FrameInstance& fi = instances_[r.instance];
-            const GpuModel& model = models_[fi.model];
-            const DrawItem& d = model.items[r.item];
-            if (d.kind != bound) {
-                bound = d.kind;
-                bound_model = bound_instance = last_material = ~0u;
-                cmd.set_pipeline(ssr_targets ? pbr_ssr_pipelines_[static_cast<std::size_t>(d.kind)]
-                                             : pbr_pipelines_[static_cast<std::size_t>(d.kind)]);
-                cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
-                cmd.set_texture(5, env.irradiance_cube());
-                cmd.set_texture(6, env.prefiltered_cube());
-                cmd.set_texture(7, env.brdf_lut());
-                cmd.set_texture(8, shadow_map_);
-                cmd.set_texture(9, ao);
-                cmd.set_texture(10, ao_depth);
-                cmd.set_texture(11, fog_volume_texture());
-                cmd.set_sampler(0, material_sampler_);
-                cmd.set_sampler(1, linear_clamp_);
-                cmd.set_sampler(2, shadow_sampler_);
-                cmd.set_sampler(3, data_sampler_);
-            }
-            if (fi.model != bound_model) {
-                cmd.set_vertex_buffer(0, model.vertex_buffer);
-                cmd.set_index_buffer(model.index_buffer, rhi::IndexType::Uint32);
-                bound_model = fi.model;
-                last_material = ~0u;
-            }
-            if (r.instance != bound_instance) {
-                cmd.set_uniform_buffer(2, fi.data.buffer, fi.data.offset);
-                bound_instance = r.instance;
-            }
-            if (d.material != last_material) {
-                bind_material(cmd, model, model.materials[d.material], true);
-                last_material = d.material;
-            }
-            cmd.draw_indexed(d.index_count, 1, d.first_index, 0, 0);
-            ++draws;
-        }
-        cmd.pop_debug_group();
-    }
+    cmd.push_debug_group("Scene");
+    record_batches(cmd, main_set_, BatchPass::Forward, 0);
+    cmd.pop_debug_group();
 
     // Background after opaque geometry: only pixels still at the far plane.
     cmd.push_debug_group("Sky");
@@ -599,7 +543,6 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
         cmd.draw(3);
     }
     cmd.end_render_pass();
-    overlay_info_.draws = draws;
 }
 
 void Renderer::fullscreen_pass(rhi::CommandList& cmd, rhi::TextureHandle target, rhi::LoadOp load,
