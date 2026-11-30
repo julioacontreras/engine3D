@@ -5,6 +5,11 @@
 #include <string>
 #include <utility>
 
+#if defined(__APPLE__)
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
+
 #include "core/Log.h"
 
 namespace engine {
@@ -17,13 +22,16 @@ SDL_Window* sdl(void* handle) { return static_cast<SDL_Window*>(handle); }
 Window::~Window() { destroy(); }
 
 Window::Window(Window&& other) noexcept
-    : handle_(std::exchange(other.handle_, nullptr)), metal_view_(std::exchange(other.metal_view_, nullptr)) {}
+    : handle_(std::exchange(other.handle_, nullptr)),
+      metal_view_(std::exchange(other.metal_view_, nullptr)),
+      quiet_(std::exchange(other.quiet_, false)) {}
 
 Window& Window::operator=(Window&& other) noexcept {
     if (this != &other) {
         destroy();
         handle_ = std::exchange(other.handle_, nullptr);
         metal_view_ = std::exchange(other.metal_view_, nullptr);
+        quiet_ = std::exchange(other.quiet_, false);
     }
     return *this;
 }
@@ -33,6 +41,7 @@ bool Window::create(const WindowDesc& desc) {
     SDL_WindowFlags flags = SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (desc.resizable) flags |= SDL_WINDOW_RESIZABLE;
     if (desc.hidden) flags |= SDL_WINDOW_HIDDEN;
+    if (desc.quiet) flags |= SDL_WINDOW_NOT_FOCUSABLE;
 #if defined(__APPLE__)
     flags |= SDL_WINDOW_METAL;
 #endif
@@ -43,6 +52,7 @@ bool Window::create(const WindowDesc& desc) {
         return false;
     }
     handle_ = window;
+    quiet_ = desc.quiet;
     const Extent2D px = pixel_size();
     ENGINE_LOG_INFO("Window '{}' opened: {}x{} points, {}x{} pixels, scale {:.2f}, display {:.1f} Hz", title,
                     desc.width, desc.height, px.width, px.height, display_scale(), refresh_rate());
@@ -94,7 +104,20 @@ bool Window::is_visible() const {
 void Window::show() {
     if (handle_ == nullptr) return;
     SDL_ShowWindow(sdl(handle_));
-    SDL_RaiseWindow(sdl(handle_));
+    if (!quiet_) {
+        SDL_RaiseWindow(sdl(handle_));
+        return;
+    }
+#if defined(__APPLE__)
+    // Quiet: SDL ordered the window in without activating (SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN
+    // is 0 in Background mode); move it behind every other window on screen. Both happen in
+    // the same run-loop turn, so the window server never composites it in front.
+    const NativeWindowHandle h = native_handle();
+    if (h.window != nullptr) {
+        using OrderBack = void (*)(::id, SEL, ::id);
+        reinterpret_cast<OrderBack>(objc_msgSend)(static_cast<::id>(h.window), sel_registerName("orderBack:"), nullptr);
+    }
+#endif
 }
 
 bool Window::has_focus() const {

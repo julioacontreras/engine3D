@@ -1232,6 +1232,20 @@ output pass then absorbs the wait for a drawable).
 `engine <game> --frames N --screenshot out.png` saves the last frame, including the overlay, as
 PNG. The swapchain is then created readable (`framebufferOnly = NO`).
 
+**Headless runs.** `engine <game> --headless --frames N [--size WxH] --screenshot out.png`
+opens no window. `Renderer::init_headless()` creates the swapchain with
+`SwapchainDesc::native_surface = nullptr`: an *offscreen swapchain*, one render target of the
+requested size (default 2560x1440; the application sets the scale to width / 1280, so the
+overlay and HUD lay out as in a 1280x720-point window, scale 2 as on a Retina display) per frame in flight. `acquire_swapchain_texture()` returns the
+frame slot's texture and `end_frame()` presents nothing; the frame graph, the passes and the
+screenshot readback are the same as with a window. Nothing waits for a display, so frames run
+as fast as the GPU allows, at most 3 frames in flight (`begin_frame()` still waits for the
+slot). Metal: private `MTLTexture`s. Vulkan (planned): `VkImage`s with `COLOR_ATTACHMENT |
+TRANSFER_SRC` usage, no surface or present queue; the `Present` state becomes
+`COLOR_ATTACHMENT_OPTIMAL`. Game time advances a fixed 1/60 s per frame (`--fixed-dt`), so
+results are repeatable. Headless frame times say nothing about pacing on a display: measure
+pacing (Tracy, the per-second frame log) with a window.
+
 ## Scene input (Phase 4)
 
 The renderer does not read game.json keys for content. `GameSession` (engine/runtime) builds

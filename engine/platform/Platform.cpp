@@ -156,6 +156,26 @@ bool translate_gamepad_axis(Uint8 a, Sint16 raw, GamepadAxis& axis, float& value
     }
 }
 
+// Keyboard, mouse and gamepad events (ignored by automated runs).
+bool is_input_event(Uint32 type) {
+    switch (type) {
+        case SDL_EVENT_KEY_DOWN:
+        case SDL_EVENT_KEY_UP:
+        case SDL_EVENT_TEXT_EDITING:
+        case SDL_EVENT_TEXT_INPUT:
+        case SDL_EVENT_MOUSE_MOTION:
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+        case SDL_EVENT_MOUSE_WHEEL:
+        case SDL_EVENT_GAMEPAD_ADDED:
+        case SDL_EVENT_GAMEPAD_REMOVED:
+        case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        case SDL_EVENT_GAMEPAD_BUTTON_UP:
+        case SDL_EVENT_GAMEPAD_AXIS_MOTION: return true;
+        default: return false;
+    }
+}
+
 template <typename E>
 void deliver(const E& e, Input& input, EventDispatcher& events) {
     input.handle(e);
@@ -401,17 +421,35 @@ void detach_lazy_menus() {
 }  // namespace
 #endif
 
-bool Platform::init() {
+bool Platform::init(RunMode mode) {
     if (initialized_) return true;
+    mode_ = mode;
     SDL_SetAppMetadata("Engine", nullptr, nullptr);
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
+    SDL_InitFlags flags = SDL_INIT_VIDEO | SDL_INIT_GAMEPAD;
+    if (mode == RunMode::Background) {
+        // Quiet window: the app must not activate or steal focus from the user's work.
+        // macOS: accessory activation policy (no Dock icon, no menu bar, no activation at
+        // launch); windows are not activated when shown or raised. No gamepads: input is
+        // ignored anyway.
+        SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
+        SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
+        SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_RAISED, "0");
+        flags = SDL_INIT_VIDEO;
+    } else if (mode == RunMode::Headless) {
+        // No window system at all (macOS: no NSApplication, no Dock icon). Events only, so
+        // SIGINT/SIGTERM still arrive as a quit event.
+        flags = SDL_INIT_EVENTS;
+    }
+    if (!SDL_Init(flags)) {
         ENGINE_LOG_CRITICAL("SDL initialization failed: {}", SDL_GetError());
         return false;
     }
     initialized_ = true;
 #if defined(__APPLE__)
-    skip_menu_search_for_plain_keys();
-    detach_lazy_menus();  // SDL created them in SDL_Init; this keeps Command shortcuts cheap too
+    if (mode == RunMode::Interactive) {
+        skip_menu_search_for_plain_keys();
+        detach_lazy_menus();  // SDL created them in SDL_Init; this keeps Command shortcuts cheap too
+    }
 #endif
 #ifndef NDEBUG
     SDL_AddEventWatch(record_push, nullptr);  // pump timing (Debug builds only)
@@ -424,8 +462,12 @@ bool Platform::init() {
 #endif
 #endif
     const int v = SDL_GetVersion();
-    ENGINE_LOG_INFO("Platform: SDL {}.{}.{}, video driver '{}'", SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v),
-                    SDL_VERSIONNUM_MICRO(v), SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "none");
+    const char* mode_name = mode == RunMode::Interactive  ? "interactive"
+                            : mode == RunMode::Background ? "background (quiet window, input ignored)"
+                                                          : "headless (no window, no input)";
+    ENGINE_LOG_INFO("Platform: SDL {}.{}.{}, video driver '{}', {}", SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v),
+                    SDL_VERSIONNUM_MICRO(v), SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "none",
+                    mode_name);
     return true;
 }
 
@@ -509,6 +551,9 @@ void Platform::pump_events(const Window& window, Input& input, EventDispatcher& 
         if (e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST && e.window.windowID != window_id) {
             continue;
         }
+        // Automated runs (quiet window, headless): the user's keyboard and mouse belong to
+        // the user, never to the game.
+        if (mode_ != RunMode::Interactive && is_input_event(e.type)) continue;
         switch (e.type) {
             case SDL_EVENT_QUIT: events.publish(QuitRequestedEvent{}); break;
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED: events.publish(WindowCloseRequestedEvent{}); break;

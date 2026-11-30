@@ -13,6 +13,10 @@ struct WindowDesc {
     // Created hidden; show() makes it visible. The application shows the window once the
     // first frame can be drawn, so window activation does not land in gameplay frames.
     bool hidden = false;
+    // Quiet window for automated runs (RunMode::Background): never takes focus, and show()
+    // puts it behind the other windows instead of raising it. Requires a Platform
+    // initialized in Background mode, so the app itself does not activate either.
+    bool quiet = false;
 };
 
 struct Extent2D {
@@ -58,7 +62,9 @@ public:
     float refresh_rate() const;   // Hz of the display showing the window; 0 if unknown
     bool is_minimized() const;
     bool is_visible() const;
-    void show();  // makes a hidden window visible and brings it to the front
+    // Makes a hidden window visible and brings it to the front; a quiet window is shown
+    // behind every other window without activating.
+    void show();
     bool has_focus() const;
 
     // Copies the title (allocates); not for per-frame use.
@@ -83,6 +89,7 @@ private:
 
     void* handle_ = nullptr;      // SDL_Window*; kept opaque so no SDL header leaks out
     void* metal_view_ = nullptr;  // SDL_MetalView (macOS only)
+    bool quiet_ = false;
 };
 
 }  // namespace engine

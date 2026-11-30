@@ -73,3 +73,72 @@ TEST_CASE("The no-frame-limit flag takes no value and is in the usage text", "[c
     REQUIRE_FALSE(parse(std::array{"engine", "--no-frame-limit=1"}).ok());
     REQUIRE(command_line_usage().find("--no-frame-limit") != std::string_view::npos);
 }
+
+TEST_CASE("Run modes: --frames alone opens a quiet window, interactive runs do not", "[cli]") {
+    auto r = parse(std::array{"engine", "game"});
+    REQUIRE(r.ok());
+    REQUIRE_FALSE(r.options.quiet_window());
+    REQUIRE_FALSE(r.options.headless);
+    REQUIRE(r.options.effective_fixed_dt() == 0.0);
+
+    r = parse(std::array{"engine", "game", "--frames", "10"});
+    REQUIRE(r.ok());
+    REQUIRE(r.options.quiet_window());
+
+    r = parse(std::array{"engine", "game", "--background"});
+    REQUIRE(r.ok());
+    REQUIRE(r.options.quiet_window());
+
+    r = parse(std::array{"engine", "game", "--frames", "10", "--foreground"});
+    REQUIRE(r.ok());
+    REQUIRE_FALSE(r.options.quiet_window());
+
+    REQUIRE_FALSE(parse(std::array{"engine", "--background", "--foreground"}).ok());
+    REQUIRE_FALSE(parse(std::array{"engine", "--background=1"}).ok());
+}
+
+TEST_CASE("Headless runs: defaults, --size and the fixed time step", "[cli]") {
+    auto r = parse(std::array{"engine", "game", "--headless", "--frames", "120", "--screenshot", "a.png"});
+    REQUIRE(r.ok());
+    REQUIRE(r.options.headless);
+    REQUIRE_FALSE(r.options.quiet_window());
+    REQUIRE(r.options.headless_width() == 2560);
+    REQUIRE(r.options.headless_height() == 1440);
+    REQUIRE(r.options.effective_fixed_dt() == 1.0 / 60.0);
+
+    r = parse(std::array{"engine", "--headless", "--frames=5", "--size", "1920x1080", "--fixed-dt", "1/30"});
+    REQUIRE(r.ok());
+    REQUIRE(r.options.headless_width() == 1920);
+    REQUIRE(r.options.headless_height() == 1080);
+    REQUIRE(r.options.effective_fixed_dt() == 1.0 / 30.0);
+
+    r = parse(std::array{"engine", "--headless", "--frames=5", "--size=640x360"});
+    REQUIRE(r.ok());
+    REQUIRE(r.options.headless_width() == 640);
+
+    REQUIRE_FALSE(parse(std::array{"engine", "--headless"}).ok());  // needs --frames
+    REQUIRE_FALSE(parse(std::array{"engine", "--headless", "--frames", "5", "--background"}).ok());
+    REQUIRE_FALSE(parse(std::array{"engine", "--frames", "5", "--size", "800x600"}).ok());  // needs --headless
+    REQUIRE_FALSE(parse(std::array{"engine", "--headless", "--frames", "5", "--size", "800"}).ok());
+    REQUIRE_FALSE(parse(std::array{"engine", "--headless", "--frames", "5", "--size", "8x8"}).ok());
+    REQUIRE_FALSE(parse(std::array{"engine", "--headless", "--frames", "5", "--size", "axb"}).ok());
+    REQUIRE_FALSE(parse(std::array{"engine", "--headless=yes", "--frames", "5"}).ok());
+    REQUIRE(command_line_usage().find("--headless") != std::string_view::npos);
+}
+
+TEST_CASE("The fixed-dt option accepts fractions, seconds and milliseconds", "[cli]") {
+    REQUIRE(parse_frame_duration("1/60") == 1.0 / 60.0);
+    REQUIRE(parse_frame_duration("0.02") == 0.02);
+    REQUIRE(parse_frame_duration("16.6ms") == 16.6 / 1000.0);
+    REQUIRE_FALSE(parse_frame_duration("0").has_value());
+    REQUIRE_FALSE(parse_frame_duration("-1").has_value());
+    REQUIRE_FALSE(parse_frame_duration("1/0").has_value());
+    REQUIRE_FALSE(parse_frame_duration("1").has_value());  // more than 0.25 s
+    REQUIRE_FALSE(parse_frame_duration("abc").has_value());
+    REQUIRE_FALSE(parse_frame_duration("").has_value());
+
+    auto r = parse(std::array{"engine", "game", "--frames", "3", "--fixed-dt", "0.01"});
+    REQUIRE(r.ok());
+    REQUIRE(r.options.effective_fixed_dt() == 0.01);  // with a window too
+    REQUIRE_FALSE(parse(std::array{"engine", "--fixed-dt", "fast"}).ok());
+}

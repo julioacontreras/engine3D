@@ -158,6 +158,11 @@ struct DeviceDesc {
 
 struct SwapchainDesc {
     // Metal: CAMetalLayer*. Vulkan: VkSurfaceKHR (cast to void*).
+    // nullptr = offscreen swapchain (headless runs): one render target of width x height per
+    // frame in flight; acquire returns the frame slot's texture, end_frame presents nothing,
+    // and only the frame slots pace the loop (vsync is ignored). The textures can always be
+    // read back. Metal: private MTLTextures. Vulkan: VkImages (COLOR_ATTACHMENT |
+    // TRANSFER_SRC); the Present state maps to COLOR_ATTACHMENT_OPTIMAL or TRANSFER_SRC.
     void* native_surface = nullptr;
     std::uint32_t width = 0;  // pixels
     std::uint32_t height = 0;

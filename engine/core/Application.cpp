@@ -24,16 +24,28 @@ bool Application::init(const ApplicationConfig& config) {
     config_ = config;
 
     if (!load_game_config()) return false;
-    if (!platform_.init()) return false;
+    if (!platform_.init(config_.run_mode)) return false;
 
-    WindowDesc desc;
-    desc.title = game_config_.window_title;
-    desc.width = game_config_.window_width;
-    desc.height = game_config_.window_height;
-    desc.hidden = true;  // shown by run() once the first scene can be drawn
-    if (!window_.create(desc)) {
-        platform_.shutdown();
-        return false;
+    if (headless()) {
+        ENGINE_LOG_INFO("Headless run: no window; rendering offscreen at {}x{} pixels", config_.headless_width,
+                        config_.headless_height);
+    } else {
+        WindowDesc desc;
+        desc.title = game_config_.window_title;
+        desc.width = game_config_.window_width;
+        desc.height = game_config_.window_height;
+        desc.hidden = true;  // shown by run() once the first scene can be drawn
+        desc.quiet = config_.run_mode == RunMode::Background;
+        if (!window_.create(desc)) {
+            platform_.shutdown();
+            return false;
+        }
+        if (desc.quiet) ENGINE_LOG_INFO("Quiet window: no focus, behind other windows, input ignored");
+    }
+    if (config_.fixed_dt > 0.0) {
+        timer_.set_fixed_delta_ns(seconds_to_ns(config_.fixed_dt));
+        ENGINE_LOG_INFO("Fixed game time step: {:.4f} ms per frame (simulated time, not wall-clock)",
+                        config_.fixed_dt * 1000.0);
     }
 
     jobs_.init();
@@ -60,7 +72,13 @@ bool Application::init(const ApplicationConfig& config) {
         sd.game_folder = game_folder_;
         sd.start_scene = game_config_.start_scene;
         sd.input = &input_;
-        sd.set_mouse_captured = [this](bool on) { return window_.set_relative_mouse_mode(on); };
+        if (config_.run_mode == RunMode::Interactive) {
+            sd.set_mouse_captured = [this](bool on) { return window_.set_relative_mouse_mode(on); };
+        } else {
+            // Automated runs never take the user's mouse. Reported as done, so scripts take
+            // the same path as in an interactive run.
+            sd.set_mouse_captured = [](bool) { return true; };
+        }
         sd.fixed_step_seconds = fixed_.step_seconds();
         sd.jobs = &jobs_;
         sd.swap_after_upload = true;  // the swap waits for the renderer's asynchronous upload
@@ -75,7 +93,10 @@ bool Application::init(const ApplicationConfig& config) {
         const double refresh = window_.refresh_rate() > 0.0f ? window_.refresh_rate() : 60.0;
         hitch_threshold_ns_ = std::max(static_cast<std::int64_t>(2e9 / refresh), std::int64_t{25'000'000});
     }
-    if (renderer_ && renderer_->paces_frames()) {
+    if (headless()) {
+        frame_period_ns_ = 0;
+        ENGINE_LOG_INFO("Frame limiter off: headless frames run as fast as the GPU allows (3 frames in flight)");
+    } else if (renderer_ && renderer_->paces_frames()) {
         frame_period_ns_ = 0;
         ENGINE_LOG_INFO("Frame limiter off: presentation is paced by the display (vsync)");
     } else if (config_.frame_rate_limit < 0.0) {
@@ -110,8 +131,13 @@ bool Application::init_renderer() {
     desc.vsync = game_config_.vsync && config_.frame_rate_limit >= 0.0;  // --no-frame-limit turns vsync off too
     desc.show_debug_overlay = game_config_.show_debug_overlay;  // ENGINE_DEBUG_OVERLAY still overrides (Renderer::init)
     desc.allow_screenshots = !config_.screenshot_path.empty();
+    desc.offscreen_width = config_.headless_width;
+    desc.offscreen_height = config_.headless_height;
+    // Headless pixels per point: lay out the overlay and HUD as in the default 1280-point-wide
+    // window (2560 px -> scale 2, as on a Retina display; 1280 px -> scale 1).
+    desc.offscreen_scale = std::clamp(static_cast<float>(config_.headless_width) / 1280.0f, 1.0f, 4.0f);
     renderer_ = std::make_unique<Renderer>();
-    if (!renderer_->init(window_, desc)) {
+    if (!(headless() ? renderer_->init_headless(desc) : renderer_->init(window_, desc))) {
         ENGINE_LOG_ERROR("Renderer initialization failed");
         renderer_.reset();
         return false;
@@ -243,6 +269,15 @@ void Application::run_startup_phase() {
     }
     if (!uploaded) upload_scene_assets();  // the empty fallback scene, or nothing loaded
     const std::int64_t loaded = Clock::now_ns();
+    if (headless()) {
+        input_.begin_frame();
+        ENGINE_LOG_INFO("Startup: start scene ready {:.1f} ms after run() (headless)", ns_to_ms(loaded - start));
+        return;
+    }
+    // A quiet window never gets focus, and behind other windows macOS may never report it
+    // exposed: wait only for a few quick pumps, kQuietSettleNs at least.
+    const bool quiet = config_.run_mode == RunMode::Background;
+    constexpr std::int64_t kQuietSettleNs = 100'000'000;
 
     // Show the window and let the OS finish putting it on screen before the first timed
     // frame. On macOS the event pump blocks for tens of milliseconds at a time while the
@@ -270,8 +305,9 @@ void Application::run_startup_phase() {
         // another 10-26 ms in the pump. So wait kAfterFocusNs past the focus gain as well.
         const bool focused = window_.has_focus();
         if (focused && focus_ns == 0) focus_ns = after;
-        if (platform_.window_exposed() && focused && after - focus_ns >= kAfterFocusNs &&
-            quick_pumps >= kQuickPumpsNeeded) {
+        if (quiet ? (after - loaded >= kQuietSettleNs && quick_pumps >= kQuickPumpsNeeded)
+                  : (platform_.window_exposed() && focused && after - focus_ns >= kAfterFocusNs &&
+                     quick_pumps >= kQuickPumpsNeeded)) {
             break;
         }
         Platform::sleep_precise(2'000'000);
@@ -280,8 +316,9 @@ void Application::run_startup_phase() {
     input_.begin_frame();
     ENGINE_LOG_INFO("Startup: start scene ready {:.1f} ms after run(); window shown in {:.1f} ms{}",
                     ns_to_ms(loaded - start), ns_to_ms(Clock::now_ns() - loaded),
-                    platform_.window_exposed() ? (window_.has_focus() ? "" : " (without focus)")
-                                               : " (not reported exposed yet)");
+                    quiet                        ? " (quiet window, behind other windows)"
+                    : platform_.window_exposed() ? (window_.has_focus() ? "" : " (without focus)")
+                                                 : " (not reported exposed yet)");
 }
 
 int Application::run() {
