@@ -36,7 +36,24 @@ bool DebugLineRenderer::init(rhi::Device& device, PipelineRegistry& pipelines, r
     d.color_formats[0] = color_format;
     d.blend[0] = rhi::BlendState::alpha_blend();
     frames_ = device.frames_in_flight();
-    return pipelines.add(device, d, pipeline_);
+    if (!pipelines.add(device, d, pipeline_)) return false;
+
+    // Created here, not when the view is first turned on: creating 16 MB of Upload memory
+    // in the frame loop cost a ~30 ms frame on the first U press (measured).
+    rhi::BufferDesc bd;
+    bd.size = std::size_t{kMaxLines} * sizeof(LineVertex) * frames_;
+    bd.usage = rhi::BufferUsage::Vertex;
+    bd.memory = rhi::MemoryType::Upload;
+    bd.debug_name = "Debug lines";
+    buffer_ = device.create_buffer(bd);
+    if (!buffer_.valid()) {
+        ENGINE_LOG_ERROR("Debug lines: could not create the {:.1f} MB line buffer; debug lines are not drawn",
+                         static_cast<double>(bd.size) / (1024.0 * 1024.0));
+        return true;  // the rest of the renderer works without them
+    }
+    ENGINE_LOG_DEBUG("Debug lines: {:.1f} MB line buffer ({} lines per frame in flight)",
+                     static_cast<double>(bd.size) / (1024.0 * 1024.0), kMaxLines);
+    return true;
 }
 
 void DebugLineRenderer::shutdown(rhi::Device& device) {
@@ -45,31 +62,17 @@ void DebugLineRenderer::shutdown(rhi::Device& device) {
 }
 
 std::uint32_t DebugLineRenderer::prepare(rhi::Device& device, std::uint32_t frame_index,
-                                         std::span<const DebugLine> lines) {
+                                         std::span<const DebugLine> lines,
+                                         std::span<const DebugLine> more_lines) {
     count_ = 0;
     dropped_ = 0;
-    if (lines.empty() || failed_) return 0;
-    if (!buffer_.valid()) {
-        // First use of the physics view: not steady state, so creating the buffer here is
-        // acceptable (it is never resized).
-        rhi::BufferDesc bd;
-        bd.size = std::size_t{kMaxLines} * sizeof(LineVertex) * frames_;
-        bd.usage = rhi::BufferUsage::Vertex;
-        bd.memory = rhi::MemoryType::Upload;
-        bd.debug_name = "Debug lines";
-        buffer_ = device.create_buffer(bd);
-        if (!buffer_.valid()) {
-            failed_ = true;
-            return 0;
-        }
-        ENGINE_LOG_INFO("Debug lines: created a {:.1f} MB line buffer ({} lines per frame)",
-                        static_cast<double>(bd.size) / (1024.0 * 1024.0), kMaxLines);
-    }
+    const std::size_t total = lines.size() + more_lines.size();
+    if (total == 0 || !buffer_.valid()) return 0;
     ENGINE_PROFILE_SCOPE("Copy debug lines");
-    const auto n = static_cast<std::uint32_t>(std::min<std::size_t>(lines.size(), kMaxLines));
-    dropped_ = static_cast<std::uint32_t>(lines.size() - n);
+    const auto n = static_cast<std::uint32_t>(std::min<std::size_t>(total, kMaxLines));
+    dropped_ = static_cast<std::uint32_t>(total - n);
     if (dropped_ > 0 && !overflow_logged_) {
-        ENGINE_LOG_WARN("Debug lines: {} lines in one frame; only the first {} are drawn", lines.size(), kMaxLines);
+        ENGINE_LOG_WARN("Debug lines: {} lines in one frame; only the first {} are drawn", total, kMaxLines);
         overflow_logged_ = true;
     }
     offset_ = std::size_t{frame_index} * kMaxLines * sizeof(LineVertex);
@@ -77,7 +80,7 @@ std::uint32_t DebugLineRenderer::prepare(rhi::Device& device, std::uint32_t fram
                                                             offset_));
     if (dst == nullptr) return 0;
     for (std::uint32_t i = 0; i < n; ++i) {
-        const DebugLine& l = lines[i];
+        const DebugLine& l = i < lines.size() ? lines[i] : more_lines[i - lines.size()];
         LineVertex v;
         v.from[0] = l.from.x;
         v.from[1] = l.from.y;

@@ -312,9 +312,16 @@ public:
 
     // Next swapchain texture, in Undefined state. Blocks until the display releases one
     // (this, together with vsync, paces the loop). Call it as late as possible in the
-    // frame. Returns an invalid handle when no image is available (minimized window): skip
-    // the passes that target it. The handle is valid until end_frame().
+    // frame. Returns an invalid handle when no image is available within the backend's
+    // bounded wait (see swapchain_visible()): skip the passes that target it and end the
+    // frame (nothing is presented). The handle is valid until end_frame().
     virtual TextureHandle acquire_swapchain_texture() = 0;
+    // acquire_swapchain_texture() waits a bounded time (Metal: 100 ms) and returns an invalid
+    // handle past it. False while such a request is still unanswered: the OS is not handing
+    // out swapchain images (window covered, on another Space or minimized; Metal's own wait
+    // would block up to 1 s per drawable). Check before begin_frame() and skip the frame
+    // without recording; true again once an image is available. Always true offscreen.
+    virtual bool swapchain_visible() = 0;
     virtual std::uint32_t swapchain_width() const = 0;
     virtual std::uint32_t swapchain_height() const = 0;
 
