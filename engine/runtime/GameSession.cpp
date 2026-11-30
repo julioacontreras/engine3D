@@ -27,6 +27,9 @@ bool GameSession::init(const GameSessionDesc& desc) {
     assets_.set_transcode_target(desc.transcode_target);
     overlay_text_.reserve(8192);
     changed_files_.reserve(16);
+    // The physics view (U) fills this list every frame; reserving it here keeps the first
+    // press from growing it inside the frame loop.
+    physics_debug_lines_.lines.reserve(physics_debug_lines_.max_lines);
     time_.fixed_delta = desc.fixed_step_seconds;
 
     if (desc.start_scene.empty()) {

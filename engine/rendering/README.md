@@ -108,8 +108,11 @@ anti-aliased edge, clipped at the near plane, with the unjittered view-projectio
 resolved image is unjittered). Colors are display sRGB: the shader decodes them so the sRGB
 target stores exactly the given value. Default: on top of everything; the overlay's
 "Physics lines depth-tested" samples the scene depth and draws hidden parts at 30% opacity.
-The 5.6 MB-per-frame line buffer (Upload memory, 200000 lines, the producer's cap) is created
-the first time lines are drawn; lines past the cap are dropped and counted. A small label
+The 5.6 MB-per-frame line buffer (Upload memory, 200000 lines, the producer's cap; 16.0 MB
+with 3 frames in flight) is created at renderer init, not when the view is first turned on
+(creating it in the loop cost a ~30 ms frame on the first U press); lines past the cap are
+dropped and counted. Physics lines and particle emitter gizmos are copied into it from two
+spans, without concatenating them in a vector first. A small label
 "Physics view (U): N lines" sits at the bottom left, with the producer's statistics of its
 last build (`DebugLineStats`: bodies, static lines and triangles within the radius used,
 contacts, queries, build time) and the color legend (`DebugLineList::legend`) below it. `ENGINE_PHYSICS_VIEW=1` starts with the
@@ -219,7 +222,7 @@ remove sky light that leaked into the IBL under the arcades; the metal embroider
 the bottle get sharp ones), intensity 1, thickness 0.25 m. Overlay: toggle and sliders.
 `ENGINE_SSR=0|1`, `ENGINE_SSR_MAX_ROUGHNESS=x`.
 
-## Pacing at startup (study, not fixed)
+## Pacing at startup
 
 Reported: in the first frames after the window appears, frame 5-7 waits 20-30 ms in
 `nextDrawable` (the first 3-5 frames run at 1-9 ms intervals while 3 drawables are free).
@@ -234,6 +237,16 @@ beyond noise, so both stay at their previous values (3 in flight, 1 warm-up fram
 the GPU clock governor starts low after the loading phase (Low Power Mode), so the first
 frames' GPU time is long whatever the CPU does; the "Events and input" spike is outside the
 renderer.
+
+Revisited (2026-11-30, AC power, 120 Hz display, examples/effects = Sponza + particles, quiet
+background window, Release): per-pass GPU times of the first real frames show first-use
+costs the single warm-up frame did not absorb: depth prepass 4-20 ms (0.1 ms steady), forward
+4.9-6.2 ms (1.9), SSAO and contact shadows 4.7 ms (1.2), particle simulation 2.4 ms (0.03);
+the first frame's GPU time was 14-36 ms, the second 15-23 ms. Worst of the first 12 frame
+intervals, five alternating runs each: 1 warm-up frame 37.4 / 10.9 / 9.0 / 12.1 / 23.3 ms
+(and 19-40 ms in four of six Tracy runs), 3 warm-up frames 9.2 / 10.1 / 9.6 / 11.3 / 10.2 ms
+(9.3 / 15.6 / 13.0 ms in three later Debug Tracy runs). The default is now 3 warm-up frames
+(about 6 ms more GPU time at load, while the window is still hidden).
 
 ## Render graph (Phase 6)
 
@@ -1190,6 +1203,80 @@ Slang only, compiled ahead of time by `engine_add_shaders()` into `<build>/engin
 if it is missing (no Metal toolchain installed), the Metal backend compiles `pbr.metal` at
 startup with a warning. Add new shaders to `ENGINE_SHADER_SOURCES` in `engine/CMakeLists.txt`,
 and shared include files to `ENGINE_SHADER_INCLUDES` (every shader output depends on them).
+
+## Hitch study (2026-11-30)
+
+Reported from play sessions of examples/effects (Debug, 2560x1440, native TAA, 120 Hz,
+vsync): 20-67 ms frames in a third to half of all seconds, six frames of ~1002 ms in one
+session, and a 32 ms frame on the first U press. Measured with Tracy (`tracy-capture`,
+`tracy-csvexport -u -p`; each loop interval >20 ms split into frame-slot wait, drawable wait,
+event pump and the rest of the main thread) in quiet background windows (`--frames N`).
+
+**Caveat on background measurements.** A quiet window sits behind other windows, and its
+frames are never shown: every `presentedTime` is 0. Its loop runs at the GPU's throughput,
+not at the display's cadence, and `presentDrawable:afterMinimumDuration:` has no visible
+effect there. On-screen cadence and judder cannot be measured this way; only a visible
+window can measure them.
+
+Causes found:
+
+1. **1 s frames: `nextDrawable` blocking at window ordering transitions.** When the window
+   leaves the screen and comes back (a focus or app switch; reproduced by ordering the window
+   out and back in from a test hook), macOS hands out no drawable for about 1 s, and
+   `nextDrawable` blocked for its full timeout (1008.8 ms frame). The occlusion state does
+   not predict this: the quiet window is reported occluded for its whole run and still gets
+   drawables. Fix (Metal backend): `nextDrawable` runs on a dedicated thread (user-interactive
+   QoS). The main thread waits at most 100 ms for it; past that the frame is not presented,
+   and `Device::swapchain_visible()` returns false while the request is still pending.
+   `Renderer::render` then records nothing, sleeps to a 60 Hz tick so the game keeps a sane
+   rate (dt about 16.7 ms; the application's 100 ms dt clamp covers the one long frame), and
+   invalidates the TAA, fog and SSR histories for when frames resume. The same scenario now
+   gives one 109-111 ms frame, then 60 Hz idle frames until drawables come back, with no
+   frame over 1 s. Vulkan: `vkAcquireNextImageKHR` with a finite timeout gives the same
+   behaviour without a thread (`VK_TIMEOUT` / `VK_NOT_READY` -> skip the frame).
+2. **First frames after the scene is shown:** first-use GPU costs; 3 warm-up frames (see
+   "Pacing at startup").
+3. **First U press:** the 16 MB debug line buffer is now created at init (see "Physics debug
+   lines (U)").
+4. **Recurring 25-30 ms loop intervals: GPU-bound at 120 Hz.** Steady-state GPU work is about
+   9.7 ms per frame (loop interval average 9.4-9.9 ms; per-pass times add up to 12.5-13.4 ms
+   because consecutive command buffers overlap), above the 8.33 ms period at 120 Hz. Debug
+   and Release do not differ: the GPU work is the same, and in Release the CPU work per frame
+   is 1-2 ms. Most long intervals are 7-9 ms in the frame-slot wait plus 17-18 ms (two
+   refresh periods) waiting for a drawable. On a visible display this means frames held for
+   one or two vsyncs irregularly (8.3 / 16.7 ms), plus these longer gaps. Not fixed. Either
+   the GPU frame must fit 8.3 ms (shadows 3.5-3.8 ms and SSR 2.0-2.4 ms are the largest
+   passes), or the renderer must present at a steady 60 Hz when the GPU cannot hold the
+   display rate (`presentDrawable:afterMinimumDuration:`; Vulkan: present timing or
+   CPU-side pacing). The second option can only be verified in a visible window.
+5. **Main-thread stalls outside the engine's control.** Zones that normally take 0.3-1 ms
+   (culling, particle update, UI build) took 11-25 ms, with no engine thread busy at the
+   time. Thread CPU time against wall time over the record phase: 1-2.5 ms of CPU in 4-18 ms
+   of wall time, so the main thread was off the CPU. The main thread already runs at
+   user-interactive QoS. Holding an `NSActivityLatencyCritical` activity (no App Nap) did not
+   change the rate. Page faults during the record phase stayed low (0-1 major per 500
+   frames). These stalls came and went with machine load: load average 7-38, with
+   `mediaanalysisd`, a virtual machine and Docker busy, and 7.6 of 8 GB of swap in use.
+   Event-pump stalls of 90-190 ms are in AppKit and the window server: deactivation
+   re-applies relative mouse mode (`SLSAssociateMouseAndMouseCursorPosition`), and the Dock
+   sends display-configuration callbacks. Those belong to the platform layer.
+
+The GPU time readout is also fixed. `last_gpu_frame_ms()` could stay frozen at an old value
+when the loop ran in phase with the GPU: the command buffer was not yet marked completed
+when its slot was reused. Such a buffer is now read one frame later.
+
+Numbers (Debug, quiet window, 1500 frames, examples/effects; frames over 20 ms / over 25 ms,
+worst):
+
+| Runs | Frames >20 ms | >25 ms | Worst | Worst of first 12 | Avg |
+|---|---|---|---|---|---|
+| Before (1 warm-up frame; six Tracy runs) | 5, 2, 6, 3, 1, 6 | 5, 1, 5, 1, 1, 6 | 111.7 / 36.1 / 45.8 / 28.3 / 28.1 / 40.4 ms | 36.0 / 12.3 / 24.7 / 19.2 / 40.4 ms | 9.8-11.4 ms |
+| After (three Tracy runs) | 1, 1, 5 | 1, 0, 3 | 25.1 / 20.6 / 42.9 ms | 9.3 / 15.6 / 13.0 ms | 9.4-9.6 ms |
+| Window ordered out and back in | 1008.8 ms frame | | | | |
+| ... after | 109-111 ms frame, then 60 Hz idle frames | | | | |
+
+The steady-state hitches that remain (causes 4 and 5) vary more between runs than between
+builds: 0 to 22 frames over 20 ms in identical runs.
 
 ## Frame loop rules
 

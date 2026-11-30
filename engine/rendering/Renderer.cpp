@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <thread>
 
 #include <glm/gtc/matrix_transform.hpp>
 
@@ -43,8 +44,11 @@ constexpr std::size_t kUploadBytesPerFrame = 24u << 20;
 constexpr double kIblMsPerSample = 2e-7;
 constexpr double kIblMinGpuMs = 0.3, kIblMaxGpuMs = 2.5, kIblMarginMs = 1.0;
 constexpr std::size_t kStagingRingBytes = 64u << 20;
-// Warm-up frames at load (Renderer::warm_up); ENGINE_WARMUP_FRAMES overrides.
-std::uint32_t g_warm_up_frames = 1;  // set once at init (ENGINE_WARMUP_FRAMES)
+// Warm-up frames at load (Renderer::warm_up); ENGINE_WARMUP_FRAMES overrides. Three, not
+// one: with one, the first real frames still paid first-use GPU costs (depth prepass 4-20 ms,
+// forward and SSAO 2-3x) and the worst of the first 12 frame intervals was 19-37 ms in about
+// half the runs; with three it stayed at 9-11 ms (effects/Sponza, README "Hitch study").
+std::uint32_t g_warm_up_frames = 3;  // set once at init (ENGINE_WARMUP_FRAMES)
 constexpr float kPi = 3.14159265358979f;
 
 // Default sun when neither the environment nor the model provides one.
@@ -1822,9 +1826,8 @@ void Renderer::warm_up() {
         view_.far_plane = 0.0f;
     }
     ensure_instance_capacity(instances_.size());
-    // The first frame pays for first use of targets, textures and pipelines. More frames
-    // (ENGINE_WARMUP_FRAMES) were tried against the startup drawable stalls (README
-    // "Pacing"); they did not change them, so the default stays one.
+    // The first frames pay for first use of targets, textures and pipelines; see
+    // g_warm_up_frames for why there are three.
     double first_ms = 0.0, gpu_ms = 0.0;
     for (std::uint32_t i = 0; i < g_warm_up_frames; ++i) {
         uniforms_.begin_frame(0);  // the GPU is idle: frame 0's region is free
@@ -1867,6 +1870,11 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
     ENGINE_PROFILE_SCOPE("Renderer::render");
     if (!device_) return;
     hot_reload_.apply();  // debug builds: swap in recompiled shaders (never waits)
+    if (window_ != nullptr && !screenshot_pending_ && !device_->swapchain_visible()) {
+        idle_hidden_frame();
+        return;
+    }
+    hidden_idle_until_ = {};
 
     {
         ENGINE_PROFILE_SCOPE("Build UI and camera");
@@ -1922,21 +1930,8 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
     entry_ring_.begin_frame(device_->frame_index());
     args_ring_.begin_frame(device_->frame_index());
     overlay_.prepare(device_->frame_index(), uniforms_);
-    {
-        // Physics view lines, plus the particle emitter gizmos when that debug view is on.
-        std::span<const DebugLine> lines = world.debug_lines;
-        const std::span<const DebugLine> gizmos = particles_.debug_lines();
-        if (!gizmos.empty()) {
-            if (lines.empty()) {
-                lines = gizmos;
-            } else {
-                particle_lines_.assign(lines.begin(), lines.end());  // debug views only
-                particle_lines_.insert(particle_lines_.end(), gizmos.begin(), gizmos.end());
-                lines = particle_lines_;
-            }
-        }
-        debug_lines_.prepare(*device_, device_->frame_index(), lines);
-    }
+    // Physics view lines, plus the particle emitter gizmos when that debug view is on.
+    debug_lines_.prepare(*device_, device_->frame_index(), world.debug_lines, particles_.debug_lines());
 
     const std::uint32_t width = device_->swapchain_width(), height = device_->swapchain_height();
     if (width != output_width_ || height != output_height_ || settings_.anti_aliasing != applied_aa_ ||
@@ -1972,6 +1967,22 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
     }
     cmd.barrier(backbuffer, rhi::ResourceState::RenderTarget, rhi::ResourceState::Present);
     device_->end_frame();
+}
+
+void Renderer::idle_hidden_frame() {
+    // The window is not on screen: no drawable would come (acquiring blocks up to 1 s), so
+    // record nothing. Stand in for the display's pacing at 60 Hz so the game keeps running
+    // at a sane rate without spinning; the temporal histories are stale when frames resume.
+    ENGINE_PROFILE_SCOPE("Window not visible (idle)");
+    history_valid_ = false;
+    fog_history_valid_ = false;
+    ssr_history_valid_ = false;
+    have_prev_view_proj_ = false;
+    constexpr auto kIdlePeriod = std::chrono::microseconds(16'667);
+    const auto now = std::chrono::steady_clock::now();
+    hidden_idle_until_ += kIdlePeriod;
+    if (hidden_idle_until_ < now) hidden_idle_until_ = now;  // first idle frame, or fell behind
+    std::this_thread::sleep_until(hidden_idle_until_);
 }
 
 void Renderer::save_screenshot(rhi::CommandList& cmd, rhi::TextureHandle backbuffer) {

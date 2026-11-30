@@ -37,11 +37,16 @@
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
 
+#include <pthread/qos.h>
+
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/Log.h"
@@ -56,6 +61,11 @@ namespace {
 constexpr NSUInteger kVertexBufferIndexBase = 30;  // vertex buffer slot N -> buffer(30 - N)
 constexpr std::size_t kUniformAlignment = 256;
 constexpr std::uint64_t kFrameWaitTimeoutMs = 2000;
+// The longest the main thread waits for a drawable. Waits of one or two refresh periods
+// (plus a slow GPU frame) are how vsync paces the loop; past this the window is not being
+// composited (covered, on another Space, minimized) and nextDrawable may block for its full
+// 1 s timeout, so the frame is not presented and frames are skipped until a drawable comes.
+constexpr auto kDrawableWaitTimeout = std::chrono::milliseconds(100);
 
 // ---- Conversions --------------------------------------------------------------------------
 
@@ -401,8 +411,10 @@ public:
     Format swapchain_format() const override { return swapchain_format_; }
 
     CommandList& begin_frame() override;
+    void read_frame_gpu_time(id<MTLCommandBuffer> cb);
     std::uint32_t frame_index() const override { return frame_index_; }
     TextureHandle acquire_swapchain_texture() override;
+    bool swapchain_visible() override;
     std::uint32_t swapchain_width() const override { return swapchain_width_; }
     std::uint32_t swapchain_height() const override { return swapchain_height_; }
     void end_frame() override;
@@ -471,6 +483,18 @@ private:
     std::uint32_t swapchain_height_ = 0;
     TextureHandle swapchain_texture_;  // reserved slot, re-pointed at each drawable
     id<CAMetalDrawable> drawable_ = nil;
+    // Drawable acquisition runs on its own thread so that the main thread never blocks in
+    // nextDrawable for longer than kDrawableWaitTimeout (see acquire_swapchain_texture).
+    std::thread acquire_thread_;
+    std::mutex acquire_mutex_;
+    std::condition_variable acquire_cv_;
+    bool acquire_requested_ = false;  // guarded by acquire_mutex_: the thread calls nextDrawable
+    bool acquire_stop_ = false;
+    id<CAMetalDrawable> acquired_ = nil;  // handed over by the thread
+    std::chrono::steady_clock::time_point acquire_requested_at_{};
+    bool presenting_ = true;  // false while frames are skipped (for logging transitions)
+    void acquire_loop();
+    void stop_acquire_thread();
     // Offscreen swapchain (no layer): the frame slot's texture stands in for a drawable.
     bool offscreen_ = false;
     std::array<id<MTLTexture>, kMaxFramesInFlight> offscreen_textures_{};
@@ -496,6 +520,9 @@ private:
     std::uint64_t frame_number_ = 0;     // frames begun; frame N signals N when it completes
     std::uint64_t submitted_frames_ = 0;
     std::array<id<MTLCommandBuffer>, kMaxFramesInFlight> frame_cbs_{};
+    // A frame's command buffer whose frame event had fired but which Metal had not marked
+    // completed yet when its slot was reused: its GPU time is read at the next begin_frame.
+    id<MTLCommandBuffer> late_cb_ = nil;
     id<MTLCommandBuffer> current_cb_ = nil;
     bool in_frame_ = false;
     double last_gpu_ms_ = -1.0;
@@ -958,12 +985,14 @@ void MetalCommandList::pop_debug_group() {
 // ---- MetalDevice implementation -----------------------------------------------------------
 
 MetalDevice::~MetalDevice() {
+    stop_acquire_thread();
     if (device_ != nil) wait_idle();
     if (background_submitted_ > 0) wait_background(background_submitted_);
     background_cbs_ = {};
     drawable_ = nil;
     offscreen_textures_ = {};
     frame_cbs_ = {};
+    late_cb_ = nil;
     current_cb_ = nil;
     upscalers_.clear();
     pipelines_.clear();
@@ -1774,6 +1803,7 @@ bool MetalDevice::create_swapchain(const SwapchainDesc& desc) {
         layer_.colorspace = srgb;
         CGColorSpaceRelease(srgb);
         swapchain_format_ = desc.format;
+        if (!acquire_thread_.joinable()) acquire_thread_ = std::thread([this] { acquire_loop(); });
         resize_swapchain(desc.width, desc.height, desc.content_scale);
         ENGINE_LOG_INFO("Metal swapchain: {}x{} px, scale {:.1f}, {}, vsync {}, 3 drawables", swapchain_width_,
                         swapchain_height_, desc.content_scale, format_name(desc.format), desc.vsync ? "on" : "off");
@@ -1802,6 +1832,15 @@ void MetalDevice::resize_swapchain(std::uint32_t width, std::uint32_t height, fl
     swapchain_height_ = height;
 }
 
+void MetalDevice::read_frame_gpu_time(id<MTLCommandBuffer> cb) {
+    if (cb.status == MTLCommandBufferStatusCompleted && cb.GPUEndTime > cb.GPUStartTime) {
+        last_gpu_ms_ = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    } else if (cb.status == MTLCommandBufferStatusError) {
+        ENGINE_LOG_ERROR("Metal: frame command buffer failed: {}",
+                         cb.error != nil ? cb.error.localizedDescription.UTF8String : "unknown");
+    }
+}
+
 CommandList& MetalDevice::begin_frame() {
     @autoreleasepool {
         ENGINE_PROFILE_SCOPE("rhi::begin_frame");
@@ -1815,18 +1854,23 @@ CommandList& MetalDevice::begin_frame() {
                 ENGINE_LOG_WARN("Metal: GPU frame {} has not completed after {} ms", needed, kFrameWaitTimeoutMs);
             }
         }
-        // The command buffer that last used this slot has completed: read its GPU time.
+        // GPU time of finished frames. The frame event fires at the end of a command buffer,
+        // a few microseconds before Metal marks it completed and sets its GPU times, so the
+        // buffer that last used this slot may not be readable yet. Headless frames are
+        // GPU-bound and hit that every frame: wait for it there. With a window, waiting would
+        // add to the frame (and when the loop is in phase with the GPU it hits every frame
+        // too, which left the reported GPU time frozen at an old value): keep the buffer and
+        // read it at the next begin_frame instead, one frame late.
+        if (late_cb_ != nil) {
+            read_frame_gpu_time(late_cb_);
+            if (late_cb_.status >= MTLCommandBufferStatusCompleted) late_cb_ = nil;
+        }
         if (id<MTLCommandBuffer> done = frame_cbs_[frame_index_]; done != nil) {
-            // Headless frames are GPU-bound: the frame event fires at the end of the command
-            // buffer, a few microseconds before Metal marks it completed and sets its GPU
-            // times. Wait for that, or no headless frame would report a GPU time. (With a
-            // window the display wait leaves time for it; not waiting there keeps pacing as is.)
             if (offscreen_ && done.status < MTLCommandBufferStatusCompleted) [done waitUntilCompleted];
-            if (done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime) {
-                last_gpu_ms_ = (done.GPUEndTime - done.GPUStartTime) * 1000.0;
-            } else if (done.status == MTLCommandBufferStatusError) {
-                ENGINE_LOG_ERROR("Metal: frame command buffer failed: {}",
-                                 done.error != nil ? done.error.localizedDescription.UTF8String : "unknown");
+            if (done.status < MTLCommandBufferStatusCompleted) {
+                late_cb_ = done;  // replaces an older one that never completed (not expected)
+            } else {
+                read_frame_gpu_time(done);
             }
             frame_cbs_[frame_index_] = nil;
         }
@@ -1847,8 +1891,41 @@ TextureHandle MetalDevice::acquire_swapchain_texture() {
             t->texture = offscreen_textures_[frame_index_];
         } else {
             if (layer_ == nil) return {};
-            if (drawable_ == nil) drawable_ = [layer_ nextDrawable];
-            if (drawable_ == nil) return {};
+            // Two attempts: a drawable acquired before a resize has the old size and is dropped.
+            for (int attempt = 0; attempt < 2 && drawable_ == nil; ++attempt) {
+                std::unique_lock lock(acquire_mutex_);
+                if (!acquire_requested_ && acquired_ == nil) {
+                    acquire_requested_ = true;
+                    acquire_requested_at_ = std::chrono::steady_clock::now();
+                    acquire_cv_.notify_all();
+                }
+                {
+                    ENGINE_PROFILE_SCOPE("Wait for drawable");
+                    acquire_cv_.wait_until(lock, acquire_requested_at_ + kDrawableWaitTimeout,
+                                           [this] { return acquired_ != nil || !acquire_requested_; });
+                }
+                drawable_ = acquired_;
+                acquired_ = nil;
+                if (drawable_ == nil) break;  // timed out: the request stays pending
+                if (drawable_.texture.width != swapchain_width_ ||
+                    drawable_.texture.height != swapchain_height_) {
+                    drawable_ = nil;
+                }
+            }
+            if (drawable_ == nil) {
+                // Not presented; swapchain_visible() reports false until a drawable comes.
+                if (presenting_) {
+                    ENGINE_LOG_INFO("Metal: no drawable within {} ms (window not composited); "
+                                    "skipping frames",
+                                    kDrawableWaitTimeout.count());
+                    presenting_ = false;
+                }
+                return {};
+            }
+            if (!presenting_) {
+                ENGINE_LOG_INFO("Metal: drawables available again; presenting");
+                presenting_ = true;
+            }
             t->texture = drawable_.texture;
         }
         t->desc.width = static_cast<std::uint32_t>(t->texture.width);
@@ -1857,6 +1934,62 @@ TextureHandle MetalDevice::acquire_swapchain_texture() {
         t->desc.usage = TextureUsage::RenderTarget;
         return swapchain_texture_;
     }
+}
+
+bool MetalDevice::swapchain_visible() {
+    if (offscreen_) return true;
+    if (layer_ == nil) return false;
+    std::lock_guard lock(acquire_mutex_);
+    // A drawable is waiting, or none was asked for: render. A request older than the wait
+    // timeout is still blocked in nextDrawable: the window is not composited, skip.
+    return acquired_ != nil || !acquire_requested_ ||
+           std::chrono::steady_clock::now() - acquire_requested_at_ < kDrawableWaitTimeout;
+}
+
+void MetalDevice::acquire_loop() {
+    ENGINE_PROFILE_THREAD_NAME("Metal drawable acquire");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);  // wakes the frame: no QoS delay
+    std::unique_lock lock(acquire_mutex_);
+    while (true) {
+        acquire_cv_.wait(lock, [this] { return acquire_stop_ || acquire_requested_; });
+        if (acquire_stop_) return;
+        CAMetalLayer* layer = layer_;
+        lock.unlock();
+        // Keep asking until one comes (nextDrawable gives up after 1 s): the request stays
+        // pending meanwhile, so swapchain_visible() stays false and the main thread idles.
+        id<CAMetalDrawable> drawable = nil;
+        bool stop = false;
+        while (drawable == nil && !stop) {
+            const auto t0 = std::chrono::steady_clock::now();
+            @autoreleasepool {
+                drawable = [layer nextDrawable];
+            }
+            if (drawable == nil) {
+                // Returned at once (not a timeout, e.g. a zero drawable size): do not spin.
+                if (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(10)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                lock.lock();
+                stop = acquire_stop_;
+                lock.unlock();
+            }
+        }
+        lock.lock();
+        acquired_ = drawable;
+        acquire_requested_ = false;
+        acquire_cv_.notify_all();
+    }
+}
+
+void MetalDevice::stop_acquire_thread() {
+    if (!acquire_thread_.joinable()) return;
+    {
+        std::lock_guard lock(acquire_mutex_);
+        acquire_stop_ = true;
+    }
+    acquire_cv_.notify_all();
+    acquire_thread_.join();  // at most one nextDrawable timeout (1 s)
+    acquired_ = nil;
 }
 
 void MetalDevice::end_frame() {

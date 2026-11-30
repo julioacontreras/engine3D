@@ -27,6 +27,7 @@
 // instances or draws in one frame than ever before grow the instance ring or a draw list
 // (x2, logged).
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -596,6 +597,9 @@ private:
     rhi::TextureHandle ssr_previous_color_;  // last frame's resolved image (bound per frame)
     void prepare_ssr();
     std::uint64_t frames_rendered_ = 0;
+    // Window not on screen: render() skips the frame and sleeps to this 60 Hz tick instead.
+    std::chrono::steady_clock::time_point hidden_idle_until_{};
+    void idle_hidden_frame();
     glm::vec3 atmosphere_sun_color_{0.0f};  // sun illuminance at the camera this frame
     // The environment image's own sun and sky (apply_environment_lighting), kept so a scene
     // switch between sky modes can restore them without reloading the image.
@@ -625,7 +629,6 @@ private:
 
     // ---- Particles (Phase 6c; README "Particles", RendererParticles.cpp) -----------------------
     ParticleSystem particles_;
-    std::vector<DebugLine> particle_lines_;  // physics lines + emitter gizmos when both are on
     float particle_time_ = 0.0f;
     rhi::TextureHandle particle_copy_;      // graph transient (distortion)
     rhi::TextureHandle particle_reactive_;  // graph transient: TAA reactive mask
