@@ -1,0 +1,60 @@
+{
+  "format_version": 1,
+  "name": "Animation",
+  "entities": [
+    {
+      "id": "sky",
+      "environment": { "hdri": "assets/kloofendal_48d_partly_cloudy_2k.hdr", "rotation": 105, "exposure": 1.5 }
+    },
+    {
+      "id": "sun",
+      "transform": { "rotation": [-72, -90, 0] },
+      "light": { "type": "directional", "color": [1, 0.95, 0.9], "intensity": 100000, "casts_shadows": true }
+    },
+    {
+      "id": "sponza",
+      "mesh_renderer": { "model": "assets/Sponza/Sponza_ktx2.gltf" },
+      "collider": { "mesh": true }
+    },
+    {
+      "id": "fox",
+      "name": "Fox",
+      "transform": { "position": [-6, 0.05, 0], "rotation": [0, -90, 0] },
+      "character": { "radius": 0.25, "height": 0.8, "step_height": 0.3, "max_slope": 50 },
+      "script": {
+        "path": "scripts/fox.lua",
+        "properties": { "walk_speed": 1.4, "run_speed": 4.5, "turn_speed": 540, "look_speed": 0.12, "camera_height": 0.6 }
+      }
+    },
+    {
+      "id": "fox_model",
+      "parent": "fox",
+      "transform": { "rotation": [0, 180, 0], "scale": 0.01 },
+      "mesh_renderer": { "model": "assets/Fox/Fox.gltf" },
+      "animator": { "state_machine": "animations/fox.json" }
+    },
+    {
+      "id": "cam_yaw",
+      "transform": { "position": [-6, 0.65, 0], "rotation": [0, -90, 0] }
+    },
+    {
+      "id": "cam_pitch",
+      "parent": "cam_yaw",
+      "transform": { "rotation": [-15, 0, 0] }
+    },
+    {
+      "id": "camera",
+      "parent": "cam_pitch",
+      "transform": { "position": [0, 0, 3.2] },
+      "camera": { "fov": 60, "near": 0.05 }
+    },
+    {
+      "id": "walker",
+      "name": "CesiumMan",
+      "transform": { "position": [2, 0, 0] },
+      "mesh_renderer": { "model": "assets/CesiumMan/CesiumMan.gltf" },
+      "animator": {},
+      "script": { "path": "scripts/walker.lua", "properties": { "radius": 2.5, "speed": 1.1, "clockwise": false, "facing_offset": 0 } }
+    }
+  ]
+}

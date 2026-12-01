@@ -24,6 +24,11 @@ and common errors.
   keys (R, T, G, F). Effect files in `effects/`, scripts in `scripts/`. **Needs
   `python3 -I tools/fetch_test_assets.py` first** (copies Sponza and the sky into the gitignored
   `effects/assets/`).
+- `animation/`: the animation showcase (Phase 8): a third-person fox in Sponza. WASD moves
+  relative to the camera, Shift runs, Space jumps, the mouse orbits; the fox's speed drives a
+  walk/run blend in a state machine (`animations/fox.json`), and the camera keeps out of walls.
+  CesiumMan walks a circle nearby. **Needs `python3 -I tools/fetch_test_assets.py` first**
+  (copies the Fox, CesiumMan, Sponza and the sky into the gitignored `animation/assets/`).
 
 ## Test assets (not in the repository)
 
