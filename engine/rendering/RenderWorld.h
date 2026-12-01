@@ -31,6 +31,10 @@
 
 namespace engine {
 
+namespace anim {
+struct SkinningFrame;  // animation/SkinningFrame.h
+}
+
 struct ModelData;        // assets/GltfLoader.h
 struct EnvironmentData;  // assets/EnvironmentImage.h
 
@@ -174,6 +178,10 @@ struct RenderWorld {
     // follow by their emitters' `wind` factor (the Phase 9 wind will drive it).
     std::vector<RenderEffectInstance> effects;
     glm::vec3 wind{0.0f};
+    // Skeletal animation (Phase 8): this frame's joint palettes, parallel to `meshes`
+    // (animation/SkinningFrame.h). Null = nothing is skinned (characters draw in bind pose).
+    // Owned by the scene runtime; valid until the next frame is built.
+    const anim::SkinningFrame* skinning = nullptr;
 
     void clear() {  // keeps capacity
         meshes.clear();
@@ -187,6 +195,7 @@ struct RenderWorld {
         debug_line_stats = {};
         effects.clear();
         wind = glm::vec3(0.0f);
+        skinning = nullptr;
     }
 };
 

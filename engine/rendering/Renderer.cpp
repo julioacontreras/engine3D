@@ -291,6 +291,10 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
         !args_ring_.init(*device_, 64 * 1024, "Draw argument ring", draw_usage)) {
         return false;
     }
+    // GPU skinning (README "Skinning"): palettes ring; the skinned vertex buffer is sized at
+    // scene commit for the scene's skinned models.
+    if (!skin_palette_ring_.init(*device_, 64 * 1024, "Skinning palette ring", rhi::BufferUsage::Storage)) return false;
+    skin_jobs_.reserve(kInitialInstances);
     instances_.reserve(kInitialInstances);
     objects_.reserve(kInitialObjects);
     ensure_draw_capacity(kInitialObjects);
@@ -370,6 +374,13 @@ void Renderer::shutdown() {
     args_ring_.shutdown(*device_);
     if (visibility_buffer_.valid()) device_->destroy(visibility_buffer_);
     visibility_buffer_ = {};
+    skin_palette_ring_.shutdown(*device_);
+    for (rhi::BufferHandle& b : skinned_buffers_) {
+        if (b.valid()) device_->destroy(b);
+        b = {};
+    }
+    skinned_vertices_ = {};
+    skinned_vertex_capacity_ = 0;
     uploads_.shutdown();  // waits for background work
     for (StagedModel& m : upload_.staged) unload_model(m.model);
     upload_.env.shutdown(*device_);
@@ -792,6 +803,10 @@ bool Renderer::create_pipelines() {
     cd.compute = {cull, "cullPhase2"};
     cd.debug_name = "GPU culling (phase 2)";
     ok = r.add(*device_, cd, cull_phase2_pipeline_) && ok;
+    // GPU skinning (Phase 8): in the culling library (per-frame geometry preparation).
+    cd.compute = {cull, "skinVertices"};
+    cd.debug_name = "Skinning";
+    ok = r.add(*device_, cd, skin_pipeline_) && ok;
     rhi::ComputePipelineDesc hd = compute(cull_hiz, "Hi-Z (culling)");
     hd.compute = {cull_hiz, "hizCullMain"};
     ok = r.add(*device_, hd, cull_hiz_pipeline_) && ok;
@@ -912,6 +927,12 @@ bool Renderer::prepare_model_tables(const RenderModelAsset& asset, StagedModel& 
         out.materials.push_back(g);
     }
 
+    // GPU skinning (README "Skinning"): the skinned vertex range and palette size.
+    out.skin_range = skinned_vertex_range(model);
+    if (!model.skin_vertices.empty() && !out.skin_range.valid()) {
+        ENGINE_LOG_WARN("Model {}: has skinning attributes but no skinned vertex with weights; drawn unskinned",
+                        out.label);
+    }
     out.items.reserve(model.primitives.size());
     for (const ModelPrimitive& p : model.primitives) {
         const ModelMaterial& m = model.materials[p.material];
@@ -931,6 +952,7 @@ bool Renderer::prepare_model_tables(const RenderModelAsset& asset, StagedModel& 
         d.node = p.node;
         d.bounds_min = p.bounds_min;
         d.bounds_max = p.bounds_max;
+        d.skinned = p.skinned() && out.skin_range.valid();
         out.items.push_back(d);
     }
     std::sort(out.items.begin(), out.items.end(), [](const DrawItem& a, const DrawItem& b) {
@@ -954,6 +976,13 @@ bool Renderer::prepare_model_tables(const RenderModelAsset& asset, StagedModel& 
             out.mesh_items.push_back(i);
             mi.bounds_min = glm::min(mi.bounds_min, d.bounds_min);
             mi.bounds_max = glm::max(mi.bounds_max, d.bounds_max);
+            if (d.skinned) {
+                mi.skinned = true;
+            } else {
+                mi.static_bounds.min = mi.static_bounds.any ? glm::min(mi.static_bounds.min, d.bounds_min) : d.bounds_min;
+                mi.static_bounds.max = mi.static_bounds.any ? glm::max(mi.static_bounds.max, d.bounds_max) : d.bounds_max;
+                mi.static_bounds.any = true;
+            }
         }
         mi.item_count = static_cast<std::uint32_t>(out.mesh_items.size()) - mi.first_item;
         const glm::mat4& node = src.node_world;
@@ -988,6 +1017,13 @@ bool Renderer::prepare_model_tables(const RenderModelAsset& asset, StagedModel& 
         out.lights.push_back(pl);
     }
 
+    for (const DrawItem& d : out.items) {
+        if (d.skinned) continue;
+        StaticBounds& b = out.static_bounds;
+        b.min = b.any ? glm::min(b.min, d.bounds_min) : d.bounds_min;
+        b.max = b.any ? glm::max(b.max, d.bounds_max) : d.bounds_max;
+        b.any = true;
+    }
     out.triangles = static_cast<std::uint32_t>(model.indices.size() / 3);
     out.bounds_min = model.bounds_min;
     out.bounds_max = model.bounds_max;
@@ -1004,7 +1040,14 @@ bool Renderer::create_next_model_resource(StagedModel& staged) {
         vb.size = model.vertices.size() * sizeof(MeshVertex);
         vb.usage = rhi::BufferUsage::Vertex | rhi::BufferUsage::CopyDst;
         vb.debug_name = "Model vertices";
+        const bool skinned = out.skin_range.valid();
+        if (skinned) vb.usage = vb.usage | rhi::BufferUsage::Storage;  // read by the skinning pass
         out.vertex_buffer = device_->create_buffer(vb);
+        rhi::BufferDesc sb;
+        sb.size = model.skin_vertices.size() * sizeof(SkinVertex);
+        sb.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::CopyDst;
+        sb.debug_name = "Model skin weights";
+        if (skinned) out.skin_buffer = device_->create_buffer(sb);
         rhi::BufferDesc ib;
         ib.size = model.indices.size() * sizeof(std::uint32_t);
         ib.usage = rhi::BufferUsage::Index | rhi::BufferUsage::CopyDst;
@@ -1015,10 +1058,12 @@ bool Renderer::create_next_model_resource(StagedModel& staged) {
         mb.usage = rhi::BufferUsage::Uniform | rhi::BufferUsage::CopyDst;
         mb.debug_name = "Materials";
         out.material_buffer = device_->create_buffer(mb);
-        if (!out.vertex_buffer.valid() || !out.index_buffer.valid() || !out.material_buffer.valid()) {
+        if (!out.vertex_buffer.valid() || !out.index_buffer.valid() || !out.material_buffer.valid() ||
+            (skinned && !out.skin_buffer.valid())) {
             staged.failed = true;
             return false;
         }
+        if (skinned) uploads_.enqueue_buffer(staged.owner, out.skin_buffer, model.skin_vertices.data(), sb.size);
         uploads_.enqueue_buffer(staged.owner, out.vertex_buffer, model.vertices.data(), vb.size);
         uploads_.enqueue_buffer(staged.owner, out.index_buffer, model.indices.data(), ib.size);
         uploads_.enqueue_buffer(staged.owner, out.material_buffer, staged.material_data.data(), mb.size);
@@ -1091,6 +1136,7 @@ void Renderer::unload_model(GpuModel& model) {
     };
     for (rhi::TextureHandle& t : model.textures) destroy(t);
     destroy(model.vertex_buffer);
+    destroy(model.skin_buffer);
     destroy(model.index_buffer);
     destroy(model.material_buffer);
     model = GpuModel{};
@@ -1357,6 +1403,19 @@ void Renderer::commit_scene_upload() {
     }
     update_model_labels();
     rebuild_batches();
+    {
+        // GPU skinning: room for kInitialSkinnedInstances instances of every skinned model
+        // (more grow the buffers once, logged).
+        constexpr std::size_t kInitialSkinnedInstances = 16;
+        std::size_t vertices = 0, matrices = 0;
+        for (const GpuModel& m : models_) {
+            if (!m.skin_range.valid()) continue;
+            vertices += std::size_t{m.skin_range.count()} * kInitialSkinnedInstances;
+            matrices += std::size_t{m.skin_range.palette_size} * kInitialSkinnedInstances;
+        }
+        if (vertices > 0) reserve_skinning(vertices, matrices);
+        warned_stale_skin_ = false;
+    }
     // Particle effects: descriptions into the effect table (the built-in test effects too).
     particles_.set_effects(assets.effects);
     particles_.invalidate_occlusion();
@@ -1411,12 +1470,20 @@ void Renderer::push_logged(std::vector<T>& list, const T& value, const char* wha
 
 template void Renderer::push_logged<Renderer::CpuObject>(std::vector<Renderer::CpuObject>&, const Renderer::CpuObject&,
                                                         const char*);
+template void Renderer::push_logged<Renderer::SkinWork>(std::vector<Renderer::SkinWork>&, const Renderer::SkinWork&,
+                                                       const char*);
 
 void Renderer::resolve_instances(const RenderWorld& world) {
     instances_.clear();
+    skin_jobs_.clear();
+    skinned_vertices_used_ = 0;
+    // Skinning palettes, parallel to world.meshes (README "Skinning"); ignored if malformed.
+    skin_frame_ = world.skinning != nullptr && world.skinning->meshes.size() == world.meshes.size() ? world.skinning
+                                                                                                     : nullptr;
     bool have_bounds = false;
     glm::vec3 bmin(0.0f), bmax(0.0f);
-    for (const RenderMeshInstance& m : world.meshes) {
+    for (std::size_t wi = 0; wi < world.meshes.size(); ++wi) {
+        const RenderMeshInstance& m = world.meshes[wi];
         const std::uint32_t slot = m.model < model_slot_.size() ? model_slot_[m.model] : ~0u;
         if (slot == ~0u) {
             if (warned_missing_model_ < 4) {
@@ -1444,6 +1511,8 @@ void Renderer::resolve_instances(const RenderWorld& world) {
         }
         glm::vec3 lmin = model.bounds_min, lmax = model.bounds_max;
         glm::mat4 unbake(1.0f);
+        bool selection_skinned = model.skin_range.valid();
+        const StaticBounds* static_bounds = &model.static_bounds;
         if (mesh >= 0) {
             if (static_cast<std::size_t>(mesh) >= model.meshes.size() || !model.meshes[mesh].valid) {
                 if (!warned_bad_mesh_) {
@@ -1458,11 +1527,37 @@ void Renderer::resolve_instances(const RenderWorld& world) {
             unbake = mi.unbake;
             lmin = mi.bounds_min;
             lmax = mi.bounds_max;
+            selection_skinned = selection_skinned && mi.skinned;
+            static_bounds = &mi.static_bounds;
         }
         fi.mesh = mesh;
         fi.world = m.world * unbake;
         fi.previous_world = m.previous_world * unbake;
         fi.scale = max_axis_scale(fi.world);
+        if (skin_frame_ != nullptr && selection_skinned) {
+            const anim::SkinRange& range = skin_frame_->meshes[wi];
+            if (range.count > 0 && skin_range_usable(range, *skin_frame_, model.skin_range.palette_size)) {
+                add_skin_job(slot, range);
+                fi.skinned = true;
+                fi.skin = glm::uvec4(skin_jobs_.back().job.output_first - model.skin_range.first,
+                                     model.skin_range.first, model.skin_range.end, 1u);
+                if (range.has_bounds) {
+                    // The posed box replaces the bind-pose bounds of the skinned items.
+                    fi.skin_min = range.bounds_min;
+                    fi.skin_max = range.bounds_max;
+                    lmin = static_bounds->any ? glm::min(range.bounds_min, static_bounds->min) : range.bounds_min;
+                    lmax = static_bounds->any ? glm::max(range.bounds_max, static_bounds->max) : range.bounds_max;
+                } else {
+                    fi.skin_min = lmin;
+                    fi.skin_max = lmax;
+                }
+            } else if (range.count > 0 && !warned_stale_skin_) {
+                warned_stale_skin_ = true;
+                ENGINE_LOG_WARN("Renderer: entity {}: model {} on the GPU references {} skinning matrices but the "
+                                "animation has {} (hot reload in progress?); drawn unskinned until they agree",
+                                m.entity, model.label, model.skin_range.palette_size, range.count);
+            }
+        }
         const Aabb box = transform_aabb(fi.world, lmin, lmax);
         fi.bounds_min = box.min;
         fi.bounds_max = box.max;
@@ -1655,12 +1750,12 @@ void Renderer::update_pass_timings() {
         shadows_valid ? shadows : -1.0, sum(ms[kTimingDepth], ms[kTimingDepth2]), ms[kTimingSsao], ms[kTimingForward],
         ms[kTimingResolve],             ms[kTimingBloom], ms[kTimingOutput], ms[kTimingVolumetrics],
         ms[kTimingSsr],                 sum(ms[kTimingCull1], ms[kTimingCull2]), ms[kTimingContact],
-        ms[kTimingParticleSim],         ms[kTimingParticleDraw]};
+        ms[kTimingParticleSim],         ms[kTimingParticleDraw], ms[kTimingSkinning]};
     const char* resolve = aa_mode_ == AaMode::Taa ? "TAA" : aa_mode_ == AaMode::Upscaler ? "upscale" : "resolve";
     const std::array<const char*, kPassGroups> names = {"shadows", "depth",       "SSAO", "forward",
                                                         resolve,   "bloom",       "output", "volumetrics",
                                                         "SSR",     "culling",     "contact",
-                                                        "particle sim", "particles"};
+                                                        "particle sim", "particles", "skinning"};
     // The overlay shows a moving average (single frames vary with the GPU's clock). A
     // negative value means the pass was not measured: Metal samples stage boundaries, so a
     // render pass without draws (an empty scene's depth prepass, empty shadow cascades)
@@ -1695,11 +1790,11 @@ GpuTimeSummary Renderer::take_gpu_summary() {
         const double n = pass_frames_;
         ENGINE_LOG_DEBUG("GPU passes (avg of {} frames): shadows {:.2f}, depth {:.2f}, SSAO {:.2f}, forward {:.2f}, "
                          "{} {:.2f}, bloom {:.2f}, output {:.2f}, volumetrics {:.2f}, SSR {:.2f}, culling {:.2f}, "
-                         "contact {:.2f}, particle sim {:.2f}, particles {:.2f} ms",
+                         "contact {:.2f}, particle sim {:.2f}, particles {:.2f}, skinning {:.3f} ms",
                          pass_frames_, pass_sum_ms_[0] / n, pass_sum_ms_[1] / n, pass_sum_ms_[2] / n,
                          pass_sum_ms_[3] / n, overlay_info_.pass_names[4], pass_sum_ms_[4] / n, pass_sum_ms_[5] / n,
                          pass_sum_ms_[6] / n, pass_sum_ms_[7] / n, pass_sum_ms_[8] / n, pass_sum_ms_[9] / n,
-                         pass_sum_ms_[10] / n, pass_sum_ms_[11] / n, pass_sum_ms_[12] / n);
+                         pass_sum_ms_[10] / n, pass_sum_ms_[11] / n, pass_sum_ms_[12] / n, pass_sum_ms_[13] / n);
         ENGINE_LOG_DEBUG("Draws (last frame, culling {}): main {} draws / {} instances / {} triangles, shadows {} draws "
                          "/ {} instances, {} cull objects",
                          overlay_info_.culling, overlay_info_.draws, overlay_info_.instances, overlay_info_.triangles,
@@ -1852,8 +1947,11 @@ void Renderer::warm_up() {
     const rhi::TextureHandle target = device_->create_texture(td);
     if (!target.valid()) return;
 
-    // Every model once, at the origin, unculled.
+    // Every model once, at the origin, unculled (in bind pose: no skinning).
     instances_.clear();
+    skin_jobs_.clear();
+    skinned_vertices_used_ = 0;
+    skin_frame_ = nullptr;
     glm::vec3 bmin(-1.0f), bmax(1.0f);
     for (std::uint32_t i = 0; i < models_.size(); ++i) {
         FrameInstance fi;
@@ -1886,6 +1984,8 @@ void Renderer::warm_up() {
         object_ring_.begin_frame(0);
         entry_ring_.begin_frame(0);
         args_ring_.begin_frame(0);
+        skin_palette_ring_.begin_frame(0);
+        upload_skin_palettes();
         warming_up_ = true;
         rhi::CommandList& cmd = device_->begin_immediate();
         update_frame_data(static_cast<float>(render_width_) / static_cast<float>(std::max(render_height_, 1u)));
@@ -1959,6 +2059,7 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
         }
     }
     ensure_instance_capacity(instances_.size());
+    ensure_skinning_capacity();
 
     rhi::CommandList& cmd = device_->begin_frame();
     const double gpu_ms = device_->last_gpu_frame_ms();
@@ -1987,6 +2088,8 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
     object_ring_.begin_frame(device_->frame_index());
     entry_ring_.begin_frame(device_->frame_index());
     args_ring_.begin_frame(device_->frame_index());
+    skin_palette_ring_.begin_frame(device_->frame_index());
+    upload_skin_palettes();  // before build_draw_lists(): a failure draws this frame unskinned
     overlay_.prepare(device_->frame_index(), uniforms_);
     // Physics view lines, plus the particle emitter gizmos when that debug view is on.
     debug_lines_.prepare(*device_, device_->frame_index(), world.debug_lines, particles_.debug_lines());

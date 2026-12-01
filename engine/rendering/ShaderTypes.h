@@ -47,12 +47,33 @@ struct FrameData {
     Light lights[kMaxLights];
 };
 
-// Per drawn instance (b2 in pbr.slang and shadow.slang): one 256-byte slot of the instance
-// ring per visible instance per frame, shared by the shadow, prepass and forward draws.
+// Per drawn instance (shaders/include/instancing.slang): one entry of the instance ring per
+// instance per frame, shared by the shadow, prepass and forward draws.
 struct InstanceData {
     glm::mat4 model;         // model to world
     glm::mat4 prev_model;    // previous frame's model to world (motion vectors)
     glm::mat4 normal_model;  // inverse transpose of model's upper 3x3 (normals)
+    // GPU skinning (README "Skinning"): x = this instance's first vertex in the skinned vertex
+    // buffer minus `y` (wraps: unsigned), y..z = the model's skinned vertex range [first, end),
+    // w = 1 when the vertex shader reads skinned vertices; all 0 for an unskinned instance.
+    glm::uvec4 skin{0u};
+};
+
+// GPU skinning (gpu_cull.slang, skinVertices): one skinned instance of a dispatch.
+struct SkinJob {
+    std::uint32_t output_first = 0;    // first vertex in the skinned vertex buffer (this frame's region)
+    std::uint32_t palette_offset = 0;  // first matrix in the palettes (SkinningFrame offsets)
+    std::uint32_t palette_count = 0;   // palette entries (joint indices are clamped below it)
+    std::uint32_t unused = 0;
+};
+
+// Uniforms of one skinning dispatch: up to kSkinJobsPerDispatch instances of one model.
+inline constexpr std::uint32_t kSkinJobsPerDispatch = 64;
+struct SkinDispatch {
+    // x job count, y matrices in this frame's palette (the previous palette follows them in
+    // the same buffer), z model's first skinned vertex, w skinned vertex count
+    glm::uvec4 counts{0u};
+    SkinJob jobs[kSkinJobsPerDispatch];
 };
 
 struct MaterialData {
@@ -216,6 +237,8 @@ static_assert(sizeof(FrameData) % 16 == 0);
 static_assert(sizeof(AtmosphereData) % 16 == 0);
 static_assert(sizeof(FogData) % 16 == 0);
 static_assert(sizeof(Light) == 64);
-static_assert(sizeof(InstanceData) == 192);
+static_assert(sizeof(InstanceData) == 208);
+static_assert(sizeof(SkinJob) == 16);
+static_assert(sizeof(SkinDispatch) == 16 + 16 * kSkinJobsPerDispatch);
 
 }  // namespace engine::gpu

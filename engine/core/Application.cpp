@@ -400,6 +400,7 @@ int Application::run() {
             last_breakdown_.fixed_ns = Clock::now_ns() - t_fixed;
             session_->update(timer_.delta_seconds(), fixed_.alpha());  // alpha: physics interpolation
             session_->build_render_world(render_world_);
+            render_world_.skinning = &session_->skinning_frame();
         }
 
         const bool last_frame = config_.max_frames > 0 && timer_.frame_count() >= config_.max_frames;

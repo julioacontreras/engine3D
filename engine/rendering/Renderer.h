@@ -51,6 +51,7 @@
 #include "rendering/ShaderTypes.h"
 #include "rendering/ShaderHotReload.h"
 #include "rendering/ShadowCascades.h"
+#include "rendering/Skinning.h"
 #include "rendering/UniformRing.h"
 #include "rendering/UploadQueue.h"
 #include "rendering/VolumetricFog.h"
@@ -191,8 +192,16 @@ private:
         PassKind kind = PassKind::Opaque;
         std::uint32_t mesh = 0;      // glTF mesh index
         std::uint32_t node = 0;      // glTF node that instanced it
-        glm::vec3 bounds_min{0.0f};  // model space (node transforms baked in)
+        glm::vec3 bounds_min{0.0f};  // model space (node transforms baked in); bind pose when skinned
         glm::vec3 bounds_max{0.0f};
+        bool skinned = false;        // a skinned primitive of a model with skinning data
+    };
+
+    // Model-space bounds of the unskinned items of a selection (whole model or one mesh): with
+    // a skinned instance's posed box they make the instance's box (README "Skinning").
+    struct StaticBounds {
+        bool any = false;
+        glm::vec3 min{0.0f}, max{0.0f};
     };
 
     struct GpuMaterial {
@@ -210,6 +219,8 @@ private:
         glm::vec3 bounds_max{0.0f};
         std::uint32_t first_item = 0;  // its items are contiguous in GpuModel::mesh_items
         std::uint32_t item_count = 0;
+        bool skinned = false;          // has a skinned item
+        StaticBounds static_bounds;    // its unskinned items
     };
 
     struct ModelPointLight {  // KHR_lights_punctual point or spot light, model space
@@ -234,6 +245,12 @@ private:
         bool has_sun = false;
         glm::vec3 sun_direction{0.0f, -1.0f, 0.0f}, sun_illuminance{0.0f};
         glm::vec3 bounds_min{-1.0f}, bounds_max{1.0f};
+        // GPU skinning (README "Skinning"): ModelData::skin_vertices (Storage), the vertex range
+        // the skinning pass poses and the palette size the weights reference. The vertex buffer
+        // is then also a storage buffer (the pass reads it).
+        rhi::BufferHandle skin_buffer;
+        SkinnedVertexRange skin_range;
+        StaticBounds static_bounds;  // unskinned items of the whole model
         std::uint32_t triangles = 0;
         std::uint64_t texture_bytes = 0;
         std::string texture_label;
@@ -249,6 +266,11 @@ private:
         bool casts_shadows = true;
         std::uint32_t entity = 0;
         float scale = 1.0f;  // largest axis scale of `world` (LOD error scale)
+        // Skinned this frame (README "Skinning"): InstanceData::skin, and the posed box of the
+        // skinned primitives in model space (per-item culling of skinned items).
+        bool skinned = false;
+        glm::uvec4 skin{0u};
+        glm::vec3 skin_min{0.0f}, skin_max{0.0f};
     };
 
     // A batch: one instanced draw of (model, draw item, LOD). See DrawBatching.h.
@@ -329,6 +351,19 @@ private:
     void record_cull_phase2(rhi::CommandList& cmd);
     void record_depth_prepass2(rhi::CommandList& cmd);
     void record_contact_shadows(rhi::CommandList& cmd);
+    // GPU skinning (RendererDraws.cpp; README "Skinning").
+    void add_skin_job(std::uint32_t model, const anim::SkinRange& range);
+    void ensure_skinning_capacity();  // before begin_frame(): grows (logged) what this frame needs
+    void upload_skin_palettes();      // after the rings' begin_frame(): this frame's palettes
+    void record_skinning(rhi::CommandList& cmd);         // CPU culling: a pass of its own
+    void record_skin_dispatches(rhi::CommandList& cmd);  // inside an open compute pass
+    bool skinning_active() const;                        // this frame has skinning work
+    void bind_skinned_vertices(rhi::CommandList& cmd);  // storage slot 10 of the scene draws
+    void drop_skinning();  // this frame draws every instance unskinned (capacity or ring failure)
+    bool resize_skinned_vertices(std::uint32_t capacity);
+    // Scene commit (and logged growth): room for `vertices` posed vertices and `matrices` palette
+    // entries per frame.
+    void reserve_skinning(std::size_t vertices, std::size_t matrices);
     std::uint32_t cascade_update_mask();    // Starts the staged environment's precomputation (upload_.env).
     bool begin_environment(const RenderEnvironment& env);
     void apply_environment_lighting();
@@ -553,6 +588,29 @@ private:
     rhi::ComputePipelineHandle cull_phase1_pipeline_, cull_phase2_pipeline_, cull_hiz_pipeline_;
     rhi::ComputePipelineHandle contact_pipeline_;
     rhi::TextureHandle cull_hiz_, contact_shadows_;  // graph transients
+    // ---- GPU skinning (Phase 8; README "Skinning") ----------------------------------------------
+    // Per frame: the RenderWorld's SkinningFrame, one job per skinned instance (sorted by model
+    // when recorded), the palettes (this frame's then last frame's matrices, Upload ring), and
+    // the posed vertices of every skinned instance in a GpuOnly buffer. One buffer per frame in
+    // flight, not regions of one: hazard tracking (Metal) and buffer barriers (Vulkan) work on
+    // whole buffers, so a shared buffer would make each frame's skinning wait for the previous
+    // frame's draws (no overlap between frames). Sized at scene commit; more skinned vertices or
+    // matrices in one frame than ever before grow them (x2, logged).
+    struct SkinWork {
+        std::uint32_t model = 0;  // index into models_
+        gpu::SkinJob job;
+    };
+    const anim::SkinningFrame* skin_frame_ = nullptr;
+    std::vector<SkinWork> skin_jobs_;
+    std::uint32_t skinned_vertices_used_ = 0;      // this frame
+    std::uint32_t skinned_vertex_capacity_ = 0;    // vertices per buffer
+    std::array<rhi::BufferHandle, rhi::kMaxFramesInFlight> skinned_buffers_{};
+    rhi::BufferHandle skinned_vertices_;           // this frame's (upload_skin_palettes)
+    UniformRing skin_palette_ring_;
+    UniformRing::Allocation skin_palettes_;
+    rhi::ComputePipelineHandle skin_pipeline_;
+    bool warned_stale_skin_ = false;
+    bool warned_skin_capacity_ = false;
     static constexpr std::uint32_t kMaxCullHizLevels = 12;
     std::array<rhi::TextureHandle, kMaxCullHizLevels> cull_hiz_levels_{};
     std::uint32_t cull_hiz_level_count_ = 0;
@@ -687,9 +745,10 @@ private:
     static constexpr std::uint32_t kTimingContact = kShadowCascades + 11;
     static constexpr std::uint32_t kTimingParticleSim = kShadowCascades + 12;   // simulation (all dispatches)
     static constexpr std::uint32_t kTimingParticleDraw = kShadowCascades + 13;  // copy + draws
+    static constexpr std::uint32_t kTimingSkinning = kShadowCascades + 14;  // CPU culling only (else in Cull1)
     // shadows, depth, SSAO, forward, resolve, bloom, output, volumetrics (sky-view LUT + fog), SSR,
-    // culling (GPU culling + Hi-Z), contact shadows, particle simulation, particle draws
-    static constexpr std::size_t kPassGroups = 13;
+    // culling (GPU culling + Hi-Z), contact shadows, particle simulation, particle draws, skinning
+    static constexpr std::size_t kPassGroups = 14;
     std::array<double, kPassGroups> pass_sum_ms_{};
     std::uint32_t pass_frames_ = 0;
     std::array<float, kPassGroups> pass_smoothed_ms_{};  // overlay: moving average (~0.5 s)

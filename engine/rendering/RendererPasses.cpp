@@ -189,6 +189,10 @@ bool Renderer::build_frame_graph() {
         // Writes this frame's indirect arguments and visible lists (buffers: side effect).
         g.add_pass("GPU culling (phase 1)", [this](rhi::CommandList& cmd) { record_cull_phase1(cmd); }, true);
     }
+    // GPU skinning (README "Skinning"): poses every skinned instance before any pass draws it.
+    // With GPU culling its dispatches run in culling phase 1's encoder (record_cull_phase1);
+    // otherwise a pass of its own (writes a buffer: side effect; nothing when nothing is skinned).
+    if (!key.gpu_cull) g.add_pass("Skinning", [this](rhi::CommandList& cmd) { record_skinning(cmd); }, true);
     for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
         const P p = g.add_pass("Shadow cascade", [this, c](rhi::CommandList& cmd) { record_shadow_cascade(cmd, c); });
         g.write(p, shadow, S::DepthWrite);

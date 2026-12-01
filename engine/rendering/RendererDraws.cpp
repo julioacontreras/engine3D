@@ -1,7 +1,7 @@
 // GPU-driven, instanced scene draws (Phase 6b; README "GPU-driven rendering"): batches,
 // level-of-detail selection, per-frame draw data, the GPU culling passes (two-phase Hi-Z
 // occlusion), the CPU culling fallback, batch recording, cascade caching and contact
-// shadows.
+// shadows; GPU skinning (Phase 8; README "Skinning").
 
 #include <algorithm>
 #include <cstring>
@@ -209,6 +209,7 @@ void Renderer::build_draw_lists() {
     for (std::uint32_t i = 0; i < instances_.size(); ++i) {
         const FrameInstance& fi = instances_[i];
         instance_data[i] = pack_instance(fi.world, fi.previous_world);
+        instance_data[i].skin = fi.skin;
         const GpuModel& model = models_[fi.model];
         const bool whole = fi.mesh < 0;
         const MeshInfo* mesh = whole ? nullptr : &model.meshes[static_cast<std::size_t>(fi.mesh)];
@@ -219,7 +220,11 @@ void Renderer::build_draw_lists() {
             const std::uint32_t item = whole ? k : model.mesh_items[mesh->first_item + k];
             const DrawItem& d = model.items[item];
             Aabb box{fi.bounds_min, fi.bounds_max};
-            if (per_item) box = transform_aabb(fi.world, d.bounds_min, d.bounds_max);
+            if (per_item) {
+                // A skinned item's bind-pose bounds do not hold once it moves: its posed box.
+                box = fi.skinned && d.skinned ? transform_aabb(fi.world, fi.skin_min, fi.skin_max)
+                                              : transform_aabb(fi.world, d.bounds_min, d.bounds_max);
+            }
             const auto o = static_cast<std::uint32_t>(objects_.size());
             std::uint32_t lod = 0;
             if (use_lod && d.lod_count > 1) {
@@ -397,6 +402,7 @@ void Renderer::record_batches(rhi::CommandList& cmd, std::uint32_t set, BatchPas
             cmd.set_pipeline(pipeline);
             cmd.set_storage_buffer(8, instances_alloc_.buffer, instances_alloc_.offset);
             cmd.set_storage_buffer(9, entries_alloc_.buffer, entries_alloc_.offset);
+            bind_skinned_vertices(cmd);
             cmd.set_sampler(0, material_sampler_);
             if (pass == BatchPass::Shadow) {
                 cmd.set_depth_bias(settings_.depth_bias, settings_.slope_bias, 0.0f);
@@ -445,6 +451,10 @@ void Renderer::record_cull_phase1(rhi::CommandList& cmd) {
     // passes in another region of the same buffer; the CPU wrote this frame's region.
     cmd.buffer_barrier(args_alloc_.buffer, rhi::ResourceState::IndirectArgument, rhi::ResourceState::ShaderWrite);
     cmd.buffer_barrier(entries_alloc_.buffer, rhi::ResourceState::ShaderRead, rhi::ResourceState::ShaderWrite);
+    const bool skinning = skinning_active();
+    if (skinning) {
+        cmd.buffer_barrier(skinned_vertices_, rhi::ResourceState::ShaderRead, rhi::ResourceState::ShaderWrite);
+    }
     cmd.begin_compute_pass("GPU culling (phase 1)", kTimingCull1);
     cmd.set_compute_pipeline(cull_phase1_pipeline_);
     cmd.set_uniform_buffer(0, cull_alloc_.buffer, cull_alloc_.offset);
@@ -454,9 +464,18 @@ void Renderer::record_cull_phase1(rhi::CommandList& cmd) {
     cmd.set_storage_buffer(11, entries_alloc_.buffer, entries_alloc_.offset);
     cmd.set_storage_buffer(12, visibility_buffer_, 0);
     cmd.dispatch(groups_for(n, 64));
+    // GPU skinning (README "Skinning") in the same encoder: an encoder of its own would depend
+    // on nothing from the previous frame, and Metal would start it while earlier frames still
+    // run; the frame's GPU time (command buffer start to end) then counts that overlap
+    // (measured: 12 -> 26 ms per frame headless, for the same GPU busy time). Here it starts
+    // when culling does, after the previous frame. Its cost is part of the culling time.
+    if (skinning) record_skin_dispatches(cmd);
     cmd.end_compute_pass();
     cmd.buffer_barrier(args_alloc_.buffer, rhi::ResourceState::ShaderWrite, rhi::ResourceState::IndirectArgument);
     cmd.buffer_barrier(entries_alloc_.buffer, rhi::ResourceState::ShaderWrite, rhi::ResourceState::ShaderRead);
+    if (skinning) {
+        cmd.buffer_barrier(skinned_vertices_, rhi::ResourceState::ShaderWrite, rhi::ResourceState::ShaderRead);
+    }
 }
 
 void Renderer::record_cull_hiz(rhi::CommandList& cmd, std::uint32_t level) {
@@ -516,6 +535,172 @@ void Renderer::record_contact_shadows(rhi::CommandList& cmd) {
     cmd.set_storage_texture(1, contact_shadows_);
     cmd.dispatch(groups_for(render_width_, 8), groups_for(render_height_, 8));
     cmd.end_compute_pass();
+}
+
+}  // namespace engine
+
+namespace engine {
+
+// ---- GPU skinning (Phase 8; README "Skinning") --------------------------------------------------
+
+bool Renderer::resize_skinned_vertices(std::uint32_t capacity) {
+    capacity = skinned_capacity_for(capacity);
+    if (capacity <= skinned_vertex_capacity_ && skinned_buffers_[0].valid()) return true;
+    skinned_vertex_capacity_ = 0;
+    skinned_vertices_ = {};
+    bool ok = true;
+    for (std::uint32_t f = 0; f < skinned_buffers_.size(); ++f) {
+        rhi::BufferHandle& b = skinned_buffers_[f];
+        if (b.valid()) device_->destroy(b);  // kept alive for frames in flight
+        b = {};
+        if (f >= device_->frames_in_flight() || !ok) continue;
+        rhi::BufferDesc d;
+        d.size = std::size_t{capacity} * kSkinnedVertexBytes;
+        d.usage = rhi::BufferUsage::Storage;
+        d.memory = rhi::MemoryType::GpuOnly;
+        d.debug_name = "Skinned vertices";
+        b = device_->create_buffer(d);
+        ok = b.valid();
+    }
+    if (!ok) {
+        for (rhi::BufferHandle& b : skinned_buffers_) {
+            if (b.valid()) device_->destroy(b);
+            b = {};
+        }
+        ENGINE_LOG_ERROR("Renderer: skinned vertex buffers ({} vertices) failed", capacity);
+        return false;
+    }
+    skinned_vertex_capacity_ = capacity;
+    return true;
+}
+
+void Renderer::reserve_skinning(std::size_t vertices, std::size_t matrices) {
+    if (vertices > skinned_vertex_capacity_ && resize_skinned_vertices(static_cast<std::uint32_t>(vertices))) {
+        ENGINE_LOG_INFO("Renderer: skinned vertex buffers for {} vertices per frame ({:.1f} MB in all)",
+                        skinned_vertex_capacity_,
+                        static_cast<double>(std::size_t{device_->frames_in_flight()} * skinned_vertex_capacity_ *
+                                            kSkinnedVertexBytes) /
+                            (1024.0 * 1024.0));
+    }
+    const std::size_t bytes = 2 * matrices * sizeof(glm::mat4) + 256;
+    if (bytes > skin_palette_ring_.capacity_per_frame()) {
+        std::size_t size = std::max<std::size_t>(skin_palette_ring_.capacity_per_frame(), 4096);
+        while (size < bytes) size *= 2;
+        if (!skin_palette_ring_.resize(*device_, size)) ENGINE_LOG_ERROR("Renderer: skinning palette ring failed");
+    }
+}
+
+void Renderer::add_skin_job(std::uint32_t model, const anim::SkinRange& range) {
+    SkinWork w;
+    w.model = model;
+    w.job.output_first = skinned_vertices_used_;
+    w.job.palette_offset = range.offset;
+    w.job.palette_count = range.count;
+    skinned_vertices_used_ += models_[model].skin_range.count();
+    push_logged(skin_jobs_, w, "skinned instances");
+}
+
+void Renderer::drop_skinning() {
+    skin_jobs_.clear();
+    skinned_vertices_used_ = 0;
+    skin_palettes_ = {};
+    for (FrameInstance& fi : instances_) {
+        fi.skinned = false;
+        fi.skin = glm::uvec4(0u);
+    }
+}
+
+void Renderer::ensure_skinning_capacity() {
+    if (skin_jobs_.empty() || skin_frame_ == nullptr) return;
+    // More skinned vertices or matrices than ever before (spawned characters): grows x2, logged.
+    if (skinned_vertices_used_ > skinned_vertex_capacity_) {
+        std::size_t capacity = std::max<std::size_t>(skinned_vertex_capacity_, 4096);
+        while (capacity < skinned_vertices_used_) capacity *= 2;
+        ENGINE_LOG_WARN("Renderer: skinned vertex buffers grow to {} vertices per frame (allocates in the frame loop)",
+                        capacity);
+        if (!resize_skinned_vertices(static_cast<std::uint32_t>(capacity))) {
+            drop_skinning();
+            return;
+        }
+    }
+    const std::size_t matrices = skin_frame_->matrices.size();
+    if (2 * matrices * sizeof(glm::mat4) + 256 > skin_palette_ring_.capacity_per_frame()) {
+        ENGINE_LOG_WARN("Renderer: skinning palette ring grows for {} matrices (allocates in the frame loop)", matrices);
+        reserve_skinning(0, matrices);
+    }
+}
+
+void Renderer::upload_skin_palettes() {
+    skin_palettes_ = {};
+    skinned_vertices_ = skinned_buffers_[device_->frame_index() % skinned_buffers_.size()];
+    if (skin_jobs_.empty() || skin_frame_ == nullptr) return;
+    ENGINE_PROFILE_SCOPE("Skinning palettes");
+    const std::size_t matrices = skin_frame_->matrices.size();
+    const std::size_t bytes = matrices * sizeof(glm::mat4);
+    skin_palettes_ = skin_palette_ring_.allocate(2 * bytes);
+    if (!skin_palettes_ || !skinned_vertices_.valid() || skinned_vertices_used_ > skinned_vertex_capacity_) {
+        drop_skinning();  // drawn in bind pose this frame (the ring logged the overflow)
+        return;
+    }
+    auto* dst = static_cast<std::uint8_t*>(skin_palettes_.cpu);
+    std::memcpy(dst, skin_frame_->matrices.data(), bytes);
+    std::memcpy(dst + bytes, skin_frame_->previous_matrices.data(), bytes);
+    // One dispatch per model (its vertex and weight buffers), up to kSkinJobsPerDispatch instances each.
+    std::sort(skin_jobs_.begin(), skin_jobs_.end(), [](const SkinWork& a, const SkinWork& b) {
+        return a.model != b.model ? a.model < b.model : a.job.output_first < b.job.output_first;
+    });
+}
+
+void Renderer::bind_skinned_vertices(rhi::CommandList& cmd) {
+    // Read only by skinned instances (InstanceData::skin.w); always bound so that every
+    // pipeline that declares it has a valid buffer.
+    if (skinned_vertices_.valid()) {
+        cmd.set_storage_buffer(10, skinned_vertices_, 0);
+    } else {
+        cmd.set_storage_buffer(10, instances_alloc_.buffer, instances_alloc_.offset);
+    }
+}
+
+bool Renderer::skinning_active() const {
+    return !skin_jobs_.empty() && skin_palettes_ && skinned_vertices_.valid() && skin_frame_ != nullptr;
+}
+
+// Inside an open compute pass: one dispatch per model (up to kSkinJobsPerDispatch instances).
+void Renderer::record_skin_dispatches(rhi::CommandList& cmd) {
+    ENGINE_PROFILE_SCOPE("Record skinning");
+    const auto matrices = static_cast<std::uint32_t>(skin_frame_->matrices.size());
+    cmd.set_compute_pipeline(skin_pipeline_);
+    cmd.set_storage_buffer(15, skin_palettes_.buffer, skin_palettes_.offset);
+    cmd.set_storage_buffer(9, skinned_vertices_, 0);
+    std::size_t i = 0;
+    while (i < skin_jobs_.size()) {
+        const std::uint32_t model = skin_jobs_[i].model;
+        const GpuModel& m = models_[model];
+        gpu::SkinDispatch d;
+        std::uint32_t n = 0;
+        while (i < skin_jobs_.size() && skin_jobs_[i].model == model && n < gpu::kSkinJobsPerDispatch) {
+            d.jobs[n++] = skin_jobs_[i++].job;
+        }
+        d.counts = glm::uvec4(n, matrices, m.skin_range.first, m.skin_range.count());
+        const UniformRing::Allocation a = uniforms_.push(d);
+        if (!a || !m.skin_buffer.valid()) continue;
+        cmd.set_uniform_buffer(1, a.buffer, a.offset);
+        cmd.set_storage_buffer(13, m.vertex_buffer, 0);
+        cmd.set_storage_buffer(14, m.skin_buffer, 0);
+        cmd.dispatch(groups_for(m.skin_range.count(), 64), n);
+    }
+}
+
+// CPU culling: skinning is a pass of its own (with GPU culling it runs in culling phase 1's
+// encoder; see record_cull_phase1).
+void Renderer::record_skinning(rhi::CommandList& cmd) {
+    if (!skinning_active()) return;
+    // Vulkan: last read as vertex data by the frame that used this buffer before.
+    cmd.buffer_barrier(skinned_vertices_, rhi::ResourceState::ShaderRead, rhi::ResourceState::ShaderWrite);
+    cmd.begin_compute_pass("Skinning", kTimingSkinning);
+    record_skin_dispatches(cmd);
+    cmd.end_compute_pass();
+    cmd.buffer_barrier(skinned_vertices_, rhi::ResourceState::ShaderWrite, rhi::ResourceState::ShaderRead);
 }
 
 }  // namespace engine
