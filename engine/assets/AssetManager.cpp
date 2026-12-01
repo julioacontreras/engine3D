@@ -5,6 +5,7 @@
 #include <system_error>
 #include <thread>
 
+#include "animation/AnimationGraphJson.h"
 #include "assets/EffectFile.h"
 #include "rendering/ParticleLibrary.h"
 #include "assets/EnvironmentImage.h"
@@ -18,7 +19,8 @@ namespace engine {
 namespace {
 
 std::size_t model_bytes(const ModelData& m) {
-    std::size_t n = m.vertices.size() * sizeof(MeshVertex) + m.indices.size() * sizeof(std::uint32_t);
+    std::size_t n = m.vertices.size() * sizeof(MeshVertex) + m.skin_vertices.size() * sizeof(SkinVertex) +
+                    m.indices.size() * sizeof(std::uint32_t);
     for (const TextureData& t : m.textures) n += t.byte_size();
     return n;
 }
@@ -41,6 +43,17 @@ void run_load(AssetKind kind, AssetLoadTask& task) {
         auto data = std::make_shared<ModelData>();
         task.ok = load_gltf_model(task.absolute, options, *data, task.error);
         if (task.ok) task.model = std::move(data);
+    } else if (kind == AssetKind::AnimationGraph) {
+        ENGINE_PROFILE_SCOPE("Load animation graph");
+        anim::GraphParseResult r = anim::load_animation_graph(task.game_folder, task.key);
+        for (const std::string& w : r.warnings) task.warning += (task.warning.empty() ? "" : "\n") + w;
+        for (const std::string& e : r.errors) {
+            std::string& target = r.ok() ? task.soft_errors : task.error;
+            target += (target.empty() ? "" : "\n") + e;
+        }
+        task.steps_done.store(1, std::memory_order_relaxed);
+        task.ok = r.ok();
+        task.animation_graph = std::move(r.graph);
     } else if (kind == AssetKind::Effect) {
         ENGINE_PROFILE_SCOPE("Load effect");
         fx::EffectParseResult r = fx::load_effect(task.game_folder, task.key);
@@ -184,10 +197,15 @@ void AssetManager::finish_load(std::uint32_t index) {
                             s.version > 1 ? std::format(", version {}", s.version) : std::string());
             retire(std::move(s.model), nullptr);  // a previous version not uploaded yet
             s.model = std::move(task->model);
+            s.animation = s.model->animation;
         } else if (s.kind == AssetKind::Effect) {
             ENGINE_LOG_INFO("Effect {} loaded in {:.1f} ms{}", s.path, ms,
                             s.version > 1 ? std::format(", version {}", s.version) : std::string());
             s.effect = std::move(task->effect);
+        } else if (s.kind == AssetKind::AnimationGraph) {
+            ENGINE_LOG_INFO("Animation state machine {} loaded in {:.1f} ms{}", s.path, ms,
+                            s.version > 1 ? std::format(", version {}", s.version) : std::string());
+            s.animation_graph = std::move(task->animation_graph);
         } else {
             ENGINE_LOG_INFO("Environment {} (rotation {}) prepared in {:.1f} ms on the job system",
                             s.path.empty() ? "built-in sky" : s.path, s.rotation_degrees, ms);
@@ -347,6 +365,59 @@ std::size_t AssetManager::reload_effects() {
     return n;
 }
 
+AnimationGraphHandle AssetManager::acquire_animation_graph(std::string_view relative, std::string& error) {
+    const std::string key = normalize_game_path(relative);
+    if (const std::uint32_t i = find_slot(AssetKind::AnimationGraph, key, 0.0f); i != ~0u) {
+        ++slots_[i].references;
+        return AnimationGraphHandle{i};
+    }
+    std::filesystem::path absolute;
+    if (!resolve_game_path(game_folder_, relative, absolute, error)) return {};
+    if (absolute.extension() != ".json") {
+        error = std::format("\"{}\" is not an animation state machine file (.json)", relative);
+        return {};
+    }
+    const std::uint32_t i = new_slot();
+    AssetSlot& s = slots_[i];
+    s = AssetSlot{};
+    s.kind = AssetKind::AnimationGraph;
+    s.path = key;
+    s.absolute = absolute;
+    s.references = 1;
+    start_load(i);
+    return AnimationGraphHandle{i};
+}
+
+void AssetManager::add_reference(AnimationGraphHandle h) {
+    if (animation_graph(h) != nullptr) ++slots_[h.index].references;
+}
+
+void AssetManager::release_animation_graph(AnimationGraphHandle h) {
+    if (h.valid() && h.index < slots_.size() && slots_[h.index].references > 0) --slots_[h.index].references;
+}
+
+AnimationGraphHandle AssetManager::find_animation_graph(std::string_view relative) const {
+    const std::uint32_t i = find_slot(AssetKind::AnimationGraph, normalize_game_path(relative), 0.0f);
+    return i == ~0u ? AnimationGraphHandle{} : AnimationGraphHandle{i};
+}
+
+const AssetSlot* AssetManager::animation_graph(AnimationGraphHandle h) const {
+    if (!h.valid() || h.index >= slots_.size()) return nullptr;
+    const AssetSlot& s = slots_[h.index];
+    return s.kind == AssetKind::AnimationGraph && !s.path.empty() ? &s : nullptr;
+}
+
+std::size_t AssetManager::reload_animation_graphs() {
+    std::size_t n = 0;
+    for (std::uint32_t i = 0; i < slots_.size(); ++i) {
+        if (slots_[i].kind == AssetKind::AnimationGraph && !slots_[i].path.empty() && slots_[i].references > 0) {
+            start_load(i);
+            ++n;
+        }
+    }
+    return n;
+}
+
 std::size_t AssetManager::update() {
     std::size_t finished = 0;
     for (std::uint32_t i = 0; i < slots_.size(); ++i) {
@@ -392,7 +463,7 @@ void AssetManager::wait_all() {
 }
 
 float AssetManager::progress(std::span<const ModelHandle> models, std::span<const EnvironmentHandle> environments,
-                             std::span<const EffectHandle> effects) const {
+                             std::span<const EffectHandle> effects, std::span<const AnimationGraphHandle> graphs) const {
     float sum = 0.0f;
     std::size_t count = 0;
     auto add = [&](std::uint32_t index) {
@@ -404,11 +475,12 @@ float AssetManager::progress(std::span<const ModelHandle> models, std::span<cons
     for (ModelHandle h : models) add(h.index);
     for (EnvironmentHandle h : environments) add(h.index);
     for (EffectHandle h : effects) add(h.index);
+    for (AnimationGraphHandle h : graphs) add(h.index);
     return count == 0 ? 1.0f : sum / static_cast<float>(count);
 }
 
 bool AssetManager::settled(std::span<const ModelHandle> models, std::span<const EnvironmentHandle> environments,
-                           std::span<const EffectHandle> effects) const {
+                           std::span<const EffectHandle> effects, std::span<const AnimationGraphHandle> graphs) const {
     for (ModelHandle h : models) {
         if (h.index < slots_.size() && !slots_[h.index].settled()) return false;
     }
@@ -416,6 +488,9 @@ bool AssetManager::settled(std::span<const ModelHandle> models, std::span<const 
         if (h.index < slots_.size() && !slots_[h.index].settled()) return false;
     }
     for (EffectHandle h : effects) {
+        if (h.index < slots_.size() && !slots_[h.index].settled()) return false;
+    }
+    for (AnimationGraphHandle h : graphs) {
         if (h.index < slots_.size() && !slots_[h.index].settled()) return false;
     }
     return true;

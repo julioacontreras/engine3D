@@ -47,6 +47,10 @@ namespace engine {
 class JobSystem;
 struct ModelData;
 struct EnvironmentData;
+namespace anim {
+struct AnimationSet;
+struct AnimationGraph;
+}  // namespace anim
 
 // Resolves `relative` inside `game_folder`. Returns false with a message if the path is
 // empty, absolute, leaves the folder, or (with must_exist) does not name a regular file.
@@ -74,14 +78,15 @@ struct AssetLoadTask {
     std::shared_ptr<const ModelData> model;
     std::shared_ptr<const EnvironmentData> environment;
     std::shared_ptr<const fx::EffectDesc> effect;
-    std::string soft_errors;  // effects: non-fatal errors of a loaded file, one per line
+    std::shared_ptr<const anim::AnimationGraph> animation_graph;
+    std::string soft_errors;  // effects, animation graphs: non-fatal errors of a loaded file, one per line
     std::int64_t start_ns = 0;
     std::int64_t end_ns = 0;
 
     float progress() const;
 };
 
-enum class AssetKind : std::uint8_t { Model, Environment, Effect };
+enum class AssetKind : std::uint8_t { Model, Environment, Effect, AnimationGraph };
 
 struct AssetSlot {
     AssetKind kind = AssetKind::Model;
@@ -95,6 +100,10 @@ struct AssetSlot {
     std::shared_ptr<const ModelData> model;              // until release_cpu_data()
     std::shared_ptr<const EnvironmentData> environment;  // until release_cpu_data()
     std::shared_ptr<const fx::EffectDesc> effect;        // effects: kept while the slot lives (small)
+    // Models with skins: skeleton, palette and clips. Kept while the slot lives (the
+    // animation runtime needs them after the mesh data was uploaded and released).
+    std::shared_ptr<const anim::AnimationSet> animation;
+    std::shared_ptr<const anim::AnimationGraph> animation_graph;  // animation graphs: kept while the slot lives
     std::shared_ptr<AssetLoadTask> task;                 // load in flight
     bool reload_after_task = false;   // a file change arrived during the load
     double last_load_ms = 0.0;
@@ -149,6 +158,18 @@ public:
     // Returns how many reloads started.
     std::size_t reload_effects();
 
+    // ---- Animation state machines ("animations/locomotion.json", Phase 8) -----------------
+    // Same rules as effects: a reference is added, the file is parsed on the job system. A
+    // file that parses with errors loads (the errors are logged); one that cannot be read or
+    // has no valid state fails (version 0, or the previous version stays on a hot reload).
+    AnimationGraphHandle acquire_animation_graph(std::string_view relative, std::string& error);
+    void add_reference(AnimationGraphHandle h);
+    void release_animation_graph(AnimationGraphHandle h);
+    AnimationGraphHandle find_animation_graph(std::string_view relative) const;
+    const AssetSlot* animation_graph(AnimationGraphHandle h) const;
+    // Hot reload: reloads every animation graph file in use. Returns how many reloads started.
+    std::size_t reload_animation_graphs();
+
     // ---- Loading ----------------------------------------------------------------------
     // Main thread, once per frame: collects finished loads. Returns how many finished.
     std::size_t update();
@@ -164,9 +185,10 @@ public:
     void wait_all();
     // Progress of a set of assets in [0, 1] (1 when every one is settled).
     float progress(std::span<const ModelHandle> models, std::span<const EnvironmentHandle> environments,
-                   std::span<const EffectHandle> effects = {}) const;
+                   std::span<const EffectHandle> effects = {},
+                   std::span<const AnimationGraphHandle> graphs = {}) const;
     bool settled(std::span<const ModelHandle> models, std::span<const EnvironmentHandle> environments,
-                 std::span<const EffectHandle> effects = {}) const;
+                 std::span<const EffectHandle> effects = {}, std::span<const AnimationGraphHandle> graphs = {}) const;
 
     // Drops the manager's reference to the decoded CPU data of one slot (after its GPU
     // upload). Data of assets still waiting for their upload (a pending scene) stays.

@@ -36,6 +36,7 @@ void bind_timer(ScriptHost::Impl& host);       // timer.after, timer.every
 void bind_random(ScriptHost::Impl& host);      // random.*
 void bind_physics(ScriptHost::Impl& host);     // physics.*, entity: velocity, forces, character
 void bind_effects(ScriptHost::Impl& host);     // effects.*, entity: play/stop/emit..., scene.set_wind
+void bind_animation(ScriptHost::Impl& host);   // entity: play_animation, cross_fade, state machine parameters...
 
 // Frame hooks of the timer and message areas (called by ScriptHost).
 void run_timers(ScriptHost::Impl& host);

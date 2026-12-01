@@ -24,6 +24,7 @@ struct ScriptInstance {
     sol::table self;
     sol::protected_function on_start, on_update, on_fixed_update, on_destroy, on_message;
     sol::protected_function on_collision, on_collision_end, on_trigger_enter, on_trigger_exit;
+    sol::protected_function on_animation_event;
     bool live = false;     // slot in use
     bool enabled = false;  // false after an error (until reload)
     bool started = false;  // on_start ran

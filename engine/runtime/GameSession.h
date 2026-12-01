@@ -8,8 +8,10 @@
 //   fixed_update(step)   once per FixedTimestep step: on_fixed_update, the physics step,
 //                        then the physics callbacks (on_collision, on_trigger_enter, ...)
 //   update(dt, alpha)    physics interpolation (alpha = FixedTimestep::alpha()), on_start
-//                        for new instances, on_update, deferred destruction, world transforms
-//   build_render_world() fills the per-frame RenderWorld (no allocation in steady state)
+//                        for new instances, on_update, deferred destruction, animation
+//                        (then on_animation_event), world transforms
+//   build_render_world() fills the per-frame RenderWorld and the SkinningFrame (no
+//                        allocation in steady state)
 //
 // Asynchronous scene loading (Phase 5). A switch (scene.load, a hot reload, the start
 // scene) goes through three steps, none of which blocks the frame:
@@ -38,6 +40,12 @@
 // colliders ("collider": { "mesh": true }) are cooked on the workers between steps 2
 // and 3 above (CollisionMeshCache), so the swap also waits for them. U toggles the
 // physics debug view: physics_debug_lines() then holds the wireframes for the renderer.
+//
+// Animation (Phase 8): SceneAnimation binds the scene's animator components when the scene
+// starts and evaluates them every update (on the job system when there are many).
+// build_render_world() also fills skinning_frame(): the joint palettes of the skinned
+// instances, parallel to RenderWorld::meshes (animation/SkinningFrame.h). State machine
+// files (animations/*.json) load with the scene and hot-reload like effects.
 
 #include <cstdint>
 #include <filesystem>
@@ -46,6 +54,8 @@
 #include <string>
 #include <vector>
 
+#include "animation/SceneAnimation.h"
+#include "animation/SkinningFrame.h"
 #include "assets/AssetManager.h"
 #include "ecs/PropertyValue.h"
 #include "physics/CollisionMeshCache.h"
@@ -98,8 +108,12 @@ public:
     void fixed_update(double step_seconds);
     // `alpha`: how far the frame is between the last two fixed steps (FixedTimestep::alpha()).
     void update(double dt_seconds, double alpha = 1.0);
-    // Also fills the particle effect instances; the one-shot emit counts (e:emit) are consumed.
+    // Also fills the particle effect instances (the one-shot emit counts of e:emit are
+    // consumed) and skinning_frame().
     void build_render_world(RenderWorld& out) const;
+    // Joint palettes of the frame built by the last build_render_world(): meshes[i] belongs
+    // to RenderWorld::meshes[i] (animation/SkinningFrame.h). Valid until the next build.
+    const anim::SkinningFrame& skinning_frame() const { return skinning_; }
 
     // Models and environment with their decoded CPU data, for the renderer's upload: of
     // the pending scene while it waits for its upload (swap_after_upload), else of the
@@ -135,6 +149,7 @@ public:
     const ScriptTime& time() const { return time_; }
     const PropertyValue& scene_data() const { return scene_data_; }
     ScenePhysics* physics() { return physics_.get(); }  // null before the first scene starts
+    SceneAnimation& animation() { return animation_; }
 
     // Physics debug view (U): wireframes of the bodies near the camera, rebuilt every
     // update while it is on; empty while it is off.
@@ -160,6 +175,8 @@ private:
     void activate_pending();
     void drop_pending();
     std::vector<ModelHandle> pending_models() const;
+    std::vector<AnimationGraphHandle> pending_graphs() const;
+    void dispatch_animation_events();
     // Acquires the asset handles of every MeshRenderer of `scene` (errors are logged).
     void acquire_assets(Scene& scene, std::string_view file);
     void acquire_assets(Scene& scene, entt::entity e, std::string_view file);
@@ -218,6 +235,8 @@ private:
 
     CollisionMeshCache collision_meshes_;  // shared across scenes
     std::unique_ptr<ScenePhysics> physics_;
+    SceneAnimation animation_;
+    mutable anim::SkinningFrame skinning_;  // filled by build_render_world()
     DebugLineList physics_debug_lines_;
     bool physics_debug_view_ = false;
 };

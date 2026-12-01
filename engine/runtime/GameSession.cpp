@@ -1,9 +1,11 @@
 #include "runtime/GameSession.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <format>
 
+#include "animation/AnimationData.h"
 #include "assets/EffectFile.h"
 #include "core/Log.h"
 #include "core/Profiler.h"
@@ -35,6 +37,7 @@ bool GameSession::init(const GameSessionDesc& desc) {
     if (desc.start_scene.empty()) {
         ENGINE_LOG_INFO("No start_scene in game.json; running an empty scene");
         start_physics();
+        animation_.start(*scene_, assets_);
         start_scripts();
         started_ = true;
     } else if (!begin_load(desc.start_scene, {})) {
@@ -42,12 +45,13 @@ bool GameSession::init(const GameSessionDesc& desc) {
                          desc.start_scene);
         scene_path_ = normalize_game_path(desc.start_scene);  // so a fixed file hot-reloads
         start_physics();
+        animation_.start(*scene_, assets_);
         start_scripts();
         started_ = true;
     } else {
         assets_.update();
         const std::vector<EffectHandle> effects = effects_of(*pending_->scene, pending_->preload_effects);
-        if (assets_.settled(pending_models(), std::span(&pending_->environment, 1), effects) &&
+        if (assets_.settled(pending_models(), std::span(&pending_->environment, 1), effects, pending_graphs()) &&
             collision_meshes_.prepare(*pending_->scene, assets_, desc_.jobs)) {
             activate_pending();
         }
@@ -55,7 +59,8 @@ bool GameSession::init(const GameSessionDesc& desc) {
 
     if (desc.hot_reload && !desc.game_folder.empty()) {
         FileWatcher::Config wc;
-        wc.folders = {desc.game_folder / "scenes", desc.game_folder / "scripts", desc.game_folder / "effects"};
+        wc.folders = {desc.game_folder / "scenes", desc.game_folder / "scripts", desc.game_folder / "effects",
+                      desc.game_folder / "animations"};
         wc.extensions = {".json", ".lua"};
         wc.interval_ms = 250;
         watcher_.start(std::move(wc));
@@ -64,7 +69,7 @@ bool GameSession::init(const GameSessionDesc& desc) {
         ac.extensions = {".gltf", ".glb", ".bin", ".png", ".jpg", ".jpeg", ".ktx2", ".hdr"};
         ac.interval_ms = 500;
         asset_watcher_.start(std::move(ac));
-        ENGINE_LOG_INFO("Hot reload: watching scenes/, scripts/, effects/ and assets/");
+        ENGINE_LOG_INFO("Hot reload: watching scenes/, scripts/, effects/, animations/ and assets/");
     }
     return true;
 }
@@ -101,6 +106,7 @@ void GameSession::start_scripts() {
     ctx.on_spawned = [this](entt::entity e) {
         acquire_assets(*scene_, e, "scene.spawn");
         if (physics_) physics_->add_entity(e);
+        animation_.add_entity(*scene_, assets_, e);
     };
     ctx.physics = physics_.get();
     read_scene_wind();
@@ -301,6 +307,27 @@ void GameSession::acquire_assets(Scene& scene, entt::entity e, std::string_view 
                              scene.id_of(e), pc->effect);
         }
     }
+    if (Animator* a = scene.registry().try_get<Animator>(e); a != nullptr && !a->state_machine.empty() &&
+                                                             !a->graph_handle.valid()) {
+        std::string error;
+        if (file == "scene.spawn") {
+            // During play: only state machines the scene loaded (no loading mid-frame).
+            a->graph_handle = assets_.find_animation_graph(a->state_machine);
+            if (a->graph_handle.valid()) {
+                assets_.add_reference(a->graph_handle);
+            } else {
+                ENGINE_LOG_ERROR("scene.spawn: entity \"{}\": animator.state_machine \"{}\" is not used by the scene "
+                                 "file; state machines load with the scene, so give a scene entity an animator that "
+                                 "uses it",
+                                 scene.id_of(e), a->state_machine);
+            }
+        } else {
+            a->graph_handle = assets_.acquire_animation_graph(a->state_machine, error);
+            if (!a->graph_handle.valid()) {
+                ENGINE_LOG_ERROR("{}: entity \"{}\": animator.state_machine: {}", file, scene.id_of(e), error);
+            }
+        }
+    }
     MeshRenderer* m = scene.registry().try_get<MeshRenderer>(e);
     if (m == nullptr || m->handle.valid()) return;
     std::string error;
@@ -334,6 +361,11 @@ void GameSession::release_assets(Scene& scene) {
         assets_.release_model(m.handle);
         m.handle = {};
     }
+    for (auto [e, a] : scene.registry().view<Animator>().each()) {
+        (void)e;
+        assets_.release_animation_graph(a.graph_handle);
+        a.graph_handle = {};
+    }
 }
 
 EnvironmentHandle GameSession::acquire_environment(const Scene& scene, std::string_view file) {
@@ -351,6 +383,16 @@ EnvironmentHandle GameSession::acquire_environment(const Scene& scene, std::stri
         h = assets_.acquire_environment({}, rotation, error);
     }
     return h;
+}
+
+std::vector<AnimationGraphHandle> GameSession::pending_graphs() const {
+    std::vector<AnimationGraphHandle> out;
+    if (!pending_) return out;
+    for (auto [e, a] : pending_->scene->registry().view<const Animator>().each()) {
+        (void)e;
+        if (a.graph_handle.valid()) out.push_back(a.graph_handle);
+    }
+    return out;
 }
 
 std::vector<ModelHandle> GameSession::pending_models() const {
@@ -427,6 +469,7 @@ void GameSession::activate_pending() {
     time_.elapsed = 0.0;
     time_.frame = 0;
     start_physics();
+    animation_.start(*scene_, assets_);
     start_scripts();
     started_ = true;
     requested_versions_ = uploaded ? std::move(p->versions) : asset_versions(*scene_, environment_, preload_effects_);
@@ -456,7 +499,7 @@ float GameSession::load_progress() const {
     if (!pending_) return requested_scene_.empty() ? 1.0f : 0.0f;
     // Parsing counts as done; the rest is the assets' own progress.
     return assets_.progress(pending_models(), std::span(&pending_->environment, 1),
-                            effects_of(*pending_->scene, pending_->preload_effects));
+                            effects_of(*pending_->scene, pending_->preload_effects), pending_graphs());
 }
 
 const std::string& GameSession::loading_path() const {
@@ -470,7 +513,12 @@ void GameSession::handle_file_changes() {
     if (watcher_.poll(changed_files_)) {
         for (const auto& abs : changed_files_) {
             const std::string rel = abs.lexically_relative(desc_.game_folder).generic_string();
-            if (rel.starts_with("effects/") && rel.ends_with(".json")) {
+            if (rel.starts_with("animations/") && rel.ends_with(".json")) {
+                // Animators bind the new version once it has loaded (SceneAnimation::update).
+                const std::size_t n = assets_.reload_animation_graphs();
+                ENGINE_LOG_INFO("Hot reload: {} changed; reloading {} animation state machine{} in the background", rel, n,
+                                n == 1 ? "" : "s");
+            } else if (rel.starts_with("effects/") && rel.ends_with(".json")) {
                 // An effect file may extend another one: reload every effect in use.
                 const std::size_t n = assets_.reload_effects();
                 ENGINE_LOG_INFO("Hot reload: {} changed; reloading {} effect{} in the background", rel, n, n == 1 ? "" : "s");
@@ -548,7 +596,7 @@ bool GameSession::apply_pending() {
         assets_.update();  // inline loads (no job system) finished in begin_load
         // Assets decoded and physics collision meshes cooked (both on workers).
         if (assets_.settled(pending_models(), std::span(&pending_->environment, 1),
-                            effects_of(*pending_->scene, pending_->preload_effects)) &&
+                            effects_of(*pending_->scene, pending_->preload_effects), pending_graphs()) &&
             collision_meshes_.prepare(*pending_->scene, assets_, desc_.jobs)) {
             ++serial_;
             if (!desc_.swap_after_upload) {
@@ -606,17 +654,46 @@ void GameSession::update(double dt, double alpha) {
                 assets_.release_effect(pc->handle);
                 pc->handle = {};
             }
+            if (Animator* a = scene_->registry().try_get<Animator>(e)) {
+                assets_.release_animation_graph(a->graph_handle);
+                a->graph_handle = {};
+            }
         });
     }
+    animation_.update(*scene_, assets_, static_cast<float>(dt), desc_.jobs);
+    dispatch_animation_events();
     scene_->update_transforms();
     update_physics_debug_lines();
 }
 
+void GameSession::dispatch_animation_events() {
+    for (entt::entity e : animation_.entities_with_events()) {
+        Animator* a = scene_->registry().try_get<Animator>(e);
+        if (a == nullptr) continue;
+        // Copied out first: a callback may spawn entities, which can move the components.
+        std::array<anim::AnimationEvent, anim::kMaxEventsPerUpdate> events;
+        const std::span<const anim::AnimationEvent> recorded = a->instance.events();
+        const std::size_t count = std::min(recorded.size(), events.size());
+        std::copy_n(recorded.begin(), count, events.begin());
+        a->instance.clear_events();
+        // The clip data is shared and immutable: names stay valid during the callbacks.
+        const std::shared_ptr<const anim::AnimationSet> keep = a->instance.set_ptr();
+        for (std::size_t i = 0; i < count; ++i) {
+            const anim::AnimationEvent& ev = events[i];
+            const std::string_view clip = keep && ev.clip < keep->clips.size() ? std::string_view(keep->clips[ev.clip].name)
+                                                                                 : std::string_view();
+            scripts_.on_animation_event(e, ev.type == anim::AnimationEventType::End ? "end" : "loop", clip);
+        }
+    }
+}
+
 void GameSession::build_render_world(RenderWorld& out) const {
     out.clear();
+    skinning_.clear();
     const auto& reg = scene_->registry();
     for (auto [e, m, t] : reg.view<const MeshRenderer, const Transform>().each()) {
         if (!m.visible || !m.handle.valid()) continue;
+        SceneAnimation::append_skin(reg.try_get<Animator>(e), skinning_);
         RenderMeshInstance& r = out.meshes.emplace_back();
         r.model = m.handle.index;
         r.mesh_index = m.mesh_index;

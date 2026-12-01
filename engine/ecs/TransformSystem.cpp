@@ -36,7 +36,13 @@ void update_world_transforms(entt::registry& registry) {
             const Hierarchy& h = registry.get<Hierarchy>(node);
             const Transform* parent = h.parent != entt::null ? &registry.get<Transform>(h.parent) : nullptr;
             if (t.dirty_ || (parent != nullptr && parent->world_changed_)) {
-                t.world_ = parent != nullptr ? parent->world_ * t.local_matrix() : t.local_matrix();
+                const BoneAttachment* bone =
+                    t.bone_attached_ && parent != nullptr ? registry.try_get<BoneAttachment>(node) : nullptr;
+                if (bone != nullptr) {
+                    t.world_ = parent->world_ * bone->offset * t.local_matrix();
+                } else {
+                    t.world_ = parent != nullptr ? parent->world_ * t.local_matrix() : t.local_matrix();
+                }
                 t.world_changed_ = true;
                 t.dirty_ = false;
                 if (!t.has_world_) t.previous_world_ = t.world_;  // new entity: no motion on its first frame

@@ -1,6 +1,10 @@
 # Static library with all engine code. Each module lives in its own folder and
 # adds its sources to this list. engine-systems: add new .cpp files here.
 add_library(engine STATIC
+    animation/AnimationGraphJson.cpp
+    animation/AnimationInstance.cpp
+    animation/Pose.cpp
+    animation/SceneAnimation.cpp
     assets/AssetManager.cpp
     assets/EffectFile.cpp
     assets/EnvironmentImage.cpp
@@ -54,6 +58,7 @@ add_library(engine STATIC
     scene/SceneJson.cpp
     scene/SceneSerializer.cpp
     scripting/ScriptHost.cpp
+    scripting/bindings/Animation.cpp
     scripting/bindings/Components.cpp
     scripting/bindings/Effects.cpp
     scripting/bindings/Entity.cpp

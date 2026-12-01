@@ -18,6 +18,20 @@ Sources and licenses (recorded for reference; these files are not redistributed)
   -> examples/sponza/assets/kloofendal_48d_partly_cloudy_2k.hdr
 - "Studio Small 09" 1k HDR, Poly Haven, https://polyhaven.com/a/studio_small_09, CC0 1.0.
   -> examples/hello/assets/environment/studio_small_09_1k.hdr
+- Fox (animation test model: one skin of 24 joints, clips Survey, Walk, Run), Khronos
+  glTF-Sample-Assets commit 4995a638c96dbc94376d3d6164e70fee3ac7f7a2,
+  https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/Fox
+  Model: CC0 1.0 (low-poly fox by PixelMannen); rigging and animation: CC-BY 4.0 (@tomkranis
+  on Sketchfab); glTF conversion: CC-BY 4.0 (@AsoboStudio and @scurest). Details in the
+  downloaded LICENSE.md and README.md. -> examples/sponza/assets/Fox/
+- CesiumMan (animation test model: 19 joints, one clip; vertex data is Z-up under a rotated
+  armature), same commit, https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/CesiumMan
+  CC-BY 4.0, (c) Cesium; the Cesium logo on its texture is a trademark (excluded from the
+  license). -> examples/sponza/assets/CesiumMan/
+
+The animation models are downloaded next to Sponza (the gitignored download folder). When a
+game folder examples/animation/ exists (it needs a .gitignore with "assets/"), they are copied
+to examples/animation/assets/ as well.
 
 The files that examples/collector needs are also copied to examples/collector/assets/ (run
 with --ktx first if you want it to use the KTX2 Sponza: it is copied when present).
@@ -45,6 +59,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 SPONZA_COMMIT = "4995a638c96dbc94376d3d6164e70fee3ac7f7a2"
 SPONZA_BASE = f"https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/{SPONZA_COMMIT}/Models/Sponza"
 SPONZA_DIR = ROOT / "examples/sponza/assets/Sponza"
+SAMPLE_BASE = f"https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/{SPONZA_COMMIT}/Models"
+FOX_DIR = ROOT / "examples/sponza/assets/Fox"
+CESIUM_MAN_DIR = ROOT / "examples/sponza/assets/CesiumMan"
 POLYHAVEN = "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr"
 
 # (url, destination, sha256)
@@ -132,6 +149,22 @@ SPONZA_FILES = [
     ("white.png", "e2ab2939dda535ad28779e41c20c98368f630f29c5824a0a5a430f47b3b6da12"),
 ]
 FILES += [(f"{SPONZA_BASE}/glTF/{name}", SPONZA_DIR / name, digest) for name, digest in SPONZA_FILES]
+ANIMATION_FILES = [
+    ("Fox/glTF/Fox.gltf", FOX_DIR / "Fox.gltf", "6ddcabf511c0257b87dedf6ac51f1bdb6f21e570eee5fa7c4fa6162d055cb002"),
+    ("Fox/glTF/Fox.bin", FOX_DIR / "Fox.bin", "c7d0d8de28a84d5b25623037f88e063e1502495a2ee6c55f182c61161ad12f80"),
+    ("Fox/glTF/Texture.png", FOX_DIR / "Texture.png", "61c8b109ee7f8bf262791933380fafb1465f7b51cbe6472c2d21eff0b31f83a1"),
+    ("Fox/LICENSE.md", FOX_DIR / "LICENSE.md", "9ddaa2edd6a8f72117eec9709d38cd7d284f61f77752d342c32c828e61f78eae"),
+    ("Fox/README.md", FOX_DIR / "README.md", "cf767a7943b12f3af0ea14a1b18947a45ed7a03c3e722678df33854d97df0f88"),
+    ("CesiumMan/glTF/CesiumMan.gltf", CESIUM_MAN_DIR / "CesiumMan.gltf",
+     "bbb66a129c906e015620197b683edbc6e7a27510169ffa5adec2114046f14919"),
+    ("CesiumMan/glTF/CesiumMan_data.bin", CESIUM_MAN_DIR / "CesiumMan_data.bin",
+     "2115d3c8df0519cea62f7def76d66d2346c5ac2216319859d3c79e3784dafd3f"),
+    ("CesiumMan/glTF/CesiumMan_img0.jpg", CESIUM_MAN_DIR / "CesiumMan_img0.jpg",
+     "35d278c7b7b0b9e22881b2c435e41ce8659f230c776ef8780b4a5087abbefaa1"),
+    ("CesiumMan/LICENSE.md", CESIUM_MAN_DIR / "LICENSE.md",
+     "709e02749c7c904c480d98f883cae63046f589031b5f22249544b13c159eedf6"),
+]
+FILES += [(f"{SAMPLE_BASE}/{src}", dest, digest) for src, dest, digest in ANIMATION_FILES]
 
 
 def sha256(path):
@@ -185,6 +218,20 @@ def place_effects_assets():
             shutil.copy2(src, sponza / src.name)
     shutil.copy2(ROOT / "examples/sponza/assets/kloofendal_48d_partly_cloudy_2k.hdr", dest)
     print("placed examples/effects/assets/")
+
+
+def place_animation_assets():
+    """examples/animation/assets/ gets the animated models, if that game folder exists (gitignored there)."""
+    game = ROOT / "examples/animation"
+    if not (game / "game.json").is_file():
+        return
+    for src_dir in (FOX_DIR, CESIUM_MAN_DIR):
+        dest = game / "assets" / src_dir.name
+        dest.mkdir(parents=True, exist_ok=True)
+        for src in src_dir.iterdir():
+            if src.is_file():
+                shutil.copy2(src, dest / src.name)
+    print("placed examples/animation/assets/")
 
 
 def build_ktx2(ktx):
@@ -249,6 +296,7 @@ def main():
         build_ktx2(args.ktx)
     place_collector_assets()
     place_effects_assets()
+    place_animation_assets()
     return 0
 
 

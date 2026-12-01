@@ -107,6 +107,7 @@ bool ScriptHost::Impl::build_instance(ScriptInstance& inst) {
         sol::protected_function();
     inst.on_collision = inst.on_collision_end = inst.on_trigger_enter = inst.on_trigger_exit =
         sol::protected_function();
+    inst.on_animation_event = sol::protected_function();
     inst.enabled = inst.started = false;
     bindings::cancel_timers(*this, static_cast<std::uint32_t>(&inst - instances.data()));  // a reload starts clean
 
@@ -172,6 +173,7 @@ bool ScriptHost::Impl::build_instance(ScriptInstance& inst) {
     inst.on_collision_end = callback("on_collision_end");
     inst.on_trigger_enter = callback("on_trigger_enter");
     inst.on_trigger_exit = callback("on_trigger_exit");
+    inst.on_animation_event = callback("on_animation_event");
 
     inst.self = lua.create_table();
     if (const Script* script = scene->registry().try_get<Script>(inst.entity)) {
@@ -296,6 +298,7 @@ bool ScriptHost::init(Scene& scene, ScriptContext context) {
     bindings::bind_random(h);
     bindings::bind_physics(h);
     bindings::bind_effects(h);
+    bindings::bind_animation(h);
 
     for (auto [e, s] : scene.registry().view<Script>().each()) {
         s.instance = Script::kNoInstance;
@@ -411,6 +414,14 @@ void ScriptHost::on_collision_end(entt::entity self, entt::entity other) {
     ScriptInstance* inst = h.running_instance(self);
     if (inst == nullptr || !inst->on_collision_end.valid()) return;
     h.call(*inst, inst->on_collision_end, "on_collision_end", inst->self, bindings::LuaEntity{h.scene, other});
+}
+
+void ScriptHost::on_animation_event(entt::entity self, std::string_view event, std::string_view clip) {
+    if (!impl_) return;
+    Impl& h = *impl_;
+    ScriptInstance* inst = h.running_instance(self);
+    if (inst == nullptr || !inst->on_animation_event.valid()) return;
+    h.call(*inst, inst->on_animation_event, "on_animation_event", inst->self, event, clip);
 }
 
 void ScriptHost::on_trigger(entt::entity self, entt::entity other, bool enter) {
