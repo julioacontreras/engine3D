@@ -623,11 +623,13 @@ void Renderer::record_taa(rhi::CommandList& cmd) {
     tp.jitter = glm::vec4(jitter_pixels_, history_valid_ ? 1.0f : 0.0f, settings_.taa_min_weight);
     const float w = static_cast<float>(render_width_), h = static_cast<float>(render_height_);
     tp.size = glm::vec4(w, h, 1.0f / w, 1.0f / h);
+    const float ow = static_cast<float>(output_width_), oh = static_cast<float>(output_height_);
+    tp.output = glm::vec4(ow, oh, 1.0f / ow, 1.0f / oh);
     tp.params = glm::vec4(settings_.taa_max_weight, settings_.taa_clip_gamma, settings_.taa_anti_flicker, exposure);
     const UniformRing::Allocation params = uniforms_.push(tp);
     fullscreen_pass(cmd, out, rhi::LoadOp::DontCare, "TAA", kTimingResolve);
     if (params) {
-        cmd.set_pipeline(taa_pipeline_);
+        cmd.set_pipeline(render_width_ == output_width_ ? taa_pipeline_ : taa_upsample_pipeline_);
         cmd.set_uniform_buffer(0, params.buffer, params.offset);
         cmd.set_texture(0, hdr_color_);
         cmd.set_texture(1, previous);
