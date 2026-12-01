@@ -335,10 +335,15 @@ void ScenePhysics::write_pose(entt::entity e, PhysicsBody& pb, const glm::vec3& 
 void ScenePhysics::interpolate(float alpha) {
     if (scene_ == nullptr) return;
     alpha = std::clamp(alpha, 0.0f, 1.0f);
-    for (auto [e, pb] : scene_->registry().view<PhysicsBody>().each()) {
+    for (auto [e, pb, t] : scene_->registry().view<PhysicsBody, Transform>().each()) {
+        // A script moved this entity since the last write and no fixed step has applied it
+        // yet (at 120 Hz most frames run no step): keep the script's transform, or the
+        // move is lost. The next fixed_step teleports the body there.
+        if (t.position() != pb.written_position) continue;
         if (pb.character.valid()) {
             write_pose(e, pb, glm::mix(pb.previous_position, pb.current_position, alpha), nullptr);
         } else if (pb.type == RigidBodyType::Dynamic) {
+            if (t.rotation() != pb.written_rotation) continue;
             const glm::quat q = glm::slerp(pb.previous_rotation, pb.current_rotation, alpha);
             write_pose(e, pb, glm::mix(pb.previous_position, pb.current_position, alpha), &q);
         }
