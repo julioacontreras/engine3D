@@ -1,6 +1,13 @@
-// Temporal anti-aliasing at the internal resolution (the native path; MetalFX or FSR
-// replace it when upscaling). Inputs: this frame's jittered HDR color, the previous
-// resolved frame (history), motion vectors and depth.
+// Temporal anti-aliasing, at the internal resolution or upsampling from it (TAAU: the
+// output and its history at the output resolution, `output` != `size`). Inputs: this
+// frame's jittered HDR color, the previous resolved frame (history), motion vectors and
+// depth. MetalFX or FSR replace it with the temporal upscaler mode.
+//
+// Upsampling: each output pixel is reconstructed from the 3x3 input samples around it,
+// weighted by their distance in output pixels (the jittered sample positions cover the
+// output pixels over the jitter cycle); the current frame's weight is scaled by how close
+// the nearest sample is, so the history fills in between samples. At native resolution
+// every step reduces to the plain TAA below.
 //
 // 1. Current color: the 3x3 neighbourhood resampled at the pixel center with a
 //    Blackman-Harris-like kernel around the jittered sample positions (removes the jitter
@@ -33,6 +40,7 @@ struct TaaParams
     float4 jitter;  // xy jitter in pixels (x right, y down), z history valid, w min current weight
     float4 size;    // xy render size, zw reciprocal
     float4 params;  // x max current weight, y clip gamma, z anti-flicker strength, w exposure
+    float4 output;  // xy output (and history) size, zw reciprocal
 };
 
 [[vk::binding(0)]] ConstantBuffer<TaaParams> params : register(b0);
@@ -89,7 +97,7 @@ float3 loadWorking(int2 p)
 // 5-tap Catmull-Rom (bilinear taps at the 4 corners dropped), Jimenez 2016 / Pettineo.
 float3 sampleHistory(float2 uv)
 {
-    float2 samplePos = uv * params.size.xy;
+    float2 samplePos = uv * params.output.xy;
     float2 texPos1 = floor(samplePos - 0.5) + 0.5;
     float2 f = samplePos - texPos1;
     float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
@@ -98,9 +106,9 @@ float3 sampleHistory(float2 uv)
     float2 w3 = f * f * (-0.5 + 0.5 * f);
     float2 w12 = w1 + w2;
     float2 offset12 = w2 / w12;
-    float2 texPos0 = (texPos1 - 1.0) * params.size.zw;
-    float2 texPos3 = (texPos1 + 2.0) * params.size.zw;
-    float2 texPos12 = (texPos1 + offset12) * params.size.zw;
+    float2 texPos0 = (texPos1 - 1.0) * params.output.zw;
+    float2 texPos3 = (texPos1 + 2.0) * params.output.zw;
+    float2 texPos12 = (texPos1 + offset12) * params.output.zw;
     float3 result = 0.0;
     float weight = 0.0;
     float w;
@@ -131,12 +139,30 @@ float3 clipToBox(float3 history, float3 center, float3 boxMin, float3 boxMax)
     return center + dir * t;
 }
 
-[shader("fragment")]
-float4 fragmentMain(VSOutput input) : SV_Target
+// `upsample` is a compile-time constant per entry point: the native path keeps the
+// cheaper arithmetic of plain TAA.
+[ForceInline]
+float4 resolve(float2 position, bool upsample)
 {
-    int2 p = int2(input.position.xy);
-    float2 uv = (float2(p) + 0.5) * params.size.zw;
+    float2 uv;
+    float2 inputPos;
+    int2 p;
+    if (upsample)
+    {
+        // Output pixel -> its position in input pixels and the input texel containing it.
+        uv = (floor(position) + 0.5) * params.output.zw;
+        inputPos = uv * params.size.xy;
+        p = int2(floor(inputPos));
+    }
+    else
+    {
+        p = int2(position);
+        uv = (float2(p) + 0.5) * params.size.zw;
+        inputPos = float2(p) + 0.5;
+    }
     float2 jitter = params.jitter.xy;
+    float2 outputPerInput = params.output.xy * params.size.zw;  // 1 at native resolution
+    float nearestWeight = 0.0;
 
     float3 m1 = 0.0, m2 = 0.0;
     float3 boxMin = 1e9, boxMax = -1e9;
@@ -158,9 +184,11 @@ float4 fragmentMain(VSOutput input) : SV_Target
             m2 += c * c;
             boxMin = min(boxMin, c);
             boxMax = max(boxMax, c);
-            // The neighbour's sample was taken at its pixel center minus the jitter.
-            float2 d = float2(o) - jitter;
+            // The neighbour's sample was taken at its pixel center minus the jitter; its
+            // distance to this output pixel's center, in output pixels.
+            float2 d = upsample ? (float2(p + o) + 0.5 - jitter - inputPos) * outputPerInput : float2(o) - jitter;
             float w = exp(-2.29 * dot(d, d));  // Gaussian fit of Blackman-Harris (radius 1.5)
+            if (upsample) nearestWeight = max(nearestWeight, w);
             filtered += c * w;
             filterWeight += w;
             float depth = depthTexture.Load(int3(clamp(p + o, int2(0, 0), int2(params.size.xy) - 1), 0));
@@ -190,8 +218,10 @@ float4 fragmentMain(VSOutput input) : SV_Target
     float3 clipped = clipToBox(history, clamp(filtered, clipMin, clipMax), clipMin, clipMax);
 
     // Current-frame weight.
-    float motionPixels = length(motion * params.size.xy);
+    float motionPixels = length(motion * params.output.xy);
     float weight = lerp(params.jitter.w, params.params.x, saturate(motionPixels / 8.0));
+    // Upsampling: an output pixel far from every input sample this frame keeps more history.
+    if (upsample) weight *= nearestWeight;
     // Disocclusion / strong change: the further history had to move, the less we trust it.
     float clipDistance = abs(clipped.x - history.x) / max(boxMax.x - boxMin.x, 1e-4);
     weight = lerp(weight, params.params.x, saturate(clipDistance));
@@ -203,4 +233,16 @@ float4 fragmentMain(VSOutput input) : SV_Target
     weight = max(weight, reactiveTexture.Load(int3(p, 0)));
     float3 result = lerp(clipped, filtered, saturate(weight));
     return float4(decompress(yCoCgToRgb(result)), 1.0);
+}
+
+[shader("fragment")]
+float4 fragmentMain(VSOutput input) : SV_Target
+{
+    return resolve(input.position.xy, false);
+}
+
+[shader("fragment")]
+float4 fragmentUpsample(VSOutput input) : SV_Target
+{
+    return resolve(input.position.xy, true);
 }

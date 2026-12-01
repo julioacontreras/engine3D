@@ -44,6 +44,7 @@
 #include "assets/TextureLoader.h"
 #include "rendering/Environment.h"
 #include "rendering/ParticleSystem.h"
+#include "rendering/PresentPacer.h"
 #include "rendering/RenderGraph.h"
 #include "rendering/ScreenSpaceReflections.h"
 #include "rendering/RenderWorld.h"
@@ -71,8 +72,17 @@ struct RendererDesc {
     // Internal resolution as a fraction of the output resolution, used with the temporal
     // upscaler (TAA and "off" render at native resolution). 0.67 = 1715 x 965 for 1440p.
     float render_scale = 0.67f;
+    // Internal resolution with TAA: below 1, TAA upsamples to the output resolution (README
+    // "Temporal anti-aliasing"). ENGINE_TAA_SCALE overrides it.
+    float taa_render_scale = 1.0f;
     float lod_bias = 0.0f;  // game.json render.lod_bias (DrawBatching.h lod_threshold_pixels)
     bool vsync = true;
+    // Present rate with vsync (README "Present rate"): Auto presents at a steady divisor of
+    // the display rate (60 Hz on a 120 Hz display) while the GPU cannot hold the full rate,
+    // and returns to it when the GPU fits; Display presents at every refresh; Fixed at the
+    // display rate divided down to at most present_fixed_hz. ENGINE_PRESENT_RATE overrides.
+    PresentRateMode present_rate = PresentRateMode::Auto;
+    double present_fixed_hz = 60.0;
     bool allow_screenshots = false;  // makes the swapchain readable (slightly slower)
     // Debug overlay (stats and "Rendering" windows) visible at start; F1 toggles it. The
     // game HUD (hud.text) is drawn either way. ENGINE_DEBUG_OVERLAY=0|1 overrides it.
@@ -109,6 +119,11 @@ public:
     // True when presentation waits for the display (vsync): the application's frame
     // limiter is then unnecessary.
     bool paces_frames() const { return vsync_; }
+    // Expected time between presented frames in seconds (refresh period x the present
+    // interval chosen by the present-rate controller), or 0 when nothing paces presentation
+    // (headless, vsync off). Game time can follow it: a loop interval within a few percent of
+    // it is that period (README "Present rate").
+    double present_period_seconds() const;
 
     // The window's pixel size or density changed.
     void resize(std::uint32_t width_pixels, std::uint32_t height_pixels, float content_scale);
@@ -441,6 +456,7 @@ private:
     AaMode aa_mode_ = AaMode::Taa;
     float render_scale_ = 1.0f;     // in use (1 unless upscaling)
     float upscale_scale_ = 0.67f;   // requested scale for the upscaler
+    float applied_taa_scale_ = 0.0f;
     rhi::TextureHandle resolved_;   // this frame's resolved HDR image (TAA, upscaler or raw)
 
     rhi::TextureHandle shadow_map_;  // kShadowCascades layers
@@ -458,7 +474,7 @@ private:
     std::array<rhi::GraphicsPipelineHandle, static_cast<std::size_t>(PassKind::Count)> prepass_pipelines_{};
     rhi::GraphicsPipelineHandle shadow_pipeline_, shadow_masked_pipeline_;
     rhi::GraphicsPipelineHandle sky_pipeline_, tonemap_pipeline_, exposure_pipeline_, triangle_pipeline_;
-    rhi::GraphicsPipelineHandle taa_pipeline_, bloom_down_pipeline_, bloom_up_pipeline_;
+    rhi::GraphicsPipelineHandle taa_pipeline_, taa_upsample_pipeline_, bloom_down_pipeline_, bloom_up_pipeline_;
     rhi::ComputePipelineHandle ssao_depth_pipeline_, ssao_gtao_pipeline_, ssao_blur_pipeline_;
     rhi::SamplerHandle material_sampler_, data_sampler_, linear_clamp_, shadow_sampler_;
     rhi::TextureHandle white_srgb_, white_linear_, flat_normal_;
@@ -565,6 +581,17 @@ private:
     std::uint32_t next_owner_ = 1;
     double smoothed_interval_ms_ = 16.7;  // frame interval and GPU frame time (EMA, ~10 frames)
     double smoothed_gpu_ms_ = 16.7;       // pessimistic until measured
+    // Present rate (README "Present rate").
+    void update_present_rate(double gpu_ms);
+    PresentPacer present_pacer_;
+    PresentRateMode applied_present_mode_ = PresentRateMode::Auto;
+    double applied_present_fixed_hz_ = 60.0;
+    std::chrono::steady_clock::time_point present_clock_start_{};
+    std::uint64_t present_refresh_check_ = 0;  // frame of the last display refresh-rate check
+    char present_label_[48] = {};
+    bool present_applied_ = false;
+    double gpu_busy_sum_ms_ = 0.0;  // per-second GPU busy summary (debug log)
+    std::uint32_t gpu_busy_frames_ = 0;
 
     // ---- Lighting -----------------------------------------------------------------------------
     Environment environment_;

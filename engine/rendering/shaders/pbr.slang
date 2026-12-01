@@ -294,7 +294,7 @@ static const float3 kLodColors[4] = { float3(0.9, 0.9, 0.9), float3(0.15, 0.8, 0
 
 float4 shade(VSOutput input, bool frontFacing, out ReflectionInputs refl)
 {
-    float4 baseColor = baseColorTexture.Sample(materialSampler, input.uv) * material.baseColorFactor;
+    float4 baseColor = baseColorTexture.SampleBias(materialSampler, input.uv, frame.ssrParams.z) * material.baseColorFactor;
 
     // Tangent frame. Interpolated vectors are used without per-pixel orthogonalization
     // to match MikkTSpace bakers; back faces of double-sided materials flip the frame.
@@ -303,16 +303,16 @@ float4 shade(VSOutput input, bool frontFacing, out ReflectionInputs refl)
     if (!frontFacing) { n = -n; t = -t; }
     float3 geometricNormal = normalize(n);
     float3 b = cross(n, t) * input.tangent.w;
-    float3 tn = normalTexture.Sample(materialSampler, input.uv).xyz * 2.0 - 1.0;
+    float3 tn = normalTexture.SampleBias(materialSampler, input.uv, frame.ssrParams.z).xyz * 2.0 - 1.0;
     tn.xy *= material.params.z;
     float3 N = normalize(t * tn.x + b * tn.y + n * tn.z);
     if (any(isnan(N))) N = geometricNormal;  // degenerate tangents
 
-    float4 mr = metallicRoughnessTexture.Sample(dataSampler, input.uv);
+    float4 mr = metallicRoughnessTexture.SampleBias(dataSampler, input.uv, frame.ssrParams.z);
     float metallic = saturate(mr.b * material.params.x);
     float roughness = clamp(mr.g * material.params.y, kMinRoughness, 1.0);
-    float ao = lerp(1.0, occlusionTexture.Sample(dataSampler, input.uv).r, material.params.w);
-    float3 emissive = emissiveTexture.Sample(dataSampler, input.uv).rgb * material.emissiveFactor.rgb;
+    float ao = lerp(1.0, occlusionTexture.SampleBias(dataSampler, input.uv, frame.ssrParams.z).r, material.params.w);
+    float3 emissive = emissiveTexture.SampleBias(dataSampler, input.uv, frame.ssrParams.z).rgb * material.emissiveFactor.rgb;
 
     float3 V = normalize(frame.cameraPosition.xyz - input.worldPosition);
     float NoV = max(dot(N, V), 1e-4);
@@ -432,6 +432,6 @@ ForwardSsrOutput fragmentForwardSsr(VSOutput input, bool frontFacing : SV_IsFron
 [shader("fragment")]
 void fragmentDepthMasked(VSOutput input)
 {
-    float alpha = baseColorTexture.Sample(materialSampler, input.uv).a * material.baseColorFactor.a;
+    float alpha = baseColorTexture.SampleBias(materialSampler, input.uv, frame.ssrParams.z).a * material.baseColorFactor.a;
     if (alpha < material.emissiveFactor.w) discard;
 }

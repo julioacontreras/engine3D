@@ -120,6 +120,11 @@ void apply_environment_overrides(RenderSettings& rs, StartupSettings& s) {
         if (v == "upscaler" || v == "metalfx") rs.anti_aliasing = AntiAliasing::TemporalUpscaler;
         ENGINE_LOG_INFO("ENGINE_AA={} (development override)", v);
     }
+    if (const char* scale = std::getenv("ENGINE_TAA_SCALE"); scale != nullptr) {
+        const float v = std::strtof(scale, nullptr);
+        if (v > 0.0f) rs.taa_render_scale = v;
+        ENGINE_LOG_INFO("ENGINE_TAA_SCALE={:.3f} (development override)", rs.taa_render_scale);
+    }
     if (const char* scale = std::getenv("ENGINE_RENDER_SCALE"); scale != nullptr) {
         const float v = std::strtof(scale, nullptr);
         if (v > 0.0f) rs.render_scale = v;
@@ -178,6 +183,20 @@ void apply_environment_overrides(RenderSettings& rs, StartupSettings& s) {
         rs.camera_motion_test = true;
         ENGINE_LOG_INFO("ENGINE_CAMERA_MOTION=1 (development override): camera orbits slowly");
     }
+    // Present rate: auto | display | a number of Hz (fixed rate, the display rate divided
+    // down to at most that).
+    if (const char* pr = std::getenv("ENGINE_PRESENT_RATE"); pr != nullptr) {
+        const std::string_view v(pr);
+        if (v == "auto") {
+            rs.present_rate = 0;
+        } else if (v == "display") {
+            rs.present_rate = 1;
+        } else if (const float hz = std::strtof(pr, nullptr); hz >= 1.0f) {
+            rs.present_rate = 2;
+            rs.present_fixed_hz = hz;
+        }
+        ENGINE_LOG_INFO("ENGINE_PRESENT_RATE={} (development override)", v);
+    }
     // Sun offsets in degrees (the overlay's "Sun elevation / azimuth offset"), for light tests.
     if (const char* e = std::getenv("ENGINE_SUN_ELEVATION_OFFSET"); e != nullptr) {
         rs.sun_elevation_offset = std::clamp(std::strtof(e, nullptr), -60.0f, 60.0f);
@@ -188,6 +207,7 @@ void apply_environment_overrides(RenderSettings& rs, StartupSettings& s) {
 }
 
 constexpr float kMinRenderScale = 0.34f;  // MetalFX supports up to 3x per axis
+constexpr float kMinTaaScale = 0.5f;      // TAA upsampling from a 3x3 neighbourhood: at most 2x per axis
 
 
 }  // namespace
@@ -210,7 +230,10 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
     allow_screenshots_ = desc.allow_screenshots;
     settings_.anti_aliasing = desc.anti_aliasing;
     settings_.render_scale = desc.render_scale;
+    settings_.taa_render_scale = desc.taa_render_scale;
     settings_.lod_bias = desc.lod_bias;
+    settings_.present_rate = static_cast<int>(desc.present_rate);
+    settings_.present_fixed_hz = static_cast<float>(std::max(desc.present_fixed_hz, 1.0));
     StartupSettings startup;
     startup.show_debug_overlay = desc.show_debug_overlay;
     apply_environment_overrides(settings_, startup);
@@ -308,6 +331,8 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
     overlay_info_.device = info.device_name.data();
     if (!load_scene_assets(desc.scene)) return false;
     start_hot_reload();
+    present_clock_start_ = std::chrono::steady_clock::now();
+    update_present_rate(-1.0);  // applies the setting and logs the starting rate
 
     ENGINE_LOG_INFO("Renderer ready: {}, output {}x{}, internal {}x{}; GPU memory {:.1f} MB allocated (material "
                     "textures {:.1f} MB, IBL {:.1f} MB)",
@@ -419,10 +444,14 @@ bool Renderer::create_render_targets(std::uint32_t output_width, std::uint32_t o
     settings_.render_scale = std::clamp(settings_.render_scale, kMinRenderScale, 1.0f);
     applied_scale_ = settings_.render_scale;
     upscale_scale_ = settings_.render_scale;
+    settings_.taa_render_scale = std::clamp(settings_.taa_render_scale, kMinTaaScale, 1.0f);
+    applied_taa_scale_ = settings_.taa_render_scale;
     aa_mode_ = resolve_aa_mode(settings_.anti_aliasing);
 
     auto set_render_size = [&] {
-        render_scale_ = aa_mode_ == AaMode::Upscaler ? upscale_scale_ : 1.0f;
+        render_scale_ = aa_mode_ == AaMode::Upscaler ? upscale_scale_
+                        : aa_mode_ == AaMode::Taa    ? settings_.taa_render_scale
+                                                     : 1.0f;
         render_width_ = std::max(1u, static_cast<std::uint32_t>(std::lround(output_width * render_scale_)));
         render_height_ = std::max(1u, static_cast<std::uint32_t>(std::lround(output_height * render_scale_)));
     };
@@ -464,7 +493,8 @@ bool Renderer::create_render_targets(std::uint32_t output_width, std::uint32_t o
     bool ok = true;
     if (aa_mode_ == AaMode::Taa) {
         for (auto& t : taa_history_) {
-            t = make(render_width_, render_height_, hdr_format_, U::RenderTarget | U::Sampled, "TAA history");
+            // At the output resolution: TAA upsamples when the render scale is below 1.
+            t = make(output_width_, output_height_, hdr_format_, U::RenderTarget | U::Sampled, "TAA history");
             ok = ok && t.valid();
         }
     }
@@ -477,8 +507,8 @@ bool Renderer::create_render_targets(std::uint32_t output_width, std::uint32_t o
         exposure_texture_ = make(1, 1, rhi::Format::R16Float, U::RenderTarget | U::Sampled, "Exposure");
         ok = ok && exposure_texture_.valid();
     }
-    resolved_width_ = aa_mode_ == AaMode::Upscaler ? output_width_ : render_width_;
-    resolved_height_ = aa_mode_ == AaMode::Upscaler ? output_height_ : render_height_;
+    resolved_width_ = aa_mode_ != AaMode::Off ? output_width_ : render_width_;
+    resolved_height_ = aa_mode_ != AaMode::Off ? output_height_ : render_height_;
 
     // Bloom chain from half the resolved resolution down to ~1/64 (a graph transient).
     const std::uint32_t bw = std::max(1u, resolved_width_ / 2), bh = std::max(1u, resolved_height_ / 2);
@@ -499,7 +529,14 @@ bool Renderer::create_render_targets(std::uint32_t output_width, std::uint32_t o
     char label[64];
     switch (aa_mode_) {
         case AaMode::Off: std::snprintf(label, sizeof(label), "no anti-aliasing"); break;
-        case AaMode::Taa: std::snprintf(label, sizeof(label), "TAA"); break;
+        case AaMode::Taa:
+            if (render_width_ == output_width_) {
+                std::snprintf(label, sizeof(label), "TAA");
+            } else {
+                std::snprintf(label, sizeof(label), "TAA upsampling x%.2f",
+                              static_cast<double>(output_width_) / static_cast<double>(render_width_));
+            }
+            break;
         case AaMode::Upscaler:
             std::snprintf(label, sizeof(label), "%s x%.2f",
                           device_->temporal_upscaler() == rhi::UpscalerKind::MetalFXTemporal ? "MetalFX temporal"
@@ -701,6 +738,8 @@ bool Renderer::create_pipelines() {
                exposure_pipeline_) &&
          ok;
     ok = r.add(*device_, fullscreen(taa, "fragmentMain", hdr_format_, "TAA"), taa_pipeline_) && ok;
+    ok = r.add(*device_, fullscreen(taa, "fragmentUpsample", hdr_format_, "TAA upsampling"), taa_upsample_pipeline_) &&
+         ok;
     ok = r.add(*device_, fullscreen(bloom, "fragmentDownsample", bloom_format_, "Bloom downsample"),
                bloom_down_pipeline_) &&
          ok;
@@ -1231,6 +1270,8 @@ void Renderer::commit_scene_upload() {
     ENGINE_PROFILE_FUNCTION();
     SceneUpload& u = upload_;
     if (!u.active) return;
+    // The swap and the frames after it are not steady state: no present-rate decisions.
+    present_pacer_.hold(std::chrono::duration<double>(std::chrono::steady_clock::now() - present_clock_start_).count());
     if (u.has_env && !u.env.ready()) {
         ENGINE_LOG_ERROR("commit_scene_upload before the upload finished; ignored");
         return;
@@ -1644,6 +1685,12 @@ void Renderer::update_pass_timings() {
 }
 
 GpuTimeSummary Renderer::take_gpu_summary() {
+    if (gpu_busy_frames_ > 0) {
+        ENGINE_LOG_DEBUG("GPU busy (cost per frame without overlap): avg {:.2f} ms ({} frames)",
+                         gpu_busy_sum_ms_ / gpu_busy_frames_, gpu_busy_frames_);
+    }
+    gpu_busy_sum_ms_ = 0.0;
+    gpu_busy_frames_ = 0;
     if (pass_frames_ > 0) {
         const double n = pass_frames_;
         ENGINE_LOG_DEBUG("GPU passes (avg of {} frames): shadows {:.2f}, depth {:.2f}, SSAO {:.2f}, forward {:.2f}, "
@@ -1684,7 +1731,7 @@ void Renderer::update_frame_data(float aspect) {
     jitter_pixels_ = glm::vec2(0.0f);
     if (aa_mode_ != AaMode::Off) {
         const std::uint32_t phases =
-            aa_mode_ == AaMode::Upscaler ? jitter_phase_count(1.0f / render_scale_) : jitter_phase_count(1.0f);
+            jitter_phase_count(1.0f / render_scale_);  // 8 at native resolution
         jitter_pixels_ = halton_jitter(frame_counter_, phases);
     }
     f.proj = jitter_projection(unjittered_proj_, jitter_pixels_, render_width_, render_height_);
@@ -1762,7 +1809,11 @@ void Renderer::update_frame_data(float aspect) {
         f.lights[i].color *= light_scale_;  // candela -> environment units (calibrate_scene)
     }
     frustum_planes_ = frustum_planes(unjittered_view_proj);
-    f.ssr_params = glm::vec4(graph_built_.ssr ? 1.0f : 0.0f, graph_built_.contact ? 1.0f : 0.0f, 0.0f, 0.0f);
+    // Material textures: a negative mip bias of log2(render scale) when rendering below the
+    // output resolution, so the temporal resolve rebuilds texture detail at the output's
+    // density instead of a blurrier mip (0 at native resolution).
+    const float mip_bias = render_scale_ < 0.999f ? std::log2(render_scale_) : 0.0f;
+    f.ssr_params = glm::vec4(graph_built_.ssr ? 1.0f : 0.0f, graph_built_.contact ? 1.0f : 0.0f, mip_bias, 0.0f);
     f.fog_params = glm::vec4(0.0f);
     if (graph_built_.fog) {
         const float near = VolumetricFog::kNear, far = std::max(settings_.fog_range, 1.0f);
@@ -1923,6 +1974,13 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
         ++gpu_frames_;
     }
     ENGINE_PROFILE_PLOT("GPU frame ms", gpu_ms);
+    const double gpu_busy_ms = device_->last_gpu_frame_busy_ms();
+    ENGINE_PROFILE_PLOT("GPU busy ms", gpu_busy_ms);
+    if (gpu_busy_ms >= 0.0) {
+        gpu_busy_sum_ms_ += gpu_busy_ms;
+        ++gpu_busy_frames_;
+    }
+    update_present_rate(gpu_busy_ms);
     update_pass_timings();
     uniforms_.begin_frame(device_->frame_index());
     instance_ring_.begin_frame(device_->frame_index());
@@ -1935,7 +1993,7 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
 
     const std::uint32_t width = device_->swapchain_width(), height = device_->swapchain_height();
     if (width != output_width_ || height != output_height_ || settings_.anti_aliasing != applied_aa_ ||
-        settings_.render_scale != applied_scale_) {
+        settings_.render_scale != applied_scale_ || settings_.taa_render_scale != applied_taa_scale_) {
         // Window resized or anti-aliasing changed in the overlay: not steady state, so
         // recreating targets and the upscaler (allocating) here is acceptable.
         create_render_targets(width, height);
@@ -1967,6 +2025,80 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
     }
     cmd.barrier(backbuffer, rhi::ResourceState::RenderTarget, rhi::ResourceState::Present);
     device_->end_frame();
+}
+
+double Renderer::present_period_seconds() const {
+    return window_ != nullptr && vsync_ ? present_pacer_.period_seconds() : 0.0;
+}
+
+void Renderer::update_present_rate(double gpu_ms) {
+    if (window_ == nullptr || !vsync_) {
+        overlay_info_.present = vsync_ ? "" : "uncapped (vsync off)";
+        return;
+    }
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - present_clock_start_).count();
+    const auto mode = static_cast<PresentRateMode>(std::clamp(settings_.present_rate, 0, 2));
+    const double fixed_hz = std::max(static_cast<double>(settings_.present_fixed_hz), 1.0);
+    bool apply = !present_applied_;  // first call (init)
+    present_applied_ = true;
+    // The display can change (the window moved to another screen): check about once a second.
+    if (frames_rendered_ >= present_refresh_check_ + 60 || apply) {
+        present_refresh_check_ = frames_rendered_;
+        const double hz = window_->refresh_rate() > 0.0f ? window_->refresh_rate() : 60.0;
+        if (std::abs(hz - present_pacer_.refresh_hz()) > 0.5 || apply) {
+            present_pacer_.reset(hz, now);
+            apply = true;
+        }
+    }
+    if (mode != applied_present_mode_ || fixed_hz != applied_present_fixed_hz_ || apply) {
+        PresentPacerConfig c = present_pacer_.config();
+        c.mode = mode;
+        c.fixed_hz = fixed_hz;
+        present_pacer_.set_config(c, now);
+        applied_present_mode_ = mode;
+        applied_present_fixed_hz_ = fixed_hz;
+        apply = true;
+    }
+    const std::uint32_t before = present_pacer_.interval();
+    const PresentPacerEvent event = present_pacer_.update(gpu_ms, now);
+    if (!apply && event == PresentPacerEvent::None) return;
+    const std::uint32_t interval = present_pacer_.interval();
+    const double refresh = present_pacer_.refresh_hz();
+    // Half a refresh period of slack: the drawable goes up at the first vertical blank at
+    // least (interval - 0.5) periods after the previous one, i.e. exactly `interval` later.
+    device_->set_present_min_duration(interval > 1 ? (interval - 0.5) / refresh : 0.0);
+    const char* kind = mode == PresentRateMode::Auto ? "auto" : mode == PresentRateMode::Fixed ? "fixed" : "every refresh";
+    std::snprintf(present_label_, sizeof(present_label_), "%.0f Hz (%s, %.0f Hz display)", present_pacer_.present_hz(),
+                  kind, refresh);
+    overlay_info_.present = present_label_;
+    switch (event) {
+        case PresentPacerEvent::Dropped:
+            ENGINE_LOG_INFO("Present rate: {:.0f} -> {:.0f} Hz (GPU {:.2f} ms, budget {:.2f} ms missed too often; next "
+                            "try at the faster rate in {:.0f} s)",
+                            refresh / before, present_pacer_.present_hz(), gpu_ms, 1000.0 * before / refresh,
+                            present_pacer_.probe_delay());
+            break;
+        case PresentPacerEvent::Raised:
+            ENGINE_LOG_INFO("Present rate: {:.0f} -> {:.0f} Hz (GPU time fits the faster rate)", refresh / before,
+                            present_pacer_.present_hz());
+            break;
+        case PresentPacerEvent::ProbeStarted:
+            ENGINE_LOG_INFO("Present rate: trying {:.0f} Hz (from {:.0f} Hz)", present_pacer_.present_hz(),
+                            refresh / before);
+            break;
+        case PresentPacerEvent::ProbeFailed:
+            ENGINE_LOG_INFO("Present rate: {:.0f} Hz does not hold (GPU {:.2f} ms); back to {:.0f} Hz, next try in "
+                            "{:.0f} s",
+                            refresh / before, gpu_ms, present_pacer_.present_hz(), present_pacer_.probe_delay());
+            break;
+        case PresentPacerEvent::ProbePassed:
+            ENGINE_LOG_INFO("Present rate: {:.0f} Hz holds", present_pacer_.present_hz());
+            break;
+        case PresentPacerEvent::None:
+            ENGINE_LOG_INFO("Present rate: {} ({} refresh{} per frame)", static_cast<const char*>(present_label_), interval,
+                            interval > 1 ? "es" : "");
+            break;
+    }
 }
 
 void Renderer::idle_hidden_frame() {

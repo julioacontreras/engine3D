@@ -328,12 +328,27 @@ public:
     // Submits the frame's commands and presents the acquired swapchain texture.
     virtual void end_frame() = 0;
 
+    // Minimum time between the presentation of the previous frame and this one, in seconds,
+    // for frames presented from now on; 0 = the next vertical blank (plain vsync). Set it to
+    // a multiple of the refresh period (minus a little slack) to present at a steady divisor
+    // of the display rate, e.g. 60 Hz on a 120 Hz display (README "Present rate"). Ignored
+    // without vsync and offscreen. Metal: presentDrawable:afterMinimumDuration:. Vulkan:
+    // VK_EXT_present_timing / VK_GOOGLE_display_timing where available, otherwise CPU-side
+    // pacing before vkQueuePresentKHR (FIFO).
+    virtual void set_present_min_duration(double seconds) = 0;
+
     // Blocks until all submitted GPU work has finished (load time, readback, shutdown).
     virtual void wait_idle() = 0;
 
     // GPU execution time of the most recent completed frame in milliseconds, or a negative
     // value if not known yet.
     virtual double last_gpu_frame_ms() const = 0;
+    // GPU cost of that frame without the overlap with the previous one: the smaller of its
+    // duration and the time between the previous frame's end and its end. When the GPU is
+    // behind, consecutive frames overlap and the duration overstates the cost (headless
+    // Sponza: 10.3 ms duration, 7.35 ms per frame); this is what a present-rate decision
+    // needs. Negative if not known yet. Vulkan: the same from the frame's timestamp queries.
+    virtual double last_gpu_frame_busy_ms() const = 0;
 
     // Per-pass GPU times (ms) of the most recent completed frame, indexed by timing slot;
     // negative for slots that frame did not time. Times are exclusive: passes overlap on

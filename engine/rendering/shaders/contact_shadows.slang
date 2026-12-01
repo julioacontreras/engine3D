@@ -68,18 +68,23 @@ void contactShadowMain(uint3 id : SV_DispatchThreadID)
     // Start one step out (plus the self-shadowing bias that grows with distance).
     float bias = 0.002 + originDistance * 0.0005;
     float occlusion = 0.0;
+    // The ray is a line in homogeneous clip space too, so step there (no matrix per step).
+    // The depth buffer's view distance depends on the device depth only (rows 2 and 3 of
+    // the projection; the jitter is in rows 0 and 1): d = (P23 - z P33) / (P22 - z P32).
+    float4 clipOrigin = mul(frame.viewProj, float4(origin, 1.0));
+    float4 clipStep = mul(frame.viewProj, float4(L, 0.0)) * stepLength;
+    float4 pz = frame.proj[2];
+    float4 pw = frame.proj[3];
     for (uint i = 0u; i < steps; ++i)
     {
-        float t = (float(i) + jitter + 0.5) * stepLength;
-        float3 p = origin + L * t;
-        float4 clip = mul(frame.viewProj, float4(p, 1.0));
+        float4 clip = clipOrigin + clipStep * (float(i) + jitter + 0.5);
         if (clip.w <= 1e-4) break;
         float2 suv = float2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
         if (any(suv < 0.0) || any(suv > 1.0)) break;
         float sceneDepth = depthTexture.Load(int3(int2(suv * size), 0));
         if (sceneDepth <= 0.0) continue;  // sky
         float sampleDistance = clip.w;  // view distance of the ray sample (perspective w)
-        float sceneDistance = viewDistance(worldPosition(suv, sceneDepth));
+        float sceneDistance = (pz.w - sceneDepth * pw.w) / (pz.z - sceneDepth * pw.z);
         float delta = sampleDistance - sceneDistance;  // > 0: the depth buffer is in front
         if (delta > bias && delta < contact.params.y)
         {

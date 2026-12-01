@@ -66,6 +66,7 @@ struct OverlayInfo {
     const char* texture_format = "";  // GPU format KTX2/Basis textures are transcoded to
     const char* anti_aliasing = "";   // e.g. "MetalFX x1.49" or "TAA"
     const char* camera = "";          // which camera drives the view
+    const char* present = "";         // present rate, e.g. "120 Hz" or "60 Hz (auto, 120 Hz display)"
     double gpu_memory_mb = 0.0;       // Device::allocated_memory_bytes()
     double texture_memory_mb = 0.0;   // material textures
     // Particles (Phase 6c): GPU counts are 2-3 frames old.
@@ -87,6 +88,7 @@ struct RenderSettings {
     AntiAliasing anti_aliasing = AntiAliasing::Auto;
     bool upscaler_available = false;  // set by the renderer: the device has a temporal upscaler
     float render_scale = 0.67f;     // internal / output resolution with the upscaler
+    float taa_render_scale = 1.0f;  // internal / output resolution with TAA (< 1: TAA upsamples)
     float sharpen = 0.2f;           // contrast-limited sharpening after TAA / upscaling
     float taa_min_weight = 0.06f;   // current-frame weight when still
     float taa_max_weight = 0.25f;   // current-frame weight when moving fast or disoccluded
@@ -138,6 +140,9 @@ struct RenderSettings {
     bool ssr = true;
     float ssr_max_roughness = 0.8f;  // rougher surfaces keep the IBL only (Sponza's floor is ~0.7)
     float ssr_intensity = 1.0f;
+    // Present rate with vsync (README "Present rate"): 0 auto, 1 every refresh, 2 fixed.
+    int present_rate = 0;
+    float present_fixed_hz = 60.0f;
     float ssr_thickness = 0.25f;     // m assumed behind a depth sample
     // Physics view (U) lines: on top of everything (default), or depth-tested against the
     // scene with hidden parts faded.

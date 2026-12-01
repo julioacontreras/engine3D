@@ -420,6 +420,8 @@ public:
     void end_frame() override;
     void wait_idle() override;
     double last_gpu_frame_ms() const override { return last_gpu_ms_; }
+    double last_gpu_frame_busy_ms() const override { return last_gpu_busy_ms_; }
+    void set_present_min_duration(double seconds) override { present_min_duration_ = std::max(seconds, 0.0); }
     bool read_pass_timings(std::span<double, kMaxTimedPasses> out_ms) const override {
         for (std::size_t i = 0; i < kMaxTimedPasses; ++i) out_ms[i] = pass_ms_[i];
         return timing_supported_;
@@ -492,6 +494,7 @@ private:
     bool acquire_stop_ = false;
     id<CAMetalDrawable> acquired_ = nil;  // handed over by the thread
     std::chrono::steady_clock::time_point acquire_requested_at_{};
+    double present_min_duration_ = 0.0;  // set_present_min_duration (0 = next vsync)
     bool presenting_ = true;  // false while frames are skipped (for logging transitions)
     void acquire_loop();
     void stop_acquire_thread();
@@ -526,6 +529,8 @@ private:
     id<MTLCommandBuffer> current_cb_ = nil;
     bool in_frame_ = false;
     double last_gpu_ms_ = -1.0;
+    double last_gpu_busy_ms_ = -1.0;  // min(duration, end - previous frame's end)
+    double last_gpu_end_ = 0.0;       // GPUEndTime of the last frame read (s)
 
     // Pass timing
     void init_pass_timing();
@@ -1835,6 +1840,14 @@ void MetalDevice::resize_swapchain(std::uint32_t width, std::uint32_t height, fl
 void MetalDevice::read_frame_gpu_time(id<MTLCommandBuffer> cb) {
     if (cb.status == MTLCommandBufferStatusCompleted && cb.GPUEndTime > cb.GPUStartTime) {
         last_gpu_ms_ = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+        // Consecutive frames overlap on the GPU when it is behind (the next one starts before
+        // this one ends), which inflates the duration; the spacing of the end times is then
+        // the real cost per frame.
+        last_gpu_busy_ms_ = last_gpu_ms_;
+        if (last_gpu_end_ > 0.0 && cb.GPUEndTime > last_gpu_end_) {
+            last_gpu_busy_ms_ = std::min(last_gpu_ms_, (cb.GPUEndTime - last_gpu_end_) * 1000.0);
+        }
+        last_gpu_end_ = cb.GPUEndTime;
     } else if (cb.status == MTLCommandBufferStatusError) {
         ENGINE_LOG_ERROR("Metal: frame command buffer failed: {}",
                          cb.error != nil ? cb.error.localizedDescription.UTF8String : "unknown");
@@ -1998,7 +2011,13 @@ void MetalDevice::end_frame() {
         if (!in_frame_) return;
         cmd_.finish();
         timing_masks_[frame_index_] = timing_supported_ ? cmd_.timed_mask() : 0;
-        if (drawable_ != nil) [current_cb_ presentDrawable:drawable_];
+        if (drawable_ != nil) {
+            if (present_min_duration_ > 0.0 && layer_.displaySyncEnabled) {
+                [current_cb_ presentDrawable:drawable_ afterMinimumDuration:present_min_duration_];
+            } else {
+                [current_cb_ presentDrawable:drawable_];
+            }
+        }
         [current_cb_ encodeSignalEvent:frame_event_ value:frame_number_];
         [current_cb_ commit];
         frame_cbs_[frame_index_] = current_cb_;

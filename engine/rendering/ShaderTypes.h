@@ -42,7 +42,8 @@ struct FrameData {
     glm::vec4 ao_params;      // x SSAO on, y strength, zw AO texture size
     glm::vec4 fog_params;     // x volumetric fog on, y first slice depth, z last, w 1 / log(z / y)
     glm::vec4 fog_grid;       // xyz froxel grid size
-    glm::vec4 ssr_params;     // x SSR on, y contact shadows on (t12 of the forward pass is valid)
+    glm::vec4 ssr_params;     // x SSR on, y contact shadows on (t12 of the forward pass is valid),
+                              // z material texture mip bias (log2 of the render scale), w unused
     Light lights[kMaxLights];
 };
 
@@ -83,6 +84,7 @@ struct TaaParams {
     glm::vec4 jitter;   // xy this frame's jitter in pixels (x right, y down), z history valid, w min current weight
     glm::vec4 size;     // xy render size, zw 1 / render size
     glm::vec4 params;   // x max current weight, y clip gamma, z anti-flicker strength, w exposure
+    glm::vec4 output;   // xy output (history) size, zw 1 / output size; = size at native resolution
 };
 
 struct BloomParams {

@@ -222,6 +222,92 @@ remove sky light that leaked into the IBL under the arcades; the metal embroider
 the bottle get sharp ones), intensity 1, thickness 0.25 m. Overlay: toggle and sliders.
 `ENGINE_SSR=0|1`, `ENGINE_SSR_MAX_ROUGHNESS=x`.
 
+## Present rate (2026-12-01)
+
+`PresentPacer.h` (pure, unit tested in `tests/rendering/PresentPacerTests.cpp`) picks how many
+display refreshes each frame is shown for; `Renderer::update_present_rate()` feeds it once per
+frame and applies the result with `Device::set_present_min_duration((interval - 0.5) / refresh)`
+(Metal: `presentDrawable:afterMinimumDuration:`; half a period of slack so the drawable goes up
+at exactly the `interval`-th vertical blank). Why: with vsync a GPU that needs a little more
+than one period shows frames for 1 and 2 refreshes in an irregular mix (8.3 / 16.7 ms at
+120 Hz); a steady 60 Hz looks smoother.
+
+- **Input**: `Device::last_gpu_frame_busy_ms()`, the smaller of a frame's GPU duration and the
+  time between the previous frame's end and its end. When the GPU is behind, consecutive
+  command buffers overlap and the plain duration overstates the cost (headless effects scene:
+  duration 10.3 ms, cost per frame 7.35 ms).
+- **Drop** (interval + 1) when 6 of the last 60 frames cost more than interval x period.
+- **Raise** directly when a full window fits 0.75 x the faster budget (2 frames allowed over),
+  at least 2 s after the last change. GPU clocks drop when the GPU has slack: in a quiet-window
+  run at 60 Hz the passes took ~40% longer than at full rate (SSAO 1.94 vs 1.31 ms, forward
+  2.71 vs 1.97), so the cost measured at a lower rate overstates the cost at the full rate.
+  Hence also:
+- **Probe**: after 5 s at the lower rate, try the faster one; the first 30 frames are ignored
+  (clocks ramp up), then a window of 60 frames is judged like a drop. A failed probe returns
+  to the lower rate and doubles the delay (5, 10, 20, 40, 60 s max); the delay resets only
+  after 30 s at the faster rate, so a scene on the edge settles at the lower rate with rare
+  probes instead of flipping. A failing probe shows up to ~0.75 s of irregular frames.
+- **Grace**: 1.5 s ignored after start and after each scene swap (`hold()`).
+- **Floor**: auto never presents below 55 Hz (60 Hz displays: never reduces; 120 Hz: 60;
+  240 Hz: 120, 80, 60 in steps).
+- Transitions are logged ("Present rate: 120 -> 60 Hz ...", "trying 120 Hz", "does not
+  hold", "holds"); the stats overlay shows the current rate, the settings window has a
+  "Present rate" combo.
+
+Settings: `RendererDesc::present_rate` (`PresentRateMode::Auto` default, `Display` = every
+refresh, the old behaviour, `Fixed` = the display rate divided down to at most
+`present_fixed_hz`, default 60), `ENGINE_PRESENT_RATE=auto|display|<Hz>`. Inactive headless
+and without vsync. `Renderer::present_period_seconds()` gives the expected present period
+(interval / refresh) for game time. Vulkan (planned): `VK_EXT_present_timing` /
+`VK_GOOGLE_display_timing` where available, else CPU-side pacing before `vkQueuePresentKHR`.
+
+Not verified on screen: frames of a quiet background window are never presented, and test
+runs are headless now, so the actual on-screen cadence (steady 16.7 ms at 60 Hz, how a probe
+looks) needs a play session in a visible window.
+
+## Reference measurements (2026-12-01: present rate, TAA upsampling, contact shadows)
+
+examples/effects (Sponza + particles), Release, 2560x1440 output, **headless** (nothing paces
+frames, so the frame interval is the GPU's throughput), 1200-1500 frames, medians of the
+per-second averages after the first 2 s, 2 runs each (spread within 0.05 ms unless noted;
+machine load average 1.4-8). "Cost" = frame interval; per-pass numbers are the engine's pass
+timers, which overlap when the GPU is behind (shadows, the first pass of a frame, absorbs
+the previous frame's tail: 3.6 ms with SSR on, 0.6 ms with SSR off).
+
+| Configuration | Cost per frame | shadows | SSAO | forward | TAA | SSR | contact | particles |
+|---|---|---|---|---|---|---|---|---|
+| Before (build of 42490f4), native TAA | 9.85-10.04 | 3.60 | 1.30 | 1.96 | 1.21 | 2.10 | 1.33 | 0.52 |
+| After, native TAA (image identical: mean diff 0.001) | 9.53-9.66 | 3.62 | 1.31 | 1.97 | 1.23 | 2.11 | 0.93 | 0.52 |
+| After, TAA upsampling 0.85 | 7.81 | 3.42 | 0.92 | 1.49 | 1.31 | 1.57 | 0.69 | 0.43 |
+| After, TAA upsampling 0.80 | 7.30-7.36 | 3.34 | 0.81 | 1.35 | 1.31 | 1.41 | 0.62 | 0.44 |
+| After, TAA upsampling 0.75 | 6.82 | 3.28 | 0.71 | 1.22 | 1.31 | 1.25 | 0.56 | 0.37 |
+| MetalFX 0.75 (for comparison) | 9.56 | 1.28 | 0.69 | 1.15 | 4.33 (upscale) | 1.09 | 0.75 | 0.29 |
+
+Marginal costs at native resolution (headless, feature off vs on, before this change): SSR
+1.9 ms (of which ~0.95 ms tracing, the rest the forward pass's two extra targets, Hi-Z,
+temporal and composite), SSAO 1.4 ms, contact shadows 1.24 ms (now ~0.9).
+
+- **Contact shadows**: the ray now steps in homogeneous clip space and linearizes the depth
+  buffer with two projection rows instead of three 4x4 transforms per step (same result up
+  to float rounding; final image identical). -0.4 ms.
+- **TAA upsampling** quality (static camera, 120 frames, against native): mean difference
+  0.64 / 0.76 / 0.88 levels at 0.85 / 0.80 / 0.75, p99 9 / 11 / 12. Zoomed crops (chains,
+  ivy, banners, floor, distant arches) at 2x: 0.85 and 0.80 not distinguishable from native
+  when still or in the slow orbit of `ENGINE_CAMERA_MOTION=1`; 0.75 shows slightly blockier
+  ivy in motion. Fast motion was not compared.
+- **Default kept at native (taa_render_scale 1)**: the plan's target is 60 fps at 1440p
+  internal resolution, which native TAA meets (9.6 ms), and with the auto present rate the
+  heavy scene now runs at a steady 60 Hz instead of an irregular 120 Hz. A game that wants
+  120 Hz on this scene sets the TAA render scale to 0.8 (7.3 ms, 12% under the 8.33 ms
+  period). 0.85 (7.8 ms) leaves too little room for the window server's compositing and
+  frame-to-frame variation.
+- Present rate in a quiet window (before test runs became headless only; frames not shown
+  on screen): with auto, native drops to 60 Hz 0.7 s after start, and probes at 5 / 10 / 20 /
+  40 s fail as expected. With scale 0.8 the probes also failed. That was with the plain GPU
+  duration as input, which overlap inflates to 10-14 ms; the input is now the busy time
+  (headless: 7.36 ms at 0.8, matching the 7.30 ms interval). Whether 0.8 holds 120 Hz with
+  that input needs a visible window.
+
 ## Pacing at startup
 
 Reported: in the first frames after the window appears, frame 5-7 waits 20-30 ms in
@@ -637,6 +723,19 @@ Measured with a static camera on chains, ivy and banner edges (frames 240 vs 241
 mean change 0.07 of 255, 0.007% of pixels change by more than 8 (MetalFX: 0.25 / 0.003%).
 While panning, no trails behind the chain, lamp, ivy or pillar edges.
 
+**TAA upsampling (render scale below 1).** `RendererDesc::taa_render_scale` / overlay "Render
+scale" in TAA mode / `ENGINE_TAA_SCALE` (0.5-1, default 1 = native). Below 1 every pass up to
+TAA runs at the scaled internal resolution and TAA writes its history at the output resolution
+(entry point `fragmentUpsample`; the native entry point `fragmentMain` keeps the plain TAA
+arithmetic, so native output and cost are unchanged). Per output pixel: the input texel that
+contains it and its 3x3 neighbourhood, the same Gaussian weights but on the distance from each
+jittered sample to the output pixel center measured in output pixels, the history at output
+resolution, and the current-frame weight multiplied by the weight of the nearest sample (an
+output pixel far from every sample this frame keeps more history). The jitter cycle grows to
+8 x ratio^2 (as for MetalFX), and material textures get a mip bias of log2(scale) (FrameData
+`ssrParams.z`, `SampleBias` in `pbr.slang`, prepass included), so texture detail is rebuilt at
+the output density.
+
 ## Temporal upscaling (MetalFX now, FSR later)
 
 The RHI has one object for it: `rhi::UpscalerHandle` from `Device::create_upscaler(desc)`
@@ -711,6 +810,7 @@ judge ghosting), `ENGINE_VSYNC=0` (uncapped: see measurements), `ENGINE_SHADER_S
 Phase 6a: `ENGINE_SSR=0|1`, `ENGINE_SSR_MAX_ROUGHNESS=x`, `ENGINE_FOG=0|1`,
 `ENGINE_FOG_DENSITY=x`, `ENGINE_RG_ALIAS=0|1`, `ENGINE_PHYSICS_VIEW=1` (read by GameSession),
 `ENGINE_FRAMES_IN_FLIGHT=1..3`, `ENGINE_WARMUP_FRAMES=n`.
+2026-12-01: `ENGINE_PRESENT_RATE=auto|display|<Hz>`, `ENGINE_TAA_SCALE=0.5..1` (TAA upsampling).
 
 ## Reference measurements (Phase 3a)
 
@@ -1249,6 +1349,8 @@ Causes found:
    passes), or the renderer must present at a steady 60 Hz when the GPU cannot hold the
    display rate (`presentDrawable:afterMinimumDuration:`; Vulkan: present timing or
    CPU-side pacing). The second option can only be verified in a visible window.
+   Addressed 2026-12-01: see "Present rate" (steady divisor rate) and "TAA upsampling"
+   (`taa_render_scale` 0.8 fits 120 Hz).
 5. **Main-thread stalls outside the engine's control.** Zones that normally take 0.3-1 ms
    (culling, particle update, UI build) took 11-25 ms, with no engine thread busy at the
    time. Thread CPU time against wall time over the record phase: 1-2.5 ms of CPU in 4-18 ms
