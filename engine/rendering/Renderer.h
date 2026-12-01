@@ -51,6 +51,7 @@
 #include "rendering/ShaderTypes.h"
 #include "rendering/ShaderHotReload.h"
 #include "rendering/ShadowCascades.h"
+#include "rendering/TerrainRenderer.h"
 #include "rendering/Skinning.h"
 #include "rendering/UniformRing.h"
 #include "rendering/UploadQueue.h"
@@ -408,6 +409,7 @@ private:
         bool particles = false;           // particle simulation and draw passes
         bool particle_distortion = false;  // scene color copy for the heat haze
         bool particle_occlusion = false;   // top-down occlusion map pass
+        bool terrain = false;              // terrain culling pass and draws (README "Terrain")
         friend bool operator==(const GraphKey&, const GraphKey&) = default;
     };
     GraphKey graph_key() const;
@@ -712,6 +714,9 @@ private:
     std::uint32_t light_count_ = 0;
     bool warned_lights_ = false;
 
+    // ---- Terrain (Phase 9a; README "Terrain", TerrainRenderer.h) ---------------------------------
+    TerrainRenderer terrain_;
+
     // ---- Particles (Phase 6c; README "Particles", RendererParticles.cpp) -----------------------
     ParticleSystem particles_;
     float particle_time_ = 0.0f;
@@ -746,9 +751,11 @@ private:
     static constexpr std::uint32_t kTimingParticleSim = kShadowCascades + 12;   // simulation (all dispatches)
     static constexpr std::uint32_t kTimingParticleDraw = kShadowCascades + 13;  // copy + draws
     static constexpr std::uint32_t kTimingSkinning = kShadowCascades + 14;  // CPU culling only (else in Cull1)
+    static constexpr std::uint32_t kTimingTerrainCull = kShadowCascades + 15;  // terrain node culling (compute)
     // shadows, depth, SSAO, forward, resolve, bloom, output, volumetrics (sky-view LUT + fog), SSR,
-    // culling (GPU culling + Hi-Z), contact shadows, particle simulation, particle draws, skinning
-    static constexpr std::size_t kPassGroups = 14;
+    // culling (GPU culling + Hi-Z), contact shadows, particle simulation, particle draws, skinning,
+    // terrain culling
+    static constexpr std::size_t kPassGroups = 15;
     std::array<double, kPassGroups> pass_sum_ms_{};
     std::uint32_t pass_frames_ = 0;
     std::array<float, kPassGroups> pass_smoothed_ms_{};  // overlay: moving average (~0.5 s)

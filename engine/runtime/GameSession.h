@@ -62,6 +62,7 @@
 #include "physics/DebugLines.h"
 #include "platform/FileWatcher.h"
 #include "rendering/RenderWorld.h"
+#include "runtime/SceneTerrain.h"
 #include "scene/Scene.h"
 #include "scripting/ScriptHost.h"
 
@@ -150,6 +151,8 @@ public:
     const PropertyValue& scene_data() const { return scene_data_; }
     ScenePhysics* physics() { return physics_.get(); }  // null before the first scene starts
     SceneAnimation& animation() { return animation_; }
+    // The running scene's terrain (heights, physics shape); null when it has none.
+    const SceneTerrain::Build* terrain() const { return terrain_.active(); }
 
     // Physics debug view (U): wireframes of the bodies near the camera, rebuilt every
     // update while it is on; empty while it is off.
@@ -234,6 +237,7 @@ private:
     bool reload_scene_ = false;
 
     CollisionMeshCache collision_meshes_;  // shared across scenes
+    SceneTerrain terrain_;                 // the terrain's heights and physics height field (Phase 9a)
     std::unique_ptr<ScenePhysics> physics_;
     SceneAnimation animation_;
     mutable anim::SkinningFrame skinning_;  // filled by build_render_world()

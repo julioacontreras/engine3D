@@ -304,6 +304,16 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
     if (!fog_volume_.init(*device_, pipelines_)) return false;
     if (!ssr_.init(*device_, pipelines_, hdr_format_)) return false;
     {
+        TerrainRenderer::Formats tf;
+        tf.hdr = hdr_format_;
+        tf.motion = motion_format_;
+        tf.depth = depth_format_;
+        tf.shadow = shadow_format_;
+        tf.ssr_normal = ScreenSpaceReflections::kNormalFormat;
+        tf.ssr_reflection = ScreenSpaceReflections::kReflectionFormat;
+        if (!terrain_.init(*device_, pipelines_, tf)) return false;
+    }
+    {
         // Particles (README "Particles"): pool, pipelines and built-in textures, all at init.
         std::uint32_t pool = ParticleSystem::kDefaultPoolSize;
         if (const char* p = std::getenv("ENGINE_PARTICLE_POOL"); p != nullptr) {
@@ -389,6 +399,7 @@ void Renderer::shutdown() {
     atmosphere_.shutdown(*device_);
     fog_volume_.shutdown(*device_);
     ssr_.shutdown(*device_);
+    terrain_.shutdown(*device_);
     particles_.shutdown(*device_);
     occlusion_entry_ring_.shutdown(*device_);
     ibl_.destroy(*device_);
@@ -1211,6 +1222,9 @@ void Renderer::begin_scene_upload(const SceneRenderAssets& assets) {
         u.has_env = false;
     }
 
+    // Terrain: new heights are generated (or copied) on the background queue in bands.
+    terrain_.begin_upload(*device_, uploads_, assets.terrain, next_owner_++);
+
     // Procedural sky: its first IBL is built during the upload (the commit waits for it).
     atmosphere_upload_ = env.sky == RenderSky::Atmosphere;
     if (atmosphere_upload_ && !atmosphere_.ibl_building()) {
@@ -1289,6 +1303,10 @@ bool Renderer::advance_scene_upload(bool blocking) {
         const double gpu_ms = std::clamp(headroom, kIblMinGpuMs, kIblMaxGpuMs);
         atmosphere_.record_ibl(uploads_, ibl_, blocking ? 1e15 : gpu_ms / kIblMsPerSample);
     }
+    if (terrain_.upload_pending()) {
+        const double headroom = smoothed_interval_ms_ - smoothed_gpu_ms_ - kIblMarginMs;
+        terrain_.record_upload(uploads_, blocking ? -1.0 : std::clamp(headroom, kIblMinGpuMs, kIblMaxGpuMs));
+    }
     uploads_.submit();
     if (blocking && atmosphere_.ibl_building()) uploads_.wait();
     atmosphere_.finish_ibl(*device_, uploads_.idle(), frames_rendered_);
@@ -1302,6 +1320,7 @@ bool Renderer::advance_scene_upload(bool blocking) {
     }
     if (u.has_env && !u.env.recorded()) return false;
     if (atmosphere_upload_ && (atmosphere_.ibl_building() || atmosphere_.active_ibl() == nullptr)) return false;
+    if (terrain_.upload_pending()) return false;
     if (!uploads_.idle()) return false;
     if (u.has_env) u.env.finish(*device_);
     return true;
@@ -1416,6 +1435,7 @@ void Renderer::commit_scene_upload() {
         if (vertices > 0) reserve_skinning(vertices, matrices);
         warned_stale_skin_ = false;
     }
+    terrain_.commit(*device_, assets.terrain);
     // Particle effects: descriptions into the effect table (the built-in test effects too).
     particles_.set_effects(assets.effects);
     particles_.invalidate_occlusion();
@@ -1565,6 +1585,11 @@ void Renderer::resolve_instances(const RenderWorld& world) {
         bmax = have_bounds ? glm::max(bmax, box.max) : box.max;
         have_bounds = true;
         push_logged(instances_, fi, "instances");
+    }
+    if (glm::vec3 tmin, tmax; terrain_.world_bounds(tmin, tmax)) {
+        bmin = have_bounds ? glm::min(bmin, tmin) : tmin;
+        bmax = have_bounds ? glm::max(bmax, tmax) : tmax;
+        have_bounds = true;
     }
     if (have_bounds) {
         scene_min_ = bmin;
@@ -1750,12 +1775,12 @@ void Renderer::update_pass_timings() {
         shadows_valid ? shadows : -1.0, sum(ms[kTimingDepth], ms[kTimingDepth2]), ms[kTimingSsao], ms[kTimingForward],
         ms[kTimingResolve],             ms[kTimingBloom], ms[kTimingOutput], ms[kTimingVolumetrics],
         ms[kTimingSsr],                 sum(ms[kTimingCull1], ms[kTimingCull2]), ms[kTimingContact],
-        ms[kTimingParticleSim],         ms[kTimingParticleDraw], ms[kTimingSkinning]};
+        ms[kTimingParticleSim],         ms[kTimingParticleDraw], ms[kTimingSkinning], ms[kTimingTerrainCull]};
     const char* resolve = aa_mode_ == AaMode::Taa ? "TAA" : aa_mode_ == AaMode::Upscaler ? "upscale" : "resolve";
     const std::array<const char*, kPassGroups> names = {"shadows", "depth",       "SSAO", "forward",
                                                         resolve,   "bloom",       "output", "volumetrics",
                                                         "SSR",     "culling",     "contact",
-                                                        "particle sim", "particles", "skinning"};
+                                                        "particle sim", "particles", "skinning", "terrain cull"};
     // The overlay shows a moving average (single frames vary with the GPU's clock). A
     // negative value means the pass was not measured: Metal samples stage boundaries, so a
     // render pass without draws (an empty scene's depth prepass, empty shadow cascades)
@@ -1790,15 +1815,25 @@ GpuTimeSummary Renderer::take_gpu_summary() {
         const double n = pass_frames_;
         ENGINE_LOG_DEBUG("GPU passes (avg of {} frames): shadows {:.2f}, depth {:.2f}, SSAO {:.2f}, forward {:.2f}, "
                          "{} {:.2f}, bloom {:.2f}, output {:.2f}, volumetrics {:.2f}, SSR {:.2f}, culling {:.2f}, "
-                         "contact {:.2f}, particle sim {:.2f}, particles {:.2f}, skinning {:.3f} ms",
+                         "contact {:.2f}, particle sim {:.2f}, particles {:.2f}, skinning {:.3f}, terrain cull {:.3f} ms",
                          pass_frames_, pass_sum_ms_[0] / n, pass_sum_ms_[1] / n, pass_sum_ms_[2] / n,
                          pass_sum_ms_[3] / n, overlay_info_.pass_names[4], pass_sum_ms_[4] / n, pass_sum_ms_[5] / n,
                          pass_sum_ms_[6] / n, pass_sum_ms_[7] / n, pass_sum_ms_[8] / n, pass_sum_ms_[9] / n,
-                         pass_sum_ms_[10] / n, pass_sum_ms_[11] / n, pass_sum_ms_[12] / n, pass_sum_ms_[13] / n);
+                         pass_sum_ms_[10] / n, pass_sum_ms_[11] / n, pass_sum_ms_[12] / n, pass_sum_ms_[13] / n,
+                         pass_sum_ms_[14] / n);
         ENGINE_LOG_DEBUG("Draws (last frame, culling {}): main {} draws / {} instances / {} triangles, shadows {} draws "
                          "/ {} instances, {} cull objects",
                          overlay_info_.culling, overlay_info_.draws, overlay_info_.instances, overlay_info_.triangles,
                          overlay_info_.shadow_draws, overlay_info_.shadow_instances, overlay_info_.cull_objects);
+    }
+    if (terrain_.active()) {
+        ENGINE_LOG_DEBUG("Terrain: {} LOD nodes selected, {} in the view ({} triangles before culling); {:.1f} MB of "
+                         "terrain textures, GPU memory {:.1f} MB",
+                         terrain_.selected_nodes(), terrain_.visible_nodes(),
+                         static_cast<std::uint64_t>(terrain_.selected_nodes()) * terrain::kNodeCells *
+                             terrain::kNodeCells * 2,
+                         static_cast<double>(terrain_.gpu_bytes()) / (1024.0 * 1024.0),
+                         static_cast<double>(device_->allocated_memory_bytes()) / (1024.0 * 1024.0));
     }
     pass_sum_ms_ = {};
     pass_frames_ = 0;
@@ -1819,6 +1854,7 @@ GpuTimeSummary Renderer::take_gpu_summary() {
 void Renderer::update_frame_data(float aspect) {
     ENGINE_PROFILE_SCOPE("Frame data and cascades");
     gpu::FrameData& f = frame_;
+    const bool had_previous_view = have_prev_view_proj_;
     f.view = view_.view;
     unjittered_proj_ = perspective_reverse_z(view_.fov_y, aspect, view_.near_plane, view_.far_plane);
     // Jitter: Halton (2, 3); longer cycles when upscaling so each output pixel sees enough
@@ -1920,6 +1956,20 @@ void Renderer::update_frame_data(float aspect) {
     frame_alloc_ = uniforms_.push(f);
     for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
         shadow_allocs_[c] = uniforms_.push(gpu::ShadowPassData{cascades_.view_proj[c]});
+    }
+    {
+        // Terrain (README "Terrain"): LOD selection and this frame's culling data.
+        TerrainRenderer::FrameInputs ti;
+        ti.frame_index = warming_up_ ? 0u : device_->frame_index();
+        ti.camera = view_.position;
+        ti.planes = frustum_planes_;
+        ti.frustum_culling = settings_.frustum_culling && !warming_up_;
+        for (std::uint32_t c = 0; c < kShadowCascades; ++c) ti.cascade_view_proj[c] = cascades_.view_proj[c];
+        ti.cascade_mask = cascade_mask_;
+        ti.shadows = shadows;
+        ti.time = static_cast<float>(frame_counter_ % 3600000) / 60.0f;
+        ti.reset_history = !had_previous_view;
+        terrain_.prepare(uniforms_, ti);
     }
     build_draw_lists();
     prepare_particles();

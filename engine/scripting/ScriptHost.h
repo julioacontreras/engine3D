@@ -45,6 +45,9 @@ class AssetManager;
 class Input;
 class Scene;
 class ScenePhysics;
+namespace terrain {
+struct TerrainHeightfield;
+}
 
 // Clock values the `time` API returns; the owner updates them each frame.
 struct ScriptTime {
@@ -77,6 +80,10 @@ struct ScriptContext {
     std::string* overlay_text = nullptr;
     // physics.* and the entity physics methods. Null = unavailable (they report an error).
     ScenePhysics* physics = nullptr;
+    // terrain.* (Phase 9a): the scene's terrain heights and the world position of their local
+    // (0, 0, 0). Null = the scene has no terrain (terrain.height returns nil).
+    const terrain::TerrainHeightfield* terrain = nullptr;
+    glm::vec3 terrain_origin{0.0f};
     // Called for entities created by scene.spawn (for example to resolve their assets).
     std::function<void(entt::entity)> on_spawned;
     // effects.* and scene.set_wind. `wind`: the scene's wind (m/s), owned by the session and

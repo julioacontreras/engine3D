@@ -60,6 +60,14 @@ void contactShadowMain(uint3 id : SV_DispatchThreadID)
     float2 uv = (float2(id.xy) + 0.5) * contact.size.zw;
     float3 origin = worldPosition(uv, depth);
     float originDistance = viewDistance(origin);
+    // Beyond 60 m a contact shadow is below a pixel: skip the trace (fade from 40 m). Open
+    // terrain fills the screen with distant ground (README "Terrain").
+    if (originDistance > 60.0)
+    {
+        output[id.xy] = 1.0;
+        return;
+    }
+    float distanceFade = saturate((60.0 - originDistance) / 20.0);
     // Longer rays far away (a pixel covers more of the world there), capped.
     float rayLength = contact.params.x * clamp(originDistance * 0.1, 0.5, 2.0);
     uint steps = uint(contact.params.z);
@@ -94,5 +102,5 @@ void contactShadowMain(uint3 id : SV_DispatchThreadID)
             break;
         }
     }
-    output[id.xy] = 1.0 - occlusion;
+    output[id.xy] = 1.0 - occlusion * distanceFade;
 }

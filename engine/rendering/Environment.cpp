@@ -264,7 +264,6 @@ void Environment::build_steps(std::uint32_t prefilter_size, std::uint32_t source
 bool Environment::begin_procedural(rhi::Device& device, const IblShared& shared, std::uint32_t face_size,
                                    const gpu::AtmosphereData& data, rhi::TextureHandle transmittance,
                                    rhi::TextureHandle multi_scattering, rhi::TextureHandle hdri_cube) {
-    brdf_lut_ = shared.brdf_lut;
     if (!procedural_ || face_ != face_size || !environment_.valid()) {
         shutdown(device);
         face_ = face_size;
@@ -279,6 +278,9 @@ bool Environment::begin_procedural(rhi::Device& device, const IblShared& shared,
         procedural_ = true;
         steps_.reserve(64);
     }
+    // After the shutdown() above, which clears it (a first capture used to keep no BRDF LUT:
+    // every PBR surface of an atmosphere scene then sampled an unbound LUT).
+    brdf_lut_ = shared.brdf_lut;
     atmosphere_ = data;
     transmittance_ = transmittance;
     multi_scattering_ = multi_scattering;

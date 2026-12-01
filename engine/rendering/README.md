@@ -8,7 +8,8 @@ upload: staging ring, background queue, IBL precomputation in bands), Phase 6a (
 physics debug lines, atmosphere and procedural sky, volumetric fog, screen-space
 reflections), Phase 6b (GPU-driven instanced draws with two-phase occlusion culling, LODs,
 cascade cache, contact shadows), Phase 6c (GPU particles and visual effects, see "Particles"),
-Phase 8 GPU skinning (see "Skinning"). Build wiring is in `engine/CMakeLists.txt`.
+Phase 8 GPU skinning (see "Skinning"), Phase 9a terrain (see "Terrain"). Build wiring is in
+`engine/CMakeLists.txt`.
 
 ## Layout
 
@@ -22,6 +23,7 @@ Phase 8 GPU skinning (see "Skinning"). Build wiring is in `engine/CMakeLists.txt
 | `RenderWorld.h` | The scene-to-renderer interface: `SceneRenderAssets` (models + environment, once per scene load) and `RenderWorld` (mesh instances with world and previous world matrices, camera, lights, script text; every frame). Plain data, no ECS types. |
 | `Renderer.h/.cpp` | The frame: shadow, forward (HDR) and output passes; models, instances, draw lists, materials, lights, camera, overlay, screenshots. |
 | `DrawCulling.h` | Bounding boxes, frustum planes (reverse Z, optional far plane), culling, per-instance GPU data, draw sort key (header-only, unit tested). |
+| `TerrainRenderer.h/.cpp` | Terrain (Phase 9a): GPU heights and normal map at scene upload (banded), CDLOD node selection, GPU node culling, the terrain's draws in the depth prepass, forward pass and shadow cascades, the generated material layers. See "Terrain". |
 | `Skinning.h` | GPU skinning helpers: a model's skinned vertex range and palette size, the per-frame "may this instance be skinned" check, buffer sizes (header-only, unit tested). The pass itself is in `RendererDraws.cpp`. |
 | `ShaderTypes.h` | C++ mirrors of the shader uniform structs. |
 | `RenderGraph.h/.cpp` | Render graph: passes with texture accesses, culling, transient lifetimes and aliasing, barriers (Phase 6). |
@@ -41,6 +43,8 @@ Phase 8 GPU skinning (see "Skinning"). Build wiring is in `engine/CMakeLists.txt
 | `DebugOverlay.h/.cpp` | Dear ImGui overlay: frame stats, per-pass GPU times, memory, "Rendering" settings window, and the game HUD (`hud.text`). |
 | `shaders/*.slang` | `pbr`, `shadow`, `sky`, `ssao_depth`, `ssao_gtao`, `ssao_blur`, `taa`, `bloom`, `tonemap`, `ibl_equirect`, `ibl_convolve`, `ibl_brdf_lut`, `imgui`, `triangle`. |
 | `shaders/include/common.slang` | Shared BRDF, sampling, direction mappings, motion vectors and the frame uniform layout (`#include`d). |
+| `shaders/include/pbr_lighting.slang` | The forward lighting shared by `pbr.slang` and `terrain.slang`: frame and lighting bindings (b0, t5..t12, s1..s3), SSAO upsample, cascaded sun shadows, BRDF of the sun and punctual lights, SSR inputs. Moved out of `pbr.slang` unchanged (the generated MSL is identical except `#line` directives). |
+| `shaders/terrain*.slang`, `shaders/include/terrain_*.slang` | Terrain: draws (`terrain`, `terrain_shadow`), node culling, height and normal generation, material layer generation; the GPU mirror of the CPU height function (`terrain_noise`) and the shared CDLOD vertex code (`terrain_common`). |
 | `shaders/include/ssao_common.slang` | SSAO parameter block and view-space reconstruction. |
 
 ## The frame
@@ -986,6 +990,130 @@ collector at a median GPU frame of 13.3 ms (p99 16.1, 1% of frames above 16.6 ms
 occasional misses are expected there; they are not caused by the upload. Not measured: AC
 power at 120 Hz (the machine was on battery); the IBL band size adapts to the GPU headroom
 for that case (README "Image-based lighting").
+
+## Terrain (Phase 9a)
+
+Files: `TerrainRenderer.h/.cpp`; `shaders/terrain.slang` (prepass + forward), `terrain_shadow.slang`,
+`terrain_cull.slang`, `terrain_generate.slang`, `terrain_normals.slang`, `terrain_textures.slang`,
+`include/terrain_common.slang`, `include/terrain_noise.slang`. The CPU side (parameters, the
+height function, the heightfield, LOD node bounds) is `engine/simulation/Terrain*.h`; the scene
+component, physics and Lua sides are in `docs/scene-format.md` ("terrain"),
+`engine/physics/README.md` and `engine/scripting/README.md`.
+
+**Data flow.** The session builds the CPU heights on the job system while the scene loads
+(`runtime/SceneTerrain.h`; a 4097^2 terrain: 0.7 s in Release, about 1.0-1.4 s in Debug, the noise file is
+compiled with `-O2` in every build type) and cooks the Jolt height field from them (0.35 s).
+The renderer receives `SceneRenderAssets::terrain` (`RenderTerrain`: description, origin, heights
+version, the shared CPU heights) and keeps its GPU data while the version is unchanged, so a
+scene hot reload that only changes the material or LOD settings costs nothing.
+
+**GPU heights at upload.** Procedural terrains: `terrain_generate.slang` evaluates the same
+height function as the CPU (`include/terrain_noise.slang`, a line-for-line mirror of
+`simulation/TerrainNoise.cpp`: integer lattice hash, so both pick identical gradients). The
+Catch2 test `tests/simulation/TerrainGpuTests.cpp` runs the real compute shaders headless and
+compares: max height difference 0.44 mm (mean 0.03 mm) over 350 m, normals within 0.007
+(8-bit quantization). Heightmap files: the CPU heights are copied through the staging ring.
+Then `terrain_normals.slang` writes the RGBA8 normal map (central differences, the same formula
+as `TerrainHeightfield::sample_normal`, which Lua's `terrain.normal` uses) with a large-scale
+occlusion term in alpha (the horizon in 8 directions at 2-64 texels: valleys and the foot of
+cliffs get less sky light; SSAO only covers about a metre), and its mips are generated. All of
+it runs on the background queue in bands of rows sized by the frame's GPU headroom (like the
+IBL), so a scene switch to a new terrain does not hitch; at start-up it runs at once (56 ms for
+4097^2). Textures: heights R32F (67 MB at 4097^2) and normals RGBA8 with mips (89 MB): 149 MB.
+
+**Continuous LOD (CDLOD, Strugar 2009).** Every frame the CPU selects a quadtree of nodes
+(`select_nodes`, no allocation, a few microseconds): a node of S metres splits while its
+distance to the camera is below `lod_distance` x S (default 2). Every selected node is drawn as
+the same 64 x 64 cell grid (no vertex buffer: the vertex index is the grid position; one 16-bit
+index buffer), so a node at level L has cells of 2^L heightmap texels. In the last 30% before the
+parent's split distance each vertex morphs toward the next coarser grid (odd vertices slide onto
+their lower even neighbour, so a fully morphed node *is* the coarser grid). The distance metric is
+the horizontal distance combined with the camera's height above the terrain's whole height range
+(not the plain 3D distance to each node's box): it is continuous across nodes, which bounds the
+level difference of neighbours to one and makes the finer node fully morphed where they meet, so
+there are no cracks; and the morph is continuous in the camera position, so a split never pops.
+The cells are split along the diagonal (i, j)-(i+1, j+1), the same as Jolt's height field, so at
+the finest level the rendered ground is the physics ground. Heights are fetched with manual
+bilinear filtering (4 loads; exact at texels; no dependence on R32F filtering support). Motion
+vectors use last frame's morph (the previous camera), so morphing vertices reproject in TAA.
+4 km terrain, camera on the ground: 244 nodes selected (2.0M triangles), about 70 in the view.
+
+**GPU culling.** `terrain_cull.slang`, one thread per selected node, before the shadow passes:
+frustum test for the main view (set 0: depth prepass and forward) and the same light-space test
+as the scene's culling for each cascade rendered this frame (sets 1-4). Each set is one indexed
+indirect draw (`DrawIndexedIndirectArgs` in an Upload ring; visible node lists in another).
+Graph pass "Terrain culling", timing group "terrain cull" (0.01-0.02 ms).
+
+**Passes.** The terrain is drawn in the depth prepass (phase 1, so it occludes models in the
+Hi-Z occlusion culling), the forward pass (depth Equal, same vertex function and library as the
+prepass: bit-identical depth) and each shadow cascade (`terrain_shadow.slang`); everything
+screen-space (SSAO, contact shadows, Hi-Z, fog) follows from the depth. It writes no SSR inputs
+(reflection weight 0: rough ground; the IBL reflection stays).
+
+**Material** (`terrain.slang`). Four layers generated by compute at renderer init
+(`terrain_textures.slang`, 33 ms GPU once; two RGBA8 arrays of 5 x 1024^2 with mips, 28 MB):
+grass, dirt with pebbles, rock with strata and cracks, wind-blown snow, all tileable, plus a
+landscape noise layer. Per pixel: the macro normal and large-scale occlusion from the normal map;
+weights from slope (rock, also on gentler ground higher up), height (a noisy snow line), noise
+patches and hollows (dirt), the rest grass; the two strongest layers are blended by their height
+channels (rocks poke through grass); each layer is sampled at two scales blended between 22 and
+50 m (no visible repeat far away); rock on steep slopes is tri-planar (no stretching on cliffs);
+the noise layer (600 m repeat) varies brightness and dries the grass on crests and higher up.
+Lighting is the PBR forward lighting (`include/pbr_lighting.slang`): cascaded sun shadows,
+contact shadows (fading out between 6 and 12 m on the terrain: further away the depth buffer's
+slope at grazing angles and the folds of coarser LOD triangles read as occlusion), punctual
+lights, IBL with SSAO and the terrain occlusion, volumetric fog / aerial perspective. Shadow
+lookups move off the surface by 0.15 m + 0.5% of the view distance (coarser triangles further
+away). Debug views: 1 base color, 2 normals, 4 occlusion, 5 shadow, 10 LOD level.
+
+**Not done.** No far-terrain shadows beyond the cascades (200 m): distant hills are lit by
+N.L only (a heightfield horizon map would add them); no erosion simulation (the slope-damped fBm
+gives eroded-looking valleys without one, and CPU and GPU stay identical); no holes; the terrain
+does not move with its entity after load; one terrain per scene; textures are procedural only
+(no photo-texture layers yet); the terrain's edge is a rim (`border`) or a cut. Vulkan: no new
+RHI calls; the same buffer barriers are recorded.
+
+### Fixes to existing features found while building it
+
+- **BRDF LUT of the procedural sky IBL.** `Environment::begin_procedural` set the LUT handle and
+  then cleared it with `shutdown()` on its first capture, so every PBR surface of a scene with
+  `"sky": "atmosphere"` sampled an unbound LUT: no specular IBL and a specular energy
+  compensation of about 41x (bright, washed-out, beige-white surfaces). Fixed; atmosphere scenes
+  now look as the hdri ones do.
+- **Contact shadows beyond 60 m** are skipped (faded from 40 m): they are below a pixel there,
+  and open terrain fills the screen with distant ground (Sponza is unaffected: under 40 m).
+- The test triangle of an empty scene is not drawn when the scene has a terrain; SSR and contact
+  shadows are on for a terrain without models.
+
+### Measurements (2026-12-01)
+
+M3 Pro, Release, headless 2560x1440 native TAA, examples/terrain (4 km, 4097^2 samples, the Fox
+running in autoplay), 700-800 frames, "GPU busy" per second (the cost per frame without the
+overlap of frames). The machine was loaded (load average 6-12: a VM, WindowServer and another
+GPU application), so the ranges are wide.
+
+| Scene | GPU busy per frame |
+|---|---|
+| Same scene without the terrain (sky, Fox) | 6.1-6.9 ms (7.6-7.9 ms in an earlier run) |
+| With the terrain, first version | 17.0-18.1 ms |
+| With the terrain, final | 11.5-13.0 ms |
+| With the terrain, `lod_distance` 1.5 | 11.0-12.5 ms |
+
+Per pass with one frame in flight (no overlap, so each pass time is real, but the GPU clock is
+lower and every number about 1.5x higher than at full rate), without / with the terrain: shadows
+0.21 / 0.41, depth 0.04 / 0.26, forward 0.27 / 2.53, culling 0.15 / 0.24, terrain cull - / 0.016,
+SSAO 0.43 / 1.11, contact 0.20 / 0.83 ms. The terrain's own passes (shadows, prepass, forward,
+culling) cost about 2.8 ms at that clock, about 1.7-1.9 ms at full clock; SSAO and contact shadows
+cost about 1.3 ms more because the screen is ground instead of sky (any full-screen scene pays
+that). What the optimization did (first version 17.5 -> 12 ms): each pixel blends its two
+strongest layers instead of four (register pressure and samples; -4 ms), one noise texture sample
+instead of three gradient-noise evaluations, the terrain writes no SSR inputs, the distance blend
+band is narrower, contact shadows end at 60 m. Earlier test: shadows off for the terrain saved
+about 1 ms, `lod_distance` 1.5 about 0.4-1 ms (202 instead of 244 nodes).
+Frames from a camera gliding at 20 m/s, consecutive frames: mean difference 3.3 levels, 0.008%
+of pixels over 40 levels (no pop clusters); static camera 0.49 levels (TAA jitter).
+Memory: terrain textures 149 MB, material layers 28 MB, CPU heights 67 MB (the Jolt height field's
+size was not measured); GPU allocation 633 MB, peak process footprint 1.17 GB for the example.
 
 ## Reference measurements (Phase 6a)
 

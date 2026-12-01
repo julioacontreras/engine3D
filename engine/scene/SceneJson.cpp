@@ -268,7 +268,7 @@ void read_environment(const Value& v, std::string_view path, Diagnostics& diag, 
                                       if (k == "height_falloff") read_number(g, q, diag, env.fog_height_falloff, 0.0f, 10.0f, " per metre");
                                       if (k == "albedo") read_vec3(g, q, diag, env.fog_albedo);
                                       if (k == "ambient") read_number(g, q, diag, env.fog_ambient, 0.0f, 10.0f, "");
-                                      if (k == "range") read_number(g, q, diag, env.fog_range, 0.0f, 1000.0f, " of metres");
+                                      if (k == "range") read_number(g, q, diag, env.fog_range, 0.0f, 20000.0f, " of metres");
                                   });
                    }
                });
@@ -324,6 +324,96 @@ void read_particles(const Value& v, std::string_view path, Diagnostics& diag, Sc
     }
     pc.playing = pc.play_on_start;
     scene.registry().emplace<Particles>(e, std::move(pc));
+}
+
+bool read_uint(const Value& v, std::string_view path, Diagnostics& diag, std::uint32_t& out, std::uint32_t min,
+               std::uint32_t max) {
+    if (!v.is_number_integer() || v.get<std::int64_t>() < min || v.get<std::int64_t>() > max) {
+        diag.error(path, std::format("expected a whole number in [{}, {}], got {}; using the default {}", min, max, got(v),
+                                     out));
+        return false;
+    }
+    out = static_cast<std::uint32_t>(v.get<std::int64_t>());
+    return true;
+}
+
+void read_terrain(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
+    if (!expect_object(v, path, diag)) return;
+    Terrain t;
+    terrain::TerrainShape& s = t.desc.shape;
+    terrain::TerrainMaterial& m = t.desc.material;
+    each_field(v, path,
+               {"size", "resolution", "height", "seed", "feature_size", "octaves", "lacunarity", "gain", "ridges", "warp",
+                "erosion", "valley_shape", "border", "heightmap", "material", "casts_shadows", "lod_distance", "collider",
+                "friction"},
+               diag, [&](const std::string& key, const Value& f, const std::string& p) {
+                   if (key == "size") read_number(f, p, diag, s.size, 16.0f, 65536.0f, " of metres");
+                   if (key == "resolution") {
+                       std::uint32_t r = s.resolution;
+                       if (read_uint(f, p, diag, r, terrain::kMinResolution, terrain::kMaxResolution)) {
+                           if (terrain::is_power_of_two(r)) {
+                               s.resolution = r;
+                           } else {
+                               diag.error(p, std::format("must be a power of two (256, 512, 1024, 2048, 4096 or 8192 grid "
+                                                         "cells per side), got {}; using {}",
+                                                         r, s.resolution));
+                           }
+                       }
+                   }
+                   if (key == "height") read_number(f, p, diag, s.height, 0.0f, 20000.0f, " of metres");
+                   if (key == "seed") read_uint(f, p, diag, s.seed, 0u, 0xFFFFFFFFu);
+                   if (key == "feature_size") read_number(f, p, diag, s.feature_size, 10.0f, 100000.0f, " of metres");
+                   if (key == "octaves") read_uint(f, p, diag, s.octaves, 1u, 12u);
+                   if (key == "lacunarity") read_number(f, p, diag, s.lacunarity, 1.5f, 3.0f, "");
+                   if (key == "gain") read_number(f, p, diag, s.gain, 0.2f, 0.8f, "");
+                   if (key == "ridges") read_number(f, p, diag, s.ridges, 0.0f, 1.0f, "");
+                   if (key == "warp") read_number(f, p, diag, s.warp, 0.0f, 2.0f, "");
+                   if (key == "erosion") read_number(f, p, diag, s.erosion, 0.0f, 1.0f, "");
+                   if (key == "valley_shape") read_number(f, p, diag, s.valley_shape, 0.5f, 3.0f, "");
+                   if (key == "border") read_number(f, p, diag, s.border, 0.0f, 0.4f, "");
+                   if (key == "heightmap") read_game_path(f, p, diag, s.heightmap, "assets/terrain/height.png");
+                   if (key == "casts_shadows") read_bool(f, p, diag, t.desc.casts_shadows);
+                   if (key == "lod_distance") read_number(f, p, diag, t.desc.lod_distance, 1.5f, 4.0f, "");
+                   if (key == "collider") read_bool(f, p, diag, t.collider);
+                   if (key == "friction") read_number(f, p, diag, t.friction, 0.0f, 10.0f, "");
+                   if (key == "material") {
+                       if (!expect_object(f, p, diag)) return;
+                       each_field(f, p,
+                                  {"snow_height", "snow_blend", "rock_slope", "rock_blend", "dirt_amount", "texture_scale",
+                                   "grass_tint", "dirt_tint", "rock_tint", "snow_tint"},
+                                  diag, [&](const std::string& k, const Value& g, const std::string& q) {
+                                      if (k == "snow_height") read_number(g, q, diag, m.snow_height, 0.0f, 2.0f, "");
+                                      if (k == "snow_blend") read_number(g, q, diag, m.snow_blend, 0.0f, 1.0f, "");
+                                      if (k == "rock_slope") read_number(g, q, diag, m.rock_slope, 5.0f, 85.0f, " of degrees");
+                                      if (k == "rock_blend") read_number(g, q, diag, m.rock_blend, 0.5f, 30.0f, " of degrees");
+                                      if (k == "dirt_amount") read_number(g, q, diag, m.dirt_amount, 0.0f, 1.0f, "");
+                                      if (k == "texture_scale") read_number(g, q, diag, m.texture_scale, 0.25f, 4.0f, "");
+                                      glm::vec3* tint = k == "grass_tint" ? &m.grass_tint
+                                                        : k == "dirt_tint" ? &m.dirt_tint
+                                                        : k == "rock_tint" ? &m.rock_tint
+                                                        : k == "snow_tint" ? &m.snow_tint
+                                                                           : nullptr;
+                                      if (tint != nullptr) {
+                                          glm::vec3 c = *tint;
+                                          if (read_vec3(g, q, diag, c)) {
+                                              if (c.x < 0.0f || c.y < 0.0f || c.z < 0.0f) {
+                                                  diag.error(q, "tint values must not be negative; using white");
+                                              } else {
+                                                  *tint = c;
+                                              }
+                                          }
+                                      }
+                                  });
+                   }
+               });
+    for (auto [other, existing, id] : scene.registry().view<const Terrain, const EntityId>().each()) {
+        (void)other;
+        (void)existing;
+        diag.warn(path, std::format("a scene has one terrain and entity \"{}\" already has it; this one is ignored",
+                                    id.value));
+        return;
+    }
+    scene.registry().emplace<Terrain>(e, std::move(t));
 }
 
 void read_animator(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
@@ -778,7 +868,7 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
 
     each_field(v, path,
                {"id", "name", "parent", "parent_bone", "transform", "mesh_renderer", "camera", "light", "environment",
-                "script", "tags", "rigid_body", "collider", "character", "particles", "animator"},
+                "script", "tags", "rigid_body", "collider", "character", "particles", "animator", "terrain"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "tags") {
                        read_tags(f, p, diag, scene, e);
@@ -808,6 +898,8 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
                        read_particles(f, p, diag, scene, e);
                    } else if (key == "animator") {
                        read_animator(f, p, diag, scene, e);
+                   } else if (key == "terrain") {
+                       read_terrain(f, p, diag, scene, e);
                    } else if (key == "parent_bone") {
                        std::string bone;
                        if (!read_string(f, p, diag, bone, "b_Head_05")) return;
@@ -1091,6 +1183,48 @@ Value write_entity(const Scene& scene, entt::entity e) {
             aj["parameters"] = std::move(pj);
         }
         out["animator"] = std::move(aj);
+    }
+    if (const Terrain* tc = reg.try_get<Terrain>(e)) {
+        const terrain::TerrainShape& s = tc->desc.shape;
+        const terrain::TerrainMaterial& m = tc->desc.material;
+        const Terrain d;
+        Value tj = Value::object();
+        tj["size"] = json::tidy(s.size);
+        tj["resolution"] = s.resolution;
+        tj["height"] = json::tidy(s.height);
+        tj["seed"] = s.seed;
+        if (!s.heightmap.empty()) {
+            tj["heightmap"] = s.heightmap;
+        } else {
+            tj["feature_size"] = json::tidy(s.feature_size);
+            tj["octaves"] = s.octaves;
+            tj["lacunarity"] = json::tidy(s.lacunarity);
+            tj["gain"] = json::tidy(s.gain);
+            tj["ridges"] = json::tidy(s.ridges);
+            tj["warp"] = json::tidy(s.warp);
+            tj["erosion"] = json::tidy(s.erosion);
+            tj["valley_shape"] = json::tidy(s.valley_shape);
+            if (s.border > 0.0f) tj["border"] = json::tidy(s.border);
+        }
+        if (!tc->desc.casts_shadows) tj["casts_shadows"] = false;
+        if (tc->desc.lod_distance != d.desc.lod_distance) tj["lod_distance"] = json::tidy(tc->desc.lod_distance);
+        if (!tc->collider) tj["collider"] = false;
+        if (tc->friction != d.friction) tj["friction"] = json::tidy(tc->friction);
+        if (m != d.desc.material) {
+            Value mj = Value::object();
+            mj["snow_height"] = json::tidy(m.snow_height);
+            mj["snow_blend"] = json::tidy(m.snow_blend);
+            mj["rock_slope"] = json::tidy(m.rock_slope);
+            mj["rock_blend"] = json::tidy(m.rock_blend);
+            mj["dirt_amount"] = json::tidy(m.dirt_amount);
+            mj["texture_scale"] = json::tidy(m.texture_scale);
+            for (const auto& [name, tint] : {std::pair{"grass_tint", m.grass_tint}, std::pair{"dirt_tint", m.dirt_tint},
+                                             std::pair{"rock_tint", m.rock_tint}, std::pair{"snow_tint", m.snow_tint}}) {
+                if (tint != glm::vec3(1.0f)) mj[name] = vec3_json(tint);
+            }
+            tj["material"] = std::move(mj);
+        }
+        out["terrain"] = std::move(tj);
     }
     if (const Script* sc = reg.try_get<Script>(e)) {
         Value sj = Value::object();

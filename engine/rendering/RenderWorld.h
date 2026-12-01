@@ -28,6 +28,7 @@
 
 #include "physics/DebugLines.h"  // plain data (no physics-library types)
 #include "rendering/ParticleEffect.h"  // plain data (effect descriptions)
+#include "simulation/TerrainDesc.h"     // plain data (terrain parameters)
 
 namespace engine {
 
@@ -36,6 +37,9 @@ struct SkinningFrame;  // animation/SkinningFrame.h
 }
 
 struct ModelData;        // assets/GltfLoader.h
+namespace terrain {
+struct TerrainHeightfield;  // simulation/TerrainHeightfield.h
+}
 struct EnvironmentData;  // assets/EnvironmentImage.h
 
 // Index of a model in SceneRenderAssets::models (the AssetManager's handle index).
@@ -97,10 +101,25 @@ struct RenderEffectAsset {
     std::shared_ptr<const fx::EffectDesc> desc;  // null = not loaded (instances are skipped)
 };
 
+// The scene's terrain (Phase 9a; README "Terrain"). At most one per scene. The renderer keeps
+// its GPU heights while `version` is unchanged; a new version regenerates them (procedural:
+// on the GPU from desc.shape, the same function as the CPU heights; heightmap file: uploaded
+// from `data`). The material, origin and LOD settings apply at every commit.
+struct RenderTerrain {
+    bool enabled = false;
+    terrain::TerrainDesc desc;
+    glm::vec3 origin{0.0f};     // world position of local (0, 0, 0): the -x / -z corner at height 0
+    std::uint64_t version = 0;  // changes when the heights change
+    // CPU heights (shared with physics and Lua): LOD node bounds, and the heights of
+    // file-based terrains. Kept alive by the renderer while it draws them.
+    std::shared_ptr<const terrain::TerrainHeightfield> data;
+};
+
 struct SceneRenderAssets {
     std::vector<RenderModelAsset> models;  // each model once, however many entities use it
     RenderEnvironment environment;
     std::vector<RenderEffectAsset> effects;  // each effect once
+    RenderTerrain terrain;
 };
 
 // One drawn instance of a model (MeshRenderer + Transform).

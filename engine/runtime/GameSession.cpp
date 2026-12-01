@@ -51,8 +51,10 @@ bool GameSession::init(const GameSessionDesc& desc) {
     } else {
         assets_.update();
         const std::vector<EffectHandle> effects = effects_of(*pending_->scene, pending_->preload_effects);
+        const bool meshes = collision_meshes_.prepare(*pending_->scene, assets_, desc_.jobs);
+        const bool terrain = terrain_.prepare(*pending_->scene, desc_.game_folder, desc_.jobs);
         if (assets_.settled(pending_models(), std::span(&pending_->environment, 1), effects, pending_graphs()) &&
-            collision_meshes_.prepare(*pending_->scene, assets_, desc_.jobs)) {
+            meshes && terrain) {
             activate_pending();
         }
     }
@@ -109,6 +111,13 @@ void GameSession::start_scripts() {
         animation_.add_entity(*scene_, assets_, e);
     };
     ctx.physics = physics_.get();
+    if (const SceneTerrain::Build* t = terrain_.active()) {
+        ctx.terrain = t->heights.get();
+        for (auto [e, tc] : scene_->registry().view<const Terrain>().each()) {
+            ctx.terrain_origin = SceneTerrain::origin_of(*scene_, e, t->heights->size);
+            break;
+        }
+    }
     read_scene_wind();
     ctx.wind = &wind_;
     ctx.effect_available = [this](const std::string& reference, std::string& error) {
@@ -130,6 +139,22 @@ void GameSession::start_scripts() {
 void GameSession::start_physics() {
     physics_ = std::make_unique<ScenePhysics>();
     physics_->init(*scene_, &collision_meshes_, &assets_, desc_.jobs);
+    // The terrain's height field (cooked on a worker while the scene loaded).
+    if (const SceneTerrain::Build* t = terrain_.active(); t != nullptr && t->shape_ref) {
+        std::uint64_t first = ~0ull;
+        entt::entity owner = entt::null;
+        for (auto [e, tc, id] : scene_->registry().view<const Terrain, const EntityId>().each()) {
+            if (id.order < first) {
+                first = id.order;
+                owner = e;
+            }
+        }
+        if (owner != entt::null) {
+            const Terrain& tc = scene_->registry().get<const Terrain>(owner);
+            physics_->add_terrain(owner, t->shape_ref, SceneTerrain::origin_of(*scene_, owner, t->heights->size),
+                                  tc.friction);
+        }
+    }
     collision_meshes_.collect_unused();  // shapes only the previous scene used
 }
 
@@ -446,6 +471,7 @@ void GameSession::drop_pending() {
     release_assets(*pending_->scene);
     release_effects(*pending_->scene, pending_->preload_effects);
     assets_.release_environment(pending_->environment);
+    terrain_.clear();
     pending_.reset();
     assets_.collect_unused();  // cancels loads nobody needs any more
 }
@@ -456,6 +482,7 @@ void GameSession::activate_pending() {
     const bool uploaded = p->uploading;
     scripts_.shutdown();  // on_destroy for the old scene's instances
     physics_.reset();
+    terrain_.activate();  // the pending scene's terrain (nothing uses the old one any more)
     release_assets(*scene_);
     release_effects(*scene_, preload_effects_);
     assets_.release_environment(environment_);
@@ -486,6 +513,7 @@ bool GameSession::load_scene(const std::string& path, PropertyValue data) {
     if (!begin_load(path, std::move(data))) return false;
     assets_.wait_all();
     while (!collision_meshes_.prepare(*pending_->scene, assets_, desc_.jobs)) collision_meshes_.wait();
+    while (!terrain_.prepare(*pending_->scene, desc_.game_folder, desc_.jobs)) terrain_.wait();
     activate_pending();
     return true;
 }
@@ -595,9 +623,11 @@ bool GameSession::apply_pending() {
     if (pending_) {
         assets_.update();  // inline loads (no job system) finished in begin_load
         // Assets decoded and physics collision meshes cooked (both on workers).
+        const bool meshes = collision_meshes_.prepare(*pending_->scene, assets_, desc_.jobs);
+        const bool terrain = terrain_.prepare(*pending_->scene, desc_.game_folder, desc_.jobs);
         if (assets_.settled(pending_models(), std::span(&pending_->environment, 1),
                             effects_of(*pending_->scene, pending_->preload_effects), pending_graphs()) &&
-            collision_meshes_.prepare(*pending_->scene, assets_, desc_.jobs)) {
+            meshes && terrain) {
             ++serial_;
             if (!desc_.swap_after_upload) {
                 activate_pending();
@@ -814,6 +844,19 @@ SceneRenderAssets GameSession::render_assets() const {
         a.environment.hdri_blend = e.hdri_blend;
         a.environment.fog = {e.fog_density, e.fog_anisotropy, e.fog_height, e.fog_height_falloff,
                              e.fog_albedo,  e.fog_ambient,    e.fog_range};
+    }
+    // The terrain (Phase 9a): its CPU heights; the renderer builds the GPU heights itself.
+    if (const SceneTerrain::Build* t = pending ? terrain_.prepared() : terrain_.active()) {
+        std::uint64_t first_terrain = ~0ull;
+        for (auto [e, tc, id] : scene.registry().view<const Terrain, const EntityId>().each()) {
+            if (id.order >= first_terrain) continue;
+            first_terrain = id.order;
+            a.terrain.enabled = true;
+            a.terrain.desc = tc.desc;
+            a.terrain.origin = SceneTerrain::origin_of(scene, e, t->heights->size);
+            a.terrain.version = t->version;
+            a.terrain.data = t->heights;
+        }
     }
     // The first enabled directional light (file order): the procedural sky's first lighting.
     std::uint64_t first = ~0ull;
