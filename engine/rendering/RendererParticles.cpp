@@ -104,6 +104,7 @@ void Renderer::record_particle_occlusion(rhi::CommandList& cmd) {
             cmd.set_uniform_buffer(0, pass_data.buffer, pass_data.offset);
             cmd.set_storage_buffer(8, instances_alloc_.buffer, instances_alloc_.offset);
             cmd.set_storage_buffer(9, occlusion_entries_.buffer, occlusion_entries_.offset);
+            bind_skinned_vertices(cmd);
             cmd.set_sampler(0, material_sampler_);
         }
         if (bi.model != bound_model) {

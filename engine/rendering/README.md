@@ -7,8 +7,8 @@ temporal upscaling, bloom, shader hot reloading), Phase 5 rendering step (asynch
 upload: staging ring, background queue, IBL precomputation in bands), Phase 6a (render graph,
 physics debug lines, atmosphere and procedural sky, volumetric fog, screen-space
 reflections), Phase 6b (GPU-driven instanced draws with two-phase occlusion culling, LODs,
-cascade cache, contact shadows), Phase 6c (GPU particles and visual effects, see "Particles"). Build wiring is in
-`engine/CMakeLists.txt`.
+cascade cache, contact shadows), Phase 6c (GPU particles and visual effects, see "Particles"),
+Phase 8 GPU skinning (see "Skinning"). Build wiring is in `engine/CMakeLists.txt`.
 
 ## Layout
 
@@ -22,6 +22,7 @@ cascade cache, contact shadows), Phase 6c (GPU particles and visual effects, see
 | `RenderWorld.h` | The scene-to-renderer interface: `SceneRenderAssets` (models + environment, once per scene load) and `RenderWorld` (mesh instances with world and previous world matrices, camera, lights, script text; every frame). Plain data, no ECS types. |
 | `Renderer.h/.cpp` | The frame: shadow, forward (HDR) and output passes; models, instances, draw lists, materials, lights, camera, overlay, screenshots. |
 | `DrawCulling.h` | Bounding boxes, frustum planes (reverse Z, optional far plane), culling, per-instance GPU data, draw sort key (header-only, unit tested). |
+| `Skinning.h` | GPU skinning helpers: a model's skinned vertex range and palette size, the per-frame "may this instance be skinned" check, buffer sizes (header-only, unit tested). The pass itself is in `RendererDraws.cpp`. |
 | `ShaderTypes.h` | C++ mirrors of the shader uniform structs. |
 | `RenderGraph.h/.cpp` | Render graph: passes with texture accesses, culling, transient lifetimes and aliasing, barriers (Phase 6). |
 | `RendererPasses.cpp` | The frame's graph declaration and pass bodies. |
@@ -1087,6 +1088,108 @@ DRAW_INDIRECT INDIRECT_COMMAND_READ | VERTEX_SHADER SHADER_READ; the calls are a
 `record_cull_phase1/2`); `SV_StartInstanceLocation` needs `shaderDrawParameters` (core 1.1);
 the visibility buffer is device local. Metal tracks all of these hazards itself.
 
+## Skinning (Phase 8)
+
+`Skinning.h` (pure, tested), `RendererDraws.cpp` (bottom), `skinVertices` in
+`shaders/gpu_cull.slang`, the vertex fetch in `shaders/include/instancing.slang`. The CPU side
+(clips, state machines, palettes, posed bounds) is `engine/animation/`; the boundary is
+`anim::SkinningFrame` (`animation/SkinningFrame.h`), handed over as `RenderWorld::skinning`
+(the application sets it after `GameSession::build_render_world`).
+
+**Upload.** A model whose `ModelData::skin_vertices` is non-empty gets a second buffer, the
+skin weights (24 bytes per vertex: 4 x uint16 joints already in palette indices, 4 x float
+weights), and its vertex buffer becomes a storage buffer too. `skinned_vertex_range()`
+records the vertex range spanned by the skinned primitives (`ModelPrimitive::skin >= 0`) and
+the palette size their non-zero weights reference. Draw items of skinned primitives are
+marked `skinned`; per model and per glTF mesh the bounds of the unskinned items are kept
+apart (`StaticBounds`).
+
+**Per frame** (`resolve_instances`): an instance is skinned when its `SkinRange` has
+`count > 0`, its model has skinning data, the selection (whole model or `mesh_renderer.mesh`)
+has a skinned item, and `skin_range_usable()` holds: both palettes contain
+`[offset, offset + count)` and the GPU mesh's palette size is at most `count`. That last test
+is the hot-reload guard: while the GPU copy of a reloaded model is still the older version
+with a larger palette, the instance is drawn unskinned (bind pose) and a warning is logged
+once, until the sizes agree. Each skinned instance gets a job (its place in the skinned
+vertex buffer, palette offset and count) and `InstanceData::skin` = (base - first vertex,
+first vertex, end vertex, 1).
+
+**The pass.** Both palettes (this frame's matrices, then last frame's, copied once per frame
+into an Upload ring) are bound as one structured buffer. One dispatch per model (up to 64
+instances: x = vertex of the model's skinned range, y = instance) computes per vertex
+
+    M  = sum_k w_k * palette[offset + j_k]           (bind space -> model space)
+    Mp = sum_k w_k * previous[offset + j_k]
+    position = M * p, previous position = Mp * p, normal / tangent = normalize(M * n / t)
+
+with joint indices clamped below the instance's palette count (never past `count`), zero
+weights passing the vertex through (unskinned primitives inside the range), and writes three
+float4 per vertex (position + previous x, previous yz + normal xy, normal z + tangent xyz) into
+this frame's skinned vertex buffer. With GPU culling (the default) the dispatches run in
+culling phase 1's compute encoder, right after the cull dispatch; with CPU culling they are a
+pass of their own, `Skinning` (timing group "skinning").
+
+Why not an encoder of its own with GPU culling: such an encoder depends on nothing from the
+previous frame (binding an unused buffer does not count; Metal tracks what the pipeline
+uses), so Metal starts it while earlier frames are still running. The work is the same, but
+the frame's GPU time (command buffer start to end), the overlay's GPU graph and the upload
+budget then count that overlap: Sponza + 1 Fox measured 26 ms per frame instead of 12 for an
+unchanged GPU busy time. Culling phase 1 waits for the previous frame's draws (it rewrites
+the argument and entry rings they read), and skinning inherits that order. (CPU culling
+already shows the same span inflation without any skinned model: its first pass, the shadow
+map, does not wait either.)
+
+**Draws.** Every scene vertex shader (`pbr.slang` vertexMain: prepass and forward;
+`shadow.slang`: cascades and the particle occlusion map) checks `InstanceData::skin`: for a
+skinned instance and a vertex index (`SV_VertexID`; scene draws have vertex offset 0) in the
+range it reads the posed vertex from storage slot 10 instead of the vertex attributes. So
+skinned and unskinned instances of one model stay in one instanced batch, and every pass sees
+the same pose. The motion vector uses the previous pose with `previous_world`, so TAA
+reprojects moving limbs. Everything screen-space (SSAO, contact shadows, SSR, Hi-Z) follows
+from the depth and normals.
+
+**Bounds.** The instance box of a skinned instance is the posed box (`SkinRange::bounds_min/max`,
+model space, times the world matrix) united with the static bounds of its unskinned items;
+with several items, skinned items are culled with the posed box. This box feeds frustum,
+cascade and Hi-Z occlusion culling (CPU objects and GPU cull objects), the shadow depth
+range and the LOD distance. Skinned primitives have no simplified LODs.
+
+**Memory, no allocation.** One skinned vertex buffer per frame in flight (48 bytes per vertex),
+not regions of one buffer: Metal tracks hazards and Vulkan barriers act per buffer, so a
+shared buffer would make each frame's skinning wait for the previous frame's draws. At scene
+commit the buffers are sized for 16 instances of every skinned model (and the palette ring
+for their matrices). The renderer does not know at upload how many instances a scene will
+skin; more skinned vertices or matrices in one frame than ever before grow them (x2,
+logged, like the instance ring), which happens once for a scene with more than 16 copies of a
+character, on its first frame. The job list keeps its capacity (`push_logged`).
+
+**Vulkan mapping.** Storage buffers at binding 64 + slot (9 output, 13 source vertices, 14
+weights, 15 palettes; 10 in the draw shaders), `b1` for the dispatch uniforms. The calls are
+already in place: `buffer_barrier` on the frame's skinned buffer ShaderRead -> ShaderWrite
+before the dispatches and ShaderWrite -> ShaderRead after them (COMPUTE_SHADER SHADER_WRITE ->
+VERTEX_SHADER SHADER_READ). `SV_VertexID` of an indexed draw is `VertexIndex` (index + vertex
+offset), the same as Metal's `vertex_id`.
+
+**Measured** (M3 Pro, Release, headless 2560 x 1440 TAA, Sponza with the Fox, 900 frames,
+mean of five 1-second GPU timestamp summaries; "static" = the same Foxes without an animator,
+drawn in bind pose):
+
+| | GPU busy (ms) | culling + skinning (ms) | shadows (ms) | forward (ms) | frame span (ms) |
+|---|---|---|---|---|---|
+| 1 Fox static / animated | 9.08 / 9.04 | 0.198 / 0.260 | 3.15 / 3.09 | 1.91 / 1.91 | 11.89 / 11.83 |
+| 50 Foxes static / animated (86,400 skinned vertices) | 9.28 / 9.50 | 0.198 / 0.294 | 3.17 / 3.27 | 1.83 / 1.86 | 12.07 / 12.46 |
+
+The skinning dispatches cost about 0.06 ms (1 Fox) and 0.1 ms (50 Foxes); the whole frame
+about 0.2 ms more with 50 animated Foxes (the dispatches plus the vertex fetch in the
+prepass, the shadow cascades and the forward pass). With CPU culling the separate pass
+measures 0.13 ms for 50 Foxes. Buffers for 50 Foxes: 3 x 5.3 MB skinned vertices, 150 KB of
+palettes per frame.
+
+**Not done.** Skinned primitives keep LOD 0 (no simplified LODs; the loader does not make
+them). Morph targets. A model whose palette size is unchanged by a hot reload but whose joint
+order changed is skinned with the new palettes against the old weights for the frames until
+its upload commits. Per-item posed boxes (one box per instance covers all its skinned items).
+
 ## Level of detail (Phase 6b)
 
 Generated at asset load on the job system (`engine/assets/MeshLod.h`, meshoptimizer 1.3,
@@ -1469,8 +1572,8 @@ the `RenderModelId` of a `RenderMeshInstance` to it. Per frame (`resolve_instanc
 instance becomes a `FrameInstance`: model, mesh selection, world and previous-world matrix,
 world bounds. Unknown model ids and bad meshes are logged a few times and skipped.
 
-- **Per-instance data**: `gpu::InstanceData` (model, previous model, normal matrix; 192
-  bytes) in one 256-byte slot of the *instance ring* (a `UniformRing` of its own, one region
+- **Per-instance data**: `gpu::InstanceData` (model, previous model, normal matrix, skinning
+  word; 208 bytes) in one 256-byte slot of the *instance ring* (a `UniformRing` of its own, one region
   per frame in flight), bound at `b2` in `pbr.slang` and `shadow.slang`. One slot per instance
   that some view sees, shared by the shadow, prepass and forward draws; nothing else is
   per-draw. The vertex shaders read `instance.model`, `instance.prevModel` (motion vectors

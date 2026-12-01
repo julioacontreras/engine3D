@@ -16,8 +16,9 @@
 //
 // Entry points: vertexMain, fragmentForward, fragmentDepthMasked (prepass alpha test).
 // Bindings (engine/rendering/README.md):
-//   b0 FrameData, b1 MaterialData; storage slots 8 instanceData, 9 drawEntries
-//   (include/instancing.slang: each draw is an instanced batch)
+//   b0 FrameData, b1 MaterialData; storage slots 8 instanceData, 9 drawEntries, 10 skinned
+//   vertices (include/instancing.slang: each draw is an instanced batch; skinned instances
+//   read their posed vertices from the skinning pass)
 //   t0 base color (sRGB), t1 metallic-roughness (G roughness, B metallic), t2 normal,
 //   t3 occlusion (R), t4 emissive (sRGB), t5 irradiance cube, t6 prefiltered specular (t11: integrated fog volume)
 //   cube, t7 BRDF LUT, t8 cascaded shadow map (2D array, reverse-Z depth), t9 SSAO (half
@@ -65,6 +66,7 @@ struct VSInput
     float3 normal   : NORMAL;
     float4 tangent  : TANGENT;
     float2 uv       : TEXCOORD0;
+    uint vertexId     : SV_VertexID;
     uint instanceId   : SV_InstanceID;
     uint baseInstance : SV_StartInstanceLocation;
 };
@@ -97,18 +99,31 @@ VSOutput vertexMain(VSInput input)
     uint entry = drawEntry(input.instanceId, input.baseInstance);
     InstanceData instance = entryInstance(entry);
     output.lod = entryLod(entry);
-    float4 local = float4(input.position, 1.0);
+    float3 position = input.position;
+    float3 previousPosition = input.position;
+    float3 normal = input.normal;
+    float3 tangent = input.tangent.xyz;
+    if (isSkinnedVertex(instance, input.vertexId))
+    {
+        // Posed by the skinning pass (model space); last frame's pose for the motion vector.
+        SkinnedVertex v = loadSkinnedVertex(instance, input.vertexId);
+        position = v.position;
+        previousPosition = v.previousPosition;
+        normal = v.normal;
+        tangent = v.tangent;
+    }
+    float4 local = float4(position, 1.0);
     float4 world = mul(instance.model, local);
     output.position = mul(frame.viewProj, world);
     output.worldPosition = world.xyz;
-    output.normal = normalize(mul(instance.normalModel, float4(input.normal, 0.0)).xyz);
-    output.tangent = float4(normalize(mul(instance.model, float4(input.tangent.xyz, 0.0)).xyz), input.tangent.w);
+    output.normal = normalize(mul(instance.normalModel, float4(normal, 0.0)).xyz);
+    output.tangent = float4(normalize(mul(instance.model, float4(tangent, 0.0)).xyz), input.tangent.w);
     output.uv = input.uv;
     output.viewDepth = -mul(frame.view, world).z;
-    // Motion vectors: this frame's position against the previous frame's transform seen by
-    // the previous camera.
+    // Motion vectors: this frame's position against the previous frame's transform (and
+    // pose) seen by the previous camera.
     output.currentClip = mul(frame.unjitteredViewProj, world);
-    output.previousClip = mul(frame.prevUnjitteredViewProj, mul(instance.prevModel, local));
+    output.previousClip = mul(frame.prevUnjitteredViewProj, mul(instance.prevModel, float4(previousPosition, 1.0)));
     return output;
 }
 

@@ -3,8 +3,11 @@
 // fragmentMasked) sample base color alpha and discard like the main pass does.
 // Reverse Z like the main view: depth 1 is nearest the light, cleared to 0.
 //
-// Bindings: b0 ShadowPassData, b1 MaterialData (masked only), storage slots 8 instanceData
-// and 9 drawEntries (include/instancing.slang), t0 base color, s0 material sampler.
+// Skinned instances read their posed positions from the skinning pass (include/instancing.slang).
+//
+// Bindings: b0 ShadowPassData, b1 MaterialData (masked only), storage slots 8 instanceData,
+// 9 drawEntries and 10 skinnedVertices (include/instancing.slang), t0 base color, s0 material
+// sampler.
 
 #include "include/instancing.slang"
 
@@ -29,6 +32,7 @@ struct MaterialData
 struct DepthInput
 {
     float3 position : POSITION;
+    uint vertexId     : SV_VertexID;
     uint instanceId   : SV_InstanceID;
     uint baseInstance : SV_StartInstanceLocation;
 };
@@ -37,13 +41,15 @@ struct DepthInput
 float4 vertexDepth(DepthInput input) : SV_Position
 {
     InstanceData instance = entryInstance(drawEntry(input.instanceId, input.baseInstance));
-    return mul(pass.lightViewProj, mul(instance.model, float4(input.position, 1.0)));
+    float3 position = instancePosition(instance, input.vertexId, input.position);
+    return mul(pass.lightViewProj, mul(instance.model, float4(position, 1.0)));
 }
 
 struct MaskedInput
 {
     float3 position : POSITION;
     float2 uv       : TEXCOORD0;
+    uint vertexId     : SV_VertexID;
     uint instanceId   : SV_InstanceID;
     uint baseInstance : SV_StartInstanceLocation;
 };
@@ -59,7 +65,8 @@ MaskedOutput vertexMasked(MaskedInput input)
 {
     MaskedOutput output;
     InstanceData instance = entryInstance(drawEntry(input.instanceId, input.baseInstance));
-    output.position = mul(pass.lightViewProj, mul(instance.model, float4(input.position, 1.0)));
+    float3 position = instancePosition(instance, input.vertexId, input.position);
+    output.position = mul(pass.lightViewProj, mul(instance.model, float4(position, 1.0)));
     output.uv = input.uv;
     return output;
 }

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <limits>
 #include <array>
 #include <random>
@@ -14,6 +15,7 @@
 #include "rendering/DrawBatching.h"
 #include "rendering/DrawCulling.h"
 #include "rendering/ShadowCascades.h"
+#include "rendering/Skinning.h"
 
 using namespace engine;
 
@@ -311,4 +313,100 @@ TEST_CASE("shadow casters use the coarsest level below half a cascade texel, nev
     REQUIRE((w & (kMaxBatchIds - 1)) == 1234);
     REQUIRE(((w >> 22) & 3u) == 2);
     for (std::uint32_t c = 0; c < 4; ++c) REQUIRE(((w >> (24 + 2 * c)) & 3u) == c);
+}
+
+// ---- GPU skinning (Skinning.h) ------------------------------------------------------------------
+
+namespace {
+
+// A model with an unskinned primitive (vertices 0..2), a skinned one (3..6) and another
+// unskinned one after it (7..9).
+ModelData skinning_test_model() {
+    ModelData m;
+    m.vertices.resize(10);
+    m.skin_vertices.resize(10);
+    m.indices = {0, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8, 9};
+    ModelPrimitive a;
+    a.first_index = 0;
+    a.index_count = 3;
+    ModelPrimitive b;
+    b.first_index = 3;
+    b.index_count = 6;
+    b.skin = 0;
+    ModelPrimitive c;
+    c.first_index = 9;
+    c.index_count = 3;
+    m.primitives = {a, b, c};
+    for (std::uint32_t v = 3; v <= 6; ++v) {
+        m.skin_vertices[v].joints = {static_cast<std::uint16_t>(v - 3), 0, 0, 0};
+        m.skin_vertices[v].weights = glm::vec4(1.0f, 0.0f, 0.0f, 0.0f);
+    }
+    // A joint index with zero weight does not count toward the palette size.
+    m.skin_vertices[6].joints[1] = 40;
+    return m;
+}
+
+}  // namespace
+
+TEST_CASE("skinned vertex range spans the skinned primitives and their weighted joints", "[skinning]") {
+    const ModelData m = skinning_test_model();
+    const SkinnedVertexRange r = skinned_vertex_range(m);
+    REQUIRE(r.valid());
+    REQUIRE(r.first == 3);
+    REQUIRE(r.end == 7);
+    REQUIRE(r.count() == 4);
+    REQUIRE(r.palette_size == 4);  // joints 0..3 carry weight; joint 40 has weight 0
+
+    ModelData unskinned = m;
+    unskinned.skin_vertices.clear();  // loaded without animations
+    REQUIRE_FALSE(skinned_vertex_range(unskinned).valid());
+
+    ModelData no_skinned_primitive = m;
+    no_skinned_primitive.primitives[1].skin = -1;
+    REQUIRE_FALSE(skinned_vertex_range(no_skinned_primitive).valid());
+
+    ModelData mismatched = m;
+    mismatched.skin_vertices.pop_back();  // not parallel to the vertices: not trusted
+    REQUIRE_FALSE(skinned_vertex_range(mismatched).valid());
+}
+
+TEST_CASE("a skinning range is used only when both palettes hold it and it covers the GPU mesh's joints",
+          "[skinning]") {
+    anim::SkinningFrame frame;
+    frame.matrices.resize(30);
+    frame.previous_matrices.resize(30);
+    anim::SkinRange r;
+    r.offset = 6;
+    r.count = 24;
+    REQUIRE(skin_range_usable(r, frame, 24));
+    REQUIRE(skin_range_usable(r, frame, 20));       // a smaller palette is read in range
+    REQUIRE_FALSE(skin_range_usable(r, frame, 25));  // stale GPU mesh after a hot reload: unskinned
+    REQUIRE_FALSE(skin_range_usable(r, frame, 0));   // the GPU mesh has no skinning data
+
+    anim::SkinRange none;  // count 0: not skinned
+    REQUIRE_FALSE(skin_range_usable(none, frame, 24));
+
+    anim::SkinRange past = r;
+    past.offset = 7;  // 7 + 24 > 30
+    REQUIRE_FALSE(skin_range_usable(past, frame, 24));
+    frame.previous_matrices.resize(20);  // last frame's palettes must hold it too
+    REQUIRE_FALSE(skin_range_usable(r, frame, 24));
+}
+
+TEST_CASE("skinned vertex capacities round up to whole granules", "[skinning]") {
+    REQUIRE(skinned_capacity_for(0) == kSkinnedVertexGranule);
+    REQUIRE(skinned_capacity_for(1) == kSkinnedVertexGranule);
+    REQUIRE(skinned_capacity_for(kSkinnedVertexGranule) == kSkinnedVertexGranule);
+    REQUIRE(skinned_capacity_for(1729) % kSkinnedVertexGranule == 0);
+    REQUIRE(skinned_capacity_for(1729) >= 1729);
+    REQUIRE(skinned_capacity_for(1729) < 1729 + kSkinnedVertexGranule);
+}
+
+TEST_CASE("instance data carries the skinning word after the matrices", "[skinning]") {
+    // shaders/include/instancing.slang reads InstanceData as three float4x4 then a uint4.
+    REQUIRE(offsetof(gpu::InstanceData, skin) == 3 * sizeof(glm::mat4));
+    const gpu::InstanceData d = pack_instance(glm::mat4(1.0f), glm::mat4(1.0f));
+    REQUIRE(d.skin == glm::uvec4(0u));  // unskinned unless the renderer sets it
+    // shaders/gpu_cull.slang (skinVertices) reads SkinDispatch as uint4 counts then the jobs.
+    REQUIRE(offsetof(gpu::SkinDispatch, jobs) == sizeof(glm::uvec4));
 }
