@@ -221,10 +221,16 @@ def place_effects_assets():
 
 
 def place_animation_assets():
-    """examples/animation/assets/ gets the animated models, if that game folder exists (gitignored there)."""
+    """examples/animation/assets/ gets the animated models, Sponza and the sky, if that game folder exists (gitignored there)."""
     game = ROOT / "examples/animation"
     if not (game / "game.json").is_file():
         return
+    sponza = game / "assets" / "Sponza"
+    sponza.mkdir(parents=True, exist_ok=True)
+    for src in SPONZA_DIR.iterdir():
+        if src.is_file():
+            shutil.copy2(src, sponza / src.name)
+    shutil.copy2(ROOT / "examples/sponza/assets/kloofendal_48d_partly_cloudy_2k.hdr", game / "assets")
     for src_dir in (FOX_DIR, CESIUM_MAN_DIR):
         dest = game / "assets" / src_dir.name
         dest.mkdir(parents=True, exist_ok=True)
