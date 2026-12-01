@@ -177,6 +177,7 @@ TEST_CASE("FrameTimer snaps deltas near the present cadence and repays the drift
         now += period + jitter;
         timer.tick(now);
         REQUIRE(timer.delta_ns() == period);
+        REQUIRE_FALSE(timer.was_clamped());  // snapping is not clamping
     }
     REQUIRE(timer.total_ns() == now);  // the jitter summed to zero
 
