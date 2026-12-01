@@ -1,0 +1,107 @@
+// Terrain geometry shared by the terrain's draw shaders (terrain.slang: depth prepass and
+// forward; terrain_shadow.slang: shadow cascades). README "Terrain".
+//
+// Continuous LOD (CDLOD, Strugar 2009). The CPU selects a quadtree of nodes every frame
+// (TerrainRenderer::select_nodes); each selected node is drawn as the same 64 x 64 cell grid
+// (no vertex buffer: the vertex id is the grid position) scaled to the node. A node at level
+// L has cells of 2^L heightmap texels. Near the far end of its distance range each vertex
+// morphs toward the next coarser grid: odd grid vertices slide onto their lower even
+// neighbour, so at morph 1 the node is exactly the coarser grid. Neighbouring nodes differ by
+// at most one level, and where they meet the finer node is fully morphed, so there are no
+// cracks; the morph is continuous in the camera position, so nothing pops when a node splits.
+// Heights are read with manual bilinear filtering from the R32F heightmap (exact at texels).
+//
+// Bindings used here: b1 TerrainUniforms, t0 heights, storage slot 8 nodes, 9 visible entries.
+#pragma once
+
+struct TerrainUniforms
+{
+    float4 origin;      // xyz world position of local (0, 0, 0) (the -x / -z corner at height 0), w spacing (m)
+    float4 size;        // x size (m), y samples per side, z 1 / size, w height scale (m)
+    float4 camera;      // xyz camera position (local), w vertical distance term of the morph metric (m)
+    float4 prevCamera;  // the same for the previous frame
+    float4 grid;        // x cells per node side (64), y 1 / 64, z texture scale, w frame time (s)
+    float4 material0;   // x snow height (m), y snow line width (m), z cos(rock slope), w rock blend (cos units)
+    float4 material1;   // x dirt amount, y min height (m), z max height (m), w unused
+    float4 grassTint;   // rgb
+    float4 dirtTint;
+    float4 rockTint;
+    float4 snowTint;
+};
+
+struct TerrainNode
+{
+    float4 rect;   // x, z of the node's first texel, node size in texels, level
+    float4 morph;  // x morph start, y morph end (m; start >= end = no morph), z min height, w max height (m)
+};
+
+[[vk::binding(1)]] ConstantBuffer<TerrainUniforms> terrain : register(b1);
+[[vk::binding(16)]] Texture2D<float> terrainHeights : register(t0);
+[[vk::binding(72)]] StructuredBuffer<TerrainNode> terrainNodes : register(t8, space1);
+[[vk::binding(73)]] StructuredBuffer<uint> terrainEntries : register(t9, space1);
+
+static const uint kTerrainGridVertices = 65u;  // per side
+
+float terrainLoadHeight(int2 t)
+{
+    int last = int(terrain.size.y) - 1;
+    return terrainHeights.Load(int3(clamp(t, int2(0, 0), int2(last, last)), 0));
+}
+
+// Height at a texel position (bilinear; exact at whole texels).
+float terrainSampleHeight(float2 t)
+{
+    float2 f0 = floor(t);
+    float2 f = t - f0;
+    int2 i = int2(f0);
+    float h00 = terrainLoadHeight(i);
+    float h10 = terrainLoadHeight(i + int2(1, 0));
+    float h01 = terrainLoadHeight(i + int2(0, 1));
+    float h11 = terrainLoadHeight(i + int2(1, 1));
+    return lerp(lerp(h00, h10, f.x), lerp(h01, h11, f.x), f.y);
+}
+
+// Distance for the morph: horizontal distance combined with the camera's height above (or
+// below) the terrain's whole height range. Continuous across nodes, so shared edge vertices
+// morph alike (README "Terrain": why not the plain 3D distance).
+float terrainMorphDistance(float2 localXZ, float4 camera)
+{
+    float2 d = localXZ - camera.xz;
+    return sqrt(dot(d, d) + camera.w * camera.w);
+}
+
+struct TerrainVertex
+{
+    float3 local;          // this frame, local metres
+    float3 previousLocal;  // last frame's camera morph (motion vectors)
+    float morph;
+    uint level;
+};
+
+float3 terrainMorphedPosition(TerrainNode node, float2 grid, float4 camera, out float morph)
+{
+    float cell = node.rect.z * terrain.grid.y;  // texels per grid cell
+    float spacing = terrain.origin.w;
+    float2 t = node.rect.xy + grid * cell;
+    float2 xz = t * spacing;
+    morph = 0.0;
+    if (node.morph.y > node.morph.x)
+        morph = saturate((terrainMorphDistance(xz, camera) - node.morph.x) / (node.morph.y - node.morph.x));
+    // Odd grid vertices slide onto their lower even neighbour.
+    float2 odd = grid - 2.0 * floor(grid * 0.5);
+    float2 tm = node.rect.xy + (grid - odd * morph) * cell;
+    return float3(tm.x * spacing, terrainSampleHeight(tm), tm.y * spacing);
+}
+
+TerrainVertex terrainVertex(uint vertexId, uint instanceId, uint baseInstance)
+{
+    uint nodeIndex = terrainEntries[instanceId + baseInstance];
+    TerrainNode node = terrainNodes[nodeIndex];
+    float2 grid = float2(float(vertexId % kTerrainGridVertices), float(vertexId / kTerrainGridVertices));
+    TerrainVertex v;
+    v.local = terrainMorphedPosition(node, grid, terrain.camera, v.morph);
+    float previousMorph;
+    v.previousLocal = terrainMorphedPosition(node, grid, terrain.prevCamera, previousMorph);
+    v.level = uint(node.rect.w);
+    return v;
+}

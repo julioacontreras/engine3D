@@ -101,6 +101,23 @@ bool decode_image_hdr(std::span<const std::byte> encoded, ImageRgbF& out, std::s
     return true;
 }
 
+bool decode_image_gray16(std::span<const std::byte> encoded, ImageGray16& out, std::string& error) {
+    const auto* data = reinterpret_cast<const stbi_uc*>(encoded.data());
+    const int size = static_cast<int>(encoded.size());
+    int w = 0, h = 0, channels = 0;
+    out.from_8bit = !stbi_is_16_bit_from_memory(data, size);
+    stbi_us* pixels = stbi_load_16_from_memory(data, size, &w, &h, &channels, 1);
+    if (pixels == nullptr) {
+        error = stbi_failure_reason();
+        return false;
+    }
+    out.width = static_cast<std::uint32_t>(w);
+    out.height = static_cast<std::uint32_t>(h);
+    out.pixels.assign(pixels, pixels + static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
+    stbi_image_free(pixels);
+    return true;
+}
+
 void generate_mips(ImageRgba8& image, bool srgb) {
     if (image.mips.empty()) return;
     image.mips.resize(1);

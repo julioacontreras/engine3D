@@ -31,7 +31,8 @@ Sources and licenses (recorded for reference; these files are not redistributed)
 
 The animation models are downloaded next to Sponza (the gitignored download folder). When a
 game folder examples/animation/ exists (it needs a .gitignore with "assets/"), they are copied
-to examples/animation/assets/ as well.
+to examples/animation/assets/ as well. The Fox is also copied to examples/terrain/assets/ (the
+terrain game's walking character).
 
 The files that examples/collector needs are also copied to examples/collector/assets/ (run
 with --ktx first if you want it to use the KTX2 Sponza: it is copied when present).
@@ -291,6 +292,19 @@ def build_ktx2(ktx):
     print(f"wrote {out.relative_to(ROOT)} ({len(names)} KTX2 textures)")
 
 
+def place_terrain_assets():
+    """examples/terrain/assets/ gets the Fox (the walking character), if that game folder exists (gitignored there)."""
+    game = ROOT / "examples/terrain"
+    if not (game / "game.json").is_file():
+        return
+    dest = game / "assets" / FOX_DIR.name
+    dest.mkdir(parents=True, exist_ok=True)
+    for src in FOX_DIR.iterdir():
+        if src.is_file():
+            shutil.copy2(src, dest / src.name)
+    print("placed examples/terrain/assets/")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ktx", help="path to the KTX-Software `ktx` CLI; builds the KTX2 Sponza variant")
@@ -303,6 +317,7 @@ def main():
     place_collector_assets()
     place_effects_assets()
     place_animation_assets()
+    place_terrain_assets()
     return 0
 
 

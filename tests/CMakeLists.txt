@@ -35,13 +35,17 @@ add_executable(engine_tests
     runtime/AnimationSessionTests.cpp
     runtime/EffectsSessionTests.cpp
     runtime/GameSessionTests.cpp
+    runtime/TerrainSessionTests.cpp
     scene/ParticlesComponentTests.cpp
     scene/PhysicsComponentTests.cpp
     scene/SceneSerializerTests.cpp
+    scene/TerrainComponentTests.cpp
     scripting/EffectsScriptTests.cpp
     scripting/PhysicsScriptTests.cpp
     scripting/ScriptApiTests.cpp
     scripting/ScriptHostTests.cpp
+    simulation/TerrainGpuTests.cpp
+    simulation/TerrainTests.cpp
 )
 target_include_directories(engine_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(engine_tests PRIVATE engine::engine Catch2::Catch2WithMain)
@@ -51,5 +55,9 @@ find_package(Ktx REQUIRED CONFIG)
 target_link_libraries(engine_tests PRIVATE KTX::ktx)
 # Lets tests load sample assets that live in the repository (examples/hello).
 target_compile_definitions(engine_tests PRIVATE ENGINE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+# GPU tests (tests/simulation/TerrainGpuTests.cpp) load the compiled shaders, which the
+# engine runtime target builds.
+target_compile_definitions(engine_tests PRIVATE ENGINE_SHADER_DIR="${PROJECT_BINARY_DIR}/engine/shaders")
+add_dependencies(engine_tests engine_runtime)
 
 catch_discover_tests(engine_tests)

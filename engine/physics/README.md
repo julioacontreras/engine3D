@@ -10,7 +10,7 @@ in this folder: only `JoltCommon.h` (internal) and the `.cpp` files that include
 | `ScenePhysics.h/.cpp` | The ECS bridge for one scene: bodies from `RigidBody` / `Collider` / `CharacterController`, transform sync, fixed step, interpolation, events with entities. |
 | `CollisionMeshCache.h/.cpp` | Model colliders (`"mesh": true`) cooked on workers while a scene loads, shared across scenes. |
 | `DebugLines.h` | Plain line list for the renderer's physics view (no Jolt types). |
-| `JoltCommon.h/.cpp` | Internal: Jolt setup, glm conversions, shape building. |
+| `JoltCommon.h/.cpp` | Internal: Jolt setup, glm conversions, shape building, `cook_heightfield` (terrain). |
 
 ## Design
 
@@ -54,6 +54,18 @@ in this folder: only `JoltCommon.h` (internal) and the `.cpp` files that include
 - **Determinism.** Bodies are created in scene-file order; the same scene and inputs give the
   same steps bit for bit on one platform and build (Jolt's cross-platform determinism mode
   is off in the Conan package).
+
+## Terrain height field (Phase 9a)
+
+`cook_heightfield(heights, samples, spacing, max_error)` (PhysicsTypes.h, thread-safe) builds a
+Jolt `HeightFieldShape` from the terrain's CPU heights (`simulation/TerrainHeightfield.h`): 4 x 4
+sample blocks, bits per sample chosen for 1 cm of error. The session cooks it on a worker while the
+scene loads (`runtime/SceneTerrain.h`; 0.35 s for 4097^2 samples) and `ScenePhysics::add_terrain`
+adds one static body on layer "static" at the terrain's origin, owned by the terrain entity (raycasts
+report it). Jolt splits each cell along the diagonal (i, j)-(i+1, j+1), as the CPU heightfield's
+`height_at` and the renderer's finest level do, so Lua's `terrain.height`, physics and the drawn
+ground agree (test: `tests/runtime/TerrainSessionTests.cpp`, rays within 3 cm of `terrain.height`,
+a character standing on it). The body never follows its entity's transform (`PhysicsBody::fixed`).
 
 ## Physics view (U)
 

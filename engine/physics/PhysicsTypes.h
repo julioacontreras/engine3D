@@ -149,6 +149,12 @@ struct PhysicsStats {
 CookedShapeRef cook_triangle_mesh(std::span<const glm::vec3> vertices, std::span<const std::uint32_t> indices,
                                   std::string& error);
 CookedShapeRef cook_convex_hull(std::span<const glm::vec3> points, std::string& error);
+// A height field (terrain, Phase 9a): `samples` x `samples` heights, row-major (index
+// j * samples + i), sample (i, j) at local (i * spacing, height, j * spacing). Each cell is two
+// triangles split along the diagonal (i, j) -> (i + 1, j + 1). Heights are compressed to
+// within `max_error` metres. Static bodies only.
+CookedShapeRef cook_heightfield(std::span<const float> heights, std::uint32_t samples, float spacing, float max_error,
+                                std::string& error);
 // Triangles of the cooked shape (0 for a convex hull).
 std::uint32_t cooked_triangle_count(const CookedShape& shape);
 // Whether a body (of any world) still uses the shape.

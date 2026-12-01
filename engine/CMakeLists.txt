@@ -49,14 +49,18 @@ add_library(engine STATIC
     rendering/ShaderHotReload.cpp
     rendering/ShadowCascades.cpp
     rendering/TemporalJitter.cpp
+    rendering/TerrainRenderer.cpp
     rendering/UniformRing.cpp
     rendering/VolumetricFog.cpp
     rendering/rhi/Device.cpp
     rendering/rhi/Types.cpp
     runtime/GameSession.cpp
+    runtime/SceneTerrain.cpp
     scene/Scene.cpp
     scene/SceneJson.cpp
     scene/SceneSerializer.cpp
+    simulation/TerrainHeightfield.cpp
+    simulation/TerrainNoise.cpp
     scripting/ScriptHost.cpp
     scripting/bindings/Animation.cpp
     scripting/bindings/Components.cpp
@@ -70,6 +74,7 @@ add_library(engine STATIC
     scripting/bindings/Physics.cpp
     scripting/bindings/Random.cpp
     scripting/bindings/Scene.cpp
+    scripting/bindings/Terrain.cpp
     scripting/bindings/Time.cpp
     scripting/bindings/Timer.cpp
 )
@@ -186,6 +191,13 @@ elseif(_jolt_build_type STREQUAL "Debug")
                     "conan install . -s build_type=Debug -s \"joltphysics/*:build_type=Release\" ...")
 endif()
 
+# ---- Phase 9a: terrain ------------------------------------------------------------------
+# The CPU terrain height function evaluates ~370M noise lattice cells for a 4097^2 terrain at
+# scene load (simulation/TerrainNoise.h): optimized in every build type, or a Debug build
+# would load a terrain for tens of seconds. (Not with MSVC: /O2 conflicts with Debug's /RTC1.)
+set_source_files_properties(simulation/TerrainNoise.cpp PROPERTIES COMPILE_OPTIONS
+    "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O2>")
+
 # ---- Tracy ------------------------------------------------------------------------------
 # Only core/Profiler.h includes Tracy headers. PUBLIC so that code using the macros compiles.
 if(ENGINE_ENABLE_TRACY)
@@ -235,6 +247,12 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/ssao_depth.slang
     rendering/shaders/ssao_gtao.slang
     rendering/shaders/taa.slang
+    rendering/shaders/terrain.slang
+    rendering/shaders/terrain_cull.slang
+    rendering/shaders/terrain_generate.slang
+    rendering/shaders/terrain_normals.slang
+    rendering/shaders/terrain_shadow.slang
+    rendering/shaders/terrain_textures.slang
     rendering/shaders/tonemap.slang
     rendering/shaders/triangle.slang)
 engine_add_shaders(TARGET engine_runtime SOURCES ${ENGINE_SHADER_SOURCES})
@@ -247,8 +265,11 @@ set(ENGINE_SHADER_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/fog_apply.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/instancing.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/particle_common.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/pbr_lighting.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ssao_common.slang
-    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ssr_common.slang)
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ssr_common.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/terrain_common.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/terrain_noise.slang)
 foreach(_shader IN LISTS ENGINE_SHADER_SOURCES)
     cmake_path(GET _shader STEM _stem)
     set(_outputs "${CMAKE_CURRENT_BINARY_DIR}/shaders/${_stem}.spv")

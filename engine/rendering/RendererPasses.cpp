@@ -38,10 +38,11 @@ Renderer::GraphKey Renderer::graph_key() const {
     k.atmosphere = atmosphere_mode_;
     k.fog = settings_.fog && settings_.fog_density > 0.0f;
     // SSR reflects last frame's resolved image: needs TAA or the upscaler.
-    k.ssr = settings_.ssr && aa_mode_ != AaMode::Off && !models_.empty();
+    k.terrain = terrain_.active();
+    k.ssr = settings_.ssr && aa_mode_ != AaMode::Off && (!models_.empty() || k.terrain);
     k.gpu_cull = settings_.gpu_culling && !models_.empty();
     k.occlusion = k.gpu_cull && settings_.occlusion_culling;
-    k.contact = settings_.contact_shadows && settings_.shadows && !models_.empty();
+    k.contact = settings_.contact_shadows && settings_.shadows && (!models_.empty() || k.terrain);
     k.particles = particles_.has_effects();
     k.particle_distortion = k.particles && particles_.uses_distortion();
     k.particle_occlusion = k.particles && particles_.uses_occlusion_map();
@@ -193,6 +194,12 @@ bool Renderer::build_frame_graph() {
     // With GPU culling its dispatches run in culling phase 1's encoder (record_cull_phase1);
     // otherwise a pass of its own (writes a buffer: side effect; nothing when nothing is skinned).
     if (!key.gpu_cull) g.add_pass("Skinning", [this](rhi::CommandList& cmd) { record_skinning(cmd); }, true);
+    if (key.terrain) {
+        // Frustum and cascade culling of this frame's LOD nodes (writes the terrain's indirect
+        // arguments and visible lists: side effect).
+        g.add_pass("Terrain culling", [this](rhi::CommandList& cmd) { terrain_.record_cull(cmd, kTimingTerrainCull); },
+                   true);
+    }
     for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
         const P p = g.add_pass("Shadow cascade", [this, c](rhi::CommandList& cmd) { record_shadow_cascade(cmd, c); });
         g.write(p, shadow, S::DepthWrite);
@@ -491,7 +498,10 @@ void Renderer::record_shadow_cascade(rhi::CommandList& cmd, std::uint32_t c) {
     pass.timing_slot = kTimingShadowFirst + c;
     pass.depth = {shadow_layers_[c], rhi::LoadOp::Clear, rhi::StoreOp::Store, 0.0f};
     cmd.begin_render_pass(pass);
-    if (frame_.shadow_params.w != 0.0f && shadow_allocs_[c]) record_batches(cmd, kSetShadow0 + c, BatchPass::Shadow, c);
+    if (frame_.shadow_params.w != 0.0f && shadow_allocs_[c]) {
+        record_batches(cmd, kSetShadow0 + c, BatchPass::Shadow, c);
+        terrain_.record_shadow(cmd, c, shadow_allocs_[c], settings_.depth_bias, settings_.slope_bias);
+    }
     cmd.end_render_pass();
 }
 
@@ -503,6 +513,7 @@ void Renderer::record_depth_prepass(rhi::CommandList& cmd) {
     pass.depth = {depth_, rhi::LoadOp::Clear, rhi::StoreOp::Store, 0.0f};
     cmd.begin_render_pass(pass);
     record_batches(cmd, kSetPrepass1, BatchPass::Depth, 0);
+    terrain_.record_depth(cmd, frame_alloc_);
     cmd.end_render_pass();
 }
 
@@ -577,6 +588,23 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
     cmd.push_debug_group("Scene");
     record_batches(cmd, main_set_, BatchPass::Forward, 0);
     cmd.pop_debug_group();
+    if (graph_built_.terrain) {
+        const Environment& env = lighting_environment();
+        const bool ssao = graph_built_.ssao && ssao_params_;
+        TerrainRenderer::LightingBindings lb;
+        lb.irradiance = env.irradiance_cube();
+        lb.prefiltered = env.prefiltered_cube();
+        lb.brdf_lut = env.brdf_lut();
+        lb.shadow_map = shadow_map_;
+        lb.ssao = ssao ? ssao_blurred_ : white_linear_;
+        lb.ssao_depth = ssao ? ssao_depth_ : white_linear_;
+        lb.fog = fog_volume_texture();
+        lb.contact = graph_built_.contact && contact_shadows_.valid() ? contact_shadows_ : white_linear_;
+        lb.linear_clamp = linear_clamp_;
+        lb.shadow = shadow_sampler_;
+        lb.data = data_sampler_;
+        terrain_.record_forward(cmd, frame_alloc_, lb, ssr_targets);
+    }
 
     // Background after opaque geometry: only pixels still at the far plane.
     cmd.push_debug_group("Sky");
@@ -598,7 +626,7 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
     cmd.draw(3);
     cmd.pop_debug_group();
 
-    if (models_.empty() && triangle_buffer_.valid() && !ssr_targets) {
+    if (models_.empty() && !graph_built_.terrain && triangle_buffer_.valid() && !ssr_targets) {
         cmd.set_pipeline(triangle_pipeline_);
         cmd.set_vertex_buffer(0, triangle_buffer_);
         cmd.draw(3);

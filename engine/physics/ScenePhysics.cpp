@@ -183,6 +183,38 @@ void ScenePhysics::create(entt::entity e) {
     reg.emplace<PhysicsBody>(e, pb);
 }
 
+bool ScenePhysics::add_terrain(entt::entity e, const CookedShapeRef& shape, const glm::vec3& origin, float friction) {
+    if (scene_ == nullptr || !scene_->valid(e) || !shape) return false;
+    auto& reg = scene_->registry();
+    if (reg.all_of<PhysicsBody>(e)) {
+        ENGINE_LOG_ERROR("Physics: entity \"{}\": a terrain entity cannot have another collider; the terrain has none",
+                         scene_->id_of(e));
+        return false;
+    }
+    BodyDesc d;
+    d.type = RigidBodyType::Static;
+    d.position = origin;
+    d.user_data = static_cast<std::uint64_t>(entt::to_integral(e));
+    d.material = {friction, 0.0f};
+    d.layer = kLayerStatic;
+    d.shape.type = ShapeType::Cooked;
+    d.shape.cooked = shape;
+    std::string error;
+    PhysicsBody pb;
+    pb.body = world_.create_body(d, error);
+    if (!pb.body.valid()) {
+        ++errors_;
+        ENGINE_LOG_ERROR("Physics: entity \"{}\": terrain collider: {}", scene_->id_of(e), error);
+        return false;
+    }
+    pb.type = RigidBodyType::Static;
+    pb.fixed = true;
+    pb.previous_position = pb.current_position = origin;
+    reg.emplace<PhysicsBody>(e, pb);
+    world_.optimize_broad_phase();
+    return true;
+}
+
 void ScenePhysics::add_entity(entt::entity e) {
     if (scene_ != nullptr && scene_->valid(e)) create(e);
 }
@@ -220,6 +252,7 @@ void ScenePhysics::fixed_step(float dt) {
             }
             continue;
         }
+        if (pb.fixed) continue;
         switch (pb.type) {
             case RigidBodyType::Static:
             case RigidBodyType::Kinematic: {

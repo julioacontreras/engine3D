@@ -57,6 +57,7 @@ struct PhysicsBody {
     // Static and kinematic: the entity's world matrix last given to the physics world.
     glm::mat4 synced_world{1.0f};
     bool kinematic_moving = false;
+    bool fixed = false;  // never follows its entity's transform (terrain)
 };
 
 struct SceneContactEvent {
@@ -90,6 +91,9 @@ public:
     void shutdown();
 
     void add_entity(entt::entity e);
+    // A static terrain body for entity `e` (its `terrain` component): `shape` from
+    // cook_heightfield, local (0, 0, 0) at `origin`. Layer "static"; raycasts report `e`.
+    bool add_terrain(entt::entity e, const CookedShapeRef& shape, const glm::vec3& origin, float friction);
     void remove_entity(entt::entity e);
 
     void fixed_step(float dt);

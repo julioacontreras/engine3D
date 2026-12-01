@@ -8,7 +8,7 @@ Gameplay scripting in Lua 5.4, with sol2 bindings. The Lua and sol2 types stay i
 | `ScriptHost.h/.cpp` | One sandboxed Lua state per scene: lifecycle, error policy, `require`, hot reload. |
 | `ScriptHostImpl.h` | Internal state that the binding files share (sol2 types). |
 | `bindings/Bindings.h` | Internal: the `bind_*` functions, `LuaEntity`, and the conversions between Lua values and `PropertyValue`. |
-| `bindings/<Area>.cpp` | One file for each API area: `Log`, `Math`, `Time`, `Input`, `Entity`, `Components` (components and tags), `Scene`, `Messages` (`entity:script()`, `scene.send`), `Timer`, `Random`, `Hud`, `Physics` (`physics.*`, entity physics methods), `Effects` (`effects.*`, entity effect methods, `scene.set_wind`), `Animation` (entity animation methods). |
+| `bindings/<Area>.cpp` | One file for each API area: `Log`, `Math`, `Time`, `Input`, `Entity`, `Components` (components and tags), `Scene`, `Messages` (`entity:script()`, `scene.send`), `Timer`, `Random`, `Hud`, `Physics` (`physics.*`, entity physics methods), `Effects` (`effects.*`, entity effect methods, `scene.set_wind`), `Animation` (entity animation methods), `Terrain` (`terrain.*`). |
 
 The `GameSession` (`engine/runtime/`) owns the host. A new host is created for each scene.
 
@@ -93,6 +93,7 @@ pitch about X (positive looks up). Time is in seconds.
 | `log`, `print` | logging |
 | `physics` | `raycast`, `sphere_cast`, `gravity`, `set_gravity`, `layers`; entity methods for velocity, forces and characters |
 | `effects` | `spawn`; entity methods `play`, `stop`, `emit`, `set_effect_rate`, `set_effect_tint`, `set_effect_intensity`, `effect_playing`; `scene.set_wind` |
+| `terrain` | `exists`, `height`, `normal`, `contains`, `size`, `center` |
 | animation | entity methods `play_animation`, `cross_fade`, `stop_animation`, `set_animation_speed`, `set_anim_param`, `anim_trigger`, `set_anim_state`, `anim_state`, `anim_clip`, `anim_time`, ...; callback `on_animation_event` |
 | `require` | modules from `scripts/` |
 
@@ -149,7 +150,7 @@ Which components an entity has (an entity always has a transform):
 | Method | Returns |
 |---|---|
 | `e:has_mesh_renderer()`, `e:has_camera()`, `e:has_light()`, `e:has_script()`, `e:has_environment()`, `e:has_particles()`, `e:has_animator()` | boolean |
-| `e:has_component(name)` | boolean. `name`: `"mesh_renderer"`, `"camera"`, `"light"`, `"script"`, `"environment"`, `"particles"`, `"animator"`, or a physics component (`"rigid_body"`, `"collider"`, `"character"`). Error for another name. |
+| `e:has_component(name)` | boolean. `name`: `"mesh_renderer"`, `"camera"`, `"light"`, `"script"`, `"environment"`, `"particles"`, `"animator"`, or a physics component (`"rigid_body"`, `"collider"`, `"character"`), or `"terrain"`. Error for another name. |
 
 Mesh renderer (error if the entity has none; check with `has_mesh_renderer()`):
 
@@ -624,6 +625,41 @@ function on_animation_event(self, event, clip)
     self.entity:set_anim_state("idle", 0.2)        -- back to the state machine
   end
 end
+```
+
+### Terrain: `terrain.*`
+
+The scene's terrain (`docs/scene-format.md`, "terrain"). World coordinates in metres. The
+heights are the ones physics uses: `terrain.height` is the ground a character stands on (the
+ground is made of triangles between height samples, about a metre apart).
+
+| Function | Returns | Notes |
+|---|---|---|
+| `terrain.exists()` | boolean | The scene has a terrain (and it built). |
+| `terrain.height(x, z)` | number or nil | World height of the ground at (x, z); nil off the terrain's square or without a terrain. |
+| `terrain.normal(x, z)` | vec3 or nil | The smooth surface normal there (unit length, pointing up; the one the terrain is shaded with); nil off the terrain. |
+| `terrain.contains(x, z)` | boolean | (x, z) is on the terrain's square. |
+| `terrain.size()` | number | Side of the square in metres; 0 without a terrain. |
+| `terrain.center()` | vec3 or nil | The square's centre at the terrain's base height (the entity's position). |
+
+The functions are cheap (a few loads and a little arithmetic) and allocate nothing except the
+returned vec3. Non-finite arguments are an error.
+
+```lua
+-- Put this entity on the ground where the scene file placed it in x, z.
+function on_start(self)
+  local p = self.entity:position()
+  local h = terrain.height(p.x, p.z)
+  if h then self.entity:set_position(vec3(p.x, h, p.z)) end
+end
+
+-- A flying camera that never goes below 2 m above the ground.
+local p = cam:position()
+local ground = terrain.height(p.x, p.z)
+if ground and p.y < ground + 2 then cam:set_position(vec3(p.x, ground + 2, p.z)) end
+
+-- How steep is the ground here? (0 = flat, 90 = a wall)
+local slope = math.deg(math.acos(terrain.normal(x, z).y))
 ```
 
 ### Log: `log.info(...)`, `log.warn(...)`, `log.error(...)`, `print(...)`

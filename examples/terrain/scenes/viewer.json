@@ -1,0 +1,31 @@
+{
+  "format_version": 1,
+  "name": "Terrain viewer",
+  "entities": [
+    {
+      "id": "sky",
+      "environment": {
+        "sky": "atmosphere",
+        "exposure": 0.6,
+        "fog": { "density": 0.00035, "anisotropy": 0.7, "height": 120, "height_falloff": 0.004, "range": 3000 }
+      }
+    },
+    {
+      "id": "sun",
+      "transform": { "rotation": [-24, 140, 0] },
+      "light": { "type": "directional", "color": [1, 0.97, 0.92], "intensity": 100000, "casts_shadows": true }
+    },
+    {
+      "id": "land",
+      "terrain": { "size": 4096, "resolution": 4096, "height": 520, "seed": 7, "feature_size": 1700, "ridges": 0.75, "border": 0.14, "material": { "snow_height": 0.66 } }
+    },
+    {
+      "id": "camera",
+      "camera": { "fov": 60, "near": 0.1 },
+      "script": {
+        "path": "scripts/viewer.lua",
+        "properties": { "start": [0, 0], "eye_height": 1.7, "yaw": 0, "pitch": 0, "speed": 12, "look_speed": 0.1, "glide": 0 }
+      }
+    }
+  ]
+}

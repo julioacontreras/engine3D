@@ -11,6 +11,7 @@
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+#include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/ScaledShape.h>
@@ -187,6 +188,32 @@ CookedShapeRef cook_convex_hull(std::span<const glm::vec3> points, std::string& 
     if (s == nullptr) return nullptr;
     auto out = std::make_shared<CookedShape>();
     out->shape = s;
+    return out;
+}
+
+CookedShapeRef cook_heightfield(std::span<const float> heights, std::uint32_t samples, float spacing, float max_error,
+                                std::string& error) {
+    jolt::ensure_initialized();
+    if (samples < 4 || std::size_t{samples} * samples != heights.size() || !(spacing > 0.0f)) {
+        error = std::format("a height field needs samples^2 heights (samples >= 4) and a positive spacing; got {} "
+                            "heights for {} samples, spacing {}",
+                            heights.size(), samples, spacing);
+        return nullptr;
+    }
+    JPH::HeightFieldShapeSettings settings(heights.data(), JPH::Vec3::sZero(), JPH::Vec3(spacing, 1.0f, spacing),
+                                           samples);
+    // 4 x 4 sample blocks: half the memory of the default 2 x 2 for a slightly coarser
+    // acceleration structure; bits per sample chosen for the requested error.
+    settings.mBlockSize = 4;
+    settings.mBitsPerSample = settings.CalculateBitsPerSampleForError(max_error);
+    auto r = settings.Create();
+    if (r.HasError()) {
+        error = std::format("height field: {}", r.GetError().c_str());
+        return nullptr;
+    }
+    auto out = std::make_shared<CookedShape>();
+    out->shape = r.Get();
+    out->triangles = 2u * (samples - 1) * (samples - 1);
     return out;
 }
 

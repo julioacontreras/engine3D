@@ -21,6 +21,7 @@
 #include "animation/AnimationInstance.h"
 #include "assets/AssetHandle.h"
 #include "ecs/PropertyValue.h"
+#include "simulation/TerrainDesc.h"
 
 #include <entt/entity/entity.hpp>
 #include <entt/entity/fwd.hpp>
@@ -322,6 +323,20 @@ struct BoneAttachment {
     std::uint32_t bound_model = ~0u;
     std::uint64_t bound_model_version = 0;
     bool reported = false;       // a problem was logged (once)
+};
+
+// ---- Terrain (Phase 9a; docs/scene-format.md "terrain") -----------------------------------
+
+// A large heightfield terrain centred on the entity (x, z) at the entity's height: procedural
+// (layered noise from a seed) or from a 16-bit heightmap file. One per scene. Read when the
+// scene loads: the heights are built on worker threads (CPU, for physics and Lua) and on the
+// GPU (rendering); a scene hot reload with other shape values rebuilds them, other values
+// (material, LOD) apply at once. The entity's rotation and scale are ignored, and moving the
+// entity later does not move the terrain.
+struct Terrain {
+    terrain::TerrainDesc desc;
+    bool collider = true;    // a static height-field body (characters walk on it)
+    float friction = 0.8f;
 };
 
 // Tag: destroyed at the end of the frame (Scene::destroy is deferred).

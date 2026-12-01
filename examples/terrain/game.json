@@ -1,0 +1,6 @@
+{
+  "name": "Terrain",
+  "start_scene": "scenes/main.json",
+  "window": { "title": "Terrain (procedural hills)", "width": 1280, "height": 720 },
+  "render": { "anti_aliasing": "taa", "vsync": true, "show_debug_overlay": false }
+}

@@ -32,6 +32,7 @@
 #include "include/common.slang"
 #include "include/fog_apply.slang"
 #include "include/instancing.slang"
+#include "include/pbr_lighting.slang"
 
 struct MaterialData
 {
@@ -40,25 +41,13 @@ struct MaterialData
     float4 params;          // x metallic, y roughness, z normal scale, w occlusion strength
 };
 
-[[vk::binding(0)]] ConstantBuffer<FrameData> frame : register(b0);
 [[vk::binding(1)]] ConstantBuffer<MaterialData> material : register(b1);
 [[vk::binding(16)]] Texture2D baseColorTexture : register(t0);
 [[vk::binding(17)]] Texture2D metallicRoughnessTexture : register(t1);
 [[vk::binding(18)]] Texture2D normalTexture : register(t2);
 [[vk::binding(19)]] Texture2D occlusionTexture : register(t3);
 [[vk::binding(20)]] Texture2D emissiveTexture : register(t4);
-[[vk::binding(21)]] TextureCube irradianceMap : register(t5);
-[[vk::binding(22)]] TextureCube prefilteredMap : register(t6);
-[[vk::binding(23)]] Texture2D<float4> brdfLut : register(t7);
-[[vk::binding(24)]] Texture2DArray<float> shadowMap : register(t8);
-[[vk::binding(25)]] Texture2D<float> ssaoTexture : register(t9);
-[[vk::binding(26)]] Texture2D<float> ssaoDepth : register(t10);
-[[vk::binding(27)]] Texture3D<float4> fogVolume : register(t11);
-[[vk::binding(28)]] Texture2D<float> contactShadows : register(t12);
 [[vk::binding(32)]] SamplerState materialSampler : register(s0);
-[[vk::binding(33)]] SamplerState linearClamp : register(s1);
-[[vk::binding(34)]] SamplerComparisonState shadowSampler : register(s2);
-[[vk::binding(35)]] SamplerState dataSampler : register(s3);
 
 struct VSInput
 {
@@ -126,186 +115,6 @@ VSOutput vertexMain(VSInput input)
     output.previousClip = mul(frame.prevUnjitteredViewProj, mul(instance.prevModel, float4(previousPosition, 1.0)));
     return output;
 }
-
-// ---- Ambient occlusion ------------------------------------------------------------------------
-// Bilateral upsample of the half-resolution SSAO: the four nearest AO texels, bilinear
-// weights times a depth similarity weight, so occlusion does not bleed across silhouettes.
-float sampleSsao(float2 pixel, float viewDepth)
-{
-    if (frame.aoParams.x == 0.0) return 1.0;
-    float2 aoSize = frame.aoParams.zw;
-    float2 p = pixel * aoSize * frame.renderSize.zw - 0.5;
-    float2 base = floor(p);
-    float2 f = p - base;
-    int2 maxCoord = int2(aoSize) - 1;
-    float sum = 0.0;
-    float weightSum = 0.0;
-    [unroll]
-    for (int i = 0; i < 4; ++i)
-    {
-        int2 o = int2(i & 1, i >> 1);
-        int2 c = clamp(int2(base) + o, int2(0, 0), maxCoord);
-        float d = ssaoDepth.Load(int3(c, 0));
-        float a = ssaoTexture.Load(int3(c, 0));
-        float bilinear = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
-        float similarity = exp(-abs(d - viewDepth) / (0.03 * viewDepth + 1e-3));
-        float w = bilinear * similarity + 1e-5;
-        sum += a * w;
-        weightSum += w;
-    }
-    return pow(saturate(sum / weightSum), frame.aoParams.y);
-}
-
-// Multi-bounce approximation (Jimenez et al. 2016, GTAO): bright surfaces receive light
-// that bounced off their occluders, so their occlusion is weaker.
-float3 multiBounceAO(float visibility, float3 albedo)
-{
-    float3 a = 2.0404 * albedo - 0.3324;
-    float3 b = -4.7951 * albedo + 0.6417;
-    float3 c = 2.7552 * albedo + 0.6903;
-    float x = visibility;
-    return max(x, ((x * a + b) * x + c) * x);
-}
-
-// ---- Shadows -------------------------------------------------------------------------------
-// 5x5 PCF with 9 bilinear comparison taps (the "optimized PCF" weights of Castano 2013).
-float sampleShadowPCF(float2 uv, float depth, uint cascade)
-{
-    float size = frame.shadowParams.z;
-    float invSize = 1.0 / size;
-    float2 st = uv * size;
-    float2 base = floor(st + 0.5);
-    float s = st.x + 0.5 - base.x;
-    float t = st.y + 0.5 - base.y;
-    base = (base - 0.5) * invSize;
-
-    float uw0 = 4.0 - 3.0 * s, uw1 = 7.0, uw2 = 1.0 + 3.0 * s;
-    float u0 = (3.0 - 2.0 * s) / uw0 - 2.0, u1 = (3.0 + s) / uw1, u2 = s / uw2 + 2.0;
-    float vw0 = 4.0 - 3.0 * t, vw1 = 7.0, vw2 = 1.0 + 3.0 * t;
-    float v0 = (3.0 - 2.0 * t) / vw0 - 2.0, v1 = (3.0 + t) / vw1, v2 = t / vw2 + 2.0;
-
-    float sum = 0.0;
-    float layer = float(cascade);
-    sum += uw0 * vw0 * shadowMap.SampleCmpLevelZero(shadowSampler, float3(base + float2(u0, v0) * invSize, layer), depth);
-    sum += uw1 * vw0 * shadowMap.SampleCmpLevelZero(shadowSampler, float3(base + float2(u1, v0) * invSize, layer), depth);
-    sum += uw2 * vw0 * shadowMap.SampleCmpLevelZero(shadowSampler, float3(base + float2(u2, v0) * invSize, layer), depth);
-    sum += uw0 * vw1 * shadowMap.SampleCmpLevelZero(shadowSampler, float3(base + float2(u0, v1) * invSize, layer), depth);
-    sum += uw1 * vw1 * shadowMap.SampleCmpLevelZero(shadowSampler, float3(base + float2(u1, v1) * invSize, layer), depth);
-    sum += uw2 * vw1 * shadowMap.SampleCmpLevelZero(shadowSampler, float3(base + float2(u2, v1) * invSize, layer), depth);
-    sum += uw0 * vw2 * shadowMap.SampleCmpLevelZero(shadowSampler, float3(base + float2(u0, v2) * invSize, layer), depth);
-    sum += uw1 * vw2 * shadowMap.SampleCmpLevelZero(shadowSampler, float3(base + float2(u1, v2) * invSize, layer), depth);
-    sum += uw2 * vw2 * shadowMap.SampleCmpLevelZero(shadowSampler, float3(base + float2(u2, v2) * invSize, layer), depth);
-    return sum / 144.0;
-}
-
-float cascadeShadow(uint cascade, float3 worldPosition, float3 geometricNormal, float NoL)
-{
-    // Normal offset: move the lookup along the surface normal by a fraction of a shadow
-    // texel, more at grazing angles. Together with the slope-scaled raster bias in the
-    // shadow pass this removes acne without visible peter-panning.
-    float offset = frame.cascadeTexelSize[cascade] * frame.shadowParams.x * (1.0 - 0.5 * NoL);
-    float3 p = worldPosition + geometricNormal * offset;
-    float4 clip = mul(frame.cascadeViewProj[cascade], float4(p, 1.0));
-    float2 uv = clip.xy * float2(0.5, -0.5) + 0.5;
-    if (any(uv < 0.0) || any(uv > 1.0) || clip.z < 0.0 || clip.z > 1.0) return 1.0;
-    return sampleShadowPCF(uv, clip.z, cascade);
-}
-
-// Returns the sun's visibility and the cascade used (for the debug visualization).
-float sunShadow(float3 worldPosition, float3 geometricNormal, float NoL, float viewDepth, out uint cascade)
-{
-    cascade = kCascadeCount;
-    if (frame.shadowParams.w == 0.0) return 1.0;
-    for (uint c = 0; c < kCascadeCount; ++c)
-    {
-        if (viewDepth < frame.cascadeSplits[c]) { cascade = c; break; }
-    }
-    if (cascade >= kCascadeCount) return 1.0;
-    float shadow = cascadeShadow(cascade, worldPosition, geometricNormal, NoL);
-
-    // Blend into the next cascade (or fade out after the last) near the far end of this
-    // one, so cascade transitions are not visible as seams.
-    float splitFar = frame.cascadeSplits[cascade];
-    float splitNear = cascade == 0 ? 0.0 : frame.cascadeSplits[cascade - 1];
-    float blendStart = splitFar - (splitFar - splitNear) * frame.shadowParams.y;
-    if (viewDepth > blendStart)
-    {
-        float t = saturate((viewDepth - blendStart) / max(splitFar - blendStart, 1e-4));
-        float next = cascade + 1 < kCascadeCount ? cascadeShadow(cascade + 1, worldPosition, geometricNormal, NoL) : 1.0;
-        shadow = lerp(shadow, next, t);
-    }
-    return shadow;
-}
-
-// ---- Lighting --------------------------------------------------------------------------------
-struct Surface
-{
-    float3 diffuseColor;
-    float3 f0;
-    float roughness;  // perceptual
-    float alpha;      // roughness^2
-    float3 energyCompensation;
-};
-
-float3 directLight(Surface s, float3 N, float3 V, float3 L, float3 radiance)
-{
-    float NoL = saturate(dot(N, L));
-    if (NoL <= 0.0) return 0.0;
-    float3 H = normalize(V + L);
-    float NoV = max(dot(N, V), 1e-4);
-    float NoH = saturate(dot(N, H));
-    float VoH = saturate(dot(V, H));
-    float D = D_GGX(NoH, s.alpha);
-    float Vis = V_SmithGGXCorrelated(NoV, NoL, s.alpha);
-    float3 F = F_Schlick(s.f0, VoH);
-    float3 specular = (D * Vis) * F * s.energyCompensation;
-    float3 diffuse = s.diffuseColor / PI;
-    return (diffuse + specular) * radiance * NoL;
-}
-
-float3 punctualLights(Surface s, float3 N, float3 V, float3 worldPosition)
-{
-    float3 sum = 0.0;
-    uint count = min(frame.debug.z, kMaxLights);
-    for (uint i = 0; i < count; ++i)
-    {
-        Light light = frame.lights[i];
-        float3 toLight = light.positionRange.xyz - worldPosition;
-        float d2 = max(dot(toLight, toLight), 1e-4);
-        float3 L = toLight * rsqrt(d2);
-        float attenuation = 1.0 / d2;
-        float range = light.positionRange.w;
-        if (range > 0.0)
-        {
-            float r = d2 / (range * range);
-            float w = saturate(1.0 - r * r);
-            attenuation *= w * w;
-        }
-        if (light.directionType.w > 0.5)
-        {
-            float cd = dot(light.directionType.xyz, -L);
-            float a = saturate(cd * light.spot.x + light.spot.y);
-            attenuation *= a * a;
-        }
-        sum += directLight(s, N, V, L, light.color.rgb * attenuation);
-    }
-    return sum;
-}
-
-static const float3 kCascadeColors[4] = { float3(1.0, 0.25, 0.25), float3(0.25, 1.0, 0.25),
-                                          float3(0.3, 0.45, 1.0), float3(1.0, 1.0, 0.25) };
-
-// What screen-space reflections need from the forward pass (fragmentForwardSsr).
-struct ReflectionInputs
-{
-    float3 normal;
-    float roughness;
-    float3 specularWeight;  // what multiplies the prefiltered environment (without the IBL scale)
-};
-
-// LOD debug view: level 0 white, 1 green, 2 yellow, 3 red.
-static const float3 kLodColors[4] = { float3(0.9, 0.9, 0.9), float3(0.15, 0.8, 0.15), float3(0.9, 0.8, 0.1),
-                                      float3(0.9, 0.15, 0.1) };
 
 float4 shade(VSOutput input, bool frontFacing, out ReflectionInputs refl)
 {
@@ -407,15 +216,6 @@ ForwardOutput fragmentForward(VSOutput input, bool frontFacing : SV_IsFrontFace)
     if (frame.debug.x == 8)
         output.color = float4(abs(output.motion) * frame.renderSize.xy * 0.05, 0.0, 1.0);  // 20 px = full
     return output;
-}
-
-// Octahedral encoding of a unit vector into [0, 1]^2.
-float2 octEncode(float3 n)
-{
-    n /= abs(n.x) + abs(n.y) + abs(n.z);
-    float2 p = n.xy;
-    if (n.z < 0.0) p = (1.0 - abs(n.yx)) * select(n.xy >= 0.0, 1.0, -1.0);
-    return p * 0.5 + 0.5;
 }
 
 struct ForwardSsrOutput

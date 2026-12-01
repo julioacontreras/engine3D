@@ -41,6 +41,18 @@ struct ImageRgbF {
 // on failure (including non-HDR input).
 bool decode_image_hdr(std::span<const std::byte> encoded, ImageRgbF& out, std::string& error);
 
+// 16-bit grayscale image (terrain heightmaps), top row first.
+struct ImageGray16 {
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::vector<std::uint16_t> pixels;  // width * height
+    bool from_8bit = false;             // the file had 8 bits per channel (values were scaled up)
+};
+
+// Decodes a PNG (16- or 8-bit, any channel count: the first channel, or the luminance of
+// color images) into 16-bit gray. Returns false and sets `error` on failure.
+bool decode_image_gray16(std::span<const std::byte> encoded, ImageGray16& out, std::string& error);
+
 // Appends the full mip chain to an image that has only mip 0, with a 2x2 box filter
 // (edge texels repeated for odd sizes). `srgb` filters color channels in linear space,
 // as is correct for sRGB-encoded color textures; alpha is always linear.
