@@ -134,3 +134,27 @@ TEST_CASE("Removed Phase 2-3 keys warn and are ignored", "[gameconfig]") {
     REQUIRE(r.warnings.size() == 4);
     for (const auto& w : r.warnings) REQUIRE(w.find("removed") != std::string::npos);
 }
+
+TEST_CASE("render.present_rate and render.taa_render_scale", "[gameconfig]") {
+    auto r = parse_game_config("{}");
+    REQUIRE(r.config.present_rate == GameConfig::PresentRate::Default);
+    REQUIRE_FALSE(r.config.taa_render_scale.has_value());
+
+    r = parse_game_config(R"({ "render": { "present_rate": "auto", "taa_render_scale": 0.8 } })");
+    REQUIRE(r.warnings.empty());
+    REQUIRE(r.config.present_rate == GameConfig::PresentRate::Auto);
+    REQUIRE(r.config.taa_render_scale == 0.8f);
+
+    r = parse_game_config(R"({ "render": { "present_rate": "display" } })");
+    REQUIRE(r.config.present_rate == GameConfig::PresentRate::Display);
+
+    r = parse_game_config(R"({ "render": { "present_rate": 60 } })");
+    REQUIRE(r.warnings.empty());
+    REQUIRE(r.config.present_rate == GameConfig::PresentRate::Fixed);
+    REQUIRE(r.config.present_fixed_hz == 60.0);
+
+    r = parse_game_config(R"({ "render": { "present_rate": "fast", "taa_render_scale": 0.2 } })");
+    REQUIRE(r.warnings.size() == 2);
+    REQUIRE(r.config.present_rate == GameConfig::PresentRate::Default);
+    REQUIRE_FALSE(r.config.taa_render_scale.has_value());
+}
