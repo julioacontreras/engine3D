@@ -7,7 +7,8 @@
 namespace engine {
 
 // Recomputes the cached world matrices: for every entity, previous_world = world; then
-// each dirty entity and every descendant of one gets world = parent world * local.
+// each dirty entity and every descendant of one gets world = parent world * local (for a
+// bone attachment: parent world * BoneAttachment::offset * local).
 // Walks the hierarchy through the intrusive child lists without a stack: no allocation.
 void update_world_transforms(entt::registry& registry);
 

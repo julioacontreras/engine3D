@@ -14,15 +14,27 @@
 // The bitangent sign is negated for glTF's UV convention (v grows downward), so the
 // shader's bitangent = cross(N, T) * w always points along the normal map's +Y (green).
 //
+// Skins and animations (Phase 8): skinned primitives keep their vertices in bind space (glTF
+// ignores the transform of a skinned mesh's node), with JOINTS_0 / WEIGHTS_0 in
+// ModelData::skin_vertices; the skeleton, inverse bind matrices and animation clips
+// (translation, rotation, scale; step, linear, cubic spline) become an anim::AnimationSet
+// (animation/AnimationData.h). Skinned primitives get no simplified LODs (simplification
+// does not know about joints).
+//
+// Missing normals: flat normals, as glTF specifies (the primitive is unwelded).
+//
 // Not supported yet (logged): TEXCOORD_1, KHR_texture_transform, per-texture samplers
-// (every texture uses trilinear + anisotropic repeat), and the extensions beyond those
-// above (transmission, clearcoat, ...), which render as plain metallic-roughness.
+// (every texture uses trilinear + anisotropic repeat), the extensions beyond those above
+// (transmission, clearcoat, ...), which render as plain metallic-roughness, JOINTS_1 /
+// WEIGHTS_1 (more than four joints per vertex), morph targets, and animation of nodes that
+// are not part of a skeleton.
 
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -33,6 +45,10 @@
 
 namespace engine {
 
+namespace anim {
+struct AnimationSet;  // animation/AnimationData.h
+}
+
 struct MeshVertex {
     glm::vec3 position;
     glm::vec3 normal;
@@ -40,6 +56,16 @@ struct MeshVertex {
     glm::vec2 uv;
 };
 static_assert(sizeof(MeshVertex) == 48);
+
+// Skinning attributes of a vertex (ModelData::skin_vertices, parallel to `vertices`).
+// `joints` index the model's palette (anim::AnimationSet::palette_joints: every skin's joints
+// concatenated, already offset by the skin's first entry); `weights` sum to 1 for a skinned
+// vertex and are all 0 for a vertex of an unskinned primitive.
+struct SkinVertex {
+    std::array<std::uint16_t, 4> joints{};
+    glm::vec4 weights{0.0f};
+};
+static_assert(sizeof(SkinVertex) == 24);
 
 enum class AlphaMode : std::uint8_t { Opaque, Mask, Blend };
 
@@ -83,6 +109,10 @@ struct ModelPrimitive {
     // generate_model_lods() (GltfLoadOptions::generate_lods); otherwise one level.
     std::array<ModelLod, kMaxModelLods> lods{};
     std::uint32_t lod_count = 1;
+    // glTF skin of the node that instanced the mesh; -1 = not skinned. A skinned
+    // primitive's vertices are in bind space and its bounds are those of the bind pose.
+    std::int32_t skin = -1;
+    bool skinned() const { return skin >= 0; }
 };
 
 // A glTF mesh: its name and the first node of the default scene that uses it. The renderer
@@ -91,7 +121,8 @@ struct ModelPrimitive {
 struct ModelMesh {
     std::string name;
     std::uint32_t first_node = ~0u;  // ~0u = no node of the default scene uses the mesh
-    glm::mat4 node_world{1.0f};      // that node's world transform (baked into its vertices)
+    glm::mat4 node_world{1.0f};      // that node's world transform (baked into its vertices;
+                                     // identity for a skinned mesh, whose node transform glTF ignores)
 };
 
 enum class ModelLightType : std::uint8_t { Directional, Point, Spot };
@@ -111,6 +142,8 @@ struct ModelLight {
 
 struct ModelData {
     std::vector<MeshVertex> vertices;
+    // Empty unless the model has a skinned primitive; then one entry per vertex.
+    std::vector<SkinVertex> skin_vertices;
     std::vector<std::uint32_t> indices;  // already offset into `vertices`
     std::vector<ModelPrimitive> primitives;
     std::vector<ModelMesh> meshes;  // one per glTF mesh, in file order
@@ -120,12 +153,16 @@ struct ModelData {
     glm::vec3 bounds_min{0.0f};
     glm::vec3 bounds_max{0.0f};
     std::uint32_t generated_tangent_primitives = 0;
+    // Skeleton, palette and clips; null unless the file has a skin. Shared: the asset
+    // manager keeps it after the decoded mesh data is released (AssetSlot::animation).
+    std::shared_ptr<const anim::AnimationSet> animation;
 };
 
 struct GltfLoadOptions {
     TranscodeTarget transcode_target = TranscodeTarget::RGBA8;  // for KTX2 / Basis textures
     bool force_generate_tangents = false;  // ignore file tangents (tests compare both paths)
     bool load_textures = true;
+    bool load_animations = true;  // skins and clips (false: skinned meshes load in bind pose, without skin data)
     // Simplified levels of detail and vertex cache/fetch order (assets/MeshLod.h), on
     // `parallel_for` like the textures.
     bool generate_lods = true;
@@ -148,8 +185,9 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
 
 // MikkTSpace tangents for an indexed triangle list, in place (vertices may be added:
 // the mesh is unwelded, processed and welded again). `indices` index `vertices`
-// starting at `first_vertex`. Exposed for tests.
+// starting at `first_vertex`. `skin` (optional): the parallel skinning attributes, kept in
+// step with `vertices`. Exposed for tests.
 bool generate_tangents(std::vector<MeshVertex>& vertices, std::vector<std::uint32_t>& indices,
-                       std::uint32_t first_vertex);
+                       std::uint32_t first_vertex, std::vector<SkinVertex>* skin = nullptr);
 
 }  // namespace engine

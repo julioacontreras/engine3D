@@ -39,7 +39,9 @@ void process_primitive(ModelData& model, ModelPrimitive& p, const LodOptions& op
     std::array<std::vector<std::uint32_t>, kMaxModelLods> levels;
     levels[0] = local;
     const std::uint32_t max_lods = std::clamp(options.max_lods, 1u, kMaxModelLods);
-    if (p.index_count / 3 >= options.min_triangles && max_lods > 1) {
+    // Skinned primitives keep one level: simplification does not know about joints, and the
+    // error it measures is that of the bind pose.
+    if (p.index_count / 3 >= options.min_triangles && max_lods > 1 && !p.skinned()) {
         const float* positions = &vertices[0].position.x;
         const float scale = meshopt_simplifyScale(positions, vertex_count, sizeof(MeshVertex));
         // Attributes after the position: normal (3), tangent (4), uv (2). Normals and UVs
@@ -81,6 +83,12 @@ void process_primitive(ModelData& model, ModelPrimitive& p, const LodOptions& op
             std::vector<MeshVertex> reordered(vertex_count);
             meshopt_remapVertexBuffer(reordered.data(), vertices, vertex_count, sizeof(MeshVertex), remap.data());
             std::copy(reordered.begin(), reordered.end(), vertices);
+            if (!model.skin_vertices.empty()) {
+                SkinVertex* skin = model.skin_vertices.data() + vmin;
+                std::vector<SkinVertex> reordered_skin(vertex_count);
+                meshopt_remapVertexBuffer(reordered_skin.data(), skin, vertex_count, sizeof(SkinVertex), remap.data());
+                std::copy(reordered_skin.begin(), reordered_skin.end(), skin);
+            }
             for (std::uint32_t l = 0; l < out.count; ++l) {
                 meshopt_remapIndexBuffer(levels[l].data(), levels[l].data(), levels[l].size(), remap.data());
             }

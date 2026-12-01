@@ -8,7 +8,7 @@ Gameplay scripting in Lua 5.4, with sol2 bindings. The Lua and sol2 types stay i
 | `ScriptHost.h/.cpp` | One sandboxed Lua state per scene: lifecycle, error policy, `require`, hot reload. |
 | `ScriptHostImpl.h` | Internal state that the binding files share (sol2 types). |
 | `bindings/Bindings.h` | Internal: the `bind_*` functions, `LuaEntity`, and the conversions between Lua values and `PropertyValue`. |
-| `bindings/<Area>.cpp` | One file for each API area: `Log`, `Math`, `Time`, `Input`, `Entity`, `Components` (components and tags), `Scene`, `Messages` (`entity:script()`, `scene.send`), `Timer`, `Random`, `Hud`, `Physics` (`physics.*`, entity physics methods), `Effects` (`effects.*`, entity effect methods, `scene.set_wind`). |
+| `bindings/<Area>.cpp` | One file for each API area: `Log`, `Math`, `Time`, `Input`, `Entity`, `Components` (components and tags), `Scene`, `Messages` (`entity:script()`, `scene.send`), `Timer`, `Random`, `Hud`, `Physics` (`physics.*`, entity physics methods), `Effects` (`effects.*`, entity effect methods, `scene.set_wind`), `Animation` (entity animation methods). |
 
 The `GameSession` (`engine/runtime/`) owns the host. A new host is created for each scene.
 
@@ -46,12 +46,13 @@ its own globals and its own `self`.
 | `on_destroy(self)` | When the entity is destroyed or the scene unloads (scene switch, reload, quit). |
 | `on_collision(self, other, info)`, `on_collision_end(self, other)` | Physics: this entity started or stopped touching `other` (see "Physics"). |
 | `on_trigger_enter(self, other)`, `on_trigger_exit(self, other)` | Physics: a trigger and a body or character started or stopped overlapping (see "Physics"). |
+| `on_animation_event(self, event, clip)` | The entity's animator: `event` is `"loop"` (the current clip wrapped around) or `"end"` (a non-looping clip reached its end); `clip` is the clip's name (see "Animation"). |
 
 The order of one frame: hot reload and scene switch, then `on_start` for new instances,
 then the fixed steps (each: `on_fixed_update`, the physics step, the physics callbacks), then
 the physics interpolation (bodies move to where they are drawn this frame), then the timers, then `on_update` (every instance, in scene-file order),
 then the queued messages (`on_message`), then the end-of-frame destruction (`on_destroy`), then
-the world transforms, then rendering.
+the animation (and `on_animation_event`), then the world transforms, then rendering.
 
 A script can also return a table of callbacks (`return { on_update = function(self, dt) ... end }`).
 The engine then uses that table instead of the script's globals.
@@ -92,6 +93,7 @@ pitch about X (positive looks up). Time is in seconds.
 | `log`, `print` | logging |
 | `physics` | `raycast`, `sphere_cast`, `gravity`, `set_gravity`, `layers`; entity methods for velocity, forces and characters |
 | `effects` | `spawn`; entity methods `play`, `stop`, `emit`, `set_effect_rate`, `set_effect_tint`, `set_effect_intensity`, `effect_playing`; `scene.set_wind` |
+| animation | entity methods `play_animation`, `cross_fade`, `stop_animation`, `set_animation_speed`, `set_anim_param`, `anim_trigger`, `set_anim_state`, `anim_state`, `anim_clip`, `anim_time`, ...; callback `on_animation_event` |
 | `require` | modules from `scripts/` |
 
 ### Entities
@@ -146,8 +148,8 @@ Which components an entity has (an entity always has a transform):
 
 | Method | Returns |
 |---|---|
-| `e:has_mesh_renderer()`, `e:has_camera()`, `e:has_light()`, `e:has_script()`, `e:has_environment()`, `e:has_particles()` | boolean |
-| `e:has_component(name)` | boolean. `name`: `"mesh_renderer"`, `"camera"`, `"light"`, `"script"`, `"environment"`, `"particles"`, or a physics component (`"rigid_body"`, `"collider"`, `"character"`). Error for another name. |
+| `e:has_mesh_renderer()`, `e:has_camera()`, `e:has_light()`, `e:has_script()`, `e:has_environment()`, `e:has_particles()`, `e:has_animator()` | boolean |
+| `e:has_component(name)` | boolean. `name`: `"mesh_renderer"`, `"camera"`, `"light"`, `"script"`, `"environment"`, `"particles"`, `"animator"`, or a physics component (`"rigid_body"`, `"collider"`, `"character"`). Error for another name. |
 
 Mesh renderer (error if the entity has none; check with `has_mesh_renderer()`):
 
@@ -568,6 +570,60 @@ torch:set_effect_intensity(0.6)
 -- A burst on demand from a stopped effect.
 local puff = effects.spawn("builtin:smoke", self.entity:world_position(), { play = false })
 puff:emit(30)
+```
+
+### Animation: entity methods
+
+Skeletal animation of an entity with an `animator` component (scene file; the component, state
+machine files and bone attachments are in `docs/animation.md`). Every method is an error on an
+entity without an animator. The methods that play or query clips are also errors when the
+animator has no animation data (its model has no skin, or failed to load: see the log).
+
+Clips are named as in the glTF file (`e:anim_clips()` lists them). A state machine's parameters
+and states are named in its definition. Times are seconds of clip time.
+
+| Method | Returns | Notes |
+|---|---|---|
+| `e:has_animator()` | boolean | Also `e:has_component("animator")`. |
+| `e:play_animation(clip, [opts])` | | Plays a clip. `opts` keys, all optional: `fade` (seconds of cross-fade from what plays now, 0 to 60; default 0 = cut), `speed` (0 to 100, default 1), `loop` (default true), `restart` (default false: if `clip` is already the current clip, only its speed and looping change; true starts it again). Takes the animator out of its state machine until `e:set_anim_state`. An unknown clip is an error that lists the model's clips. |
+| `e:cross_fade(clip, duration, [opts])` | | `e:play_animation(clip, { fade = duration, ... })`; `opts`: `speed`, `loop`, `restart`. |
+| `e:stop_animation()` | | Nothing plays: the rest pose. |
+| `e:set_animation_speed(x)` / `e:animation_speed()` | number | Multiplier on everything the animator plays, cross-fades included, 0 to 100 (0 freezes the pose). Starts as `animator.speed`. |
+| `e:set_anim_param(name, value)` | | Sets a state machine parameter: a number for a float parameter, `true`/`false` for a bool or a trigger (`true` sets the trigger). Wrong type, unknown name or no state machine: error. |
+| `e:anim_param(name)` | number or boolean | The parameter's value (a set trigger is `true` until a transition uses it). |
+| `e:anim_trigger(name)` | | Sets a trigger. The transition that fires because of it resets it. |
+| `e:reset_anim_trigger(name)` | | Clears a trigger that no transition used. |
+| `e:set_anim_state(name, [fade])` | | Switches the state machine to a state (cross-fade seconds, default 0); also the way back into the state machine after `play_animation`. Setting the current state again does nothing. |
+| `e:anim_state()` | string or nil | The current state; nil without a state machine or while a clip plays directly. |
+| `e:anim_clip()` | string or nil | The current clip (in a blend state, the one with the larger weight); nil when nothing plays. |
+| `e:anim_time()` | number | Seconds into the current clip. |
+| `e:anim_normalized_time()` | number | 0 to 1 in the current cycle of the current clip or state (1 = a non-looping clip has ended). |
+| `e:anim_duration([clip])` | number | A clip's length in seconds; the current clip's without an argument (0 when nothing plays). |
+| `e:anim_clips()` | list of strings | The model's clips, in file order. A new table each call. |
+
+The callback `on_animation_event(self, event, clip)` runs for the entity's own script after the
+frame's animation step (after `on_update`): `"loop"` when the current clip or blend wrapped
+around (once per frame), `"end"` once when a non-looping one reaches its end. Clips that are
+fading out send no events.
+
+```lua
+-- A character that walks or runs with its speed, jumps on Space and swings on a click.
+function on_update(self, dt)
+  local e = self.entity
+  e:set_anim_param("speed", self.speed)           -- a blend state mixes Walk and Run by speed
+  if input.key_pressed("space") then e:anim_trigger("jump") end
+  if input.mouse_pressed("left") and not self.swinging then
+    e:play_animation("Attack", { fade = 0.1, loop = false })
+    self.swinging = true
+  end
+end
+
+function on_animation_event(self, event, clip)
+  if event == "end" and clip == "Attack" then
+    self.swinging = false
+    self.entity:set_anim_state("idle", 0.2)        -- back to the state machine
+  end
+end
 ```
 
 ### Log: `log.info(...)`, `log.warn(...)`, `log.error(...)`, `print(...)`

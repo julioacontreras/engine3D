@@ -4,6 +4,7 @@
 #include <cmath>
 #include <format>
 
+#include "animation/AnimationGraphJson.h"
 #include "assets/EffectFile.h"
 #include "ecs/TransformSystem.h"
 #include "rendering/ParticleLibrary.h"
@@ -323,6 +324,56 @@ void read_particles(const Value& v, std::string_view path, Diagnostics& diag, Sc
     }
     pc.playing = pc.play_on_start;
     scene.registry().emplace<Particles>(e, std::move(pc));
+}
+
+void read_animator(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
+    if (!expect_object(v, path, diag)) return;
+    Animator a;
+    each_field(v, path, {"clip", "speed", "loop", "play_on_start", "state_machine", "parameters"}, diag,
+               [&](const std::string& key, const Value& f, const std::string& p) {
+                   if (key == "clip") {
+                       read_string(f, p, diag, a.clip, "Walk");
+                   } else if (key == "speed") {
+                       read_number(f, p, diag, a.speed, 0.0f, 100.0f);
+                   } else if (key == "loop") {
+                       read_bool(f, p, diag, a.loop);
+                   } else if (key == "play_on_start") {
+                       read_bool(f, p, diag, a.play_on_start);
+                   } else if (key == "state_machine") {
+                       if (f.is_object()) {
+                           a.inline_graph = anim::parse_animation_graph(f, p, diag);
+                           if (a.inline_graph) a.inline_graph_json = f.dump();
+                       } else {
+                           read_game_path(f, p, diag, a.state_machine, "animations/locomotion.json");
+                       }
+                   } else if (key == "parameters") {
+                       if (!f.is_object()) {
+                           diag.error(p, std::format("expected an object of starting values such as {{ \"speed\": 0, "
+                                                     "\"grounded\": true }}, got {}; ignored",
+                                                     got(f)));
+                           return;
+                       }
+                       for (auto it = f.begin(); it != f.end(); ++it) {
+                           if (it.value().is_boolean()) {
+                               a.parameters.push_back({it.key(), it.value().get<bool>() ? 1.0f : 0.0f, true});
+                           } else if (it.value().is_number() && std::isfinite(it.value().get<double>())) {
+                               a.parameters.push_back({it.key(), it.value().get<float>(), false});
+                           } else {
+                               diag.error(json::join(p, it.key()),
+                                          std::format("expected a number or true / false, got {}; ignored", got(it.value())));
+                           }
+                       }
+                   }
+               });
+    const bool has_graph = a.inline_graph != nullptr || !a.state_machine.empty();
+    if (has_graph && (v.contains("clip") || v.contains("loop"))) {
+        diag.warn(path, "\"clip\" and \"loop\" are used only without a state machine (the state machine's start "
+                        "state plays); ignored");
+    }
+    if (!has_graph && v.contains("parameters")) {
+        diag.warn(json::join(path, "parameters"), "parameters belong to a state machine, and this animator has none; ignored");
+    }
+    scene.registry().emplace<Animator>(e, std::move(a));
 }
 
 void read_tags(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
@@ -726,8 +777,8 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
     auto& reg = scene.registry();
 
     each_field(v, path,
-               {"id", "name", "parent", "transform", "mesh_renderer", "camera", "light", "environment", "script", "tags",
-                "rigid_body", "collider", "character", "particles"},
+               {"id", "name", "parent", "parent_bone", "transform", "mesh_renderer", "camera", "light", "environment",
+                "script", "tags", "rigid_body", "collider", "character", "particles", "animator"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "tags") {
                        read_tags(f, p, diag, scene, e);
@@ -755,6 +806,18 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
                        read_script(f, p, diag, scene, e);
                    } else if (key == "particles") {
                        read_particles(f, p, diag, scene, e);
+                   } else if (key == "animator") {
+                       read_animator(f, p, diag, scene, e);
+                   } else if (key == "parent_bone") {
+                       std::string bone;
+                       if (!read_string(f, p, diag, bone, "b_Head_05")) return;
+                       if (!v.contains("parent")) {
+                           diag.error(p, "\"parent_bone\" needs a \"parent\": the entity with the animator whose bone "
+                                         "it follows; ignored");
+                           return;
+                       }
+                       reg.emplace<BoneAttachment>(e).bone = std::move(bone);
+                       reg.get<Transform>(e).set_bone_attached(true);
                    } else if (key == "rigid_body") {
                        read_rigid_body(f, p, diag, scene, e);
                    } else if (key == "collider") {
@@ -764,6 +827,11 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
                    }
                });
     check_physics(path, diag, scene, e);
+    if (reg.all_of<Animator>(e) && !reg.all_of<MeshRenderer>(e)) {
+        diag.error(json::join(path, "animator"), "an animator animates the entity's model: it needs a \"mesh_renderer\" "
+                                                 "on the same entity; the animator is ignored");
+        reg.remove<Animator>(e);
+    }
     return e;
 }
 
@@ -902,6 +970,7 @@ Value write_entity(const Scene& scene, entt::entity e) {
     out["id"] = reg.get<EntityId>(e).value;
     if (const Name* n = reg.try_get<Name>(e)) out["name"] = n->value;
     if (const entt::entity parent = scene.parent(e); parent != entt::null) out["parent"] = scene.id_of(parent);
+    if (const BoneAttachment* b = reg.try_get<BoneAttachment>(e)) out["parent_bone"] = b->bone;
     if (const Tags* tags = reg.try_get<Tags>(e); tags != nullptr && !tags->values.empty()) {
         Value tj = Value::array();
         for (const std::string& t : tags->values) tj.push_back(t);
@@ -996,6 +1065,32 @@ Value write_entity(const Scene& scene, entt::entity e) {
         if (pc->offset != glm::vec3(0.0f)) pj["offset"] = vec3_json(pc->offset);
         if (pc->auto_destroy) pj["auto_destroy"] = true;
         out["particles"] = std::move(pj);
+    }
+    if (const Animator* a = reg.try_get<Animator>(e)) {
+        Value aj = Value::object();
+        const bool has_graph = a->inline_graph != nullptr || !a->state_machine.empty();
+        if (!has_graph && !a->clip.empty()) aj["clip"] = a->clip;
+        if (a->speed != 1.0f) aj["speed"] = json::tidy(a->speed);
+        if (!has_graph && !a->loop) aj["loop"] = false;
+        if (!a->play_on_start) aj["play_on_start"] = false;
+        if (!a->state_machine.empty()) {
+            aj["state_machine"] = a->state_machine;
+        } else if (!a->inline_graph_json.empty()) {
+            json::ParseResult inline_graph = json::parse(a->inline_graph_json);
+            if (inline_graph.ok()) aj["state_machine"] = std::move(inline_graph.value);
+        }
+        if (has_graph && !a->parameters.empty()) {
+            Value pj = Value::object();
+            for (const Animator::StartParameter& p : a->parameters) {
+                if (p.boolean) {
+                    pj[p.name] = p.value != 0.0f;
+                } else {
+                    pj[p.name] = json::tidy(p.value);
+                }
+            }
+            aj["parameters"] = std::move(pj);
+        }
+        out["animator"] = std::move(aj);
     }
     if (const Script* sc = reg.try_get<Script>(e)) {
         Value sj = Value::object();

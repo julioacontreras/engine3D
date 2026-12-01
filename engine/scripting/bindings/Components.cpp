@@ -7,7 +7,7 @@
 //   e:has_mesh_renderer()  e:has_camera()  e:has_light()  e:has_script()  e:has_environment()
 //   e:has_component(name)  name: "mesh_renderer", "camera", "light", "script", "environment",
 //                          "rigid_body", "collider", "character" (physics: see Physics.cpp),
-//                          "particles" (see Effects.cpp)
+//                          "particles" (see Effects.cpp), "animator" (see Animation.cpp)
 // mesh_renderer:
 //   e:visible() -> bool          e:set_visible(bool)            drawn or hidden (the model stays loaded)
 //   e:casts_shadows() -> bool    e:set_casts_shadows(bool)
@@ -70,12 +70,13 @@ void bind_components(ScriptHost::Impl& host) {
         if (name == "script") return has<Script>(e, "has_component");
         if (name == "environment") return has<EnvironmentSettings>(e, "has_component");
         if (name == "particles") return has<Particles>(e, "has_component");
+        if (name == "animator") return has<Animator>(e, "has_component");
         if (name == "rigid_body") return has<RigidBody>(e, "has_component");
         if (name == "collider") return has<Collider>(e, "has_component");
         if (name == "character") return has<CharacterController>(e, "has_component");
         throw sol::error(std::format("entity:has_component(name): unknown component \"{}\"; expected \"mesh_renderer\", "
-                                     "\"camera\", \"light\", \"script\", \"environment\", \"particles\", \"rigid_body\", \"collider\" "
-                                     "or \"character\"",
+                                     "\"camera\", \"light\", \"script\", \"environment\", \"particles\", \"animator\", "
+                                     "\"rigid_body\", \"collider\" or \"character\"",
                                      name));
     };
 

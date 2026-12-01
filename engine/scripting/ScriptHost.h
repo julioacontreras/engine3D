@@ -10,6 +10,8 @@
 //   on_collision(self, other, info), on_collision_end(self, other),
 //   on_trigger_enter(self, other), on_trigger_exit(self, other)
 //                             physics events, after the fixed step that produced them
+//   on_animation_event(self, event, clip)
+//                             the entity's animator: "loop" or "end" of the current clip
 //
 // Every callback is optional. `self` is a table per instance: self.entity (the entity),
 // self.id (its id) and the script's properties from the scene file (self.speed, ...);
@@ -117,6 +119,8 @@ public:
     void on_collision(entt::entity self, entt::entity other, const Collision& info);
     void on_collision_end(entt::entity self, entt::entity other);
     void on_trigger(entt::entity self, entt::entity other, bool enter);
+    // Animation: `event` is "loop" or "end", `clip` the clip's name.
+    void on_animation_event(entt::entity self, std::string_view event, std::string_view clip);
 
     // The entity is about to be destroyed: runs its on_destroy and frees the instance.
     void on_entity_destroyed(entt::entity e);

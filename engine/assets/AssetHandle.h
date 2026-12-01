@@ -35,4 +35,14 @@ struct EffectHandle {
     bool operator==(const EffectHandle&) const = default;
 };
 
+// Handle to an animation state machine file (animations/*.json, Phase 8) registered with the
+// AssetManager. Indexes the same slot table as ModelHandle.
+struct AnimationGraphHandle {
+    static constexpr std::uint32_t kInvalid = ~0u;
+    std::uint32_t index = kInvalid;
+
+    bool valid() const { return index != kInvalid; }
+    bool operator==(const AnimationGraphHandle&) const = default;
+};
+
 }  // namespace engine

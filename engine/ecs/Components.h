@@ -10,12 +10,15 @@
 
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
+#include "animation/AnimationInstance.h"
 #include "assets/AssetHandle.h"
 #include "ecs/PropertyValue.h"
 
@@ -82,6 +85,14 @@ public:
     bool dirty() const { return dirty_; }
     void mark_dirty() { dirty_ = true; }
 
+    // Bone attachment (Phase 8): the entity has a BoneAttachment, and its world matrix is
+    // parent world * BoneAttachment::offset * local. Set by the animation system.
+    bool bone_attached() const { return bone_attached_; }
+    void set_bone_attached(bool on) {
+        bone_attached_ = on;
+        dirty_ = true;
+    }
+
 private:
     friend void update_world_transforms(entt::registry&);
     friend class Scene;
@@ -94,6 +105,7 @@ private:
     bool dirty_ = true;
     bool world_changed_ = false;  // during an update: the world matrix changed this update
     bool has_world_ = false;      // false until the first update (previous = current then)
+    bool bone_attached_ = false;
 };
 
 // Parent-child links, as an intrusive list of children (no allocation on reparenting).
@@ -267,6 +279,49 @@ struct CharacterController {
     float mass = 70.0f;         // kg, for pushing dynamic bodies
     std::uint8_t layer = kLayerCharacter;
     std::uint8_t collides_with = kPhysicsAllLayers;
+};
+
+// ---- Animation (Phase 8; docs/animation.md) ----------------------------------------------
+
+// Skeletal animation of the entity's mesh_renderer model (its glTF skins and animations).
+// Plays one clip, or runs a state machine: a file ("animations/fox.json") or a definition
+// written inline in the scene file. The scene-file fields are read when the scene starts
+// (or the entity is spawned); scripts control the animation through `instance`.
+struct Animator {
+    // Scene-file data.
+    std::string clip;            // clip to play without a state machine; empty = the model's first clip
+    float speed = 1.0f;          // multiplies the time of everything the animator plays
+    bool loop = true;            // for `clip`
+    bool play_on_start = true;   // false: the rest pose until a script plays something
+    std::string state_machine;   // a state machine file, relative to the game folder; empty = none (or inline)
+    std::shared_ptr<const anim::AnimationGraph> inline_graph;  // "state_machine": { ... }
+    std::string inline_graph_json;  // that definition as written (saved back unchanged)
+    struct StartParameter {
+        std::string name;
+        float value = 0.0f;    // bools as 0 / 1
+        bool boolean = false;  // written as true / false
+    };
+    std::vector<StartParameter> parameters;  // starting values of state machine parameters
+
+    // Runtime state (not in the scene file).
+    AnimationGraphHandle graph_handle;     // the state machine file, resolved with the scene's assets
+    std::uint32_t bound_model = ~0u;       // asset slot and versions bound into `instance`
+    std::uint64_t bound_model_version = 0;
+    std::uint64_t bound_graph_version = 0;
+    bool started = false;                  // the start clip or state was applied
+    bool reported = false;                 // a binding problem was logged (once)
+    anim::AnimationInstance instance;
+};
+
+// The entity follows a bone (a joint of the skeleton) of its parent's animator: "parent_bone"
+// in the scene file. Its transform is relative to the bone.
+struct BoneAttachment {
+    std::string bone;            // joint (glTF node) name
+    glm::mat4 offset{1.0f};      // the bone's model-space matrix this frame (identity until resolved)
+    std::int32_t joint = -1;     // resolved joint index; -1 = not resolved
+    std::uint32_t bound_model = ~0u;
+    std::uint64_t bound_model_version = 0;
+    bool reported = false;       // a problem was logged (once)
 };
 
 // Tag: destroyed at the end of the frame (Scene::destroy is deferred).

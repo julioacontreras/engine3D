@@ -1,9 +1,12 @@
 #include "assets/GltfLoader.h"
 #include "assets/MeshLod.h"
+#include "animation/AnimationData.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
+#include <format>
 #include <limits>
 #include <map>
 #include <span>
@@ -88,29 +91,189 @@ void mikk_set(const SMikkTSpaceContext* ctx, const float tangent[], float sign, 
     mikk_vertex(ctx, face, vert).tangent = glm::vec4(tangent[0], tangent[1], tangent[2], -sign);
 }
 
+// A vertex and its skinning attributes (zero when the mesh has none), compared bytewise.
 struct VertexKey {
     MeshVertex v;
-    bool operator==(const VertexKey& o) const { return std::memcmp(&v, &o.v, sizeof(MeshVertex)) == 0; }
+    SkinVertex s;
+    bool operator==(const VertexKey& o) const { return std::memcmp(this, &o, sizeof(VertexKey)) == 0; }
 };
+static_assert(sizeof(VertexKey) == sizeof(MeshVertex) + sizeof(SkinVertex));
 struct VertexKeyHash {
     std::size_t operator()(const VertexKey& k) const {
-        const auto* p = reinterpret_cast<const std::uint32_t*>(&k.v);
+        const auto* p = reinterpret_cast<const std::uint32_t*>(&k);
         std::size_t h = 1469598103934665603ull;
-        for (std::size_t i = 0; i < sizeof(MeshVertex) / 4; ++i) h = (h ^ p[i]) * 1099511628211ull;
+        for (std::size_t i = 0; i < sizeof(VertexKey) / 4; ++i) h = (h ^ p[i]) * 1099511628211ull;
         return h;
     }
 };
 
+// ---- Skins and animations -----------------------------------------------------------------
+
+anim::JointPose node_pose(const fastgltf::Node& node) {
+    anim::JointPose p;
+    if (const auto* trs = std::get_if<fastgltf::TRS>(&node.transform)) {
+        p.translation = glm::vec3(trs->translation[0], trs->translation[1], trs->translation[2]);
+        p.rotation = glm::quat(trs->rotation[3], trs->rotation[0], trs->rotation[1], trs->rotation[2]);
+        p.scale = glm::vec3(trs->scale[0], trs->scale[1], trs->scale[2]);
+    } else if (const auto* m = std::get_if<fastgltf::math::nmat4x4>(&node.transform)) {
+        fastgltf::math::nvec3 scale, translation;
+        fastgltf::math::nquat rotation;
+        fastgltf::math::decomposeTransformMatrix(*m, scale, rotation, translation);
+        p.translation = glm::vec3(translation[0], translation[1], translation[2]);
+        p.rotation = glm::quat(rotation[3], rotation[0], rotation[1], rotation[2]);
+        p.scale = glm::vec3(scale[0], scale[1], scale[2]);
+    }
+    const float len = glm::length(p.rotation);
+    p.rotation = len > 0.0f ? p.rotation / len : glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+    return p;
+}
+
+// The skeleton (every skin's joints and their ancestors, parents first) and the palette (all
+// skins' joints, skin after skin) with the inverse bind matrices. `joint_of_node` maps a glTF
+// node to its skeleton index (-1 if it is not in the skeleton).
+void build_skeleton(const fastgltf::Asset& asset, anim::AnimationSet& set, std::vector<std::int32_t>& joint_of_node) {
+    const std::size_t n = asset.nodes.size();
+    std::vector<std::int32_t> parent(n, -1);
+    for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t c : asset.nodes[i].children) {
+            if (c < n) parent[c] = static_cast<std::int32_t>(i);
+        }
+    }
+    std::vector<char> required(n, 0);
+    for (const fastgltf::Skin& skin : asset.skins) {
+        for (std::size_t j : skin.joints) {
+            // The joint and its ancestors (a cycle cannot occur in valid files; the walk
+            // stops at a node already marked).
+            for (auto x = static_cast<std::int32_t>(j); x >= 0 && static_cast<std::size_t>(x) < n && !required[static_cast<std::size_t>(x)];
+                 x = parent[static_cast<std::size_t>(x)]) {
+                required[static_cast<std::size_t>(x)] = 1;
+            }
+        }
+    }
+    std::vector<std::uint32_t> depth(n, 0);
+    std::vector<std::uint32_t> order;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!required[i]) continue;
+        std::uint32_t d = 0;
+        for (std::int32_t x = parent[i]; x >= 0 && d < n; x = parent[static_cast<std::size_t>(x)]) ++d;
+        depth[i] = d;
+        order.push_back(static_cast<std::uint32_t>(i));
+    }
+    std::stable_sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) { return depth[a] < depth[b]; });
+
+    joint_of_node.assign(n, -1);
+    anim::Skeleton& sk = set.skeleton;
+    for (std::uint32_t node : order) {
+        joint_of_node[node] = static_cast<std::int32_t>(sk.parents.size());
+        const std::int32_t p = parent[node];
+        sk.parents.push_back(p >= 0 ? joint_of_node[static_cast<std::size_t>(p)] : -1);
+        sk.names.emplace_back(asset.nodes[node].name);
+        sk.rest.push_back(node_pose(asset.nodes[node]));
+        sk.gltf_nodes.push_back(node);
+    }
+
+    for (const fastgltf::Skin& skin : asset.skins) {
+        set.skin_offsets.push_back(set.palette_size());
+        const std::size_t first = set.inverse_bind.size();
+        for (std::size_t j : skin.joints) {
+            set.palette_joints.push_back(j < n ? static_cast<std::uint32_t>(std::max(joint_of_node[j], 0)) : 0u);
+            set.inverse_bind.emplace_back(1.0f);
+        }
+        if (skin.inverseBindMatrices && *skin.inverseBindMatrices < asset.accessors.size()) {
+            const fastgltf::Accessor& acc = asset.accessors[*skin.inverseBindMatrices];
+            fastgltf::iterateAccessorWithIndex<glm::mat4>(asset, acc, [&](const glm::mat4& m, std::size_t i) {
+                if (i < skin.joints.size()) set.inverse_bind[first + i] = m;
+            });
+        }
+    }
+    set.palette_bounds_min.assign(set.palette_size(), glm::vec3(std::numeric_limits<float>::max()));
+    set.palette_bounds_max.assign(set.palette_size(), glm::vec3(std::numeric_limits<float>::lowest()));
+}
+
+// Every animation's channels that target a skeleton joint become a clip.
+void load_clips(const fastgltf::Asset& asset, const std::filesystem::path& path,
+                const std::vector<std::int32_t>& joint_of_node, anim::AnimationSet& set) {
+    bool warned_weights = false;
+    std::size_t skipped_nodes = 0;
+    for (std::size_t ai = 0; ai < asset.animations.size(); ++ai) {
+        const fastgltf::Animation& a = asset.animations[ai];
+        anim::AnimationClip clip;
+        clip.name = a.name.empty() ? std::format("animation_{}", ai) : std::string(a.name);
+        for (const fastgltf::AnimationChannel& ch : a.channels) {
+            if (ch.path == fastgltf::AnimationPath::Weights) {
+                if (!warned_weights) {
+                    warned_weights = true;
+                    ENGINE_LOG_WARN("glTF {}: morph target animation is not supported; those channels are ignored",
+                                    path.string());
+                }
+                continue;
+            }
+            if (!ch.nodeIndex || *ch.nodeIndex >= joint_of_node.size() || joint_of_node[*ch.nodeIndex] < 0) {
+                ++skipped_nodes;
+                continue;
+            }
+            if (ch.samplerIndex >= a.samplers.size()) continue;
+            const fastgltf::AnimationSampler& sampler = a.samplers[ch.samplerIndex];
+            if (sampler.inputAccessor >= asset.accessors.size() || sampler.outputAccessor >= asset.accessors.size()) continue;
+            const fastgltf::Accessor& input = asset.accessors[sampler.inputAccessor];
+            const fastgltf::Accessor& output = asset.accessors[sampler.outputAccessor];
+            anim::AnimationChannel c;
+            c.joint = static_cast<std::uint32_t>(joint_of_node[*ch.nodeIndex]);
+            c.path = ch.path == fastgltf::AnimationPath::Rotation ? anim::ChannelPath::Rotation
+                     : ch.path == fastgltf::AnimationPath::Scale  ? anim::ChannelPath::Scale
+                                                                  : anim::ChannelPath::Translation;
+            c.interpolation = sampler.interpolation == fastgltf::AnimationInterpolation::Step ? anim::Interpolation::Step
+                              : sampler.interpolation == fastgltf::AnimationInterpolation::CubicSpline
+                                  ? anim::Interpolation::CubicSpline
+                                  : anim::Interpolation::Linear;
+            const std::size_t per_key = c.interpolation == anim::Interpolation::CubicSpline ? 3 : 1;
+            if (input.count == 0 || output.count != input.count * per_key) {
+                ENGINE_LOG_WARN("glTF {}: animation '{}': a channel has {} keys but {} values; channel ignored",
+                                path.string(), clip.name, input.count, output.count);
+                continue;
+            }
+            c.first_key = static_cast<std::uint32_t>(clip.times.size());
+            c.key_count = static_cast<std::uint32_t>(input.count);
+            c.first_value = static_cast<std::uint32_t>(clip.values.size());
+            fastgltf::iterateAccessor<float>(asset, input, [&](float t) { clip.times.push_back(t); });
+            if (c.path == anim::ChannelPath::Rotation) {
+                fastgltf::iterateAccessor<glm::vec4>(asset, output, [&](glm::vec4 q) { clip.values.push_back(q); });
+            } else {
+                fastgltf::iterateAccessor<glm::vec3>(asset, output, [&](glm::vec3 v) { clip.values.emplace_back(v, 0.0f); });
+            }
+            // Keys must ascend (glTF requires it); clamp stray ones so sampling stays valid.
+            float* keys = clip.times.data() + c.first_key;
+            for (std::uint32_t k = 1; k < c.key_count; ++k) keys[k] = std::max(keys[k], keys[k - 1]);
+            clip.duration = std::max(clip.duration, keys[c.key_count - 1]);
+            clip.channels.push_back(c);
+        }
+        if (clip.channels.empty()) {
+            ENGINE_LOG_WARN("glTF {}: animation '{}' animates no joint of a skin; ignored", path.string(), clip.name);
+            continue;
+        }
+        set.clips.push_back(std::move(clip));
+    }
+    if (skipped_nodes > 0) {
+        ENGINE_LOG_WARN("glTF {}: {} animation channels target nodes that are not part of a skeleton; only skeletal "
+                        "animation is supported, they are ignored",
+                        path.string(), skipped_nodes);
+    }
+}
+
 }  // namespace
 
 bool generate_tangents(std::vector<MeshVertex>& vertices, std::vector<std::uint32_t>& indices,
-                       std::uint32_t first_vertex) {
+                       std::uint32_t first_vertex, std::vector<SkinVertex>* skin) {
     if (indices.size() % 3 != 0 || indices.empty()) return false;
+    if (skin != nullptr && skin->size() != vertices.size()) return false;
     std::vector<MeshVertex> unwelded;
+    std::vector<SkinVertex> unwelded_skin;
     unwelded.reserve(indices.size());
+    if (skin != nullptr) unwelded_skin.reserve(indices.size());
     for (std::uint32_t i : indices) {
         if (i < first_vertex || i >= vertices.size()) return false;
         unwelded.push_back(vertices[i]);
+        if (skin != nullptr) unwelded_skin.push_back((*skin)[i]);
     }
     MikkMesh mesh{&unwelded};
     SMikkTSpaceInterface iface{};
@@ -127,11 +290,16 @@ bool generate_tangents(std::vector<MeshVertex>& vertices, std::vector<std::uint3
 
     // Weld identical vertices again.
     vertices.resize(first_vertex);
+    if (skin != nullptr) skin->resize(first_vertex);
     std::unordered_map<VertexKey, std::uint32_t, VertexKeyHash> welded;
     welded.reserve(unwelded.size());
     for (std::size_t i = 0; i < unwelded.size(); ++i) {
-        const auto [it, inserted] = welded.try_emplace(VertexKey{unwelded[i]}, static_cast<std::uint32_t>(vertices.size()));
-        if (inserted) vertices.push_back(unwelded[i]);
+        VertexKey key{unwelded[i], skin != nullptr ? unwelded_skin[i] : SkinVertex{}};
+        const auto [it, inserted] = welded.try_emplace(key, static_cast<std::uint32_t>(vertices.size()));
+        if (inserted) {
+            vertices.push_back(unwelded[i]);
+            if (skin != nullptr) skin->push_back(key.s);
+        }
         indices[i] = it->second;
     }
     return true;
@@ -283,8 +451,23 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
         return false;
     }
 
-    bool warned_missing_normals = false;
+    // ---- Skins (before the meshes: their vertices need the palette offsets) -------------
+    const bool has_skins = options.load_animations && !asset.skins.empty();
+    std::shared_ptr<anim::AnimationSet> animation;
+    std::vector<std::int32_t> joint_of_node;
+    if (has_skins) {
+        animation = std::make_shared<anim::AnimationSet>();
+        build_skeleton(asset, *animation, joint_of_node);
+    } else if (!asset.animations.empty() && options.load_animations) {
+        ENGINE_LOG_WARN("glTF {}: has animations but no skin; only skeletal animation is supported, they are ignored",
+                        path.string());
+    }
+    bool warned_joints1 = false, warned_unskinned = false;
+
+    std::uint32_t flat_normal_primitives = 0;
     std::vector<std::uint32_t> prim_indices;
+    std::vector<MeshVertex> flat_vertices;
+    std::vector<SkinVertex> flat_skin;
     out.meshes.resize(asset.meshes.size());
     for (std::size_t i = 0; i < asset.meshes.size(); ++i) out.meshes[i].name = std::string(asset.meshes[i].name);
     fastgltf::iterateSceneNodes(asset, scene, fastgltf::math::fmat4x4(), [&](fastgltf::Node& node,
@@ -307,12 +490,17 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
         }
         if (!node.meshIndex) return;
         const auto node_index = static_cast<std::uint32_t>(&node - asset.nodes.data());
+        // glTF: the transform of a skinned mesh's node is ignored; its vertices are in bind
+        // space and the joints place them.
+        const bool node_skinned = node.skinIndex.has_value() && *node.skinIndex < asset.skins.size();
+        const std::int32_t skin_index = node_skinned && has_skins ? static_cast<std::int32_t>(*node.skinIndex) : -1;
+        const glm::mat4 xf = node_skinned ? glm::mat4(1.0f) : world;
         ModelMesh& mesh_info = out.meshes[*node.meshIndex];
         if (mesh_info.first_node == ~0u) {
             mesh_info.first_node = node_index;
-            mesh_info.node_world = world;
+            mesh_info.node_world = xf;
         }
-        const glm::mat3 linear(world);
+        const glm::mat3 linear(xf);
         const glm::mat3 normal_matrix = glm::transpose(glm::inverse(linear));
         const bool mirrored = glm::determinant(linear) < 0.0f;
         const fastgltf::Mesh& mesh = asset.meshes[*node.meshIndex];
@@ -328,18 +516,71 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
             out.vertices.resize(base + pos_acc.count,
                                 MeshVertex{glm::vec3(0.0f), glm::vec3(0.0f, 1.0f, 0.0f),
                                            glm::vec4(1.0f, 0.0f, 0.0f, 1.0f), glm::vec2(0.0f)});
+            if (has_skins) out.skin_vertices.resize(out.vertices.size());
             fastgltf::iterateAccessorWithIndex<glm::vec3>(asset, pos_acc, [&](glm::vec3 p, std::size_t i) {
-                out.vertices[base + i].position = glm::vec3(world * glm::vec4(p, 1.0f));
+                out.vertices[base + i].position = glm::vec3(xf * glm::vec4(p, 1.0f));
             });
+            std::int32_t prim_skin = -1;
+            if (skin_index >= 0) {
+                const auto j = prim.findAttribute("JOINTS_0");
+                const auto w = prim.findAttribute("WEIGHTS_0");
+                if (j == prim.attributes.end() || w == prim.attributes.end()) {
+                    if (!warned_unskinned) {
+                        warned_unskinned = true;
+                        ENGINE_LOG_WARN("glTF {}: mesh '{}' is skinned but a primitive has no JOINTS_0 / WEIGHTS_0; it "
+                                        "stays in its bind pose",
+                                        path.string(), mesh.name);
+                    }
+                } else {
+                    prim_skin = skin_index;
+                    if (!warned_joints1 && prim.findAttribute("JOINTS_1") != prim.attributes.end()) {
+                        warned_joints1 = true;
+                        ENGINE_LOG_WARN("glTF {}: JOINTS_1 / WEIGHTS_1 (more than 4 joints per vertex) are not "
+                                        "supported; the 4 joints of JOINTS_0 are used",
+                                        path.string());
+                    }
+                    const auto skin_joints = static_cast<std::uint32_t>(asset.skins[static_cast<std::size_t>(skin_index)].joints.size());
+                    const std::uint32_t offset = animation->skin_offsets[static_cast<std::size_t>(skin_index)];
+                    fastgltf::iterateAccessorWithIndex<glm::u16vec4>(
+                        asset, asset.accessors[j->accessorIndex], [&](glm::u16vec4 v, std::size_t i) {
+                            if (i >= pos_acc.count) return;
+                            for (int k = 0; k < 4; ++k) out.skin_vertices[base + i].joints[static_cast<std::size_t>(k)] = v[k];
+                        });
+                    fastgltf::iterateAccessorWithIndex<glm::vec4>(
+                        asset, asset.accessors[w->accessorIndex], [&](glm::vec4 v, std::size_t i) {
+                            if (i < pos_acc.count) out.skin_vertices[base + i].weights = v;
+                        });
+                    // Rebase into the palette; drop out-of-range joints; weights sum to 1.
+                    for (std::size_t i = 0; i < pos_acc.count; ++i) {
+                        SkinVertex& sv = out.skin_vertices[base + i];
+                        float sum = 0.0f;
+                        for (std::size_t k = 0; k < 4; ++k) {
+                            float& wk = sv.weights[static_cast<int>(k)];
+                            if (!(wk > 0.0f) || sv.joints[k] >= skin_joints) {
+                                wk = 0.0f;
+                                sv.joints[k] = 0;
+                            }
+                            sv.joints[k] = static_cast<std::uint16_t>(sv.joints[k] + offset);
+                            sum += wk;
+                        }
+                        if (sum > 0.0f) {
+                            sv.weights /= sum;
+                        } else {
+                            sv.joints = {static_cast<std::uint16_t>(offset), static_cast<std::uint16_t>(offset),
+                                         static_cast<std::uint16_t>(offset), static_cast<std::uint16_t>(offset)};
+                            sv.weights = glm::vec4(1.0f, 0.0f, 0.0f, 0.0f);
+                        }
+                    }
+                }
+            }
+            bool has_normals = false;
             if (const auto n = prim.findAttribute("NORMAL"); n != prim.attributes.end()) {
+                has_normals = true;
                 fastgltf::iterateAccessorWithIndex<glm::vec3>(asset, asset.accessors[n->accessorIndex],
                                                               [&](glm::vec3 v, std::size_t i) {
                                                                   out.vertices[base + i].normal =
                                                                       glm::normalize(normal_matrix * v);
                                                               });
-            } else if (!warned_missing_normals) {
-                warned_missing_normals = true;
-                ENGINE_LOG_WARN("glTF {}: a primitive has no normals; shading will be flat-up", path.string());
             }
             if (const auto t = prim.findAttribute("TEXCOORD_0"); t != prim.attributes.end()) {
                 fastgltf::iterateAccessorWithIndex<glm::vec2>(asset, asset.accessors[t->accessorIndex],
@@ -370,12 +611,37 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
             if (mirrored) {
                 for (std::size_t i = 0; i + 2 < prim_indices.size(); i += 3) std::swap(prim_indices[i + 1], prim_indices[i + 2]);
             }
+            // No normals: flat normals, as glTF specifies (every triangle gets its own vertices).
+            if (!has_normals && prim_indices.size() >= 3 && prim_indices.size() % 3 == 0) {
+                flat_vertices.clear();
+                flat_skin.clear();
+                for (std::uint32_t i : prim_indices) {
+                    flat_vertices.push_back(out.vertices[i]);
+                    if (has_skins) flat_skin.push_back(out.skin_vertices[i]);
+                }
+                for (std::size_t t = 0; t + 2 < flat_vertices.size(); t += 3) {
+                    const glm::vec3 e1 = flat_vertices[t + 1].position - flat_vertices[t].position;
+                    const glm::vec3 e2 = flat_vertices[t + 2].position - flat_vertices[t].position;
+                    const glm::vec3 c = glm::cross(e1, e2);
+                    const float len = glm::length(c);
+                    const glm::vec3 n = len > 0.0f ? c / len : glm::vec3(0.0f, 1.0f, 0.0f);
+                    for (std::size_t k = 0; k < 3; ++k) flat_vertices[t + k].normal = n;
+                }
+                out.vertices.resize(base);
+                out.vertices.insert(out.vertices.end(), flat_vertices.begin(), flat_vertices.end());
+                if (has_skins) {
+                    out.skin_vertices.resize(base);
+                    out.skin_vertices.insert(out.skin_vertices.end(), flat_skin.begin(), flat_skin.end());
+                }
+                for (std::size_t i = 0; i < prim_indices.size(); ++i) prim_indices[i] = base + static_cast<std::uint32_t>(i);
+                ++flat_normal_primitives;
+            }
             const auto material = prim.materialIndex && *prim.materialIndex < asset.materials.size()
                                       ? static_cast<std::uint32_t>(*prim.materialIndex)
                                       : default_material;
             // Tangents only matter with a normal map; generate them where they are missing.
             if (!has_tangents && out.materials[material].normal) {
-                if (generate_tangents(out.vertices, prim_indices, base)) {
+                if (generate_tangents(out.vertices, prim_indices, base, has_skins ? &out.skin_vertices : nullptr)) {
                     ++out.generated_tangent_primitives;
                 } else {
                     ENGINE_LOG_WARN("glTF {}: tangent generation failed for mesh '{}'", path.string(), mesh.name);
@@ -388,6 +654,7 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
             p.material = material;
             p.mesh = static_cast<std::uint32_t>(*node.meshIndex);
             p.node = node_index;
+            p.skin = prim_skin;
             p.bounds_min = glm::vec3(std::numeric_limits<float>::max());
             p.bounds_max = glm::vec3(std::numeric_limits<float>::lowest());
             for (std::uint32_t i : prim_indices) {
@@ -408,6 +675,30 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
     }
     out.bounds_min = bmin;
     out.bounds_max = bmax;
+    if (flat_normal_primitives > 0) {
+        ENGINE_LOG_INFO("glTF {}: {} primitives have no normals; flat normals generated", path.filename().string(),
+                        flat_normal_primitives);
+    }
+
+    // ---- Animation: palette bounds and clips ----------------------------------------------
+    if (animation) {
+        for (const ModelPrimitive& p : out.primitives) {
+            if (!p.skinned()) continue;
+            for (std::uint32_t i = p.first_index; i < p.first_index + p.index_count; ++i) {
+                const std::uint32_t v = out.indices[i];
+                const SkinVertex& sv = out.skin_vertices[v];
+                for (std::size_t k = 0; k < 4; ++k) {
+                    if (!(sv.weights[static_cast<int>(k)] > 0.0f) || sv.joints[k] >= animation->palette_size()) continue;
+                    glm::vec3& lo = animation->palette_bounds_min[sv.joints[k]];
+                    glm::vec3& hi = animation->palette_bounds_max[sv.joints[k]];
+                    lo = glm::min(lo, out.vertices[v].position);
+                    hi = glm::max(hi, out.vertices[v].position);
+                }
+            }
+        }
+        load_clips(asset, path, joint_of_node, *animation);
+        out.animation = animation;
+    }
     LodStats lod_stats;
     if (options.generate_lods) {
         ENGINE_PROFILE_SCOPE("Generate LODs");
@@ -415,6 +706,15 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
     }
     std::size_t texture_bytes = 0;
     for (const TextureData& t : out.textures) texture_bytes += t.byte_size();
+    if (out.animation) {
+        std::string clips;
+        for (const anim::AnimationClip& c : out.animation->clips) {
+            clips += std::format("{}{} ({:.2f} s)", clips.empty() ? "" : ", ", c.name, c.duration);
+        }
+        ENGINE_LOG_INFO("glTF {}: {} skins, {} joints in the skeleton, palette of {}, clips: {}", path.filename().string(),
+                        asset.skins.size(), out.animation->skeleton.size(), out.animation->palette_size(),
+                        clips.empty() ? "none" : clips);
+    }
     ENGINE_LOG_INFO("glTF {}: {} vertices, {} triangles, {} primitives, {} materials, {} textures ({:.1f} MB), "
                     "{} lights, tangents generated for {} primitives, LODs for {} primitives (+{} triangles)",
                     path.filename().string(), out.vertices.size(), out.indices.size() / 3 - lod_stats.lod_triangles,
