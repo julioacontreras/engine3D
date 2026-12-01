@@ -48,7 +48,8 @@ public:
     double delta_seconds() const { return ns_to_seconds(delta_ns_); }
     double total_seconds() const { return ns_to_seconds(total_ns_); }
     std::uint64_t frame_count() const { return frame_count_; }   // ticks since reset
-    bool was_clamped() const { return fixed_delta_ns_ == 0 && raw_delta_ns_ > delta_ns_; }
+    // True when the 100 ms (max_delta) clamp cut this frame; snapping to the present cadence is not clamping.
+    bool was_clamped() const { return fixed_delta_ns_ == 0 && raw_delta_ns_ > max_delta_ns_; }
 
     std::int64_t max_delta_ns() const { return max_delta_ns_; }
     void set_max_delta_ns(std::int64_t ns) { max_delta_ns_ = ns; }
