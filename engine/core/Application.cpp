@@ -127,6 +127,16 @@ bool Application::init_renderer() {
     }
     if (game_config_.render_scale) desc.render_scale = *game_config_.render_scale;
     if (game_config_.lod_bias) desc.lod_bias = *game_config_.lod_bias;
+    if (game_config_.taa_render_scale) desc.taa_render_scale = *game_config_.taa_render_scale;
+    switch (game_config_.present_rate) {
+        case GameConfig::PresentRate::Default: break;  // the renderer's default (auto)
+        case GameConfig::PresentRate::Auto: desc.present_rate = PresentRateMode::Auto; break;
+        case GameConfig::PresentRate::Display: desc.present_rate = PresentRateMode::Display; break;
+        case GameConfig::PresentRate::Fixed:
+            desc.present_rate = PresentRateMode::Fixed;
+            desc.present_fixed_hz = game_config_.present_fixed_hz;
+            break;
+    }
     // ENGINE_AA, ENGINE_RENDER_SCALE and ENGINE_VSYNC still override these (Renderer::init).
     desc.vsync = game_config_.vsync && config_.frame_rate_limit >= 0.0;  // --no-frame-limit turns vsync off too
     desc.show_debug_overlay = game_config_.show_debug_overlay;  // ENGINE_DEBUG_OVERLAY still overrides (Renderer::init)
@@ -333,6 +343,9 @@ int Application::run() {
     next_frame_ns_ = start;
 
     while (!quit_requested_) {
+        // Game time follows the present cadence chosen by the renderer (vsync, adaptive
+        // present rate): frames that arrive close to it advance by exactly one period.
+        if (renderer_) timer_.set_cadence_ns(seconds_to_ns(renderer_->present_period_seconds()));
         timer_.tick(Clock::now_ns());
         // Frame 1's delta only measures the gap since reset(); keep it out of the stats.
         if (timer_.frame_count() > 1) {

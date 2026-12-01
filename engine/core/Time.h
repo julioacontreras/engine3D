@@ -59,9 +59,19 @@ public:
     void set_fixed_delta_ns(std::int64_t ns) { fixed_delta_ns_ = ns > 0 ? ns : 0; }
     std::int64_t fixed_delta_ns() const { return fixed_delta_ns_; }
 
+    // Present cadence (vsync): the expected time between presented frames, 0 = unknown.
+    // A measured delta within 20% of it is replaced by exactly the cadence, so game time
+    // advances in even steps that match what the display shows instead of carrying the
+    // loop's jitter. The difference is kept as a debt and paid back once it reaches half
+    // a cadence, so game time does not drift from the wall clock. Ignored with a fixed delta.
+    void set_cadence_ns(std::int64_t ns) { cadence_ns_ = ns > 0 ? ns : 0; }
+    std::int64_t cadence_ns() const { return cadence_ns_; }
+
 private:
     std::int64_t max_delta_ns_;
     std::int64_t fixed_delta_ns_ = 0;
+    std::int64_t cadence_ns_ = 0;
+    std::int64_t cadence_debt_ns_ = 0;  // measured minus reported time while snapping
     std::int64_t last_ns_ = 0;
     std::int64_t delta_ns_ = 0;
     std::int64_t raw_delta_ns_ = 0;

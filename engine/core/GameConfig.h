@@ -25,7 +25,9 @@ namespace engine {
 //   on macOS) or "off"; "render_scale" is the internal resolution fraction used with the
 //   upscaler, in [0.34, 1] (default 0.67); "vsync" (default true); "show_debug_overlay" (default true)
 //   is whether the debug overlay (stats windows) is visible at start; F1 toggles it, and the
-//   game HUD (hud.text) is drawn either way.
+//   game HUD (hud.text) is drawn either way. "present_rate" is "auto" (default), "display" or a
+//   number of Hz; "taa_render_scale" in [0.5, 1] renders below native resolution with TAA
+//   reconstructing the full image (default 1).
 //
 // Every key is optional. Bad values and unknown keys produce warnings and fall back to
 // the defaults; only a document that is not valid JSON (or not an object) is an error.
@@ -53,6 +55,16 @@ struct GameConfig {
     // Level-of-detail bias: log2 of the screen-space error threshold in pixels (0 = 1 px,
     // +1 = coarser levels at half the distance). "render": { "lod_bias": 0.5 }, in [-4, 6].
     std::optional<float> lod_bias;
+    // Present rate with vsync: Auto (default) drops to a steady divisor of the display rate
+    // (120 -> 60 Hz) while the GPU cannot hold it; Display presents at every refresh; Fixed
+    // presents at present_fixed_hz (the display rate divided down to at most that).
+    // "render": { "present_rate": "auto" | "display" | 60 }.
+    enum class PresentRate : std::uint8_t { Default, Auto, Display, Fixed };
+    PresentRate present_rate = PresentRate::Default;
+    double present_fixed_hz = 60.0;
+    // Internal resolution fraction for native TAA (TAA reconstructs to full resolution),
+    // in [0.5, 1]; empty = the renderer's default (1). "render": { "taa_render_scale": 0.8 }.
+    std::optional<float> taa_render_scale;
     bool vsync = true;
     bool show_debug_overlay = true;
 };

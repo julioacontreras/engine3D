@@ -27,7 +27,8 @@ void read_render(const json::Value& render, GameConfig& cfg, json::Diagnostics& 
         diag.warn("render", std::format("expected an object, got {}; using the defaults", json::describe(render)));
         return;
     }
-    json::warn_unknown_keys(render, "render", {"anti_aliasing", "render_scale", "vsync", "show_debug_overlay", "lod_bias"}, diag);
+    json::warn_unknown_keys(render, "render", {"anti_aliasing", "render_scale", "vsync", "show_debug_overlay", "lod_bias", "present_rate",
+                                         "taa_render_scale"}, diag);
     if (const auto it = render.find("anti_aliasing"); it != render.end()) {
         const std::string v = it->is_string() ? it->get<std::string>() : std::string();
         if (v == "taa") {
@@ -50,6 +51,32 @@ void read_render(const json::Value& render, GameConfig& cfg, json::Diagnostics& 
             diag.warn("render.render_scale", std::format("expected a number in [{}, 1], got {}; using the default",
                                                          GameConfig::kMinRenderScale,
                                                          it->is_number() ? it->dump() : json::describe(*it)));
+        }
+    }
+    if (const auto it = render.find("present_rate"); it != render.end()) {
+        const std::string v = it->is_string() ? it->get<std::string>() : std::string();
+        const double hz = it->is_number() ? it->get<double>() : 0.0;
+        if (v == "auto") {
+            cfg.present_rate = GameConfig::PresentRate::Auto;
+        } else if (v == "display") {
+            cfg.present_rate = GameConfig::PresentRate::Display;
+        } else if (it->is_number() && hz >= 20.0 && hz <= 500.0) {
+            cfg.present_rate = GameConfig::PresentRate::Fixed;
+            cfg.present_fixed_hz = hz;
+        } else {
+            diag.warn("render.present_rate",
+                      std::format("expected \"auto\", \"display\" or a number of Hz in [20, 500], got {}; using the "
+                                  "default",
+                                  it->is_string() || it->is_number() ? it->dump() : json::describe(*it)));
+        }
+    }
+    if (const auto it = render.find("taa_render_scale"); it != render.end()) {
+        const double s = it->is_number() ? it->get<double>() : -1.0;
+        if (s >= 0.5 && s <= 1.0) {
+            cfg.taa_render_scale = static_cast<float>(s);
+        } else {
+            diag.warn("render.taa_render_scale", std::format("expected a number in [0.5, 1], got {}; using the default",
+                                                             it->is_number() ? it->dump() : json::describe(*it)));
         }
     }
     if (const auto it = render.find("lod_bias"); it != render.end()) {

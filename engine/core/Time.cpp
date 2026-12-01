@@ -16,6 +16,7 @@ void FrameTimer::reset(std::int64_t now_ns) {
     raw_delta_ns_ = 0;
     total_ns_ = 0;
     frame_count_ = 0;
+    cadence_debt_ns_ = 0;
     started_ = true;
 }
 
@@ -25,7 +26,22 @@ void FrameTimer::tick(std::int64_t now_ns) {
     }
     // A non-monotonic timestamp (should not happen with steady_clock) yields 0.
     raw_delta_ns_ = std::max<std::int64_t>(0, now_ns - last_ns_);
-    delta_ns_ = fixed_delta_ns_ > 0 ? fixed_delta_ns_ : std::min(raw_delta_ns_, max_delta_ns_);
+    if (fixed_delta_ns_ > 0) {
+        delta_ns_ = fixed_delta_ns_;
+    } else {
+        const std::int64_t measured = std::min(raw_delta_ns_, max_delta_ns_);
+        const std::int64_t tolerance = cadence_ns_ / 5;
+        if (cadence_ns_ > 0 && measured >= cadence_ns_ - tolerance && measured <= cadence_ns_ + tolerance) {
+            delta_ns_ = cadence_ns_;
+            cadence_debt_ns_ += measured - cadence_ns_;
+            if (cadence_debt_ns_ >= cadence_ns_ / 2 || cadence_debt_ns_ <= -cadence_ns_ / 2) {
+                delta_ns_ = std::max<std::int64_t>(0, delta_ns_ + cadence_debt_ns_);
+                cadence_debt_ns_ = 0;
+            }
+        } else {
+            delta_ns_ = measured;
+        }
+    }
     last_ns_ = now_ns;
     total_ns_ += delta_ns_;
     ++frame_count_;

@@ -1,6 +1,8 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdlib>
+
 #include "core/Time.h"
 
 using namespace engine;
@@ -161,4 +163,45 @@ TEST_CASE("A fixed delta makes game time independent of the wall clock (headless
     timer.set_fixed_delta_ns(0);  // back to measured time
     timer.tick(now + ms(5));
     REQUIRE(timer.delta_ns() == ms(5));
+}
+
+TEST_CASE("FrameTimer snaps deltas near the present cadence and repays the drift", "[time]") {
+    FrameTimer timer;
+    timer.reset(0);
+    const std::int64_t period = 16'666'667;  // 60 Hz
+    timer.set_cadence_ns(period);
+
+    // Jittery intervals around the period advance game time by exactly one period.
+    std::int64_t now = 0;
+    for (std::int64_t jitter : {ms(1), -ms(1), ms(2), -ms(2)}) {
+        now += period + jitter;
+        timer.tick(now);
+        REQUIRE(timer.delta_ns() == period);
+    }
+    REQUIRE(timer.total_ns() == now);  // the jitter summed to zero
+
+    // A consistent bias is repaid once it reaches half a period, so game time tracks the clock.
+    for (int i = 0; i < 10; ++i) {
+        now += period + ms(2);
+        timer.tick(now);
+    }
+    REQUIRE(std::abs(timer.total_ns() - now) < period / 2);
+
+    // Far from the cadence (a hitch), the measured time is used.
+    now += ms(40);
+    const std::int64_t before = timer.total_ns();
+    timer.tick(now);
+    REQUIRE(timer.delta_ns() == ms(40));
+    REQUIRE(timer.total_ns() == before + ms(40));
+}
+
+TEST_CASE("FrameTimer ignores the cadence with a fixed delta or none", "[time]") {
+    FrameTimer timer;
+    timer.reset(0);
+    timer.tick(ms(17));
+    REQUIRE(timer.delta_ns() == ms(17));  // no cadence: measured
+    timer.set_cadence_ns(ms(16));
+    timer.set_fixed_delta_ns(ms(10));
+    timer.tick(ms(34));
+    REQUIRE(timer.delta_ns() == ms(10));
 }
