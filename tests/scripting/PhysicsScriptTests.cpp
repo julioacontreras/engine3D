@@ -219,3 +219,27 @@ TEST_CASE("Dynamic bodies are interpolated between steps; scripts can teleport t
     session.update(kStep, 1.0);
     REQUIRE(session.physics_debug_lines().lines.empty());
 }
+
+TEST_CASE("A script's move survives frames that run no physics step (120 Hz)", "[physics][scripting]") {
+    test::TempGameFolder game;
+    write_game(game);
+    GameSession session;
+    GameSessionDesc desc;
+    desc.game_folder = game.path();
+    desc.start_scene = "scenes/main.json";
+    desc.hot_reload = false;
+    REQUIRE(session.init(desc));
+    frames(session, 2);
+
+    // Teleport the character up, then run two frames without a fixed step, as at 120 Hz
+    // with a 60 Hz physics step: interpolation must not put it back.
+    lua(session, R"(local pl = scene.find("player"); pl:set_walk_velocity(vec3(0, 0, 0)); pl:set_position(vec3(-3, 2, 0)))");
+    session.update(kStep * 0.5, 0.5);
+    session.update(kStep * 0.5, 0.9);
+    lua(session, R"(local p = scene.find("player"):position()
+                    assert(math.abs(p.x + 3) < 1e-4 and math.abs(p.y - 2) < 1e-4, "kept until the step"))");
+    // The next step applies the move; the character then stands near there, not back at x = 0.
+    frames(session, 60);
+    lua(session, R"(local p = scene.find("player"):position()
+                    assert(p.x < -1, "teleported, got x = " .. p.x))");
+}
