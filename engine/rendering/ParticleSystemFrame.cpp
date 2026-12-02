@@ -551,8 +551,9 @@ void ParticleSystem::prepare(rhi::Device& device, UniformRing& uniforms, const P
 
 void ParticleSystem::record_simulate(rhi::CommandList& cmd, const UniformRing::Allocation& frame,
                                      rhi::TextureHandle depth, rhi::TextureHandle shadow_map,
-                                     rhi::TextureHandle irradiance, rhi::SamplerHandle linear_clamp,
-                                     rhi::SamplerHandle shadow_sampler, std::uint32_t timing_slot) {
+                                     rhi::TextureHandle irradiance, rhi::TextureHandle cloud_shadow,
+                                     rhi::SamplerHandle linear_clamp, rhi::SamplerHandle shadow_sampler,
+                                     std::uint32_t timing_slot) {
     if (!sim_alloc_ || !emitters_alloc_ || !lists_alloc_ || !frame) return;
     ENGINE_PROFILE_SCOPE("Record particle simulation");
     using S = rhi::ResourceState;
@@ -566,6 +567,7 @@ void ParticleSystem::record_simulate(rhi::CommandList& cmd, const UniformRing::A
         cmd.set_texture(1, shadow_map);
         cmd.set_texture(2, irradiance);
         cmd.set_texture(3, occlusion_map_);
+        cmd.set_texture(4, cloud_shadow);
         cmd.set_sampler(0, linear_clamp);
         cmd.set_sampler(1, shadow_sampler);
         cmd.set_storage_buffer(8, table_, 0);

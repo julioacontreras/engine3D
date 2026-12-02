@@ -54,6 +54,7 @@ add_library(engine STATIC
     rendering/TerrainRenderer.cpp
     rendering/UniformRing.cpp
     rendering/VegetationRenderer.cpp
+    rendering/CloudRenderer.cpp
     rendering/VolumetricFog.cpp
     rendering/rhi/Device.cpp
     rendering/rhi/Types.cpp
@@ -69,6 +70,7 @@ add_library(engine STATIC
     simulation/TerrainNoise.cpp
     simulation/VegetationScatter.cpp
     simulation/Wind.cpp
+    simulation/Weather.cpp
     scripting/ScriptHost.cpp
     scripting/bindings/Animation.cpp
     scripting/bindings/Components.cpp
@@ -87,6 +89,7 @@ add_library(engine STATIC
     scripting/bindings/Time.cpp
     scripting/bindings/Timer.cpp
     scripting/bindings/Wind.cpp
+    scripting/bindings/Weather.cpp
 )
 add_library(engine::engine ALIAS engine)
 
@@ -231,6 +234,10 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/atmosphere_skyview.slang
     rendering/shaders/atmosphere_transmittance.slang
     rendering/shaders/bloom.slang
+    rendering/shaders/clouds_march.slang
+    rendering/shaders/clouds_noise.slang
+    rendering/shaders/clouds_shadow.slang
+    rendering/shaders/clouds_temporal.slang
     rendering/shaders/contact_shadows.slang
     rendering/shaders/cull_hiz.slang
     rendering/shaders/debug_lines.slang
@@ -282,6 +289,8 @@ engine_add_shaders(TARGET engine_runtime SOURCES ${ENGINE_SHADER_SOURCES})
 # tracks each .slang file itself, so make every shader output depend on the includes too.
 set(ENGINE_SHADER_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/atmosphere.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/cloud_shadow.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/clouds_common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/fog_apply.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/impostor_common.slang

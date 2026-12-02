@@ -126,7 +126,7 @@ void Renderer::record_particle_occlusion(rhi::CommandList& cmd) {
 
 void Renderer::record_particle_simulation(rhi::CommandList& cmd) {
     particles_.record_simulate(cmd, frame_alloc_, depth_, shadow_map_, lighting_environment().irradiance_cube(),
-                               linear_clamp_, shadow_sampler_, kTimingParticleSim);
+                               cloud_shadow_texture(), linear_clamp_, shadow_sampler_, kTimingParticleSim);
 }
 
 }  // namespace engine

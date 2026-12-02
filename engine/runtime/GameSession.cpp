@@ -15,6 +15,15 @@
 #include "scene/SceneSerializer.h"
 
 namespace engine {
+namespace {
+
+// The weather's rain and snow (Phase 9c): built-in effects preloaded with a scene that has a
+// `weather` component, drawn with these instance ids (above any entity's id + 1).
+constexpr std::string_view kWeatherRain = "builtin:rain";
+constexpr std::string_view kWeatherSnow = "builtin:snow";
+constexpr std::uint64_t kWeatherEffectId = 0xFFFF'FFFF'0000'0000ull;
+
+}  // namespace
 
 GameSession::GameSession() : scene_(std::make_unique<Scene>()) {
     // Development override: ENGINE_PHYSICS_VIEW=1 starts with the physics debug view (U) on.
@@ -120,6 +129,8 @@ void GameSession::start_scripts() {
         }
     }
     read_scene_wind();
+    read_scene_weather();
+    ctx.weather = has_weather_ ? &weather_ : nullptr;
     ctx.wind = &wind_;
     ctx.wind_phase = &wind_phase_;
     ctx.ocean = has_ocean_ ? &ocean_ : nullptr;
@@ -275,6 +286,50 @@ void GameSession::read_scene_wind() {
     apply_wind_to_ocean();
 }
 
+void GameSession::read_scene_weather() {
+    // The first `clouds` and `weather` components in file order. A weather without a cloud
+    // layer gets the default one (its states are mostly about clouds).
+    has_clouds_ = has_weather_ = false;
+    clouds_desc_ = clouds::CloudsDesc{};
+    cloud_drift_ = glm::dvec2(0.0);
+    std::uint64_t first = ~0ull;
+    for (auto [e, c, id] : scene_->registry().view<const Clouds, const EntityId>().each()) {
+        (void)e;
+        if (id.order >= first) continue;
+        first = id.order;
+        clouds_desc_ = c.desc;
+        has_clouds_ = true;
+    }
+    first = ~0ull;
+    for (auto [e, w, id] : scene_->registry().view<const Weather, const EntityId>().each()) {
+        (void)e;
+        if (id.order >= first) continue;
+        first = id.order;
+        weather_.reset(w.desc);
+        has_weather_ = true;
+    }
+    has_clouds_ = has_clouds_ || has_weather_;
+    if (has_weather_) update_weather(0.0);  // the starting wind
+}
+
+void GameSession::update_weather(double dt) {
+    if (has_weather_) {
+        weather_.update(dt);
+        if (weather_.drive_wind()) {
+            wind_.speed = weather_.value(weather::Param::WindSpeed);
+            wind_.gusts = weather_.value(weather::Param::Gusts);
+            wind_.turbulence = weather_.value(weather::Param::Turbulence);
+        }
+    }
+    if (has_clouds_) {
+        // The field drifts with the mean wind (faster aloft), wrapped where the noise repeats.
+        const glm::vec3 v = wind::mean_velocity(wind_) * clouds_desc_.speed;
+        const double period = clouds::kTilePeriod * std::clamp(static_cast<double>(clouds_desc_.size), 0.25, 4.0);
+        cloud_drift_ += glm::dvec2(v.x, v.z) * dt;
+        cloud_drift_ = cloud_drift_ - glm::round(cloud_drift_ / period) * period;  // within +-period / 2
+    }
+}
+
 void GameSession::apply_wind_to_ocean() {
     if (!ocean_follows_wind_ || !has_ocean_) return;
     ocean::WaveDesc w = ocean_.waves();
@@ -329,6 +384,17 @@ void GameSession::acquire_effects(Scene& scene, std::string_view file, std::vect
             preload.push_back(h);
         } else {
             ENGINE_LOG_ERROR("{}: preload_effects: \"{}\": {}", file, ref, error);
+        }
+    }
+    // A scene with weather rains and snows with the built-in effects: loaded with it.
+    if (!scene.registry().view<const Weather>().empty()) {
+        for (std::string_view ref : {kWeatherRain, kWeatherSnow}) {
+            const EffectHandle h = assets_.acquire_effect(ref, error);
+            if (h.valid()) {
+                preload.push_back(h);
+            } else {
+                ENGINE_LOG_ERROR("{}: weather: \"{}\": {}", file, ref, error);
+            }
         }
     }
 }
@@ -820,6 +886,7 @@ void GameSession::update(double dt, double alpha) {
     ++time_.frame;
     overlay_text_.clear();  // keeps capacity
     scripts_.update(dt);
+    update_weather(dt);  // after scripts: what they asked for this frame applies now
     wind::advance(wind_phase_, wind_, dt);  // after scripts: a new speed moves the gusts from now on
     apply_wind_to_ocean();
     update_effects(dt);
@@ -946,6 +1013,46 @@ void GameSession::build_render_world(RenderWorld& out) const {
             o.camera_underwater = eye.y < ocean_.height(eye.x, eye.z);
         }
     }
+    // Clouds and weather (Phase 9c).
+    if (has_clouds_) {
+        RenderClouds& c = out.clouds;
+        c.enabled = true;
+        c.desc = clouds_desc_;
+        c.offset = glm::vec2(cloud_drift_);
+        if (has_weather_) {
+            c.desc.coverage = weather_.value(weather::Param::CloudCoverage);
+            c.desc.density = clouds_desc_.density * weather_.value(weather::Param::CloudDensity);
+            c.desc.darkness = std::max(clouds_desc_.darkness, weather_.value(weather::Param::CloudDarkness));
+        }
+    }
+    if (has_weather_) {
+        RenderWeather& w = out.weather;
+        w.active = true;
+        w.sun = weather_.value(weather::Param::Sun);
+        w.sky = weather_.value(weather::Param::Sky);
+        w.exposure_ev = weather_.value(weather::Param::Exposure);
+        w.fog_density = weather_.value(weather::Param::Fog);
+        w.wetness = weather_.wetness();
+        w.snow_cover = weather_.snow_cover();
+        w.lightning = weather_.flash();
+        const glm::vec3 eye = out.has_camera ? glm::vec3(out.camera.world[3]) : glm::vec3(0.0f);
+        w.lightning_position = glm::vec2(eye.x, eye.z) + weather_.flash_offset();
+        // Rain and snow: the built-in effects around the camera (preloaded with the scene).
+        const std::array<std::pair<weather::Param, std::string_view>, 2> falls = {
+            std::pair{weather::Param::Rain, std::string_view(kWeatherRain)},
+            std::pair{weather::Param::Snow, std::string_view(kWeatherSnow)}};
+        for (std::size_t i = 0; i < falls.size(); ++i) {
+            const float amount = weather_.value(falls[i].first);
+            const EffectHandle h = assets_.find_effect(falls[i].second);
+            if (!h.valid() || amount <= 0.005f) continue;
+            RenderEffectInstance& r = out.effects.emplace_back();
+            r.id = kWeatherEffectId + i;
+            r.effect = render_effect_id(h.index, Particles::LoopOverride::Effect);
+            r.world = glm::translate(glm::mat4(1.0f), eye);
+            r.rate_scale = amount;
+            r.tint = glm::vec4(1.0f, 1.0f, 1.0f, std::clamp(0.55f + 0.45f * amount, 0.0f, 1.0f));
+        }
+    }
     // Particles feel the wind field at the camera (gusts included); vegetation gets the field.
     out.wind = wind::wind_at(wind_, wind_phase_, out.has_camera ? glm::vec3(out.camera.world[3]) : glm::vec3(0.0f));
     out.wind_field.desc = wind_;
@@ -1056,6 +1163,14 @@ SceneRenderAssets GameSession::render_assets() const {
             rv.sea_level = ot.world_position().y;
             break;
         }
+        break;
+    }
+    // Clouds and weather (Phase 9c): the cloud passes join the scene's frame graph.
+    a.weather = !scene.registry().view<const Weather>().empty();
+    a.clouds = a.weather || !scene.registry().view<const Clouds>().empty();
+    for (auto [e, c] : scene.registry().view<const Clouds>().each()) {
+        (void)e;
+        a.cloud_quality = c.desc.quality;
         break;
     }
     // The first enabled directional light (file order): the procedural sky's first lighting.

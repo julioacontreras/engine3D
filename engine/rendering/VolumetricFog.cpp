@@ -76,7 +76,8 @@ UniformRing::Allocation VolumetricFog::prepare(UniformRing& uniforms, const gpu:
 
 void VolumetricFog::record_inject(rhi::CommandList& cmd, const UniformRing::Allocation& frame,
                                   rhi::TextureHandle shadow_map, rhi::TextureHandle irradiance,
-                                  rhi::SamplerHandle linear_clamp, rhi::SamplerHandle shadow_sampler) {
+                                  rhi::TextureHandle cloud_shadow, rhi::SamplerHandle linear_clamp,
+                                  rhi::SamplerHandle shadow_sampler) {
     if (!data_ || !frame) return;
     cmd.begin_compute_pass("Fog inject");
     cmd.set_compute_pipeline(inject_pipeline_);
@@ -85,6 +86,7 @@ void VolumetricFog::record_inject(rhi::CommandList& cmd, const UniformRing::Allo
     cmd.set_texture(0, shadow_map);
     cmd.set_texture(1, irradiance);
     cmd.set_texture(2, previous());
+    cmd.set_texture(4, cloud_shadow);
     cmd.set_sampler(0, linear_clamp);
     cmd.set_sampler(1, shadow_sampler);
     cmd.set_storage_texture(3, current());

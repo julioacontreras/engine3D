@@ -28,6 +28,7 @@
 
 #include "physics/DebugLines.h"  // plain data (no physics-library types)
 #include "rendering/ParticleEffect.h"  // plain data (effect descriptions)
+#include "simulation/CloudsDesc.h"      // plain data (cloud layer)
 #include "simulation/OceanDesc.h"       // plain data (ocean parameters)
 #include "simulation/TerrainDesc.h"     // plain data (terrain parameters)
 #include "simulation/VegetationDesc.h"  // plain data (vegetation layers)
@@ -158,6 +159,14 @@ struct SceneRenderAssets {
     std::vector<RenderEffectAsset> effects;  // each effect once
     RenderTerrain terrain;
     RenderVegetation vegetation;
+    // The scene has a cloud layer (a `clouds` or `weather` component; README "Volumetric
+    // clouds"): the cloud passes are part of its frame graph from the commit, so turning the
+    // clouds on and off during play (RenderWorld::clouds) never rebuilds the graph.
+    bool clouds = false;
+    clouds::Quality cloud_quality = clouds::Quality::Medium;  // resolution of the cloud targets
+    // The scene has a `weather` component: the fog volume stays in the frame graph even when
+    // the scene's own fog is off, so the weather can bring fog in without a rebuild.
+    bool weather = false;
 };
 
 // The wind (Phase 9c) for this frame: the scene's wind field and where its gusts and swirls
@@ -165,6 +174,29 @@ struct SceneRenderAssets {
 struct RenderWind {
     wind::WindDesc desc;
     wind::WindPhase phase;
+};
+
+// The cloud layer this frame (Phase 9c; README "Volumetric clouds"). Drawn only when the
+// committed scene has clouds (SceneRenderAssets::clouds).
+struct RenderClouds {
+    bool enabled = false;
+    clouds::CloudsDesc desc;     // the weather's coverage, density and darkness already applied
+    // Metres the field has drifted downwind (x, z), wrapped to +-kTilePeriod x size / 2 (the
+    // noise repeats there). The shapes also evolve with the renderer's clock (desc.evolution).
+    glm::vec2 offset{0.0f};
+};
+
+// What the weather (Phase 9c) does to the rest of the frame. Neutral values when inactive.
+struct RenderWeather {
+    bool active = false;
+    float sun = 1.0f;          // multiplier on the sun's direct light
+    float sky = 1.0f;          // multiplier on the sky's light (IBL, background)
+    float exposure_ev = 0.0f;  // added to the scene's exposure
+    float fog_density = 0.0f;  // 1/m added to the scene's height fog
+    float wetness = 0.0f;      // wet surfaces (0..1): darker, glossier on upward faces, puddles
+    float snow_cover = 0.0f;   // snow on upward faces (0..1)
+    float lightning = 0.0f;    // flash brightness this frame (0..~1.5)
+    glm::vec2 lightning_position{0.0f};  // world x, z of the strokes
 };
 
 // One drawn instance of a model (MeshRenderer + Transform).
@@ -250,6 +282,9 @@ struct RenderWorld {
     const anim::SkinningFrame* skinning = nullptr;
     // The ocean (Phase 9b); disabled when the scene has none.
     RenderOcean ocean;
+    // Clouds and weather (Phase 9c).
+    RenderClouds clouds;
+    RenderWeather weather;
 
     void clear() {  // keeps capacity
         meshes.clear();
@@ -267,6 +302,8 @@ struct RenderWorld {
         skinning = nullptr;
         ocean.enabled = false;
         ocean.camera_underwater = false;
+        clouds.enabled = false;
+        weather = {};
     }
 };
 

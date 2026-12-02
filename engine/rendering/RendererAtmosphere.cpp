@@ -68,17 +68,33 @@ gpu::AtmosphereData Renderer::atmosphere_data(const glm::vec3& sun_direction) co
 void Renderer::update_atmosphere(const glm::vec3& sun_direction) {
     ENGINE_PROFILE_SCOPE("Atmosphere");
     gpu::AtmosphereData d = atmosphere_data(sun_direction);
+    // The weather's sky multiplier dims the background with the sky's light (the clouds composited
+    // over it too); a lightning flash brightens it.
+    d.hdri.z *= weather_.sky * (1.0f + 2.5f * std::max(weather_.lightning, 0.0f));
     const atmosphere::Parameters& p = atmosphere_.parameters();
     const glm::vec3 top(d.sun_illuminance);
     atmosphere_sun_color_ = top * atmosphere::transmittance(p, d.radii.z, d.sun_direction.y);
     atmosphere_alloc_ = uniforms_.push(d);
+    atmosphere_frame_ = d;
+}
 
-    // IBL: rebuild in the free slot when the sun moved or changed; record a slice of the
-    // work on the background queue within the frame's GPU headroom. Not while a scene
-    // upload records its own work (it builds the new scene's IBL itself).
+void Renderer::update_atmosphere_ibl() {
+    const gpu::AtmosphereData& d = atmosphere_frame_;
+    // IBL: rebuild in the free slot when the sun moved or changed, or the clouds changed; record
+    // a slice of the work on the background queue within the frame's GPU headroom. Not while a
+    // scene upload records its own work (it builds the new scene's IBL itself).
     if (warming_up_ || upload_.active) return;
-    if (!atmosphere_.ibl_building() && !atmosphere_.ibl_matches(d)) {
-        atmosphere_.begin_ibl(*device_, ibl_, d, environment_.environment_cube(), frames_rendered_);
+    const ProceduralClouds pc = clouds_.capture();
+    const bool clouds = pc.enabled && graph_built_.clouds;
+    const bool clouds_changed =
+        clouds != ibl_has_clouds_ || (clouds && CloudRenderer::capture_change(ibl_clouds_, pc.data) >= 1.0f);
+    if (!atmosphere_.ibl_building() && (!atmosphere_.ibl_matches(d) || clouds_changed)) {
+        ProceduralClouds capture = pc;
+        capture.enabled = clouds;
+        if (atmosphere_.begin_ibl(*device_, ibl_, d, environment_.environment_cube(), frames_rendered_, capture)) {
+            ibl_clouds_ = pc.data;
+            ibl_has_clouds_ = clouds;
+        }
     }
     if (atmosphere_.ibl_building()) {
         const double headroom = smoothed_interval_ms_ - smoothed_gpu_ms_ - 1.0;
@@ -91,5 +107,51 @@ void Renderer::update_atmosphere(const glm::vec3& sun_direction) {
         }
     }
 }
+
+void Renderer::prepare_clouds(const glm::vec3& sun_direction) {
+    if (!graph_built_.clouds) {
+        CloudRenderer::FrameInputs off;
+        clouds_.prepare(uniforms_, off);
+        return;
+    }
+    ENGINE_PROFILE_SCOPE("Clouds");
+    const atmosphere::Parameters& p = atmosphere_.parameters();
+    const glm::vec3 to_sun = -glm::normalize(sun_direction);
+    // The sky's light on the clouds (per unit sun illuminance at the top of the atmosphere), from
+    // the CPU model: recomputed when the sun moved by more than half a degree.
+    if (glm::dot(to_sun, cloud_sky_sun_) < std::cos(glm::radians(0.5f))) {
+        cloud_sky_radiance_ = atmosphere::sky_mean_radiance(p, to_sun, 0.0f, 90.0f);
+        cloud_horizon_radiance_ = atmosphere::sky_mean_radiance(p, to_sun, 0.0f, 8.0f);
+        cloud_sky_sun_ = to_sun;
+    }
+    const glm::vec3 top(atmosphere_frame_.sun_illuminance);
+    CloudRenderer::FrameInputs in;
+    in.clouds = world_clouds_;
+    in.clouds.enabled = world_clouds_.enabled && settings_.clouds;
+    in.dt = frame_dt_;
+    in.frame = frame_counter_;
+    in.camera = view_.position;
+    in.inv_view_proj = glm::inverse(unjittered_proj_ * view_.view);
+    in.prev_view_proj = frame_.prev_unjittered_view_proj;
+    in.to_sun = to_sun;
+    // Above the haze of the lower atmosphere: the transmittance at the cloud base.
+    const float base_km = std::max(world_clouds_.desc.bottom, 0.0f) * kWorldToKm + p.scene_altitude;
+    in.sun_illuminance = top * atmosphere::transmittance(p, base_km, to_sun.y) * settings_.sun_intensity;
+    in.sky_radiance = cloud_sky_radiance_ * top;
+    in.horizon_radiance = cloud_horizon_radiance_ * top;
+    in.ground_albedo = p.ground_albedo.g;
+    in.sky_scale = weather_.sky;
+    in.lightning = weather_.lightning;
+    in.lightning_xz = weather_.lightning_position;
+    in.reset_history = view_reset_;
+    clouds_.prepare(uniforms_, in);
+}
+
+rhi::TextureHandle Renderer::cloud_shadow_texture() const {
+    return graph_built_.clouds && cloud_shadow_.valid() && clouds_.shadows_active() ? cloud_shadow_
+                                                                                     : clouds_.dummy_shadow();
+}
+
+float Renderer::exposure_ev() const { return base_exposure_ev_ + settings_.exposure_ev + weather_.exposure_ev; }
 
 }  // namespace engine

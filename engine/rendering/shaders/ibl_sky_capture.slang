@@ -5,11 +5,16 @@
 // below the horizon lit by the sun (albedo), and no sun disk (the sun is the analytic
 // light). Optionally blended with an HDRI's environment cube. One face and a band of rows
 // per dispatch, like ibl_equirect.slang.
-// Bindings: b0 IblParams, b1 AtmosphereData, t0 transmittance LUT, t1 multi-scattering
-// LUT, t2 HDRI environment cube, s0 linear clamp, u3 output (cube mip 0 as a 2D array).
+// With a cloud layer (README "Volumetric clouds") the clouds are marched in the capture too
+// (base shapes, fewer steps), so the sky's light, the reflections of the sky (water, metals,
+// the SSR fallback) and the fog's ambient see them.
+// Bindings: b0 IblParams, b1 AtmosphereData, b2 CloudData, t0 transmittance LUT,
+// t1 multi-scattering LUT, t2 HDRI environment cube, t4 weather map, t5 base noise, t6 detail
+// noise, s0 linear clamp, s1 repeat sampler, u3 output (cube mip 0 as a 2D array).
 
 #include "include/common.slang"
 #include "include/atmosphere.slang"
+#include "include/clouds_common.slang"
 
 struct IblParams
 {
@@ -23,7 +28,12 @@ struct IblParams
 [[vk::binding(16)]] Texture2D<float4> transmittanceLut : register(t0);
 [[vk::binding(17)]] Texture2D<float4> multiScatteringLut : register(t1);
 [[vk::binding(18)]] TextureCube hdri : register(t2);
+[[vk::binding(2)]] ConstantBuffer<CloudData> clouds : register(b2);
+[[vk::binding(20)]] Texture2D<float4> weatherMap : register(t4);
+[[vk::binding(21)]] Texture3D<float4> baseNoise : register(t5);
+[[vk::binding(22)]] Texture3D<float4> detailNoise : register(t6);
 [[vk::binding(32)]] SamplerState linearClamp : register(s0);
+[[vk::binding(33)]] SamplerState repeatSampler : register(s1);
 [[vk::binding(51)]] RWTexture2DArray<float4> output : register(u3);
 
 [shader("compute")]
@@ -42,5 +52,14 @@ void computeMain(uint3 id : SV_DispatchThreadID)
     float3 radiance = s.luminance * atmosphere.sunIlluminance.rgb;
     if (atmosphere.hdri.x > 0.0)
         radiance = lerp(radiance, hdri.SampleLevel(linearClamp, d, 0).rgb * atmosphere.hdri.y, atmosphere.hdri.x);
+    // Under a cloud layer the ground and the air below the horizon are lit through it.
+    if (params.values.y != 0.0 && d.y <= 0.0) radiance *= clouds.shadow2.y;
+    if (params.values.y != 0.0 && d.y > 0.0)
+    {
+        float distance;
+        float4 c = cloudMarch(clouds, weatherMap, baseNoise, detailNoise, repeatSampler, d, 1e9, 0.5, false, distance);
+        c = cloudHaze(clouds, c, distance, radiance);
+        radiance = radiance * c.a + c.rgb;
+    }
     output[uint3(texel, face)] = float4(radiance, 1.0);
 }

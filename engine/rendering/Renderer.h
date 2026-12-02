@@ -37,6 +37,7 @@
 
 #include "rendering/Atmosphere.h"
 #include "rendering/Camera.h"
+#include "rendering/CloudRenderer.h"
 #include "rendering/DebugLineRenderer.h"
 #include "rendering/DebugOverlay.h"
 #include "rendering/DrawBatching.h"
@@ -381,6 +382,10 @@ private:
     // Per frame: this frame's AtmosphereData, the sun's color at the camera, and IBL rebuilds
     // on the background queue when the sun moved.
     void update_atmosphere(const glm::vec3& sun_direction);
+    // IBL rebuilds on the background queue when the sun or the clouds changed (after
+    // prepare_clouds: the capture marches this frame's cloud layer).
+    void update_atmosphere_ibl();
+    gpu::AtmosphereData atmosphere_frame_{};  // this frame's (update_atmosphere)
     gpu::AtmosphereData atmosphere_data(const glm::vec3& sun_direction) const;
     bool create_triangle();
     AaMode resolve_aa_mode(AntiAliasing requested) const;
@@ -414,6 +419,8 @@ private:
         bool terrain = false;              // terrain culling pass and draws (README "Terrain")
         bool ocean = false;                // ocean simulation, refraction source and surface (README "Ocean")
         bool vegetation = false;           // vegetation culling pass and draws (README "Vegetation")
+        bool clouds = false;               // cloud shadow map, march and temporal passes (README "Volumetric clouds")
+        std::uint8_t cloud_quality = 0;    // sizes of the cloud targets
         friend bool operator==(const GraphKey&, const GraphKey&) = default;
     };
     GraphKey graph_key() const;
@@ -730,6 +737,30 @@ private:
     // A model as the vegetation draws it (handles and tables of the GPU model).
     VegetationRenderer::ModelView vegetation_view(const GpuModel& model) const;
 
+    // ---- Clouds and weather (Phase 9c; README "Volumetric clouds", "Weather") ---------------------
+    CloudRenderer clouds_;
+    bool clouds_scene_ = false;   // the committed scene has a cloud layer (SceneRenderAssets::clouds)
+    bool weather_scene_ = false;  // ... a weather component (the fog volume stays in the graph)
+    bool force_clouds_ = false;   // ENGINE_CLOUDS=1: a default layer in any atmosphere scene
+    clouds::Quality cloud_quality_ = clouds::Quality::Medium;
+    RenderClouds world_clouds_;   // this frame's (RenderWorld::clouds)
+    RenderWeather weather_;       // this frame's (RenderWorld::weather)
+    float frame_dt_ = 0.0f;
+    bool view_reset_ = false;  // this frame has no previous view (first frame, scene switch)
+    glm::dvec2 forced_cloud_drift_{0.0};  // ENGINE_CLOUDS=1 without a scene layer
+    rhi::TextureHandle cloud_march_, cloud_distance_, cloud_shadow_;  // graph transients
+    RenderGraph::ResourceId rg_cloud_out_ = RenderGraph::kInvalid, rg_cloud_prev_ = RenderGraph::kInvalid;
+    // Sky radiance for the clouds' ambient light, recomputed on the CPU when the sun moves.
+    glm::vec3 cloud_sky_radiance_{0.0f}, cloud_horizon_radiance_{0.0f};
+    glm::vec3 cloud_sky_sun_{0.0f, -2.0f, 0.0f};  // the sun direction they were computed for
+    gpu::CloudData ibl_clouds_{};                 // what the active (or building) sky IBL captured
+    bool ibl_has_clouds_ = false;
+    void prepare_clouds(const glm::vec3& sun_direction);
+    // The cloud shadow map to bind (a dummy when no clouds are drawn this frame).
+    rhi::TextureHandle cloud_shadow_texture() const;
+    // Exposure in stops: the calibration, the scene's (overlay) offset and the weather's.
+    float exposure_ev() const;
+
     // ---- Ocean (Phase 9b; README "Ocean", OceanRenderer.h) ---------------------------------------
     OceanRenderer ocean_;
     rhi::TextureHandle ocean_refraction_color_, ocean_refraction_depth_;  // graph transients (half res)
@@ -773,10 +804,14 @@ private:
     static constexpr std::uint32_t kTimingOceanSim = kShadowCascades + 16;  // ocean waves (FFT, mips)
     static constexpr std::uint32_t kTimingOcean = kShadowCascades + 17;     // refraction source + surface
     static constexpr std::uint32_t kTimingVegetationCull = kShadowCascades + 18;  // vegetation + grass culling
+    // Clouds (one group): the march, the shadow map and the temporal pass, each timed.
+    static constexpr std::uint32_t kTimingClouds = kShadowCascades + 19;
+    static constexpr std::uint32_t kTimingCloudShadow = kShadowCascades + 20;
+    static constexpr std::uint32_t kTimingCloudTemporal = kShadowCascades + 21;
     // shadows, depth, SSAO, forward, resolve, bloom, output, volumetrics (sky-view LUT + fog), SSR,
     // culling (GPU culling + Hi-Z), contact shadows, particle simulation, particle draws, skinning,
-    // terrain culling, ocean simulation, ocean, vegetation culling
-    static constexpr std::size_t kPassGroups = 18;
+    // terrain culling, ocean simulation, ocean, vegetation culling, clouds
+    static constexpr std::size_t kPassGroups = 19;
     std::array<double, kPassGroups> pass_sum_ms_{};
     std::uint32_t pass_frames_ = 0;
     std::array<float, kPassGroups> pass_smoothed_ms_{};  // overlay: moving average (~0.5 s)

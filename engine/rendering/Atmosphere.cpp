@@ -120,6 +120,24 @@ float sky_mean_luminance(const Parameters& p, const glm::vec3& to_sun) {
     return 1.3f * sum / static_cast<float>(n);
 }
 
+glm::vec3 sky_mean_radiance(const Parameters& p, const glm::vec3& to_sun, float min_elevation_degrees,
+                            float max_elevation_degrees) {
+    glm::vec3 sum(0.0f);
+    int n = 0;
+    const float lo = glm::radians(min_elevation_degrees), hi = glm::radians(max_elevation_degrees);
+    for (int e = 0; e < 3; ++e) {
+        const float elevation = lo + (static_cast<float>(e) + 0.5f) / 3.0f * (hi - lo);
+        for (int a = 0; a < 8; ++a) {
+            const float azimuth = (static_cast<float>(a) + 0.5f) / 8.0f * 2.0f * kPi;
+            const glm::vec3 v(std::cos(elevation) * std::sin(azimuth), std::sin(elevation),
+                              std::cos(elevation) * std::cos(azimuth));
+            sum += sky_radiance(p, v, to_sun);
+            ++n;
+        }
+    }
+    return 1.3f * sum / static_cast<float>(n);
+}
+
 gpu::AtmosphereData pack(const Parameters& p, const glm::vec3& to_sun, const glm::vec3& sun_illuminance,
                          const glm::vec3& camera_world, float world_to_km) {
     gpu::AtmosphereData a{};
@@ -275,14 +293,14 @@ bool Atmosphere::ibl_matches(const gpu::AtmosphereData& data) const {
 }
 
 bool Atmosphere::begin_ibl(rhi::Device& device, const IblShared& shared, const gpu::AtmosphereData& data,
-                           rhi::TextureHandle hdri_cube, std::uint64_t frame) {
+                           rhi::TextureHandle hdri_cube, std::uint64_t frame, const ProceduralClouds& clouds) {
     if (building_ >= 0) return false;
     const int slot = active_ == 0 ? 1 : 0;
     // The free slot was the active IBL until `retired_frame_`: frames in flight may still
     // read it (no cross-queue synchronization), so wait until they have completed.
     if (active_ >= 0 && frame < retired_frame_ + rhi::kMaxFramesInFlight + 1) return false;
     if (!ibl_[static_cast<std::size_t>(slot)].begin_procedural(device, shared, kIblFaceSize, data, transmittance_,
-                                                               multi_scattering_, hdri_cube)) {
+                                                               multi_scattering_, hdri_cube, clouds)) {
         return false;
     }
     building_ = slot;

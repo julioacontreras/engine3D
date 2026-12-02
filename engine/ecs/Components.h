@@ -24,6 +24,8 @@
 #include "simulation/OceanDesc.h"
 #include "simulation/TerrainDesc.h"
 #include "simulation/VegetationDesc.h"
+#include "simulation/CloudsDesc.h"
+#include "simulation/Weather.h"
 #include "simulation/Wind.h"
 
 #include <entt/entity/entity.hpp>
@@ -386,6 +388,24 @@ struct Wind {
 struct Vegetation {
     vegetation::VegetationDesc desc;
     std::vector<ModelHandle> models;
+};
+
+// ---- Clouds and weather (Phase 9c; docs/scene-format.md "clouds" and "weather") ----------
+
+// The scene's volumetric cloud layer (one per scene; the transform is ignored). Needs the
+// procedural sky (environment "sky": "atmosphere"). With a `weather` component, the weather
+// drives its coverage, density and darkness.
+struct Clouds {
+    clouds::CloudsDesc desc;
+};
+
+// The scene's weather (one per scene; the transform is ignored): a state (clear, cloudy, rain,
+// fog, storm, snow) whose parameters drive clouds, light, fog, wind, rain and snow, wet surfaces
+// and lightning together; scripts change it with weather.*. A scene with weather has clouds
+// (the default layer when it has no `clouds` component) and preloads the built-in rain and
+// snow effects.
+struct Weather {
+    weather::WeatherDesc desc;
 };
 
 // Tag: destroyed at the end of the frame (Scene::destroy is deferred).

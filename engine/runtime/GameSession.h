@@ -162,6 +162,12 @@ public:
     // scripts changed it, and where its gusts are now.
     const wind::WindDesc& wind() const { return wind_; }
     const wind::WindPhase& wind_phase() const { return wind_phase_; }
+    // The running scene's weather (Phase 9c); null when it has no `weather` component.
+    const weather::WeatherSystem* weather() const { return has_weather_ ? &weather_ : nullptr; }
+    weather::WeatherSystem* weather() { return has_weather_ ? &weather_ : nullptr; }
+    // How far the cloud field has drifted downwind (x, z metres, wrapped); clouds on/off.
+    glm::dvec2 cloud_drift() const { return cloud_drift_; }
+    bool has_clouds() const { return has_clouds_; }
     // The running scene's scattered vegetation; null when it has none.
     const SceneVegetation::Build* vegetation() const { return vegetation_.active(); }
 
@@ -205,6 +211,10 @@ private:
     std::shared_ptr<const fx::EffectDesc> effect_desc(EffectHandle h, Particles::LoopOverride loop) const;
     void update_effects(double dt);
     void read_scene_wind();
+    // The `clouds` and `weather` components of the running scene (Phase 9c).
+    void read_scene_weather();
+    // Every frame: the weather's blends, the wind it drives, the clouds' drift.
+    void update_weather(double dt);
     // Starts (or checks) the pending scene's vegetation scatter; true when it is ready.
     bool prepare_vegetation();
     // The ocean follows the scene's wind when its file gave none (Ocean::wind_from_scene).
@@ -232,6 +242,12 @@ private:
     wind::WindDesc wind_;
     wind::WindPhase wind_phase_;
     bool ocean_follows_wind_ = false;
+    // Clouds and weather (Phase 9c): the scene's layer, its drift, the weather's state machine.
+    bool has_clouds_ = false;
+    clouds::CloudsDesc clouds_desc_;
+    glm::dvec2 cloud_drift_{0.0};
+    bool has_weather_ = false;
+    weather::WeatherSystem weather_;
     struct EffectVariant {
         std::uint32_t slot = 0;
         std::uint64_t version = 0;

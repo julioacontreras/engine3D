@@ -26,6 +26,7 @@
 
 #include "include/common.slang"
 #include "include/particle_common.slang"
+#include "include/cloud_shadow.slang"
 
 struct SimParams
 {
@@ -45,6 +46,7 @@ struct SimParams
 [[vk::binding(17)]] Texture2DArray<float> shadowMap : register(t1);
 [[vk::binding(18)]] TextureCube irradianceMap : register(t2);
 [[vk::binding(19)]] Texture2D<float> occlusionMap : register(t3);
+[[vk::binding(20)]] Texture2D<float> cloudShadowMap : register(t4);
 [[vk::binding(32)]] SamplerState linearClamp : register(s0);
 [[vk::binding(33)]] SamplerComparisonState shadowSampler : register(s1);
 [[vk::binding(72)]] StructuredBuffer<float4> table : register(t8, space1);
@@ -89,7 +91,7 @@ float sunVisibility(float3 p, float viewDepth)
 float4 particleLight(float3 p)
 {
     float viewDepth = -mul(frame.view, float4(p, 1.0)).z;
-    float vis = sunVisibility(p, viewDepth);
+    float vis = sunVisibility(p, viewDepth) * cloudShadow(frame, cloudShadowMap, linearClamp, p);
     float3 up = irradianceMap.SampleLevel(linearClamp, float3(0.0, 1.0, 0.0), 0).rgb;
     float3 down = irradianceMap.SampleLevel(linearClamp, float3(0.0, -1.0, 0.0), 0).rgb;
     float3 side = irradianceMap.SampleLevel(linearClamp, normalize(p - frame.cameraPosition.xyz + 1e-4), 0).rgb;

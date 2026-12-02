@@ -38,6 +38,7 @@
 #include <glm/glm.hpp>
 
 #include "ecs/PropertyValue.h"
+#include "simulation/Weather.h"
 #include "simulation/Wind.h"
 
 namespace engine {
@@ -101,6 +102,9 @@ struct ScriptContext {
     // (wind.at). Null = unavailable.
     wind::WindDesc* wind = nullptr;
     const wind::WindPhase* wind_phase = nullptr;
+    // weather.* (Phase 9c): the scene's weather, owned by the session (it applies the values to
+    // the wind, the renderer and the rain and snow). Null = the scene has no weather component.
+    weather::WeatherSystem* weather = nullptr;
     std::function<bool(const std::string& reference, std::string& error)> effect_available;
     // Instruction budget per callback (endless-loop protection); 0 = unlimited.
     std::uint64_t instruction_budget = 200'000'000;

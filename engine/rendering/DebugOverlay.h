@@ -155,6 +155,7 @@ struct RenderSettings {
     bool vegetation = true;         // model layers and impostors
     bool grass = true;
     bool impostors = true;          // off: meshes (coarsest LOD) all the way out
+    bool clouds = true;             // volumetric clouds (scenes with a cloud layer; README "Volumetric clouds")
 };
 
 class DebugOverlay {

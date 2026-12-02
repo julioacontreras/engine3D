@@ -74,6 +74,11 @@ glm::vec3 sky_radiance(const Parameters& p, const glm::vec3& view, const glm::ve
 // Mean luminance of the upper hemisphere (per unit sun illuminance), with an allowance for
 // multiple scattering; for the exposure calibration.
 float sky_mean_luminance(const Parameters& p, const glm::vec3& to_sun);
+// Mean sky radiance (RGB, per unit sun illuminance, with the same multiple-scattering
+// allowance) over a band of elevations [min, max] degrees above the horizon, all azimuths:
+// the clouds' ambient light from above (0..90) and the haze at the horizon (0..10).
+glm::vec3 sky_mean_radiance(const Parameters& p, const glm::vec3& to_sun, float min_elevation_degrees,
+                            float max_elevation_degrees);
 
 gpu::AtmosphereData pack(const Parameters& p, const glm::vec3& to_sun, const glm::vec3& sun_illuminance,
                          const glm::vec3& camera_world, float world_to_km);
@@ -110,8 +115,9 @@ public:
     // first use). `hdri_cube`: blend source (atmosphere.hdri.x > 0), may be invalid.
     // Returns false when a build is running or the free slot may still be read by frames in
     // flight (`frame` = the renderer's frame counter).
+    // `clouds`: a cloud layer the capture marches too (README "Volumetric clouds").
     bool begin_ibl(rhi::Device& device, const IblShared& shared, const gpu::AtmosphereData& data,
-                   rhi::TextureHandle hdri_cube, std::uint64_t frame);
+                   rhi::TextureHandle hdri_cube, std::uint64_t frame, const ProceduralClouds& clouds = {});
     // Records the next IBL dispatches (background queue), at most `max_samples`. Returns the
     // samples recorded.
     double record_ibl(UploadQueue& queue, const IblShared& shared, double max_samples);

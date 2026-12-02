@@ -9,8 +9,9 @@ physics debug lines, atmosphere and procedural sky, volumetric fog, screen-space
 reflections), Phase 6b (GPU-driven instanced draws with two-phase occlusion culling, LODs,
 cascade cache, contact shadows), Phase 6c (GPU particles and visual effects, see "Particles"),
 Phase 8 GPU skinning (see "Skinning"), Phase 9a terrain (see "Terrain"), Phase 9b ocean (see
-"Ocean"), Phase 9c-1 vegetation, impostors and wind (see "Vegetation" and "Impostors"). Build
-wiring is in `engine/CMakeLists.txt`.
+"Ocean"), Phase 9c-1 vegetation, impostors and wind (see "Vegetation" and "Impostors"), Phase 9c-2
+volumetric clouds and weather (see "Volumetric clouds" and "Weather"). Build wiring is in
+`engine/CMakeLists.txt`.
 
 ## Layout
 
@@ -26,6 +27,7 @@ wiring is in `engine/CMakeLists.txt`.
 | `DrawCulling.h` | Bounding boxes, frustum planes (reverse Z, optional far plane), culling, per-instance GPU data, draw sort key (header-only, unit tested). |
 | `TerrainRenderer.h/.cpp` | Terrain (Phase 9a): GPU heights and normal map at scene upload (banded), CDLOD node selection, GPU node culling, the terrain's draws in the depth prepass, forward pass and shadow cascades, the generated material layers. See "Terrain". |
 | `VegetationRenderer.h/.cpp` | Vegetation (Phase 9c): the scattered model layers (instance buffer, GPU culling into per-level lists, LODs, the cross-fade to impostors, shadows), grass generated on visible tiles around the camera, and the impostor bake. See "Vegetation" and "Impostors". |
+| `CloudRenderer.h/.cpp` | Volumetric clouds (Phase 9c): noise textures generated at init, the cloud shadow map, the reduced-resolution march and its temporal accumulation, the data for the sky's IBL capture. See "Volumetric clouds". |
 | `Impostor.h/.cpp` | Octahedral impostor view mapping (pure math, unit tested; mirrored in `shaders/include/impostor_common.slang`). |
 | `OceanRenderer.h/.cpp` | Ocean (Phase 9b): GPU wave simulation (FFT or Gerstner, foam, mips), camera-centred CDLOD selection and culling, the refraction source copy, the surface draw and the underwater tint. See "Ocean". |
 | `Skinning.h` | GPU skinning helpers: a model's skinned vertex range and palette size, the per-frame "may this instance be skinned" check, buffer sizes (header-only, unit tested). The pass itself is in `RendererDraws.cpp`. |
@@ -51,6 +53,7 @@ wiring is in `engine/CMakeLists.txt`.
 | `shaders/terrain*.slang`, `shaders/include/terrain_*.slang` | Terrain: draws (`terrain`, `terrain_shadow`), node culling, height and normal generation, material layer generation; the GPU mirror of the CPU height function (`terrain_noise`) and the shared CDLOD vertex code (`terrain_common`). |
 | `shaders/ocean*.slang`, `shaders/include/ocean_*.slang` | Ocean: simulation (`ocean_simulate`: FFT rows, FFT columns + assembly + foam, Gerstner), surface and underwater draws (`ocean`), refraction source (`ocean_copy`), foam texture (`ocean_textures`); the GPU mirror of the CPU spectrum (`ocean_spectrum`) and the shared CDLOD vertex code (`ocean_common`). |
 | `shaders/vegetation*.slang`, `grass*.slang`, `impostor*.slang`, `include/vegetation_common.slang`, `include/impostor_*.slang`, `include/wind.slang`, `include/terrain_weights.slang` | Vegetation (Phase 9c): model layers (`vegetation`, `vegetation_shadow`), culling (`vegetation_cull`, `grass_cull`), grass (`grass`), impostors (`impostor`, `impostor_bake`); the wind field (mirror of `simulation/Wind.cpp`) and the terrain's layer weights shared by the terrain and the grass. |
+| `shaders/clouds_*.slang`, `include/clouds_common.slang`, `include/cloud_shadow.slang` | Clouds (Phase 9c): noise generation (`clouds_noise`), shadow map, march, temporal pass; the layer's data, geometry, density and lighting shared with the IBL capture; the cloud shadow lookup of the lit shaders. |
 | `shaders/include/ssao_common.slang` | SSAO parameter block and view-space reconstruction. |
 
 ## The frame
@@ -109,7 +112,9 @@ Bracketed passes exist when their feature is on; the render graph (below) is reb
 feature is toggled. GPU timing groups: shadows, depth, SSAO, forward, TAA/upscale, bloom,
 output, volumetrics (sky-view LUT + fog), SSR (all four passes). With an ocean (Phase 9b):
 "Ocean simulation" before the shadows (group "ocean sim") and "Ocean refraction source" + "Ocean"
-between the forward pass and SSR (group "ocean"); see "Ocean". With vegetation (Phase 9c):
+between the forward pass and SSR (group "ocean"); see "Ocean". With clouds (Phase 9c): "Cloud
+shadow map" after the shadows, "Clouds (march)" and "Clouds (temporal)" after the fog (group
+"clouds"); see "Volumetric clouds". With vegetation (Phase 9c):
 "Vegetation culling" before the shadows (group "vegetation cull"); its draws are in the shadow
 cascades, the depth prepass (phase 1) and the forward pass, charged to those groups; see
 "Vegetation".
@@ -1442,6 +1447,135 @@ Terrain example (no vegetation): the `terrain.slang` refactor (layer weights mov
 is neutral: 7.81 / 7.82 ms with the old shader, 7.84 / 7.85 ms with the new one.
 Wind and motion vectors checked with the motion debug view (8) in a 13 m/s storm: grass and
 meshes carry motion, impostors only their sway.
+
+## Volumetric clouds (Phase 9c)
+
+Files: `CloudRenderer.h/.cpp`, `shaders/clouds_noise.slang`, `clouds_shadow.slang`,
+`clouds_march.slang`, `clouds_temporal.slang`, `include/clouds_common.slang`,
+`include/cloud_shadow.slang`; the composite in `sky_atmosphere.slang`, the capture in
+`ibl_sky_capture.slang`. The CPU side (the `clouds` description) is `simulation/CloudsDesc.h`; the
+session fills `RenderWorld::clouds` (`docs/scene-format.md`, "clouds").
+
+**Data flow.** `SceneRenderAssets::clouds` (a `clouds` or `weather` component) puts the three cloud
+passes into the scene's frame graph at the commit (with their quality), so clouds turning on and off
+during play (`RenderWorld::clouds.enabled`, coverage 0) never rebuild the graph: the passes then
+record nothing. Clouds need the procedural sky (graph key `clouds` = scene has clouds and the sky is
+the atmosphere and the overlay's "Clouds" is on). Per frame the session hands the layer (the
+weather's coverage, density and darkness applied) and its drift: the mean wind x `speed`, in metres,
+wrapped where the noise repeats (`clouds::kTilePeriod` = 32 768 m x `size`).
+`ENGINE_CLOUDS=1` draws a default layer in any atmosphere scene (`ENGINE_CLOUDS_COVERAGE=x`),
+`ENGINE_CLOUDS=0` turns them off.
+
+**Noise** (generated at renderer init by `clouds_noise.slang`, 33 ms GPU once, all tiling): a
+weather map (512^2 RGBA8 over 32 km: r where clouds grow, large Perlin weather systems plus fields of
+Worley cells; g a type variation), base shapes (128^3 RGBA8 over 4 km: Perlin-Worley and three Worley
+octaves, Schneider 2015) and details (32^3 RGBA8 over 512 m: three Worley octaves). 9.4 MB in all.
+Note: in a module with several entry points Slang numbers the Metal textures from 0 in declaration
+order, ignoring `register(uN)`; the noise shader's outputs are therefore `u0` and `u1`.
+
+**The layer** (`clouds_common.slang`): a shell of the planet (6360 km radius, centred below the
+camera) between `bottom` and `top`; ray / shell intersections use a stable quadratic with the
+constant term computed without cancellation (float32 radii of 6.4e6 m). Density: the local coverage
+from the weather map around the layer's coverage, a height profile from stratus to cumulus, the
+base shapes carved by the coverage (`remap(base x profile, 1 - coverage, 1)`), then eroded by the
+details (wispy at the base, billowy above). The base shapes and details drift a little against the
+weather map (`evolution`), so clouds change as they travel. Extinction 0.06/m x density.
+
+**Lighting** of a sample: the sun through a 6-step march toward it (segments growing x1.8, half the
+view extinction: the octave approximation below underestimates how much light multiple scattering
+carries into a cloud), four octaves of the multiple-scattering approximation (Wrenninge 2013) with a
+dual-lobe Henyey-Greenstein phase (silver lining toward the sun, some back scattering) and a powder
+term (darker rims seen away from the sun); the sky's mean radiance from above (CPU atmosphere model,
+recomputed when the sun moves 0.5 degrees) and the ground's bounce from below; a little sunlight
+scattered down through the layer; darker undersides with `darkness`; a lightning flash adds a glow
+around its position. Integration is energy-conserving (Hillaire 2015). Distant clouds fade into the
+sky behind them (aerial perspective over 30 km, the sky-view LUT's radiance in that direction).
+
+**Passes** (timing group "clouds"):
+1. "Cloud shadow map" (after the shadow cascades): 256^2 R16F, the sun's transmittance through the
+   layer for points of a plane at 35% of the layer, in a 16 km square centred where the sun's ray
+   through the camera crosses it (texel-snapped); 16 samples along the sun's ray per texel, base
+   shapes only, at least 4% transmitted. Lit shaders look it up where their own sun ray crosses the
+   plane (`cloud_shadow.slang`; the mean transmittance outside the map): `sunShadow()` of
+   `pbr_lighting.slang` (models, terrain, vegetation, grass, impostors), the ocean, the fog inject
+   (shafts of light between the clouds) and lit particles. Bound at t14 (t4 in the compute shaders).
+2. "Clouds (march)" (after the fog): one ray per texel of a target 1/4 of the internal resolution
+   per axis (640 x 360 at 1440p; 1/2 at quality high), 48-96 steps by the length of the path through
+   the layer (32-64 low, 64-128 high), a start offset of interleaved gradient noise rotated by the
+   golden ratio every frame, rays stop at the farthest scene surface of their block of pixels.
+   Output: in-scattered radiance and transmittance (RGBA16F) and the cloud distance (R32F).
+3. "Clouds (temporal)": the history at the point's position last frame (the cloud distance along
+   the ray, moved back by the drift of this frame), clamped to the 3 x 3 neighbourhood of this
+   frame's samples (widened by 25%), 10% new: about ten march offsets per texel. Two persistent
+   RGBA16F histories (ping-pong).
+The sky (`sky_atmosphere.slang`) composites the history over the sky (bilinear) before its fog, so
+the fog volume stays in front of the clouds; TAA then resolves the image as usual.
+
+**Reflections and ambient light.** The sky's IBL capture (`ibl_sky_capture.slang`) marches the layer
+too (16-32 steps, 4 light steps, base shapes, no flash), and dims the ground below the horizon by
+the layer's mean transmittance, so the irradiance (ambient light, fog ambient) and the prefiltered
+cube (water, metals, the SSR fallback) see the clouds. A rebuild starts (on the background queue,
+within the frame's GPU headroom, as for a moving sun) when the coverage changed by 0.04, the density
+or darkness noticeably, the sky's light by 5%, or the clouds drifted 700 m: every ~1-2 minutes in a
+breeze, several times during a weather transition; each swap is a small step, so nothing pops.
+
+**Not done.** Clouds over geometry when the camera is above the cloud base (the sky shader composites
+them over the sky only; rays stop at the scene, so a camera in or above the layer sees them only
+against the sky); no clouds with an image sky; the march is not amortized over several frames
+(checkerboard) yet, which the measured cost did not need; no cloud occlusion of the punctual
+lights; one layer per scene. Vulkan: no new RHI calls (compute passes, 2D and 3D storage textures).
+
+## Weather (Phase 9c)
+
+The CPU side is `simulation/Weather.h` (states, blended parameters, wetness, snow cover, lightning;
+unit tested); the session applies it every frame (`GameSession::update_weather`): the wind's speed,
+gusts and turbulence (with `drive_wind`), the cloud layer's coverage, density and darkness, and
+`RenderWorld::weather` for the renderer; rain and snow are the built-in `rain` and `snow` effects
+(preloaded with a scene that has weather, so nothing is created during play), drawn around the
+camera at the weather's intensity (`rate_scale`). In the renderer:
+- `sun`: multiplies the sun's light at the ground (`FrameData::sun_color`; the clouds are lit by the
+  sun above them, without it). `sky`: multiplies the IBL and the background. `exposure`: added to
+  the exposure (TAA, the upscaler's exposure, tone mapping).
+- `fog`: added to the scene's height fog density (with its height profile, or a 170 m scale height
+  above y = 0 when the scene has no fog; the volume reaches 1500 m then). A scene with a `weather`
+  keeps the fog passes in its graph even when the scene's fog is 0 (graph key), so fog can come in
+  without a rebuild (0.3 ms for the fog volume while it is empty).
+- Wet surfaces (`applySurfaceWeather` in `pbr_lighting.slang`, used by `pbr.slang` and
+  `terrain.slang`; Lagarde 2013): porous materials darken (albedo x 0.5 at full wetness), upward faces
+  get smoother (roughness x 0.3 + 0.05), and puddles form on flat ground where a low world-space
+  noise dips, growing with the wetness (roughness 0.03, flat normal, darker): with SSR they mirror the
+  scene. Snow cover whitens and roughens upward faces with a noisy edge. No occlusion: roofs get wet.
+- Lightning: the session's flash brightness boosts the IBL and the background (x (1 + 2.5 flash)) and
+  makes the clouds glow around the strokes (a 2.2 km Gaussian, in the march).
+
+### Measurements (2026-12-02)
+
+M3 Pro, Release, headless 2560x1440 native TAA, "GPU busy" per frame (median of per-second values
+after warm-up, 3 frames in flight); per-pass "clouds" group with one frame in flight (lower clock, so
+pessimistic). Views of examples/vegetation: its start view (the Fox in the meadow, little sky) and a
+sky view 40 m above the meadow looking at the mountains (about half the screen sky and clouds;
+`scenes/viewer.json` camera). `ENGINE_CLOUDS=0` removes the cloud passes and keeps the weather.
+
+| Configuration | GPU busy per frame | clouds group (1 frame in flight) |
+|---|---|---|
+| Start view, clouds off / clear weather with clouds | 11.02 / 11.60 ms (+0.58) | 0.56 ms |
+| Sky view, clouds off | 7.96 ms | - |
+| Sky view, clear (coverage 0.22) | 9.19 ms (+1.23) | 1.28 ms |
+| Sky view, cloudy (0.5) | 8.95 ms (+0.99) | - |
+| Sky view, storm (0.97, rain, wet ground) / storm without the cloud passes | 8.91 / 8.31 ms (+0.60) | - |
+
+The clouds cost 0.6-1.3 ms by the share of sky on screen (dense decks are cheaper: rays stop at an
+opacity of 99%); the shadow map and the temporal pass are under 0.1 ms of that. The storm's other
+effects add about 0.35 ms over a clear sky without clouds (rain particles 0.25 ms simulation + draw,
+wet surfaces and the denser fog volume the rest). A scene with weather keeps the fog volume on
+(0.3 ms) even when its own fog is off. Noise generation at init: 33 ms GPU, once.
+Weather changes: a cycle through every state every 4 s with 3 s blends (67 sky-IBL rebuilds in 20 s)
+shows the same per-second GPU worst as a static sky (14.2-14.5 ms with 3 frames in flight) and no
+frame-time spikes beyond those the static run has (the headless loop's occasional 20-30 ms frames,
+present in both); nothing is created or allocated by a change of weather: no graph rebuild, effects
+preloaded, the IBL rebuilt in budgeted bands. Memory: noise 9.4 MB, cloud histories 3.5 MB at
+1440p, transients 2.9 MB (aliased). On-screen frame pacing during weather changes is still to be
+confirmed in a windowed play session.
 
 ## Reference measurements (Phase 6a)
 

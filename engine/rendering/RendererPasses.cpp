@@ -36,7 +36,10 @@ Renderer::GraphKey Renderer::graph_key() const {
     k.alias = settings_.alias_transients;
     k.lines_depth = settings_.physics_lines_depth_tested;
     k.atmosphere = atmosphere_mode_;
-    k.fog = settings_.fog && settings_.fog_density > 0.0f;
+    // A scene with weather keeps the fog volume: the weather may bring fog in at any time.
+    k.fog = settings_.fog && (settings_.fog_density > 0.0f || weather_scene_);
+    k.clouds = (clouds_scene_ || force_clouds_) && atmosphere_mode_ && settings_.clouds;
+    k.cloud_quality = k.clouds ? static_cast<std::uint8_t>(cloud_quality_) : 0u;
     // SSR reflects last frame's resolved image: needs TAA or the upscaler.
     k.terrain = terrain_.active();
     k.ocean = ocean_.active();
@@ -188,6 +191,17 @@ bool Renderer::build_frame_graph() {
         ocean_depth = g.create_texture("Ocean refraction depth", texture_2d(w, h, OceanRenderer::kRefractionDepthFormat,
                                                                             U::RenderTarget | U::Sampled));
     }
+    // Clouds (README "Volumetric clouds"): the shadow map and this frame's march are transients;
+    // the accumulated history persists (ping-pong, bound per frame).
+    Id cloud_shadow = RenderGraph::kInvalid, cloud_march = RenderGraph::kInvalid, cloud_distance = RenderGraph::kInvalid;
+    rg_cloud_out_ = rg_cloud_prev_ = RenderGraph::kInvalid;
+    if (key.clouds) {
+        cloud_shadow = g.create_texture("Cloud shadow map", clouds_.shadow_desc());
+        cloud_march = g.create_texture("Clouds (march)", clouds_.march_desc());
+        cloud_distance = g.create_texture("Cloud distance", clouds_.distance_desc());
+        rg_cloud_out_ = g.import_texture("Cloud history (out)", S::Undefined, S::ShaderRead);
+        rg_cloud_prev_ = g.import_texture("Cloud history (previous)", S::ShaderRead, S::ShaderRead);
+    }
     Id sky_view = RenderGraph::kInvalid;
     if (key.atmosphere) {
         rhi::TextureDesc d = texture_2d(Atmosphere::kSkyViewWidth, Atmosphere::kSkyViewHeight, rhi::Format::RGBA16Float,
@@ -228,6 +242,13 @@ bool Renderer::build_frame_graph() {
         const P p = g.add_pass("Shadow cascade", [this, c](rhi::CommandList& cmd) { record_shadow_cascade(cmd, c); });
         g.write(p, shadow, S::DepthWrite);
     }
+    if (key.clouds) {
+        // The sun through the clouds, for every lit pass after it (sun light, fog, particles).
+        const P p = g.add_pass("Cloud shadow map", [this](rhi::CommandList& cmd) {
+            clouds_.record_shadow(cmd, cloud_shadow_, kTimingCloudShadow);
+        });
+        g.write(p, cloud_shadow, S::ShaderWrite);
+    }
     if (key.particle_occlusion) {
         const P p = g.add_pass("Particle occlusion map", [this](rhi::CommandList& cmd) { record_particle_occlusion(cmd); });
         g.write(p, rg_particle_occlusion_, S::DepthWrite);
@@ -264,6 +285,7 @@ bool Renderer::build_frame_graph() {
         g.read(p, depth, S::DepthRead);
         g.read(p, shadow, S::ShaderRead);
         if (key.particle_occlusion) g.read(p, rg_particle_occlusion_, S::ShaderRead);
+        if (key.clouds) g.read(p, cloud_shadow, S::ShaderRead);
     }
     if (key.atmosphere) {
         const P p = g.add_pass("Atmosphere sky-view LUT", [this](rhi::CommandList& cmd) {
@@ -274,9 +296,10 @@ bool Renderer::build_frame_graph() {
     if (key.fog) {
         P p = g.add_pass("Fog inject", [this](rhi::CommandList& cmd) {
             fog_volume_.record_inject(cmd, frame_alloc_, shadow_map_, lighting_environment().irradiance_cube(),
-                                      linear_clamp_, shadow_sampler_);
+                                      cloud_shadow_texture(), linear_clamp_, shadow_sampler_);
         });
         g.read(p, shadow, S::ShaderRead);
+        if (key.clouds) g.read(p, cloud_shadow, S::ShaderRead);
         g.read(p, rg_fog_prev_, S::ShaderRead);
         g.write(p, rg_fog_out_, S::ShaderWrite);
         p = g.add_pass("Fog integrate", [this](rhi::CommandList& cmd) {
@@ -284,6 +307,25 @@ bool Renderer::build_frame_graph() {
         });
         g.read(p, rg_fog_out_, S::ShaderRead);
         g.write(p, fog_integrated, S::ShaderWrite);
+    }
+    if (key.clouds) {
+        // Reduced-resolution march (stops at the farthest surface of each block of pixels; the
+        // sky-view LUT gives the haze), then the temporal accumulation into the history.
+        P p = g.add_pass("Clouds (march)", [this](rhi::CommandList& cmd) {
+            clouds_.record_march(cmd, cloud_march_, cloud_distance_, depth_, atmosphere_alloc_, sky_view_lut_,
+                                 linear_clamp_, kTimingClouds);
+        });
+        g.read(p, depth, S::DepthRead);
+        g.read(p, sky_view, S::ShaderRead);
+        g.write(p, cloud_march, S::ShaderWrite);
+        g.write(p, cloud_distance, S::ShaderWrite);
+        p = g.add_pass("Clouds (temporal)", [this](rhi::CommandList& cmd) {
+            clouds_.record_temporal(cmd, cloud_march_, cloud_distance_, linear_clamp_, kTimingCloudTemporal);
+        });
+        g.read(p, cloud_march, S::ShaderRead);
+        g.read(p, cloud_distance, S::ShaderRead);
+        g.read(p, rg_cloud_prev_, S::ShaderRead);
+        g.write(p, rg_cloud_out_, S::ShaderWrite);
     }
     if (key.ssao) {
         P p = g.add_pass("SSAO linear depth", [this](rhi::CommandList& cmd) { record_ssao_depth(cmd); });
@@ -310,6 +352,10 @@ bool Renderer::build_frame_graph() {
             g.read(p, ssao_depth, S::ShaderRead);
         }
         if (key.contact) g.read(p, contact, S::ShaderRead);
+        if (key.clouds) {
+            g.read(p, rg_cloud_out_, S::ShaderRead);  // composited over the sky
+            g.read(p, cloud_shadow, S::ShaderRead);
+        }
         if (key.ssr) {
             g.write(p, ssr_normals, S::RenderTarget);
             g.write(p, ssr_reflection, S::RenderTarget);
@@ -334,6 +380,7 @@ bool Renderer::build_frame_graph() {
         g.read(p, ocean_depth, S::ShaderRead);
         g.read(p, shadow, S::ShaderRead);
         if (key.fog) g.read(p, fog_integrated, S::ShaderRead);
+        if (key.clouds) g.read(p, cloud_shadow, S::ShaderRead);
         if (key.ssr) {
             g.write(p, ssr_normals, S::RenderTarget);
             g.write(p, ssr_reflection, S::RenderTarget);
@@ -468,6 +515,9 @@ bool Renderer::build_frame_graph() {
         cull_hiz_levels_[m] = g.texture(cull_hiz_levels[m]);
     }
     contact_shadows_ = key.contact ? g.texture(contact) : rhi::TextureHandle{};
+    cloud_shadow_ = key.clouds ? g.texture(cloud_shadow) : rhi::TextureHandle{};
+    cloud_march_ = key.clouds ? g.texture(cloud_march) : rhi::TextureHandle{};
+    cloud_distance_ = key.clouds ? g.texture(cloud_distance) : rhi::TextureHandle{};
     particle_copy_ = key.particle_distortion ? g.texture(particle_copy) : rhi::TextureHandle{};
     particle_reactive_ = key.particles ? g.texture(particle_reactive) : rhi::TextureHandle{};
     ocean_refraction_color_ = key.ocean ? g.texture(ocean_color) : rhi::TextureHandle{};
@@ -495,6 +545,10 @@ rhi::TextureHandle Renderer::fog_volume_texture() const {
 
 void Renderer::bind_frame_graph(rhi::TextureHandle backbuffer) {
     graph_.bind(rg_backbuffer_, backbuffer);
+    if (graph_built_.clouds) {
+        graph_.bind(rg_cloud_out_, clouds_.current());
+        graph_.bind(rg_cloud_prev_, clouds_.previous());
+    }
     if (graph_built_.fog) {
         graph_.bind(rg_fog_out_, fog_volume_.current());
         graph_.bind(rg_fog_prev_, fog_volume_.previous());
@@ -528,6 +582,7 @@ void Renderer::record_scene(rhi::CommandList& cmd) {
         fog_volume_.swap();
         fog_history_valid_ = true;
     }
+    if (graph_built_.clouds) clouds_.swap();
     prev_view_ = view_.view;
     overlay_info_.triangles = triangles_drawn_;
 }
@@ -654,6 +709,7 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
         lb.ssao_depth = ssao ? ssao_depth_ : white_linear_;
         lb.fog = fog_volume_texture();
         lb.contact = graph_built_.contact && contact_shadows_.valid() ? contact_shadows_ : white_linear_;
+        lb.cloud_shadow = cloud_shadow_texture();
         lb.linear_clamp = linear_clamp_;
         lb.shadow = shadow_sampler_;
         lb.data = data_sampler_;
@@ -671,6 +727,7 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
         lb.ssao_depth = ssao ? ssao_depth_ : white_linear_;
         lb.fog = fog_volume_texture();
         lb.contact = graph_built_.contact && contact_shadows_.valid() ? contact_shadows_ : white_linear_;
+        lb.cloud_shadow = cloud_shadow_texture();
         lb.linear_clamp = linear_clamp_;
         lb.shadow = shadow_sampler_;
         lb.data = data_sampler_;
@@ -687,6 +744,7 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
         cmd.set_texture(1, atmosphere_.transmittance_lut());
         cmd.set_texture(2, environment_.environment_cube());
         cmd.set_texture(3, fog_volume_texture());
+        cmd.set_texture(4, graph_built_.clouds && clouds_.active() ? clouds_.current() : clouds_.dummy_clouds());
     } else {
         cmd.set_pipeline(ssr_targets ? sky_ssr_pipeline_ : sky_pipeline_);
         cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
@@ -733,6 +791,7 @@ void Renderer::record_ocean(rhi::CommandList& cmd) {
     lb.ssao_depth = ssao ? ssao_depth_ : white_linear_;
     lb.fog = fog_volume_texture();
     lb.contact = graph_built_.contact && contact_shadows_.valid() ? contact_shadows_ : white_linear_;
+    lb.cloud_shadow = cloud_shadow_texture();
     lb.linear_clamp = linear_clamp_;
     lb.shadow = shadow_sampler_;
     lb.data = data_sampler_;
@@ -752,7 +811,7 @@ void Renderer::fullscreen_pass(rhi::CommandList& cmd, rhi::TextureHandle target,
 
 void Renderer::record_taa(rhi::CommandList& cmd) {
     ENGINE_PROFILE_SCOPE("Record TAA");
-    const float exposure = std::exp2(base_exposure_ev_ + settings_.exposure_ev);
+    const float exposure = std::exp2(exposure_ev());
     const rhi::TextureHandle out = taa_history_[taa_index_];
     // Before the first frame the other history holds nothing; the shader ignores it then
     // (jitter.z = 0).
@@ -787,7 +846,7 @@ void Renderer::record_exposure(rhi::CommandList& cmd) {
     // The upscaler's exposure input is the tone mapper's exposure (1x1 texture, written on
     // the GPU so it never needs a CPU upload in the frame loop).
     gpu::TonemapParams ep{};
-    ep.values = glm::vec4(std::exp2(base_exposure_ev_ + settings_.exposure_ev), 0.0f, 0.0f, 0.0f);
+    ep.values = glm::vec4(std::exp2(exposure_ev()), 0.0f, 0.0f, 0.0f);
     const UniformRing::Allocation params = uniforms_.push(ep);
     fullscreen_pass(cmd, exposure_texture_, rhi::LoadOp::DontCare, "Exposure", rhi::kNoTiming);
     if (params) {
@@ -863,7 +922,7 @@ void Renderer::record_output_pass(rhi::CommandList& cmd) {
     cmd.begin_render_pass(pass);
     const bool bloom = graph_built_.bloom;
     gpu::TonemapParams tp;
-    tp.values = glm::vec4(std::exp2(base_exposure_ev_ + settings_.exposure_ev), settings_.punchy_look ? 1.0f : 0.0f,
+    tp.values = glm::vec4(std::exp2(exposure_ev()), settings_.punchy_look ? 1.0f : 0.0f,
                           settings_.nan_check ? 1.0f : 0.0f, aa_mode_ != AaMode::Off ? settings_.sharpen : 0.0f);
     tp.bloom = glm::vec4(settings_.bloom_intensity, bloom ? 1.0f / static_cast<float>(bloom_level_count_) : 0.0f,
                          bloom ? 1.0f : 0.0f, 0.0f);
@@ -905,7 +964,11 @@ void Renderer::prepare_fog() {
     const float near = frame_.fog_params.y, far = frame_.fog_params.z;
     // History weight: 10% of the new sample per frame (~10 frames of accumulation).
     d.depth = glm::vec4(near, far, std::log(far / near), fog_history_valid_ ? 0.1f : 0.0f);
-    d.medium = glm::vec4(settings_.fog_density, settings_.fog_anisotropy, fog_.height_falloff, fog_.height);
+    // The weather's fog (README "Weather") adds to the scene's, with the scene's height profile, or
+    // a 170 m scale height above y = 0 when the scene has no fog of its own.
+    const bool own_fog = fog_.density > 0.0f;
+    d.medium = glm::vec4(settings_.fog_density + std::max(weather_.fog_density, 0.0f), settings_.fog_anisotropy,
+                         own_fog ? fog_.height_falloff : 0.006f, own_fog ? fog_.height : 0.0f);
     d.albedo = glm::vec4(fog_.albedo, fog_.ambient);
     // Sample position within the froxel: a different depth every frame (Halton base 3 over
     // 16 frames), the cell centre across, so accumulation integrates each slice.
