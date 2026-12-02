@@ -17,7 +17,7 @@ struct Api {
     std::unique_ptr<Scene> scene = std::make_unique<Scene>();
     ScriptTime time;
     ScriptHost host;
-    glm::vec3 wind{0.0f};
+    wind::WindDesc wind;
     std::vector<std::string> available{"builtin:magic_impact", "effects/hit.json"};
 
     Api() {
@@ -142,8 +142,9 @@ TEST_CASE("Effect API errors say what was expected", "[scripting][effects]") {
 }
 
 TEST_CASE("scene.set_wind and scene.wind", "[scripting][effects]") {
+    // Since Phase 9c the velocity sets the shared wind field's mean wind (direction and speed).
     Api a;
-    a.run("scene.set_wind(vec3(4, 0, -2)); assert(scene.wind() == vec3(4, 0, -2))");
-    REQUIRE(a.wind == glm::vec3(4, 0, -2));
+    a.run("scene.set_wind(vec3(4, 0, -2)); assert((scene.wind() - vec3(4, 0, -2)):length() < 1e-4)");
+    REQUIRE(glm::length(wind::mean_velocity(a.wind) - glm::vec3(4, 0, -2)) < 1e-4f);
     REQUIRE_THAT(a.run_error("scene.set_wind(5)"), ContainsSubstring(""));
 }

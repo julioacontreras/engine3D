@@ -60,6 +60,8 @@ import shutil
 import subprocess
 import sys
 import urllib.request
+import random
+import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SPONZA_COMMIT = "4995a638c96dbc94376d3d6164e70fee3ac7f7a2"
@@ -171,6 +173,33 @@ ANIMATION_FILES = [
      "709e02749c7c904c480d98f883cae63046f589031b5f22249544b13c159eedf6"),
 ]
 FILES += [(f"{SAMPLE_BASE}/{src}", dest, digest) for src, dest, digest in ANIMATION_FILES]
+
+# Phase 9c vegetation: CC0 Poly Haven models (1k textures), downloaded into the shared folder.
+PH_MODELS = "https://dl.polyhaven.org/file/ph-assets/Models"
+VEGETATION_DL = ROOT / "examples/sponza/assets/polyhaven"
+VEGETATION_FILES = [
+    (f"{PH_MODELS}/gltf/1k/boulder_01/boulder_01_1k.gltf", "boulder_01/boulder_01_1k.gltf",
+     "51487934db898b4c24072780a451e34eca5c02e3ada24a62bbc600bbc4019e92"),
+    (f"{PH_MODELS}/gltf/8k/boulder_01/boulder_01.bin", "boulder_01/boulder_01.bin",
+     "7f5b06503d62bd95bfe9c6b8a354a5cc8ff04a4d271a8cf87a3e3125db4232d7"),
+    (f"{PH_MODELS}/jpg/1k/boulder_01/boulder_01_diff_1k.jpg", "boulder_01/textures/boulder_01_diff_1k.jpg",
+     "c38f0e918f6dc16b8d386ba3cdd89805c78320c119a1ceec85856f82b09a65b8"),
+    (f"{PH_MODELS}/jpg/1k/boulder_01/boulder_01_arm_1k.jpg", "boulder_01/textures/boulder_01_arm_1k.jpg",
+     "c57187c5746b6be913fa53846cb44ff78743e7ca5000f131c9627b99563c2b87"),
+    (f"{PH_MODELS}/jpg/1k/boulder_01/boulder_01_nor_gl_1k.jpg", "boulder_01/textures/boulder_01_nor_gl_1k.jpg",
+     "0810cf6e89d89bb6eb065b4d2e2855288f5dcbd2c15c6e40ab90d462021b50aa"),
+    (f"{PH_MODELS}/gltf/1k/fern_02/fern_02_1k.gltf", "fern_02/fern_02_1k.gltf",
+     "33974295ee19670af4877705fc7d91f33f42d6302f0d44a625e072271223031f"),
+    (f"{PH_MODELS}/gltf/8k/fern_02/fern_02.bin", "fern_02/fern_02.bin",
+     "fe1abb762bcbbc7ad9e86925c8080437a62add257d9280e9142fdc85c226e64c"),
+    (f"{PH_MODELS}/jpg/1k/fern_02/fern_02_diff_1k.jpg", "fern_02/textures/fern_02_diff_1k.jpg",
+     "a828a6e7b4c01c826911e2eac4b3afc7457dab7b3b392a31c681ed88b7d50029"),
+    (f"{PH_MODELS}/jpg/1k/fern_02/fern_02_arm_1k.jpg", "fern_02/textures/fern_02_arm_1k.jpg",
+     "ebfb5d76ce9cbdaec20bcd22dce9b755f0b1b8650ef29ca13555e3e6961025d7"),
+    (f"{PH_MODELS}/jpg/1k/fern_02/fern_02_nor_gl_1k.jpg", "fern_02/textures/fern_02_nor_gl_1k.jpg",
+     "45bce132c6e96a0864bc89ab5da51361ab3f4afa83a6669ae499ab5ca811f621"),
+]
+FILES += [(url, VEGETATION_DL / dest, digest) for url, dest, digest in VEGETATION_FILES]
 
 
 def sha256(path):
@@ -447,6 +476,348 @@ def place_ocean_assets():
     print("placed examples/ocean/assets/ (Fox, generated crate and barrel)")
 
 
+# ---- Phase 9c: generated trees (bark, needle and leaf textures painted here) -----------------
+
+def write_png(path, width, height, pixels):
+    """RGBA8 PNG from a bytearray of width * height * 4 bytes (no external libraries)."""
+    raw = bytearray()
+    stride = width * 4
+    for y in range(height):
+        raw.append(0)
+        raw.extend(pixels[y * stride:(y + 1) * stride])
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+    png += chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b"")
+    path.write_bytes(png)
+
+
+class Canvas:
+    def __init__(self, width, height, fill=(0, 0, 0, 0)):
+        self.w, self.h = width, height
+        self.px = bytearray(bytes(fill) * (width * height))
+
+    def blend(self, x, y, color, coverage):
+        if x < 0 or y < 0 or x >= self.w or y >= self.h or coverage <= 0.0:
+            return
+        i = (y * self.w + x) * 4
+        a = min(coverage, 1.0)
+        for c in range(3):
+            self.px[i + c] = int(self.px[i + c] * (1.0 - a) + color[c] * a) if self.px[i + 3] else int(color[c])
+        self.px[i + 3] = max(self.px[i + 3], int(255 * a))
+
+    def stroke(self, x0, y0, x1, y1, width, color0, color1=None):
+        """A line of `width` pixels with soft edges, color fading from color0 to color1."""
+        color1 = color1 or color0
+        length = math.hypot(x1 - x0, y1 - y0)
+        steps = max(int(length * 2), 1)
+        r = width * 0.5
+        for k in range(steps + 1):
+            t = k / steps
+            x, y = x0 + (x1 - x0) * t, y0 + (y1 - y0) * t
+            col = [color0[c] + (color1[c] - color0[c]) * t for c in range(3)]
+            rr = r * (1.0 - 0.6 * t)
+            for py in range(int(y - rr - 1), int(y + rr + 2)):
+                for qx in range(int(x - rr - 1), int(x + rr + 2)):
+                    d = math.hypot(qx + 0.5 - x, py + 0.5 - y)
+                    self.blend(qx, py, col, rr + 0.5 - d)
+
+    def ellipse(self, cx, cy, a, b, angle, color, rib):
+        ca, sa = math.cos(angle), math.sin(angle)
+        ext = int(max(a, b)) + 2
+        for py in range(int(cy) - ext, int(cy) + ext + 1):
+            for qx in range(int(cx) - ext, int(cx) + ext + 1):
+                dx, dy = qx + 0.5 - cx, py + 0.5 - cy
+                u, v = dx * ca + dy * sa, -dx * sa + dy * ca
+                # A leaf: pointed toward its tip (u = a), round at the base.
+                taper = 1.0 - max(u / a, 0.0) ** 2 * 0.55
+                e = (u / a) ** 2 + (v / (b * taper)) ** 2
+                if e >= 1.0:
+                    continue
+                shade = 0.82 + 0.25 * (1.0 - e) - (0.18 if abs(v) < 0.9 and u > -a * 0.85 else 0.0) * rib
+                col = [min(255, c * shade) for c in color]
+                self.blend(qx, py, col, min((1.0 - e) * b * 0.9, 1.0))
+
+
+def paint_bark(path, base, seed, width=256, height=512):
+    rng = random.Random(seed)
+    phases = [(rng.uniform(0, 6.283), rng.uniform(3, 11), rng.uniform(0.15, 0.4)) for _ in range(9)]
+    cv = Canvas(width, height, (0, 0, 0, 255))
+    for y in range(height):
+        for x in range(width):
+            u = x / width * 6.283
+            ridge = sum(a * math.sin(u * f + p + 0.6 * math.sin(y / height * 6.283 * 3 + p)) for p, f, a in phases)
+            crack = max(0.0, 1.0 - abs(math.sin(u * 7 + 0.8 * math.sin(y * 0.05))) * 6.0)
+            v = 0.78 + 0.16 * ridge - 0.45 * crack + rng.uniform(-0.05, 0.05)
+            i = (y * width + x) * 4
+            for c in range(3):
+                cv.px[i + c] = max(0, min(255, int(base[c] * v)))
+    write_png(path, width, height, cv.px)
+
+
+def paint_needles(path, seed, width=256, height=512):
+    """A spruce/pine twig spray seen from above: the twig runs up the card (v), needles fan out."""
+    rng = random.Random(seed)
+    cv = Canvas(width, height)
+    twig = (78, 56, 38)
+    cx = width * 0.5
+    twigs = [(cx, height * 0.98, cx + rng.uniform(-6, 6), height * 0.04, 5.0)]
+    for _ in range(7):
+        t = rng.uniform(0.2, 0.85)
+        x0, y0 = cx, height * (0.98 - 0.94 * t)
+        side = rng.choice((-1, 1))
+        twigs.append((x0, y0, x0 + side * rng.uniform(50, 100), y0 - rng.uniform(60, 140), 2.5))
+    for x0, y0, x1, y1, w in twigs:
+        cv.stroke(x0, y0, x1, y1, w, twig)
+    for x0, y0, x1, y1, w in twigs:
+        length = math.hypot(x1 - x0, y1 - y0)
+        n = int(length / 2.2)
+        for k in range(n):
+            t = (k + rng.random()) / n
+            x, y = x0 + (x1 - x0) * t, y0 + (y1 - y0) * t
+            ang = math.atan2(y1 - y0, x1 - x0)
+            for side in (-1, 1):
+                a = ang + side * rng.uniform(0.6, 1.1)
+                nl = rng.uniform(16, 30) * (1.0 - 0.5 * t) * (1.4 if w > 3 else 1.0)
+                g = rng.uniform(0.75, 1.15)
+                cv.stroke(x, y, x + math.cos(a) * nl, y + math.sin(a) * nl, 2.4,
+                          (34 * g, 58 * g, 30 * g), (62 * g, 92 * g, 44 * g))
+    write_png(path, width, height, cv.px)
+
+
+def paint_leaves(path, seed, size=512):
+    """A cluster of broad leaves on small twigs."""
+    rng = random.Random(seed)
+    cv = Canvas(size, size)
+    c = size * 0.5
+    for _ in range(9):
+        a = rng.uniform(0, 6.283)
+        cv.stroke(c, c * 1.9, c + math.cos(a) * c * 0.7, c + math.sin(a) * c * 0.6, 3.0, (70, 52, 36))
+    for _ in range(70):
+        r = c * 0.78 * math.sqrt(rng.random())
+        a = rng.uniform(0, 6.283)
+        x, y = c + math.cos(a) * r, c + math.sin(a) * r * 0.9
+        g = rng.uniform(0.8, 1.15)
+        hue = rng.uniform(-1, 1)
+        color = (min(255, (58 + 14 * hue) * g), min(255, 96 * g), min(255, (32 - 8 * hue) * g))
+        cv.ellipse(x, y, rng.uniform(30, 46), rng.uniform(13, 19), rng.uniform(0, 6.283), color, 1.0)
+    write_png(path, size, size, cv.px)
+
+
+def write_textured_gltf(path, parts, materials, images):
+    """glTF with one mesh per part (name, positions, normals, uvs, indices, material index), 32-bit indices,
+    materials with texture indices into `images` (PNG files next to the glTF)."""
+    buffer = bytearray()
+    accessors, views, meshes, nodes = [], [], [], []
+
+    def add_view(data, target):
+        while len(buffer) % 4:
+            buffer.append(0)
+        views.append({"buffer": 0, "byteOffset": len(buffer), "byteLength": len(data), "target": target})
+        buffer.extend(data)
+        return len(views) - 1
+
+    for name, pos, nrm, uvs, idx, material in parts:
+        base = len(accessors)
+        lo = [min(p[i] for p in pos) for i in range(3)]
+        hi = [max(p[i] for p in pos) for i in range(3)]
+        accessors.append({"bufferView": add_view(b"".join(struct.pack("<3f", *p) for p in pos), 34962),
+                          "componentType": 5126, "count": len(pos), "type": "VEC3", "min": lo, "max": hi})
+        accessors.append({"bufferView": add_view(b"".join(struct.pack("<3f", *n) for n in nrm), 34962),
+                          "componentType": 5126, "count": len(nrm), "type": "VEC3"})
+        accessors.append({"bufferView": add_view(b"".join(struct.pack("<2f", *t) for t in uvs), 34962),
+                          "componentType": 5126, "count": len(uvs), "type": "VEC2"})
+        accessors.append({"bufferView": add_view(b"".join(struct.pack("<I", i) for i in idx), 34963),
+                          "componentType": 5125, "count": len(idx), "type": "SCALAR"})
+        meshes.append({"name": name, "primitives": [{"attributes": {"POSITION": base, "NORMAL": base + 1,
+                                                                    "TEXCOORD_0": base + 2},
+                                                     "indices": base + 3, "material": material}]})
+        nodes.append({"name": name, "mesh": len(meshes) - 1})
+    (path.parent / (path.stem + ".bin")).write_bytes(bytes(buffer))
+    gltf = {"asset": {"version": "2.0", "generator": "tools/fetch_test_assets.py"},
+            "scene": 0, "scenes": [{"nodes": list(range(len(nodes)))}], "nodes": nodes, "meshes": meshes,
+            "materials": materials, "accessors": accessors, "bufferViews": views,
+            "samplers": [{"magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497}],
+            "images": [{"uri": name} for name in images],
+            "textures": [{"sampler": 0, "source": i} for i in range(len(images))],
+            "buffers": [{"byteLength": len(buffer), "uri": path.stem + ".bin"}]}
+    path.write_text(json.dumps(gltf))
+
+
+def tapered_tube(points, radii, segments, v_scale):
+    """A tube along `points` (list of (x, y, z)) with a radius per point; uv u around, v along (metres / v_scale)."""
+    pos, nrm, uvs, idx = [], [], [], []
+    v = 0.0
+    for k, (p, r) in enumerate(zip(points, radii)):
+        if k > 0:
+            v += math.dist(points[k - 1], p) / v_scale
+        nxt = points[min(k + 1, len(points) - 1)]
+        prv = points[max(k - 1, 0)]
+        t = [nxt[i] - prv[i] for i in range(3)]
+        tl = math.sqrt(sum(c * c for c in t)) or 1.0
+        t = [c / tl for c in t]
+        ref = [0.0, 0.0, 1.0] if abs(t[1]) > 0.9 else [0.0, 1.0, 0.0]
+        a = [t[1] * ref[2] - t[2] * ref[1], t[2] * ref[0] - t[0] * ref[2], t[0] * ref[1] - t[1] * ref[0]]
+        al = math.sqrt(sum(c * c for c in a))
+        a = [c / al for c in a]
+        b = [t[1] * a[2] - t[2] * a[1], t[2] * a[0] - t[0] * a[2], t[0] * a[1] - t[1] * a[0]]
+        for s in range(segments + 1):
+            ang = 2.0 * math.pi * s / segments
+            n = [math.cos(ang) * a[i] + math.sin(ang) * b[i] for i in range(3)]
+            pos.append([p[i] + n[i] * r for i in range(3)])
+            nrm.append(n)
+            uvs.append([s / segments * 2.0, v])
+    ring = segments + 1
+    for k in range(len(points) - 1):
+        for s in range(segments):
+            a0 = k * ring + s
+            b0, c0, d0 = a0 + 1, a0 + ring, a0 + ring + 1
+            idx += [a0, b0, c0, c0, b0, d0]
+    return pos, nrm, uvs, idx
+
+
+def card(center_normal_origin, base, direction, side, length, width, out_pos, out_nrm, out_uvs, out_idx):
+    """A quad from `base` along `direction` (unit) for `length`, `width` across along `side` (unit). Normals
+    point away from `center_normal_origin` (round, crown-shaped shading instead of flat cards)."""
+    first = len(out_pos)
+    for v, u in ((0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)):
+        p = [base[i] + direction[i] * length * v + side[i] * width * (u - 0.5) for i in range(3)]
+        n = [p[i] - center_normal_origin[i] for i in range(3)]
+        n[1] += 0.35 * length
+        nl = math.sqrt(sum(c * c for c in n)) or 1.0
+        out_pos.append(p)
+        out_nrm.append([c / nl for c in n])
+        out_uvs.append([u, 1.0 - v])
+    out_idx += [first, first + 1, first + 2, first + 2, first + 1, first + 3]
+
+
+def normalize3(v):
+    l = math.sqrt(sum(c * c for c in v)) or 1.0
+    return [c / l for c in v]
+
+
+def generate_pine(path, seed=3):
+    rng = random.Random(seed)
+    height = 15.0
+    trunk_pts = [[0.0, y, 0.0] for y in [0.0, 1.0, 3.0, 6.0, 9.0, 12.0, height]]
+    trunk_r = [0.34, 0.27, 0.23, 0.18, 0.13, 0.08, 0.02]
+    trunk = tapered_tube(trunk_pts, trunk_r, 10, 2.0)
+    pos, nrm, uvs, idx = [], [], [], []
+    y = 2.4
+    while y < height - 0.3:
+        f = (y - 2.0) / (height - 2.0)
+        length = 3.3 * (1.0 - f) ** 0.85 + 0.45
+        count = 8 if f < 0.7 else 6
+        yaw0 = rng.uniform(0, 6.283)
+        for k in range(count):
+            yaw = yaw0 + 6.283 * k / count + rng.uniform(-0.25, 0.25)
+            droop = math.radians(rng.uniform(-28, -8) + 18 * f)
+            d = normalize3([math.cos(yaw) * math.cos(droop), math.sin(droop), math.sin(yaw) * math.cos(droop)])
+            horiz = normalize3([-math.sin(yaw), 0.0, math.cos(yaw)])
+            up = normalize3([d[1] * horiz[2] - d[2] * horiz[1], d[2] * horiz[0] - d[0] * horiz[2],
+                             d[0] * horiz[1] - d[1] * horiz[0]])
+            base = [d[0] * 0.1, y, d[2] * 0.1]
+            centre = [0.0, y - 0.6, 0.0]
+            w = length * 0.75
+            card(centre, base, d, horiz, length, w, pos, nrm, uvs, idx)
+            card(centre, base, d, up, length * 0.95, w * 0.75, pos, nrm, uvs, idx)
+        y += rng.uniform(0.34, 0.5)
+    # The leader at the top.
+    top = [0.0, height - 1.4, 0.0]
+    for k in range(3):
+        a = k * math.pi / 3
+        card([0.0, height - 2.5, 0.0], top, [0.0, 1.0, 0.0], [math.cos(a), 0.0, math.sin(a)], 1.6, 0.8, pos, nrm, uvs, idx)
+    materials = [
+        {"name": "pine_bark", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicFactor": 0.0,
+                                                        "roughnessFactor": 0.92}},
+        {"name": "pine_needles", "alphaMode": "MASK", "alphaCutoff": 0.5, "doubleSided": True,
+         "pbrMetallicRoughness": {"baseColorTexture": {"index": 1}, "metallicFactor": 0.0, "roughnessFactor": 0.75}},
+    ]
+    parts = [("trunk",) + trunk + (0,), ("needles", pos, nrm, uvs, idx, 1)]
+    paint_bark(path.parent / "pine_bark.png", (92, 70, 58), seed)
+    paint_needles(path.parent / "pine_needles.png", seed)
+    write_textured_gltf(path, parts, materials, ["pine_bark.png", "pine_needles.png"])
+
+
+def generate_broadleaf(path, seed=5):
+    rng = random.Random(seed)
+    parts_pos, parts_nrm, parts_uvs, parts_idx = [], [], [], []
+    wood = []
+    trunk = tapered_tube([[0, 0, 0], [0.05, 1.5, 0.0], [0.1, 3.2, 0.05], [0.12, 4.4, 0.1]], [0.36, 0.3, 0.26, 0.22], 10, 2.0)
+    wood.append(trunk)
+    crown_c = [0.0, 7.6, 0.0]
+    crown_r = [4.2, 3.3, 4.2]
+    limbs = []
+    for k in range(5):
+        a = 6.283 * k / 5 + rng.uniform(-0.3, 0.3)
+        tip = [math.cos(a) * rng.uniform(2.2, 3.0), rng.uniform(7.0, 8.8), math.sin(a) * rng.uniform(2.2, 3.0)]
+        mid = [tip[0] * 0.45, 5.6, tip[2] * 0.45]
+        limbs.append((a, tip))
+        wood.append(tapered_tube([[0.1, 4.2, 0.1], mid, tip], [0.17, 0.11, 0.04], 7, 2.0))
+    # Leaf clusters: denser toward the crown's surface.
+    pos, nrm, uvs, idx = [], [], [], []
+    for _ in range(240):
+        while True:
+            q = [rng.uniform(-1, 1) for _ in range(3)]
+            r2 = sum(c * c for c in q)
+            if 0.25 < r2 <= 1.0:
+                break
+        r = 0.55 + 0.45 * math.sqrt(r2)
+        qn = normalize3(q)
+        p = [crown_c[i] + qn[i] * r * crown_r[i] for i in range(3)]
+        size = rng.uniform(1.4, 2.1)
+        out = normalize3([qn[0], qn[1] * 0.6 + 0.3, qn[2]])
+        side = normalize3([-out[2], 0.0, out[0]]) if abs(out[1]) < 0.95 else [1.0, 0.0, 0.0]
+        upv = normalize3([out[1] * side[2] - out[2] * side[1], out[2] * side[0] - out[0] * side[2],
+                          out[0] * side[1] - out[1] * side[0]])
+        base = [p[i] - upv[i] * size * 0.5 for i in range(3)]
+        card(crown_c, base, upv, side, size, size, pos, nrm, uvs, idx)
+        base2 = [p[i] - out[i] * size * 0.5 for i in range(3)]
+        card(crown_c, base2, out, side, size, size, pos, nrm, uvs, idx)
+    # Merge the wood tubes into one part.
+    wp, wn, wu, wi = [], [], [], []
+    for tp, tn, tu, ti in wood:
+        o = len(wp)
+        wp += tp
+        wn += tn
+        wu += tu
+        wi += [i + o for i in ti]
+    materials = [
+        {"name": "broadleaf_bark", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicFactor": 0.0,
+                                                             "roughnessFactor": 0.9}},
+        {"name": "broadleaf_leaves", "alphaMode": "MASK", "alphaCutoff": 0.5, "doubleSided": True,
+         "pbrMetallicRoughness": {"baseColorTexture": {"index": 1}, "metallicFactor": 0.0, "roughnessFactor": 0.65}},
+    ]
+    parts = [("wood", wp, wn, wu, wi, 0), ("leaves", pos, nrm, uvs, idx, 1)]
+    paint_bark(path.parent / "broadleaf_bark.png", (118, 112, 100), seed)
+    paint_leaves(path.parent / "broadleaf_leaves.png", seed)
+    write_textured_gltf(path, parts, materials, ["broadleaf_bark.png", "broadleaf_leaves.png"])
+
+
+def place_vegetation_assets():
+    """examples/vegetation/assets/ gets the Fox, two generated trees and the Poly Haven rock and fern, if that game
+    folder exists (gitignored there)."""
+    game = ROOT / "examples/vegetation"
+    if not (game / "game.json").is_file():
+        return
+    dest = game / "assets" / FOX_DIR.name
+    dest.mkdir(parents=True, exist_ok=True)
+    for src in FOX_DIR.iterdir():
+        if src.is_file():
+            shutil.copy2(src, dest / src.name)
+    for name, sub in (("boulder_01", "rocks"), ("fern_02", "plants")):
+        src_dir = VEGETATION_DL / name
+        out = game / "assets" / sub / name
+        shutil.copytree(src_dir, out, dirs_exist_ok=True)
+    trees = game / "assets" / "trees"
+    trees.mkdir(parents=True, exist_ok=True)
+    generate_pine(trees / "pine.gltf")
+    generate_broadleaf(trees / "broadleaf.gltf")
+    print("placed examples/vegetation/assets/ (Fox, generated pine and broadleaf trees, Poly Haven boulder and fern)")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ktx", help="path to the KTX-Software `ktx` CLI; builds the KTX2 Sponza variant")
@@ -461,6 +832,7 @@ def main():
     place_animation_assets()
     place_terrain_assets()
     place_ocean_assets()
+    place_vegetation_assets()
     return 0
 
 

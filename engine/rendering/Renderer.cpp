@@ -175,6 +175,10 @@ void apply_environment_overrides(RenderSettings& rs, StartupSettings& s) {
     flag("ENGINE_SHADOW_CACHE", rs.shadow_cache);
     flag("ENGINE_CONTACT_SHADOWS", rs.contact_shadows);
     flag("ENGINE_FRUSTUM_CULLING", rs.frustum_culling);
+    // Phase 9c
+    flag("ENGINE_VEGETATION", rs.vegetation);
+    flag("ENGINE_GRASS", rs.grass);
+    flag("ENGINE_IMPOSTORS", rs.impostors);
     if (const char* b = std::getenv("ENGINE_LOD_BIAS"); b != nullptr) {
         rs.lod_bias = std::clamp(std::strtof(b, nullptr), -4.0f, 6.0f);
         ENGINE_LOG_INFO("ENGINE_LOD_BIAS={:.2f} (development override)", rs.lod_bias);
@@ -312,6 +316,7 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
         tf.ssr_normal = ScreenSpaceReflections::kNormalFormat;
         tf.ssr_reflection = ScreenSpaceReflections::kReflectionFormat;
         if (!terrain_.init(*device_, pipelines_, tf)) return false;
+        if (!vegetation_.init(*device_, pipelines_, tf)) return false;
         OceanRenderer::Formats of;
         of.hdr = hdr_format_;
         of.motion = motion_format_;
@@ -407,6 +412,7 @@ void Renderer::shutdown() {
     fog_volume_.shutdown(*device_);
     ssr_.shutdown(*device_);
     terrain_.shutdown(*device_);
+    vegetation_.shutdown(*device_);
     ocean_.shutdown(*device_);
     particles_.shutdown(*device_);
     occlusion_entry_ring_.shutdown(*device_);
@@ -1232,6 +1238,10 @@ void Renderer::begin_scene_upload(const SceneRenderAssets& assets) {
 
     // Terrain: new heights are generated (or copied) on the background queue in bands.
     terrain_.begin_upload(*device_, uploads_, assets.terrain, next_owner_++);
+    // Vegetation (Phase 9c): the scattered instances; impostors are baked once the models exist.
+    vegetation_.begin_upload(*device_, uploads_, assets.vegetation, next_owner_++);
+    u.bakes_started = false;
+    vegetation_.cancel_bakes(*device_);
 
     // Procedural sky: its first IBL is built during the upload (the commit waits for it).
     atmosphere_upload_ = env.sky == RenderSky::Atmosphere;
@@ -1315,6 +1325,41 @@ bool Renderer::advance_scene_upload(bool blocking) {
         const double headroom = smoothed_interval_ms_ - smoothed_gpu_ms_ - kIblMarginMs;
         terrain_.record_upload(uploads_, blocking ? -1.0 : std::clamp(headroom, kIblMinGpuMs, kIblMaxGpuMs));
     }
+    const bool models_ready = std::all_of(u.staged.begin(), u.staged.end(),
+                                          [](const StagedModel& m) { return m.prepared || m.failed; });
+    if (!u.bakes_started && models_ready && !uploads_.has_tasks()) {
+        // Vegetation impostors (Phase 9c): baked on the background queue once every model's
+        // buffers and textures were copied (same queue: the bake runs after the copies).
+        for (StagedModel& m : u.staged) {
+            if (m.prepared && !m.failed) resolve_materials(m.model);
+        }
+        std::vector<VegetationRenderer::ModelView> views;
+        std::vector<RenderModelId> ids;
+        views.reserve(u.assets.models.size());
+        for (const RenderModelAsset& a : u.assets.models) {
+            const GpuModel* g = nullptr;
+            for (const StagedModel& m : u.staged) {
+                if (m.prepared && !m.failed && m.model.path == a.path && m.model.version == a.version) g = &m.model;
+            }
+            for (const GpuModel& m : models_) {
+                if (g == nullptr && m.vertex_buffer.valid() && m.path == a.path && m.version == a.version) g = &m;
+            }
+            if (g == nullptr) continue;
+            views.push_back(vegetation_view(*g));
+            ids.push_back(a.id);
+        }
+        vegetation_.begin_bakes(*device_, u.assets.vegetation, [&](RenderModelId id) -> const VegetationRenderer::ModelView* {
+            for (std::size_t i = 0; i < ids.size(); ++i) {
+                if (ids[i] == id) return &views[i];
+            }
+            return nullptr;
+        });
+        u.bakes_started = true;
+    }
+    if (vegetation_.bakes_pending()) {
+        const double headroom = smoothed_interval_ms_ - smoothed_gpu_ms_ - kIblMarginMs;
+        vegetation_.record_bakes(*device_, uploads_, blocking ? -1.0 : std::clamp(headroom, kIblMinGpuMs, kIblMaxGpuMs));
+    }
     uploads_.submit();
     if (blocking && atmosphere_.ibl_building()) uploads_.wait();
     atmosphere_.finish_ibl(*device_, uploads_.idle(), frames_rendered_);
@@ -1329,9 +1374,48 @@ bool Renderer::advance_scene_upload(bool blocking) {
     if (u.has_env && !u.env.recorded()) return false;
     if (atmosphere_upload_ && (atmosphere_.ibl_building() || atmosphere_.active_ibl() == nullptr)) return false;
     if (terrain_.upload_pending()) return false;
+    if (!u.bakes_started || vegetation_.bakes_pending()) return false;
     if (!uploads_.idle()) return false;
     if (u.has_env) u.env.finish(*device_);
     return true;
+}
+
+VegetationRenderer::ModelView Renderer::vegetation_view(const GpuModel& m) const {
+    VegetationRenderer::ModelView v;
+    v.path = m.path;
+    v.version = m.version;
+    v.label = m.label;
+    v.vertex_buffer = m.vertex_buffer;
+    v.index_buffer = m.index_buffer;
+    v.material_buffer = m.material_buffer;
+    v.materials.reserve(m.materials.size());
+    for (const GpuMaterial& g : m.materials) {
+        v.materials.push_back({g.base_color, g.metallic_roughness, g.normal, g.occlusion, g.emissive, g.uniform_offset,
+                               g.masked});
+    }
+    v.lod_errors = {};
+    v.lod_count = 1;
+    for (const DrawItem& it : m.items) {
+        if (it.skinned) continue;  // vegetation draws static meshes (bind pose would be wrong)
+        VegetationRenderer::ModelView::Item item;
+        item.lod_count = std::clamp<std::uint32_t>(it.lod_count, 1u, 4u);
+        for (std::uint32_t l = 0; l < 4; ++l) {
+            const LodRange& r = it.lods[std::min(l, item.lod_count - 1)];
+            item.first_index[l] = r.first_index;
+            item.index_count[l] = r.index_count;
+            v.lod_errors[l] = std::max(v.lod_errors[l], it.lod_errors[std::min(l, item.lod_count - 1)]);
+        }
+        item.material = it.material;
+        item.double_sided = it.kind == PassKind::OpaqueDoubleSided || it.kind == PassKind::MaskedDoubleSided;
+        item.masked = it.kind == PassKind::Masked || it.kind == PassKind::MaskedDoubleSided;
+        v.lod_count = std::max(v.lod_count, item.lod_count);
+        v.items.push_back(item);
+    }
+    // Errors must not decrease with the level.
+    for (std::uint32_t l = 1; l < 4; ++l) v.lod_errors[l] = std::max(v.lod_errors[l], v.lod_errors[l - 1]);
+    v.bounds_min = m.bounds_min;
+    v.bounds_max = m.bounds_max;
+    return v;
 }
 
 bool Renderer::update_scene_upload() {
@@ -1444,6 +1528,16 @@ void Renderer::commit_scene_upload() {
         warned_stale_skin_ = false;
     }
     terrain_.commit(*device_, assets.terrain);
+    {
+        // Vegetation (Phase 9c): the layers' models are the committed models.
+        std::vector<VegetationRenderer::ModelView> views(models_.size());
+        for (std::size_t i = 0; i < models_.size(); ++i) views[i] = vegetation_view(models_[i]);
+        const auto lookup = [&](RenderModelId id) -> const VegetationRenderer::ModelView* {
+            if (id >= model_slot_.size() || model_slot_[id] == ~0u) return nullptr;
+            return &views[model_slot_[id]];
+        };
+        vegetation_.commit(*device_, assets.vegetation, lookup, terrain_.active());
+    }
     // Particle effects: descriptions into the effect table (the built-in test effects too).
     particles_.set_effects(assets.effects);
     particles_.invalidate_occlusion();
@@ -1599,6 +1693,11 @@ void Renderer::resolve_instances(const RenderWorld& world) {
         bmax = have_bounds ? glm::max(bmax, tmax) : tmax;
         have_bounds = true;
     }
+    if (glm::vec3 vmin, vmax; vegetation_.world_bounds(vmin, vmax)) {
+        bmin = have_bounds ? glm::min(bmin, vmin) : vmin;
+        bmax = have_bounds ? glm::max(bmax, vmax) : vmax;
+        have_bounds = true;
+    }
     if (have_bounds) {
         scene_min_ = bmin;
         scene_max_ = bmax;
@@ -1701,6 +1800,8 @@ void Renderer::calibrate_scene(const RenderWorld& world) {
 
 void Renderer::apply_world(const RenderWorld& world, const Input& input, float dt) {
     ocean_.set(world.ocean);
+    wind_field_ = world.wind_field;
+    vegetation_time_ = std::fmod(vegetation_time_ + std::max(dt, 0.0f), 3600.0f);
     resolve_instances(world);
     apply_lights(world);
     if (!scene_calibrated_) calibrate_scene(world);
@@ -1785,13 +1886,13 @@ void Renderer::update_pass_timings() {
         ms[kTimingResolve],             ms[kTimingBloom], ms[kTimingOutput], ms[kTimingVolumetrics],
         ms[kTimingSsr],                 sum(ms[kTimingCull1], ms[kTimingCull2]), ms[kTimingContact],
         ms[kTimingParticleSim],         ms[kTimingParticleDraw], ms[kTimingSkinning], ms[kTimingTerrainCull],
-        ms[kTimingOceanSim],            ms[kTimingOcean]};
+        ms[kTimingOceanSim],            ms[kTimingOcean], ms[kTimingVegetationCull]};
     const char* resolve = aa_mode_ == AaMode::Taa ? "TAA" : aa_mode_ == AaMode::Upscaler ? "upscale" : "resolve";
     const std::array<const char*, kPassGroups> names = {"shadows", "depth",       "SSAO", "forward",
                                                         resolve,   "bloom",       "output", "volumetrics",
                                                         "SSR",     "culling",     "contact",
                                                         "particle sim", "particles", "skinning", "terrain cull",
-                                                        "ocean sim", "ocean"};
+                                                        "ocean sim", "ocean", "vegetation cull"};
     // The overlay shows a moving average (single frames vary with the GPU's clock). A
     // negative value means the pass was not measured: Metal samples stage boundaries, so a
     // render pass without draws (an empty scene's depth prepass, empty shadow cascades)
@@ -1827,12 +1928,12 @@ GpuTimeSummary Renderer::take_gpu_summary() {
         ENGINE_LOG_DEBUG("GPU passes (avg of {} frames): shadows {:.2f}, depth {:.2f}, SSAO {:.2f}, forward {:.2f}, "
                          "{} {:.2f}, bloom {:.2f}, output {:.2f}, volumetrics {:.2f}, SSR {:.2f}, culling {:.2f}, "
                          "contact {:.2f}, particle sim {:.2f}, particles {:.2f}, skinning {:.3f}, terrain cull {:.3f}, "
-                         "ocean sim {:.3f}, ocean {:.2f} ms",
+                         "ocean sim {:.3f}, ocean {:.2f}, vegetation cull {:.3f} ms",
                          pass_frames_, pass_sum_ms_[0] / n, pass_sum_ms_[1] / n, pass_sum_ms_[2] / n,
                          pass_sum_ms_[3] / n, overlay_info_.pass_names[4], pass_sum_ms_[4] / n, pass_sum_ms_[5] / n,
                          pass_sum_ms_[6] / n, pass_sum_ms_[7] / n, pass_sum_ms_[8] / n, pass_sum_ms_[9] / n,
                          pass_sum_ms_[10] / n, pass_sum_ms_[11] / n, pass_sum_ms_[12] / n, pass_sum_ms_[13] / n,
-                         pass_sum_ms_[14] / n, pass_sum_ms_[15] / n, pass_sum_ms_[16] / n);
+                         pass_sum_ms_[14] / n, pass_sum_ms_[15] / n, pass_sum_ms_[16] / n, pass_sum_ms_[17] / n);
         ENGINE_LOG_DEBUG("Draws (last frame, culling {}): main {} draws / {} instances / {} triangles, shadows {} draws "
                          "/ {} instances, {} cull objects",
                          overlay_info_.culling, overlay_info_.draws, overlay_info_.instances, overlay_info_.triangles,
@@ -1846,6 +1947,13 @@ GpuTimeSummary Renderer::take_gpu_summary() {
                              terrain::kNodeCells * 2,
                          static_cast<double>(terrain_.gpu_bytes()) / (1024.0 * 1024.0),
                          static_cast<double>(device_->allocated_memory_bytes()) / (1024.0 * 1024.0));
+    }
+    if (vegetation_.active()) {
+        const VegetationRenderer::Stats& vs = vegetation_.stats();
+        ENGINE_LOG_DEBUG("Vegetation: {} instances; drawn {} meshes, {} impostors, {} shadow casters; grass {} tiles, "
+                         "{} blades drawn (before thinning); {:.1f} MB",
+                         vegetation_.instance_count(), vs.meshes, vs.impostors, vs.shadow_casters, vs.grass_tiles,
+                         vs.grass_blades, static_cast<double>(vegetation_.gpu_bytes()) / (1024.0 * 1024.0));
     }
     if (ocean_.active()) {
         ENGINE_LOG_DEBUG("Ocean: {} LOD nodes selected, {} drawn ({} triangles); {:.1f} MB of ocean GPU memory",
@@ -1988,6 +2096,31 @@ void Renderer::update_frame_data(float aspect) {
         ti.time = static_cast<float>(frame_counter_ % 3600000) / 60.0f;
         ti.reset_history = !had_previous_view;
         terrain_.prepare(uniforms_, ti);
+    }
+    {
+        // Vegetation (README "Vegetation"): this frame's lists, wind and grass tiles.
+        VegetationRenderer::FrameInputs vi;
+        vi.frame_index = warming_up_ ? 0u : device_->frame_index();
+        vi.camera = view_.position;
+        vi.planes = frustum_planes_;
+        vi.frustum_culling = settings_.frustum_culling && !warming_up_;
+        for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
+            vi.cascade_view_proj[c] = cascades_.view_proj[c];
+            vi.cascade_texel[c] = cascades_.texel_world[c];
+        }
+        vi.cascade_mask = cascade_mask_;
+        vi.shadows = shadows;
+        vi.sun_direction = sun_dir;
+        vi.pixels_per_unit = lod_projection_scale(view_.fov_y, static_cast<float>(render_height_));
+        vi.lod_bias = settings_.lod_bias;
+        vi.time = vegetation_time_;
+        vi.wind = wind_field_;
+        vi.frame_counter = frame_counter_;
+        vi.reset_history = !had_previous_view;
+        vi.meshes = settings_.vegetation;
+        vi.grass = settings_.grass;
+        vi.impostors = settings_.impostors;
+        vegetation_.prepare(uniforms_, vi, terrain_);
     }
     {
         // Ocean (README "Ocean"): LOD selection, culling, this frame's simulation parameters.

@@ -30,6 +30,7 @@
 #include "include/fog_apply.slang"
 #include "include/pbr_lighting.slang"
 #include "include/terrain_common.slang"
+#include "include/terrain_weights.slang"
 
 [[vk::binding(17)]] Texture2D<float4> terrainNormalMap : register(t1);
 [[vk::binding(18)]] Texture2DArray<float4> layerAlbedo : register(t2);
@@ -193,30 +194,10 @@ TerrainSurface terrainMaterial(TerrainVSOutput input)
     // Low-frequency variation (fixed in the world, so it never swims): layer 4 of the albedo
     // array, repeating every 600 m.
     float3 noise = layerAlbedo.SampleLevel(materialSampler, float3(p.xz / 600.0, 4.0), 0.0).rgb * 2.0 - 1.0;
-    float n1 = noise.x, n2 = noise.y, n3 = noise.z;
-
-    // Layer weights.
-    float slopeCos = macroN.y;
-    float h01 = saturate((p.y - terrain.material1.y) / max(terrain.material1.z - terrain.material1.y, 1.0));
-    // Rock: steep ground, and less steep ground higher up (thin alpine soil).
-    float rockCos = terrain.material0.z + 0.1 * smoothstep(0.5, 0.9, h01 + 0.1 * n1);
-    float rock = 1.0 - smoothstep(rockCos - terrain.material0.w, rockCos + terrain.material0.w,
-                                  slopeCos + 0.05 * n2 + 0.02 * n3);
-    float snowLine = terrain.material0.x + terrain.material0.y * (1.6 * n1 + 0.6 * n2);
-    float snow = smoothstep(snowLine - terrain.material0.y, snowLine + terrain.material0.y, p.y) *
-                 smoothstep(0.62, 0.8, slopeCos + 0.1 * n3);
-    float dirtNoise = 0.5 + 0.9 * n2 + 0.35 * n3;
-    float dirt = smoothstep(1.0 - terrain.material1.x, 1.25 - terrain.material1.x, dirtNoise);
-    dirt = max(dirt, smoothstep(0.55, 0.3, largeAO) * 0.5);                                 // hollows and gullies
-    dirt = max(dirt, (1.0 - smoothstep(rockCos + 0.01, rockCos + 0.05, slopeCos + 0.03 * n3)) * 0.55);  // just below rock
-    if (terrain.material1.w > 0.0)  // beach: sand and pebbles below the beach line, also under water
-        dirt = max(dirt, 1.0 - smoothstep(terrain.material1.w - 0.8, terrain.material1.w + 0.8, p.y + 1.2 * n2 + 0.5 * n3));
-
-    float4 w;
-    w.w = snow;
-    w.z = rock * (1.0 - snow);
-    w.y = dirt * (1.0 - w.w - w.z);
-    w.x = 1.0 - w.y - w.z - w.w;
+    // Layer weights (include/terrain_weights.slang, shared with the grass).
+    TerrainWeights tw = terrainLayerWeights(p, macroN.y, largeAO, noise);
+    float4 w = tw.w;
+    float h01 = tw.h01;
 
     // The two strongest layers.
     uint a = 0u;
@@ -249,10 +230,10 @@ TerrainSurface terrainMaterial(TerrainVSOutput input)
     float snowW = (a == 3u ? 1.0 - tb : 0.0) + (b == 3u ? tb : 0.0);
 
     // Hue and brightness across the landscape (less on snow).
-    float vary = 0.82 + 0.25 * n1 + 0.14 * n2;
+    float vary = 0.82 + 0.25 * noise.x + 0.14 * noise.y;
     s.albedo *= lerp(vary, 1.0, snowW * 0.7);
     // Grass dries toward yellow-brown on sunny crests and higher up, stays lush in hollows.
-    float dry = saturate(0.45 + 0.9 * n1 + 0.35 * n2 + 0.5 * h01 - 0.6 * (1.0 - largeAO));
+    float dry = terrainGrassDryness(noise, h01, largeAO);
     float3 dried = s.albedo * float3(1.45, 1.15, 0.7);
     s.albedo = lerp(s.albedo, dried, grassW * smoothstep(0.35, 0.85, dry) * 0.8);
     // Detail normals fade with distance (their mip average is flat anyway) to keep the far

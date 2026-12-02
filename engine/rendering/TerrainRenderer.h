@@ -90,6 +90,18 @@ public:
     // Nodes in the main view's frustum this frame (CPU estimate of the GPU culling, for logs).
     std::uint32_t visible_nodes() const { return visible_estimate_; }
     std::uint64_t gpu_bytes() const { return gpu_bytes_; }
+    // For the grass (Phase 9c), which stands on the terrain and takes its color: the active
+    // heights, normal map, material layers and samplers, the CPU heights and placement, and
+    // this frame's TerrainUniforms (after prepare()).
+    rhi::TextureHandle heights_texture() const { return active_.heights; }
+    rhi::TextureHandle normal_map() const { return active_.normals; }
+    rhi::TextureHandle layer_albedo() const { return layer_albedo_; }
+    rhi::SamplerHandle material_sampler() const { return material_sampler_; }
+    rhi::SamplerHandle normal_sampler() const { return clamp_sampler_; }
+    const terrain::TerrainHeightfield* heights() const { return active() ? active_.data.get() : nullptr; }
+    const glm::vec3& origin() const { return origin_; }
+    const terrain::TerrainDesc& desc() const { return desc_; }
+    const UniformRing::Allocation& frame_uniforms() const { return uniforms_alloc_; }
 
     // ---- Per frame -------------------------------------------------------------------------
     // Node selection and this frame's uniforms. Call after the frame's UniformRing begin_frame.

@@ -56,6 +56,7 @@
 #include "rendering/Skinning.h"
 #include "rendering/UniformRing.h"
 #include "rendering/UploadQueue.h"
+#include "rendering/VegetationRenderer.h"
 #include "rendering/VolumetricFog.h"
 #include "rendering/rhi/Device.h"
 
@@ -412,6 +413,7 @@ private:
         bool particle_occlusion = false;   // top-down occlusion map pass
         bool terrain = false;              // terrain culling pass and draws (README "Terrain")
         bool ocean = false;                // ocean simulation, refraction source and surface (README "Ocean")
+        bool vegetation = false;           // vegetation culling pass and draws (README "Vegetation")
         friend bool operator==(const GraphKey&, const GraphKey&) = default;
     };
     GraphKey graph_key() const;
@@ -639,6 +641,7 @@ private:
         std::uint32_t frames = 0;
         std::size_t bytes = 0;
         double worst_frame_ms = 0.0;  // main-thread time of update_scene_upload
+        bool bakes_started = false;  // vegetation impostors (Phase 9c) queued for this request
     };
     SceneUpload upload_;
     std::uint32_t next_owner_ = 1;
@@ -720,6 +723,13 @@ private:
     // ---- Terrain (Phase 9a; README "Terrain", TerrainRenderer.h) ---------------------------------
     TerrainRenderer terrain_;
 
+    // ---- Vegetation (Phase 9c; README "Vegetation", VegetationRenderer.h) ------------------------------
+    VegetationRenderer vegetation_;
+    RenderWind wind_field_;          // this frame's wind (RenderWorld::wind_field)
+    float vegetation_time_ = 0.0f;   // seconds, wrapped every hour (leaf flutter)
+    // A model as the vegetation draws it (handles and tables of the GPU model).
+    VegetationRenderer::ModelView vegetation_view(const GpuModel& model) const;
+
     // ---- Ocean (Phase 9b; README "Ocean", OceanRenderer.h) ---------------------------------------
     OceanRenderer ocean_;
     rhi::TextureHandle ocean_refraction_color_, ocean_refraction_depth_;  // graph transients (half res)
@@ -762,10 +772,11 @@ private:
     static constexpr std::uint32_t kTimingTerrainCull = kShadowCascades + 15;  // terrain node culling (compute)
     static constexpr std::uint32_t kTimingOceanSim = kShadowCascades + 16;  // ocean waves (FFT, mips)
     static constexpr std::uint32_t kTimingOcean = kShadowCascades + 17;     // refraction source + surface
+    static constexpr std::uint32_t kTimingVegetationCull = kShadowCascades + 18;  // vegetation + grass culling
     // shadows, depth, SSAO, forward, resolve, bloom, output, volumetrics (sky-view LUT + fog), SSR,
     // culling (GPU culling + Hi-Z), contact shadows, particle simulation, particle draws, skinning,
-    // terrain culling, ocean simulation, ocean
-    static constexpr std::size_t kPassGroups = 17;
+    // terrain culling, ocean simulation, ocean, vegetation culling
+    static constexpr std::size_t kPassGroups = 18;
     std::array<double, kPassGroups> pass_sum_ms_{};
     std::uint32_t pass_frames_ = 0;
     std::array<float, kPassGroups> pass_smoothed_ms_{};  // overlay: moving average (~0.5 s)

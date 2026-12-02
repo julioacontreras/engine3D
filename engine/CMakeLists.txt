@@ -36,6 +36,7 @@ add_library(engine STATIC
     rendering/DebugLineRenderer.cpp
     rendering/DebugOverlay.cpp
     rendering/Environment.cpp
+    rendering/Impostor.cpp
     rendering/ParticleLibrary.cpp
     rendering/ParticleSystem.cpp
     rendering/ParticleSystemFrame.cpp
@@ -52,11 +53,13 @@ add_library(engine STATIC
     rendering/TemporalJitter.cpp
     rendering/TerrainRenderer.cpp
     rendering/UniformRing.cpp
+    rendering/VegetationRenderer.cpp
     rendering/VolumetricFog.cpp
     rendering/rhi/Device.cpp
     rendering/rhi/Types.cpp
     runtime/GameSession.cpp
     runtime/SceneTerrain.cpp
+    runtime/SceneVegetation.cpp
     scene/Scene.cpp
     scene/SceneJson.cpp
     scene/SceneSerializer.cpp
@@ -64,6 +67,8 @@ add_library(engine STATIC
     simulation/OceanWaves.cpp
     simulation/TerrainHeightfield.cpp
     simulation/TerrainNoise.cpp
+    simulation/VegetationScatter.cpp
+    simulation/Wind.cpp
     scripting/ScriptHost.cpp
     scripting/bindings/Animation.cpp
     scripting/bindings/Components.cpp
@@ -81,6 +86,7 @@ add_library(engine STATIC
     scripting/bindings/Terrain.cpp
     scripting/bindings/Time.cpp
     scripting/bindings/Timer.cpp
+    scripting/bindings/Wind.cpp
 )
 add_library(engine::engine ALIAS engine)
 
@@ -232,10 +238,14 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/ibl_convolve.slang
     rendering/shaders/fog_inject.slang
     rendering/shaders/gpu_cull.slang
+    rendering/shaders/grass.slang
+    rendering/shaders/grass_cull.slang
     rendering/shaders/fog_integrate.slang
     rendering/shaders/ibl_equirect.slang
     rendering/shaders/ibl_sky_capture.slang
     rendering/shaders/imgui.slang
+    rendering/shaders/impostor.slang
+    rendering/shaders/impostor_bake.slang
     rendering/shaders/ocean.slang
     rendering/shaders/ocean_copy.slang
     rendering/shaders/ocean_simulate.slang
@@ -262,7 +272,10 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/terrain_shadow.slang
     rendering/shaders/terrain_textures.slang
     rendering/shaders/tonemap.slang
-    rendering/shaders/triangle.slang)
+    rendering/shaders/triangle.slang
+    rendering/shaders/vegetation.slang
+    rendering/shaders/vegetation_cull.slang
+    rendering/shaders/vegetation_shadow.slang)
 engine_add_shaders(TARGET engine_runtime SOURCES ${ENGINE_SHADER_SOURCES})
 
 # Shared shader code (#include'd, not compiled on its own). engine_add_shaders() only
@@ -271,6 +284,8 @@ set(ENGINE_SHADER_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/atmosphere.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/fog_apply.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/impostor_common.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/impostor_draw.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/instancing.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ocean_common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ocean_spectrum.slang
@@ -279,7 +294,10 @@ set(ENGINE_SHADER_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ssao_common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ssr_common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/terrain_common.slang
-    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/terrain_noise.slang)
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/terrain_noise.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/terrain_weights.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/vegetation_common.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/wind.slang)
 foreach(_shader IN LISTS ENGINE_SHADER_SOURCES)
     cmake_path(GET _shader STEM _stem)
     set(_outputs "${CMAKE_CURRENT_BINARY_DIR}/shaders/${_stem}.spv")

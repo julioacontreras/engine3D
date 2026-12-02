@@ -30,6 +30,8 @@
 #include "rendering/ParticleEffect.h"  // plain data (effect descriptions)
 #include "simulation/OceanDesc.h"       // plain data (ocean parameters)
 #include "simulation/TerrainDesc.h"     // plain data (terrain parameters)
+#include "simulation/VegetationDesc.h"  // plain data (vegetation layers)
+#include "simulation/Wind.h"            // plain data (wind field)
 
 namespace engine {
 
@@ -131,11 +133,38 @@ struct RenderOcean {
     bool camera_underwater = false;
 };
 
+// The scene's vegetation (Phase 9c; README "Vegetation"): grass settings and the scattered
+// model layers. Instances are world-space and immutable; the renderer uploads them while
+// `version` is new (a new scatter) and applies the other settings at every commit.
+struct RenderVegetationLayer {
+    vegetation::ModelLayer desc;
+    RenderModelId model = kInvalidRenderModel;  // SceneRenderAssets::models id; invalid = not drawn
+    std::shared_ptr<const std::vector<vegetation::Instance>> instances;
+};
+
+struct RenderVegetation {
+    bool enabled = false;
+    vegetation::GrassDesc grass;
+    std::vector<RenderVegetationLayer> layers;
+    std::uint64_t version = 0;  // changes when the instances change
+    // Clearance for the grass (the scatter's own rules handle the layers).
+    bool has_sea = false;
+    float sea_level = 0.0f;
+};
+
 struct SceneRenderAssets {
     std::vector<RenderModelAsset> models;  // each model once, however many entities use it
     RenderEnvironment environment;
     std::vector<RenderEffectAsset> effects;  // each effect once
     RenderTerrain terrain;
+    RenderVegetation vegetation;
+};
+
+// The wind (Phase 9c) for this frame: the scene's wind field and where its gusts and swirls
+// are (simulation/Wind.h). The renderer sways vegetation with it (shaders/include/wind.slang).
+struct RenderWind {
+    wind::WindDesc desc;
+    wind::WindPhase phase;
 };
 
 // One drawn instance of a model (MeshRenderer + Transform).
@@ -210,9 +239,11 @@ struct RenderWorld {
     std::string_view debug_lines_legend;
     DebugLineStats debug_line_stats;
     // Particle effects (Phase 6c). `wind`: world-space wind velocity (m/s) that particles
-    // follow by their emitters' `wind` factor (the Phase 9 wind will drive it).
+    // follow by their emitters' `wind` factor: the scene's wind field at the camera (Phase 9c).
     std::vector<RenderEffectInstance> effects;
     glm::vec3 wind{0.0f};
+    // The wind field (Phase 9c): vegetation sways with it.
+    RenderWind wind_field;
     // Skeletal animation (Phase 8): this frame's joint palettes, parallel to `meshes`
     // (animation/SkinningFrame.h). Null = nothing is skinned (characters draw in bind pose).
     // Owned by the scene runtime; valid until the next frame is built.
@@ -232,6 +263,7 @@ struct RenderWorld {
         debug_line_stats = {};
         effects.clear();
         wind = glm::vec3(0.0f);
+        wind_field = {};
         skinning = nullptr;
         ocean.enabled = false;
         ocean.camera_underwater = false;
