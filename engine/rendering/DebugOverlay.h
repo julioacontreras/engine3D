@@ -151,6 +151,10 @@ struct RenderSettings {
     bool particles = true;          // off: nothing spawns or draws (state is kept)
     bool particle_gizmos = false;   // emitter shapes and weather volumes as lines
     float physics_line_width = 1.5f;  // output pixels
+    // Vegetation (Phase 9c; README "Vegetation").
+    bool vegetation = true;         // model layers and impostors
+    bool grass = true;
+    bool impostors = true;          // off: meshes (coarsest LOD) all the way out
 };
 
 class DebugOverlay {

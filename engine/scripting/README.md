@@ -8,7 +8,7 @@ Gameplay scripting in Lua 5.4, with sol2 bindings. The Lua and sol2 types stay i
 | `ScriptHost.h/.cpp` | One sandboxed Lua state per scene: lifecycle, error policy, `require`, hot reload. |
 | `ScriptHostImpl.h` | Internal state that the binding files share (sol2 types). |
 | `bindings/Bindings.h` | Internal: the `bind_*` functions, `LuaEntity`, and the conversions between Lua values and `PropertyValue`. |
-| `bindings/<Area>.cpp` | One file for each API area: `Log`, `Math`, `Time`, `Input`, `Entity`, `Components` (components and tags), `Scene`, `Messages` (`entity:script()`, `scene.send`), `Timer`, `Random`, `Hud`, `Physics` (`physics.*`, entity physics methods), `Effects` (`effects.*`, entity effect methods, `scene.set_wind`), `Animation` (entity animation methods), `Terrain` (`terrain.*`), `Ocean` (`ocean.*`). |
+| `bindings/<Area>.cpp` | One file for each API area: `Log`, `Math`, `Time`, `Input`, `Entity`, `Components` (components and tags), `Scene`, `Messages` (`entity:script()`, `scene.send`), `Timer`, `Random`, `Hud`, `Physics` (`physics.*`, entity physics methods), `Effects` (`effects.*`, entity effect methods, `scene.set_wind`), `Animation` (entity animation methods), `Terrain` (`terrain.*`), `Ocean` (`ocean.*`), `Wind` (`wind.*`). |
 
 The `GameSession` (`engine/runtime/`) owns the host. A new host is created for each scene.
 
@@ -95,6 +95,7 @@ pitch about X (positive looks up). Time is in seconds.
 | `effects` | `spawn`; entity methods `play`, `stop`, `emit`, `set_effect_rate`, `set_effect_tint`, `set_effect_intensity`, `effect_playing`; `scene.set_wind` |
 | `terrain` | `exists`, `height`, `normal`, `contains`, `size`, `center` |
 | `ocean` | `exists`, `height`, `normal`, `velocity`, `sea_level`, `wind`, `set_wind`, `set_waves` |
+| `wind` | `speed`, `set_speed`, `direction`, `set_direction`, `gusts`, `set_gusts`, `turbulence`, `set_turbulence`, `set`, `velocity`, `at`, `gust` |
 | animation | entity methods `play_animation`, `cross_fade`, `stop_animation`, `set_animation_speed`, `set_anim_param`, `anim_trigger`, `set_anim_state`, `anim_state`, `anim_clip`, `anim_time`, ...; callback `on_animation_event` |
 | `require` | modules from `scripts/` |
 
@@ -227,7 +228,7 @@ if player and player.health < 10 then ... end
 | `scene.load_progress()` | number | Progress of the pending `scene.load`, 0 to 1 (1 when nothing loads). For loading screens. |
 | `scene.send(target, name, [payload])` | boolean | See "Messages". |
 | `scene.broadcast(name, [payload])` | | See "Messages". |
-| `scene.set_wind(v)` | | `v`: vec3, the world-space wind velocity in m/s that particles follow (by each emitter's `wind` factor). The scene starts with `environment.wind` from the scene file. |
+| `scene.set_wind(v)` | | `v`: vec3, the world-space wind velocity in m/s that particles follow (by each emitter's `wind` factor). Since Phase 9c it sets the scene's wind field's mean wind (direction, speed, updraft; `wind.*` has the rest); `scene.wind()` returns the mean wind as a vec3. The scene starts with its `wind` component or `environment.wind`. |
 | `scene.wind()` | vec3 | The current wind. |
 
 ```lua
@@ -694,6 +695,41 @@ function on_update(self, dt)
   self.t = math.min((self.t or 0) + dt / 60, 1)
   ocean.set_wind(math.lerp(6, 16, self.t))
 end
+```
+
+### Wind: `wind.*`
+
+The scene's wind (`docs/scene-format.md`, "wind"): one wind field that grass and trees sway in,
+particles drift with, and an ocean without a wind of its own raises its waves from. Changes apply
+on the next frame everywhere. Directions are yaws in degrees of where the wind blows toward (0 =
+toward -z, 90 = toward -x). Without a `wind` component the wind starts from `environment.wind`
+(steady, no gusts) and these functions still work.
+
+| Function | Returns | Notes |
+|---|---|---|
+| `wind.speed()` / `wind.set_speed(s)` | number | Mean speed, 0 to 60 m/s. |
+| `wind.direction()` / `wind.set_direction(deg)` | number | Where the wind blows toward. |
+| `wind.gusts()` | strength, size | Gust strength (0..1) and gust size (m). |
+| `wind.set_gusts(strength[, size])` | | Strength 0 to 1, size 5 to 1000 m. |
+| `wind.turbulence()` / `wind.set_turbulence(x)` | number | Swirls, 0 to 1. |
+| `wind.set{ speed =, direction =, gusts =, gust_size =, turbulence =, updraft = }` | | Any subset at once; a bad value changes nothing (all or nothing). |
+| `wind.velocity()` | vec3 | The mean wind as a velocity (m/s). |
+| `wind.at(position)` | vec3 | The wind at a world position now, gusts and swirls included: what the grass, the trees and the particles there feel. |
+| `wind.gust(position)` | number | The gust factor there (1 = the mean speed; up to 1 + 1.5 x gusts). |
+
+Gusts travel downwind with the mean wind, so `wind.at` at a fixed place rises and falls as they
+pass. Changing the speed does not make the gusts jump (they move by the speed of each frame).
+
+```lua
+-- Weather that turns from calm to a storm over a minute.
+function on_update(self, dt)
+  self.t = math.min((self.t or 0) + dt / 60, 1)
+  wind.set{ speed = math.lerp(1, 14, self.t), gusts = math.lerp(0.2, 0.85, self.t) }
+end
+
+-- Sway a lantern on a rope with the wind at its position.
+local w = wind.at(lantern:world_position())
+lantern:set_rotation(vec3(w.z * 1.5, 0, -w.x * 1.5))
 ```
 
 ### Log: `log.info(...)`, `log.warn(...)`, `log.error(...)`, `print(...)`

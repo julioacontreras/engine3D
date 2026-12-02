@@ -1,0 +1,20 @@
+{
+  "parameters": {
+    "speed": { "type": "float", "default": 0 },
+    "grounded": { "type": "bool", "default": true }
+  },
+  "start": "idle",
+  "states": {
+    "idle": { "clip": "Survey" },
+    "move": {
+      "blend": {
+        "parameter": "speed",
+        "clips": [ { "clip": "Walk", "at": 1.2 }, { "clip": "Run", "at": 4.5 } ]
+      }
+    }
+  },
+  "transitions": [
+    { "from": "idle", "to": "move", "when": [["speed", ">", 0.15]], "duration": 0.25 },
+    { "from": "move", "to": "idle", "when": [["speed", "<=", 0.15]], "duration": 0.3 }
+  ]
+}

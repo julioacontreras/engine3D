@@ -38,6 +38,7 @@
 #include <glm/glm.hpp>
 
 #include "ecs/PropertyValue.h"
+#include "simulation/Wind.h"
 
 namespace engine {
 
@@ -92,11 +93,14 @@ struct ScriptContext {
     ocean::OceanWaves* ocean = nullptr;
     // Called for entities created by scene.spawn (for example to resolve their assets).
     std::function<void(entt::entity)> on_spawned;
-    // effects.* and scene.set_wind. `wind`: the scene's wind (m/s), owned by the session and
-    // read by the renderer. `effect_available(reference, error)`: whether the scene loaded the
-    // effect (effects load with the scene); false sets `error`. Null = every effect is
-    // accepted (tests without a session).
-    glm::vec3* wind = nullptr;
+    // effects.* and scene.set_wind. `effect_available(reference, error)`: whether the scene
+    // loaded the effect (effects load with the scene); false sets `error`. Null = every effect
+    // is accepted (tests without a session).
+    // wind.* and scene.set_wind (Phase 9c): the scene's wind, owned by the session and read by
+    // the renderer (particles, vegetation) and the ocean; `wind_phase` where its gusts are now
+    // (wind.at). Null = unavailable.
+    wind::WindDesc* wind = nullptr;
+    const wind::WindPhase* wind_phase = nullptr;
     std::function<bool(const std::string& reference, std::string& error)> effect_available;
     // Instruction budget per callback (endless-loop protection); 0 = unlimited.
     std::uint64_t instruction_budget = 200'000'000;

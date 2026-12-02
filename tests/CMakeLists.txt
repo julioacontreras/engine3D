@@ -27,6 +27,7 @@ add_executable(engine_tests
     rendering/AtmosphereTests.cpp
     rendering/CameraTests.cpp
     rendering/DrawBatchingTests.cpp
+    rendering/ImpostorTests.cpp
     rendering/ParticleTests.cpp
     rendering/PresentPacerTests.cpp
     rendering/RenderGraphTests.cpp
@@ -38,19 +39,24 @@ add_executable(engine_tests
     runtime/GameSessionTests.cpp
     runtime/OceanSessionTests.cpp
     runtime/TerrainSessionTests.cpp
+    runtime/VegetationSessionTests.cpp
     scene/OceanComponentTests.cpp
     scene/ParticlesComponentTests.cpp
     scene/PhysicsComponentTests.cpp
     scene/SceneSerializerTests.cpp
     scene/TerrainComponentTests.cpp
+    scene/VegetationComponentTests.cpp
     scripting/EffectsScriptTests.cpp
     scripting/PhysicsScriptTests.cpp
     scripting/ScriptApiTests.cpp
     scripting/ScriptHostTests.cpp
+    scripting/WindScriptTests.cpp
     simulation/OceanGpuTests.cpp
     simulation/OceanTests.cpp
     simulation/TerrainGpuTests.cpp
     simulation/TerrainTests.cpp
+    simulation/VegetationTests.cpp
+    simulation/WindTests.cpp
 )
 target_include_directories(engine_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(engine_tests PRIVATE engine::engine Catch2::Catch2WithMain)

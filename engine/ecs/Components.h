@@ -23,6 +23,8 @@
 #include "ecs/PropertyValue.h"
 #include "simulation/OceanDesc.h"
 #include "simulation/TerrainDesc.h"
+#include "simulation/VegetationDesc.h"
+#include "simulation/Wind.h"
 
 #include <entt/entity/entity.hpp>
 #include <entt/entity/fwd.hpp>
@@ -348,6 +350,9 @@ struct Terrain {
 // rest applies when the scene loads (a hot reload applies it at once).
 struct Ocean {
     ocean::OceanDesc desc;
+    // The file gave no wind_speed / wind_direction: the waves follow the scene's `wind`
+    // component (when there is one) instead of the ocean's defaults.
+    bool wind_from_scene = false;
 };
 
 // Makes a dynamic rigid body float on the ocean. The body's volume (its collider's, or
@@ -362,6 +367,25 @@ struct Buoyancy {
     float drag = 1.0f;              // 1/s: linear drag against the water, per submerged share
     float angular_drag = 1.0f;      // 1/s: damping of spin while submerged
     std::uint32_t samples = 2;      // sample cells per axis (1..4)
+};
+
+// ---- Wind and vegetation (Phase 9c; docs/scene-format.md "wind" and "vegetation") ---------
+
+// The scene's wind (one per scene; the entity's transform is ignored): the mean wind with
+// gusts and turbulence that particles, vegetation and (when its file gives no wind) the
+// ocean follow. Scripts change it at run time (wind.*). Without a `wind` component the
+// environment's "wind" vector (Phase 6c) is the mean wind.
+struct Wind {
+    wind::WindDesc desc;
+};
+
+// Grass and scattered models (trees, bushes, rocks) on the scene's terrain (one per scene;
+// the transform is ignored). Scattered on worker threads when the scene loads; needs a
+// terrain. `models` holds the asset handle of each layer's model (filled when the scene's
+// assets are resolved; parallel to desc.layers).
+struct Vegetation {
+    vegetation::VegetationDesc desc;
+    std::vector<ModelHandle> models;
 };
 
 // Tag: destroyed at the end of the frame (Scene::destroy is deferred).

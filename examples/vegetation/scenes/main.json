@@ -1,0 +1,271 @@
+{
+  "format_version": 1,
+  "name": "Vegetation",
+  "entities": [
+    {
+      "id": "sky",
+      "environment": {
+        "sky": "atmosphere",
+        "exposure": 0.6,
+        "fog": {
+          "density": 0.00035,
+          "anisotropy": 0.7,
+          "height": 150,
+          "height_falloff": 0.004,
+          "range": 3000
+        }
+      }
+    },
+    {
+      "id": "sun",
+      "transform": {
+        "rotation": [
+          -28,
+          140,
+          0
+        ]
+      },
+      "light": {
+        "type": "directional",
+        "color": [
+          1,
+          0.97,
+          0.92
+        ],
+        "intensity": 100000,
+        "casts_shadows": true
+      }
+    },
+    {
+      "id": "wind",
+      "wind": {
+        "direction": 60,
+        "speed": 5,
+        "gusts": 0.5,
+        "gust_size": 35,
+        "turbulence": 0.3
+      },
+      "script": {
+        "path": "scripts/weather.lua",
+        "properties": {
+          "cycle": true
+        }
+      }
+    },
+    {
+      "id": "land",
+      "terrain": {
+        "size": 4096,
+        "resolution": 4096,
+        "height": 520,
+        "seed": 7,
+        "feature_size": 1700,
+        "ridges": 0.75,
+        "border": 0.14,
+        "material": {
+          "snow_height": 0.66
+        }
+      },
+      "vegetation": {
+        "seed": 3,
+        "grass": {
+          "density": 72,
+          "height": 0.32,
+          "width": 0.022,
+          "distance": 70
+        },
+        "layers": [
+          {
+            "name": "pines",
+            "model": "assets/trees/pine.gltf",
+            "density": 0.006,
+            "scale": [
+              0.7,
+              1.35
+            ],
+            "slope": [
+              0,
+              34
+            ],
+            "height": [
+              150,
+              420
+            ],
+            "on": [
+              "grass",
+              "dirt"
+            ],
+            "cluster": 0.8,
+            "cluster_size": 180
+          },
+          {
+            "name": "broadleaf",
+            "model": "assets/trees/broadleaf.gltf",
+            "density": 0.0012,
+            "scale": [
+              0.75,
+              1.3
+            ],
+            "slope": [
+              0,
+              20
+            ],
+            "height": [
+              0,
+              230
+            ],
+            "on": [
+              "grass"
+            ],
+            "cluster": 1.0,
+            "cluster_size": 110
+          },
+          {
+            "name": "ferns",
+            "model": "assets/plants/fern_02/fern_02_1k.gltf",
+            "density": 0.012,
+            "scale": [
+              0.9,
+              1.6
+            ],
+            "slope": [
+              0,
+              28
+            ],
+            "height": [
+              120,
+              420
+            ],
+            "on": [
+              "grass",
+              "dirt"
+            ],
+            "cluster": 0.8,
+            "cluster_size": 40,
+            "sway": 0.7,
+            "casts_shadows": false,
+            "max_distance": 90,
+            "impostor": false
+          },
+          {
+            "name": "boulders",
+            "model": "assets/rocks/boulder_01/boulder_01_1k.gltf",
+            "density": 0.001,
+            "scale": [
+              0.8,
+              3.5
+            ],
+            "slope": [
+              8,
+              55
+            ],
+            "on": [
+              "rock",
+              "dirt",
+              "grass"
+            ],
+            "cluster": 0.5,
+            "align": 0.6,
+            "sink": 0.35,
+            "sway": 0,
+            "impostor": {
+              "distance": 70
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "fox",
+      "name": "Fox",
+      "transform": {
+        "position": [
+          -1200,
+          0,
+          -420
+        ],
+        "rotation": [
+          0,
+          5,
+          0
+        ]
+      },
+      "character": {
+        "radius": 0.25,
+        "height": 0.8,
+        "step_height": 0.3,
+        "max_slope": 45
+      },
+      "script": {
+        "path": "scripts/fox.lua",
+        "properties": {
+          "walk_speed": 1.4,
+          "run_speed": 6.0,
+          "turn_speed": 540,
+          "look_speed": 0.12,
+          "camera_height": 0.6,
+          "autoplay": false
+        }
+      }
+    },
+    {
+      "id": "fox_model",
+      "parent": "fox",
+      "transform": {
+        "rotation": [
+          0,
+          180,
+          0
+        ],
+        "scale": 0.01
+      },
+      "mesh_renderer": {
+        "model": "assets/Fox/Fox.gltf"
+      },
+      "animator": {
+        "state_machine": "animations/fox.json"
+      }
+    },
+    {
+      "id": "cam_yaw",
+      "transform": {
+        "position": [
+          -1200,
+          0.65,
+          -420
+        ],
+        "rotation": [
+          0,
+          5,
+          0
+        ]
+      }
+    },
+    {
+      "id": "cam_pitch",
+      "parent": "cam_yaw",
+      "transform": {
+        "rotation": [
+          -12,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "id": "camera",
+      "parent": "cam_pitch",
+      "transform": {
+        "position": [
+          0,
+          0,
+          3.6
+        ]
+      },
+      "camera": {
+        "fov": 60,
+        "near": 0.05
+      }
+    }
+  ]
+}

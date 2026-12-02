@@ -9,7 +9,8 @@ physics debug lines, atmosphere and procedural sky, volumetric fog, screen-space
 reflections), Phase 6b (GPU-driven instanced draws with two-phase occlusion culling, LODs,
 cascade cache, contact shadows), Phase 6c (GPU particles and visual effects, see "Particles"),
 Phase 8 GPU skinning (see "Skinning"), Phase 9a terrain (see "Terrain"), Phase 9b ocean (see
-"Ocean"). Build wiring is in `engine/CMakeLists.txt`.
+"Ocean"), Phase 9c-1 vegetation, impostors and wind (see "Vegetation" and "Impostors"). Build
+wiring is in `engine/CMakeLists.txt`.
 
 ## Layout
 
@@ -24,6 +25,8 @@ Phase 8 GPU skinning (see "Skinning"), Phase 9a terrain (see "Terrain"), Phase 9
 | `Renderer.h/.cpp` | The frame: shadow, forward (HDR) and output passes; models, instances, draw lists, materials, lights, camera, overlay, screenshots. |
 | `DrawCulling.h` | Bounding boxes, frustum planes (reverse Z, optional far plane), culling, per-instance GPU data, draw sort key (header-only, unit tested). |
 | `TerrainRenderer.h/.cpp` | Terrain (Phase 9a): GPU heights and normal map at scene upload (banded), CDLOD node selection, GPU node culling, the terrain's draws in the depth prepass, forward pass and shadow cascades, the generated material layers. See "Terrain". |
+| `VegetationRenderer.h/.cpp` | Vegetation (Phase 9c): the scattered model layers (instance buffer, GPU culling into per-level lists, LODs, the cross-fade to impostors, shadows), grass generated on visible tiles around the camera, and the impostor bake. See "Vegetation" and "Impostors". |
+| `Impostor.h/.cpp` | Octahedral impostor view mapping (pure math, unit tested; mirrored in `shaders/include/impostor_common.slang`). |
 | `OceanRenderer.h/.cpp` | Ocean (Phase 9b): GPU wave simulation (FFT or Gerstner, foam, mips), camera-centred CDLOD selection and culling, the refraction source copy, the surface draw and the underwater tint. See "Ocean". |
 | `Skinning.h` | GPU skinning helpers: a model's skinned vertex range and palette size, the per-frame "may this instance be skinned" check, buffer sizes (header-only, unit tested). The pass itself is in `RendererDraws.cpp`. |
 | `ShaderTypes.h` | C++ mirrors of the shader uniform structs. |
@@ -47,6 +50,7 @@ Phase 8 GPU skinning (see "Skinning"), Phase 9a terrain (see "Terrain"), Phase 9
 | `shaders/include/pbr_lighting.slang` | The forward lighting shared by `pbr.slang` and `terrain.slang`: frame and lighting bindings (b0, t5..t12, s1..s3), SSAO upsample, cascaded sun shadows, BRDF of the sun and punctual lights, SSR inputs. Moved out of `pbr.slang` unchanged (the generated MSL is identical except `#line` directives). |
 | `shaders/terrain*.slang`, `shaders/include/terrain_*.slang` | Terrain: draws (`terrain`, `terrain_shadow`), node culling, height and normal generation, material layer generation; the GPU mirror of the CPU height function (`terrain_noise`) and the shared CDLOD vertex code (`terrain_common`). |
 | `shaders/ocean*.slang`, `shaders/include/ocean_*.slang` | Ocean: simulation (`ocean_simulate`: FFT rows, FFT columns + assembly + foam, Gerstner), surface and underwater draws (`ocean`), refraction source (`ocean_copy`), foam texture (`ocean_textures`); the GPU mirror of the CPU spectrum (`ocean_spectrum`) and the shared CDLOD vertex code (`ocean_common`). |
+| `shaders/vegetation*.slang`, `grass*.slang`, `impostor*.slang`, `include/vegetation_common.slang`, `include/impostor_*.slang`, `include/wind.slang`, `include/terrain_weights.slang` | Vegetation (Phase 9c): model layers (`vegetation`, `vegetation_shadow`), culling (`vegetation_cull`, `grass_cull`), grass (`grass`), impostors (`impostor`, `impostor_bake`); the wind field (mirror of `simulation/Wind.cpp`) and the terrain's layer weights shared by the terrain and the grass. |
 | `shaders/include/ssao_common.slang` | SSAO parameter block and view-space reconstruction. |
 
 ## The frame
@@ -105,7 +109,10 @@ Bracketed passes exist when their feature is on; the render graph (below) is reb
 feature is toggled. GPU timing groups: shadows, depth, SSAO, forward, TAA/upscale, bloom,
 output, volumetrics (sky-view LUT + fog), SSR (all four passes). With an ocean (Phase 9b):
 "Ocean simulation" before the shadows (group "ocean sim") and "Ocean refraction source" + "Ocean"
-between the forward pass and SSR (group "ocean"); see "Ocean".
+between the forward pass and SSR (group "ocean"); see "Ocean". With vegetation (Phase 9c):
+"Vegetation culling" before the shadows (group "vegetation cull"); its draws are in the shadow
+cascades, the depth prepass (phase 1) and the forward pass, charged to those groups; see
+"Vegetation".
 
 ## Physics debug lines (U)
 
@@ -825,6 +832,9 @@ Phase 6a: `ENGINE_SSR=0|1`, `ENGINE_SSR_MAX_ROUGHNESS=x`, `ENGINE_FOG=0|1`,
 `ENGINE_FOG_DENSITY=x`, `ENGINE_RG_ALIAS=0|1`, `ENGINE_PHYSICS_VIEW=1` (read by GameSession),
 `ENGINE_FRAMES_IN_FLIGHT=1..3`, `ENGINE_WARMUP_FRAMES=n`.
 2026-12-01: `ENGINE_PRESENT_RATE=auto|display|<Hz>`, `ENGINE_TAA_SCALE=0.5..1` (TAA upsampling).
+Phase 9c: `ENGINE_VEGETATION=0|1` (model layers and impostors), `ENGINE_GRASS=0|1`,
+`ENGINE_IMPOSTORS=0|1` (off: meshes all the way out); also the overlay's "Vegetation", "Grass" and
+"Impostors" checkboxes.
 
 ## Reference measurements (Phase 3a)
 
@@ -1266,6 +1276,172 @@ about 1 MB; GPU allocation of the example 536 MB.
 Consecutive frames: still camera on the glitter path, mean 1.3 levels, 0.13% of pixels over 40
 levels (moving glints); camera gliding at 10 m/s, 3 m over the sea: 7.4 levels, 4.2% (the near
 water moves many pixels per frame); no swimming or popping seen in the frames.
+
+## Vegetation (Phase 9c)
+
+Files: `VegetationRenderer.h/.cpp`; `shaders/vegetation.slang` (model layers: prepass + forward),
+`vegetation_shadow.slang`, `vegetation_cull.slang`, `grass.slang`, `grass_cull.slang`,
+`include/vegetation_common.slang`, `include/wind.slang`, `include/terrain_weights.slang`; the
+impostors are in "Impostors". The CPU side (layer rules, the scatter, the wind field) is
+`engine/simulation/VegetationDesc.h`, `VegetationScatter.h`, `Wind.h`; the session scatters on a
+worker (`runtime/SceneVegetation.h`); the scene components are in `docs/scene-format.md`
+("wind", "vegetation"), the Lua API in `engine/scripting/README.md` ("Wind").
+
+**Data flow.** `SceneRenderAssets::vegetation` (`RenderVegetation`): grass settings and, per layer,
+its rules, its model (a scene model, uploaded like any other) and its instances (world position,
+scale, yaw, tilt, seed: 32 bytes, immutable, shared with the session). The renderer copies every
+layer's instances into one GPU buffer through the staging ring when the scatter's `version` is
+new, bakes the impostors (below) and, at the commit, builds each layer's draw table (load time;
+allocates). `RenderWorld::wind_field` carries the wind every frame (description + phase).
+
+**Wind** (`simulation/Wind.h`, `include/wind.slang` its line-for-line mirror). A mean wind plus
+gusts (value noise on a 256-cell periodic lattice, `gust_size` metres across, advected downwind by
+the mean speed) and turbulence (6 m swirls that wobble direction and speed). Time enters as a
+phase the session advances by the current speed each frame (no jump when a script changes the
+speed) and wraps at the lattice period, so floats stay exact. Particles get the field at the
+camera (`RenderWorld::wind`), vegetation evaluates it per plant (trees) or per blade (grass) for
+this frame and the previous one (motion vectors), and the ocean takes its speed and direction
+when its file has no wind.
+
+**Per frame.** `prepare` (no allocation): the frame's uniforms (camera, wind now and last frame,
+grass settings), one `VegetationLayerData` per layer and level, the draw arguments copied from the
+commit's template into an Upload ring, the list counters zeroed in another (their previous values
+are read back for statistics: the frame that used the slot has finished). GPU ("Vegetation
+culling", before the shadows; timing group "vegetation cull", 0.03-0.06 ms):
+1. `vegetationCull`, one dispatch per layer, one thread per instance: dropped beyond the layer's
+   `max_distance`; main view: sphere frustum test, then the coarsest LOD whose projected error is
+   within 2^(lod_bias + 1) pixels, the impostor beyond its distance, both in the cross-fade band;
+   each shadow cascade rendered this frame: light-space overlap of the sphere, the coarsest level the
+   cascade's texels resolve (never finer than the camera's), the impostor from 40% of the impostor
+   distance. Appends the instance to list (layer, level, view). Lists are compact per layer (only
+   its levels, only the shadow views when it casts shadows) and as long as the layer's instances, or
+   bounded by its `max_distance` (the count is clamped to the capacity).
+2. `vegetationArgs`, one thread per draw: instance count = its list's counter.
+3. `grassCullTiles` (`grass_cull.slang`), one thread per tile of a camera-centred grid of
+   world-aligned tiles (4 m, smaller for very dense grass): inside the terrain, within the grass
+   distance, in the frustum (a box from five height samples padded by the blade height); appended
+   to the list of its distance band (0-25%, 25-50%, 50-100% of the distance).
+Draws: one indexed indirect draw per (layer, level, draw item) and view, the impostor quads per
+layer, three grass draws; in the depth prepass (phase 1, so vegetation occludes models in the
+Hi-Z culling), the forward pass (depth Equal) and each cascade. 87 draws per view in the example.
+
+**Model layers** (`vegetation.slang`). The instance transform is a yaw about +Y and a tilt of +Y
+toward the ground normal (`align`), uniform scale. Sway: the plant bends downwind with the wind's
+drag (about speed^2, stiffer for taller plants, a slow oscillation with the gusts), quadratic in the
+height above the model's base, with the length kept approximately; alpha-tested (leaf) materials
+add a fast flutter. Prepass: alpha test and the cross-fade dither (interleaved gradient noise that
+shifts every frame, so TAA blends it). Forward: the PBR lighting of `pbr.slang` (cascaded shadows,
+contact shadows fading out by 30 m, punctual lights, IBL with SSAO, fog) plus light through leaves:
+the side away from the sun transmits (more toward a viewer looking into the sun), and leaves get
+some sky from behind; per-instance color variation. Vegetation writes no SSR inputs.
+LODs: the model's generated LODs (assets/MeshLod.h), with one exception: in a layer with an
+impostor, alpha-tested items keep their full mesh. Simplifying leaf cards removes whole cards (a
+pine turned into a bare trunk at LOD 1); card trees are cheap at full detail (the example's pine:
+1014 triangles) and the impostor takes over further out.
+
+**Grass** (`grass.slang`). Nothing is stored: blade b of tile (x, z) takes its position, facing,
+height and color variation from a hash, its root from the terrain's heights (bilinear: the surface
+the finest terrain LOD draws, which covers the grass distance), and its density from the terrain's
+own layer weights at that point (`include/terrain_weights.slang`, extracted from `terrain.slang`
+unchanged), so blades grow where the ground shows grass, thin out at its edges, and avoid slopes,
+the beach and the sea. The density falls as 1/distance beyond 15% of the grass distance: a blade
+exists while its index is below share x blades per tile, fading in by that fraction (no popping),
+and widening as 1/sqrt(share) (coverage, and at least 0.7 pixel wide: no sparkling). The three
+distance bands draw 100%, 60% and 30% of the near blade count with 7, 5 and 3 vertices per blade.
+The last 28% of the distance shrinks the blades into the ground, where the terrain's grass
+(the same color: the terrain's grass layer at a coarse mip, the same landscape variation and
+drying) takes over. Blades curve over (`bend`) and lean downwind with the wind at their root
+(about 0.045 + 0.0035 x speed of their height per m/s, at most 75% of the height), with a flutter;
+last frame's wind gives the motion vectors. Shading: two-sided, a normal rounded across the blade
+and blended toward the ground's further away, darker toward the root, transmission, the sky's
+reflection mostly hidden (grazing angles in a field). Grass casts no shadows.
+
+**Not done.** Vegetation is not in the Hi-Z occlusion culling (frustum and distance only); grass
+does not cast shadows and is not pushed aside by characters; instances are not physics bodies;
+no per-instance LOD hysteresis (levels switch at the 2-pixel threshold, which hid it in the
+example); grass needs a terrain; one vegetation component per scene. Vulkan: no new RHI calls
+(buffer barriers around the compute writes are recorded).
+
+## Impostors (Phase 9c)
+
+Files: `Impostor.h/.cpp` (the view mapping, unit tested), `shaders/include/impostor_common.slang`
+(its mirror), `impostor_bake.slang`, `include/impostor_draw.slang`, `impostor.slang`, the
+shadow entry points in `vegetation_shadow.slang`; the bake is `VegetationRenderer::begin_bakes /
+record_bakes`.
+
+**Mapping.** Directions from the model's centre toward the viewer, in model space, on an
+octahedral map of the sphere, or (default, for things on the ground) the hemi-octahedral map of
+the upper hemisphere. Frame (i, j) of an N x N grid (default 8: 64 views) looks from the direction
+at grid point (i, j) / (N - 1), so every view direction lies in a triangle of three frames, which
+are blended with barycentric weights: no snapping as the camera moves around a tree.
+
+**Bake** (at scene load, on the background queue, for every layer model that has no impostor yet;
+kept across scenes per model, version and settings). Every draw item of the model's finest LOD is
+drawn instanced once per view: the vertex shader projects the model orthographically from that
+frame's direction into its own atlas cell (the bounding sphere maps onto the cell, so nothing
+spills into a neighbour) with a depth test per cell. Targets: albedo (RGBA8 sRGB, alpha = covered)
+and normal (RGBA8: octahedral model-space normal with normal maps applied, depth toward the viewer
+in units of the radius, a foliage flag for alpha-tested materials; two-sided leaves face the
+viewer). A full-screen pass then dilates color and normal into empty texels (nearest covered texel
+of the same cell within 6 texels, coverage kept in alpha) so filtering and mips never pull black
+into the silhouette, and mips are generated down to 8 texels per cell (coarser ones would mix
+cells). Default 128 px per view: a 1024^2 atlas pair, 10.7 MB with mips per model. The views are
+recorded in bands sized by the frame's GPU headroom (3 ns per triangle and view, measured), so
+an asynchronous scene switch does not hitch; a blocking load records all of them at once. Cost:
+the example's three models, about 13 ms GPU in one submission, dominated by the 66k-triangle
+boulder x 64 views; on a switch the bands spread it over about 200 ms.
+
+**Draw.** One camera-facing quad per instance around its bounding sphere. For each of the three
+frames, the quad corner's view ray is intersected with that frame's plane, giving the frame's
+texture coordinates (affine: interpolated exactly), so the three frames line up. Fragment:
+coverage-weighted blend of the three frames' albedo, normal, depth and foliage; the prepass tests
+the blended coverage (0.5) and the cross-fade dither (the pixels the mesh leaves; measured: testing
+one frame instead of three saved 0.04 ms and makes the silhouette jump, so it stays three). Lighting
+is the scene's PBR: the baked normal rotated by the instance, the sun's shadow looked up at the
+baked depth (the surface's real position along the view ray), transmission for foliage, IBL with
+SSAO and a canopy occlusion from the baked depth (points deep in the crown get less sky), fog.
+The billboard sways with the wind at two thirds of the plant's height. Shadows: the quad facing
+the sun, the frames seen from the sun's direction, coverage of the dominant frame. Impostors write
+the billboard's depth (a plane through the centre), not the baked depth: SSAO and contact shadows
+see a flat card at that distance.
+
+**Any model.** Impostors are baked from any glTF a layer uses (trees, rocks: the example's boulder
+from Poly Haven), opaque or alpha-tested, with `hemisphere: false` for things seen from below.
+Not yet for `mesh_renderer` entities: only vegetation layers use them.
+
+### Measurements (2026-12-02)
+
+M3 Pro, Release, headless 2560x1440 native TAA, examples/vegetation's start view (the Fox in a
+valley meadow: grass to 70 m, broadleaf groves, the pine forest and its impostors to the horizon;
+load average 2.7-4), "GPU busy" per frame (median of 12 per-second values, 3 frames in flight).
+195 842 instances (pines 59 592, broadleaf 5 102, ferns 119 959, boulders 11 189); in view: 107
+meshes, 9 780 impostors, 287 grass tiles (141k blades before thinning), 87 indirect draws per view.
+
+| Configuration (`ENGINE_VEGETATION` / `ENGINE_GRASS`) | GPU busy per frame |
+|---|---|
+| Vegetation off (terrain, sky, Fox) | 8.23 ms |
+| Grass only | 9.26 ms (+1.03) |
+| Model layers and impostors only | 10.09 ms (+1.86) |
+| Everything | 11.07 ms (+2.84) |
+| Everything, `taa_render_scale` 0.8 / 0.7 | 9.24 / 8.29 ms |
+| First version (everything, before the changes below) | 14.1 ms |
+
+Per pass with one frame in flight (no overlap; lower clock), off / everything: shadows 0.38 / 0.73,
+depth prepass 0.15 / 0.97, SSAO 1.04 / 1.10, forward 2.63 / 3.73, scene culling 0.18 / 0.24,
+vegetation culling - / 0.055 ms. What the optimization did (14.1 -> 11.1 ms): shadows switch to
+impostors at 40% of the impostor distance (the broadleaf crowns' alpha-tested shadows alone cost
+0.9 ms out to 275 m), the default impostor distance is 12 x the model's height (was 25 x), the
+heavy boulder scan gets its impostor from 70 m (-1.5 ms), grass bands use 5- and 3-vertex blades
+(-0.3 ms), the impostor shadow tests one frame. The example holds 60 Hz with headroom (11.1 ms); it
+does not reach 120 Hz in this view (the scene without vegetation is 8.2 ms already).
+CPU: the scatter takes 53 ms on a worker; `prepare` copies 87 draw arguments and zeroes 100
+counters per frame (microseconds); an asynchronous switch to the example uploads in 376 ms (120
+frames) with a worst main-thread step of 2.1 ms. Memory: instances 6.0 MB, impostors 32 MB (three
+models), visible lists 5.5 MB per frame in flight, grass lists 17 KB.
+Terrain example (no vegetation): the `terrain.slang` refactor (layer weights moved to an include)
+is neutral: 7.81 / 7.82 ms with the old shader, 7.84 / 7.85 ms with the new one.
+Wind and motion vectors checked with the motion debug view (8) in a 13 m/s storm: grass and
+meshes carry motion, impostors only their sway.
 
 ## Reference measurements (Phase 6a)
 

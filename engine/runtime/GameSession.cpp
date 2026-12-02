@@ -53,8 +53,9 @@ bool GameSession::init(const GameSessionDesc& desc) {
         const std::vector<EffectHandle> effects = effects_of(*pending_->scene, pending_->preload_effects);
         const bool meshes = collision_meshes_.prepare(*pending_->scene, assets_, desc_.jobs);
         const bool terrain = terrain_.prepare(*pending_->scene, desc_.game_folder, desc_.jobs);
+        const bool plants = terrain && prepare_vegetation();
         if (assets_.settled(pending_models(), std::span(&pending_->environment, 1), effects, pending_graphs()) &&
-            meshes && terrain) {
+            meshes && terrain && plants) {
             activate_pending();
         }
     }
@@ -120,6 +121,7 @@ void GameSession::start_scripts() {
     }
     read_scene_wind();
     ctx.wind = &wind_;
+    ctx.wind_phase = &wind_phase_;
     ctx.ocean = has_ocean_ ? &ocean_ : nullptr;
     ctx.effect_available = [this](const std::string& reference, std::string& error) {
         if (assets_.find_effect(reference).valid()) return true;
@@ -235,10 +237,73 @@ void GameSession::update_physics_debug_lines() {
 }
 
 void GameSession::read_scene_wind() {
-    wind_ = glm::vec3(0.0f);
-    if (const auto env = scene_->registry().view<const EnvironmentSettings>(); !env.empty()) {
-        wind_ = scene_->registry().get<const EnvironmentSettings>(env.front()).wind;
+    // The `wind` component (the first in file order), else environment.wind as the mean wind.
+    wind_ = wind::WindDesc{};
+    wind_phase_ = wind::WindPhase{};
+    std::uint64_t first = ~0ull;
+    bool found = false;
+    for (auto [e, w, id] : scene_->registry().view<const Wind, const EntityId>().each()) {
+        (void)e;
+        if (id.order >= first) continue;
+        first = id.order;
+        wind_ = w.desc;
+        found = true;
     }
+    if (!found) {
+        // A steady wind, as before the wind component (scripts may add gusts with wind.set).
+        wind_.gusts = 0.0f;
+        wind_.turbulence = 0.0f;
+        if (const auto env = scene_->registry().view<const EnvironmentSettings>(); !env.empty()) {
+            wind::set_from_velocity(wind_, scene_->registry().get<const EnvironmentSettings>(env.front()).wind);
+        }
+    }
+    ocean_follows_wind_ = false;
+    if (has_ocean_ && found) {
+        for (auto [e, oc] : scene_->registry().view<const Ocean>().each()) {
+            (void)e;
+            ocean_follows_wind_ = oc.wind_from_scene;
+            break;
+        }
+    }
+    apply_wind_to_ocean();
+}
+
+void GameSession::apply_wind_to_ocean() {
+    if (!ocean_follows_wind_ || !has_ocean_) return;
+    ocean::WaveDesc w = ocean_.waves();
+    w.wind_speed = std::clamp(wind_.speed, 0.0f, 40.0f);
+    w.wind_direction = wind_.direction;
+    if (w != ocean_.waves()) ocean_.configure(w, ocean_.sea_level());
+}
+
+bool GameSession::prepare_vegetation() {
+    const Scene& scene = *pending_->scene;
+    const SceneTerrain::Build* t = terrain_.prepared();
+    vegetation::WaterLine water;
+    glm::vec3 origin(0.0f);
+    terrain::TerrainMaterial material;
+    std::uint64_t first = ~0ull;
+    for (auto [e, tc, id] : scene.registry().view<const Terrain, const EntityId>().each()) {
+        if (id.order >= first || t == nullptr) continue;
+        first = id.order;
+        origin = SceneTerrain::origin_of(scene, e, t->heights->size);
+        material = tc.desc.material;
+        water.beach_height = tc.desc.material.beach_height;
+    }
+    first = ~0ull;
+    for (auto [e, oc, id] : scene.registry().view<const Ocean, const EntityId>().each()) {
+        (void)oc;
+        if (id.order >= first) continue;
+        first = id.order;
+        glm::mat4 world(1.0f);
+        for (entt::entity x = e; x != entt::null; x = scene.parent(x)) {
+            world = scene.registry().get<Transform>(x).local_matrix() * world;
+        }
+        water.has_sea = true;
+        water.sea_level = world[3].y;
+    }
+    return vegetation_.prepare(scene, t != nullptr ? t->heights : nullptr, t != nullptr ? t->version : 0, material, origin,
+                               water, desc_.jobs);
 }
 
 void GameSession::acquire_effects(Scene& scene, std::string_view file, std::vector<EffectHandle>& preload) {
@@ -412,6 +477,19 @@ void GameSession::acquire_assets(Scene& scene, entt::entity e, std::string_view 
 
 void GameSession::acquire_assets(Scene& scene, std::string_view file) {
     for (auto e : scene.registry().view<MeshRenderer>()) acquire_assets(scene, e, file);
+    // Vegetation layers' models load with the scene like mesh_renderer models.
+    for (auto [e, v] : scene.registry().view<Vegetation>().each()) {
+        v.models.resize(v.desc.layers.size());
+        for (std::size_t i = 0; i < v.desc.layers.size(); ++i) {
+            if (v.models[i].valid()) continue;
+            std::string error;
+            v.models[i] = assets_.acquire_model(v.desc.layers[i].model, error);
+            if (!v.models[i].valid()) {
+                ENGINE_LOG_ERROR("{}: entity \"{}\": vegetation layer \"{}\": model: {}; the layer is not drawn", file,
+                                 scene.id_of(e), v.desc.layers[i].name, error);
+            }
+        }
+    }
 }
 
 void GameSession::release_assets(Scene& scene) {
@@ -419,6 +497,13 @@ void GameSession::release_assets(Scene& scene) {
         (void)e;
         assets_.release_model(m.handle);
         m.handle = {};
+    }
+    for (auto [e, v] : scene.registry().view<Vegetation>().each()) {
+        (void)e;
+        for (ModelHandle& h : v.models) {
+            assets_.release_model(h);
+            h = {};
+        }
     }
     for (auto [e, a] : scene.registry().view<Animator>().each()) {
         (void)e;
@@ -460,6 +545,12 @@ std::vector<ModelHandle> GameSession::pending_models() const {
     for (auto [e, m] : pending_->scene->registry().view<const MeshRenderer>().each()) {
         (void)e;
         if (m.handle.valid()) out.push_back(m.handle);
+    }
+    for (auto [e, v] : pending_->scene->registry().view<const Vegetation>().each()) {
+        (void)e;
+        for (ModelHandle h : v.models) {
+            if (h.valid()) out.push_back(h);
+        }
     }
     return out;
 }
@@ -506,6 +597,7 @@ void GameSession::drop_pending() {
     release_effects(*pending_->scene, pending_->preload_effects);
     assets_.release_environment(pending_->environment);
     terrain_.clear();
+    vegetation_.clear();
     pending_.reset();
     assets_.collect_unused();  // cancels loads nobody needs any more
 }
@@ -517,6 +609,7 @@ void GameSession::activate_pending() {
     scripts_.shutdown();  // on_destroy for the old scene's instances
     physics_.reset();
     terrain_.activate();  // the pending scene's terrain (nothing uses the old one any more)
+    vegetation_.activate();
     release_assets(*scene_);
     release_effects(*scene_, preload_effects_);
     assets_.release_environment(environment_);
@@ -548,6 +641,7 @@ bool GameSession::load_scene(const std::string& path, PropertyValue data) {
     assets_.wait_all();
     while (!collision_meshes_.prepare(*pending_->scene, assets_, desc_.jobs)) collision_meshes_.wait();
     while (!terrain_.prepare(*pending_->scene, desc_.game_folder, desc_.jobs)) terrain_.wait();
+    while (!prepare_vegetation()) vegetation_.wait();
     activate_pending();
     return true;
 }
@@ -623,6 +717,15 @@ std::vector<std::pair<std::uint32_t, std::uint64_t>> GameSession::asset_versions
         const bool listed = std::any_of(out.begin(), out.end(), [&](const auto& v) { return v.first == m.handle.index; });
         if (!listed) out.emplace_back(m.handle.index, s->version);
     }
+    for (auto [e, v] : scene.registry().view<const Vegetation>().each()) {
+        (void)e;
+        for (ModelHandle h : v.models) {
+            const AssetSlot* s = assets_.model(h);
+            if (s == nullptr) continue;
+            const bool listed = std::any_of(out.begin(), out.end(), [&](const auto& x) { return x.first == h.index; });
+            if (!listed) out.emplace_back(h.index, s->version);
+        }
+    }
     if (const AssetSlot* s = assets_.environment(environment)) out.emplace_back(environment.index, s->version);
     for (EffectHandle h : effects_of(scene, preload)) {
         if (const AssetSlot* s = assets_.effect(h)) out.emplace_back(h.index, s->version);
@@ -659,9 +762,10 @@ bool GameSession::apply_pending() {
         // Assets decoded and physics collision meshes cooked (both on workers).
         const bool meshes = collision_meshes_.prepare(*pending_->scene, assets_, desc_.jobs);
         const bool terrain = terrain_.prepare(*pending_->scene, desc_.game_folder, desc_.jobs);
+        const bool plants = terrain && prepare_vegetation();
         if (assets_.settled(pending_models(), std::span(&pending_->environment, 1),
                             effects_of(*pending_->scene, pending_->preload_effects), pending_graphs()) &&
-            meshes && terrain) {
+            meshes && terrain && plants) {
             ++serial_;
             if (!desc_.swap_after_upload) {
                 activate_pending();
@@ -709,6 +813,8 @@ void GameSession::update(double dt, double alpha) {
     ++time_.frame;
     overlay_text_.clear();  // keeps capacity
     scripts_.update(dt);
+    wind::advance(wind_phase_, wind_, dt);  // after scripts: a new speed moves the gusts from now on
+    apply_wind_to_ocean();
     update_effects(dt);
     if (scene_->has_pending_destroy()) {
         scene_->flush_destroyed([this](entt::entity e) {
@@ -833,7 +939,10 @@ void GameSession::build_render_world(RenderWorld& out) const {
             o.camera_underwater = eye.y < ocean_.height(eye.x, eye.z);
         }
     }
-    out.wind = wind_;
+    // Particles feel the wind field at the camera (gusts included); vegetation gets the field.
+    out.wind = wind::wind_at(wind_, wind_phase_, out.has_camera ? glm::vec3(out.camera.world[3]) : glm::vec3(0.0f));
+    out.wind_field.desc = wind_;
+    out.wind_field.phase = wind_phase_;
     out.overlay_text = overlay_text_;
     out.physics_debug_view = physics_debug_view_;
     out.debug_lines = physics_debug_lines_.lines;
@@ -862,6 +971,15 @@ SceneRenderAssets GameSession::render_assets() const {
             }
         }
         if (!found) first_use.emplace_back(id.order, m.handle.index);
+    }
+    // Vegetation models after every mesh_renderer model.
+    for (auto [e, v] : scene.registry().view<const Vegetation>().each()) {
+        (void)e;
+        for (ModelHandle h : v.models) {
+            if (!h.valid()) continue;
+            const bool found = std::any_of(first_use.begin(), first_use.end(), [&](const auto& u) { return u.second == h.index; });
+            if (!found) first_use.emplace_back(~0ull, h.index);
+        }
     }
     std::sort(first_use.begin(), first_use.end());
     for (const auto& [order, index] : first_use) {
@@ -908,6 +1026,30 @@ SceneRenderAssets GameSession::render_assets() const {
             a.terrain.version = t->version;
             a.terrain.data = t->heights;
         }
+    }
+    // Vegetation (Phase 9c): grass settings and the scattered layers.
+    for (auto [e, v, id] : scene.registry().view<const Vegetation, const EntityId>().each()) {
+        (void)e;
+        (void)id;
+        RenderVegetation& rv = a.vegetation;
+        rv.enabled = a.terrain.enabled;
+        rv.grass = v.desc.grass;
+        const SceneVegetation::Build* b = pending ? vegetation_.prepared() : vegetation_.active();
+        rv.version = b != nullptr ? b->version : 0;
+        for (std::size_t i = 0; i < v.desc.layers.size(); ++i) {
+            RenderVegetationLayer& l = rv.layers.emplace_back();
+            l.desc = v.desc.layers[i];
+            if (i < v.models.size() && assets_.model(v.models[i]) != nullptr) l.model = v.models[i].index;
+            if (b != nullptr && i < b->instances.size()) l.instances = b->instances[i];
+        }
+        for (auto [oe, oc, ot] : scene.registry().view<const Ocean, const Transform>().each()) {
+            (void)oe;
+            (void)oc;
+            rv.has_sea = true;
+            rv.sea_level = ot.world_position().y;
+            break;
+        }
+        break;
     }
     // The first enabled directional light (file order): the procedural sky's first lighting.
     std::uint64_t first = ~0ull;

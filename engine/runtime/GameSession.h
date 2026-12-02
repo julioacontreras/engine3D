@@ -63,9 +63,11 @@
 #include "platform/FileWatcher.h"
 #include "rendering/RenderWorld.h"
 #include "runtime/SceneTerrain.h"
+#include "runtime/SceneVegetation.h"
 #include "scene/Scene.h"
 #include "scripting/ScriptHost.h"
 #include "simulation/OceanWaves.h"
+#include "simulation/Wind.h"
 
 namespace engine {
 
@@ -156,6 +158,12 @@ public:
     const SceneTerrain::Build* terrain() const { return terrain_.active(); }
     // The running scene's ocean waves on the CPU (buoyancy, Lua); null when it has no ocean.
     ocean::OceanWaves* ocean() { return has_ocean_ ? &ocean_ : nullptr; }
+    // The running scene's wind (Phase 9c): its `wind` component (or environment.wind), as
+    // scripts changed it, and where its gusts are now.
+    const wind::WindDesc& wind() const { return wind_; }
+    const wind::WindPhase& wind_phase() const { return wind_phase_; }
+    // The running scene's scattered vegetation; null when it has none.
+    const SceneVegetation::Build* vegetation() const { return vegetation_.active(); }
 
     // Physics debug view (U): wireframes of the bodies near the camera, rebuilt every
     // update while it is on; empty while it is off.
@@ -197,6 +205,10 @@ private:
     std::shared_ptr<const fx::EffectDesc> effect_desc(EffectHandle h, Particles::LoopOverride loop) const;
     void update_effects(double dt);
     void read_scene_wind();
+    // Starts (or checks) the pending scene's vegetation scatter; true when it is ready.
+    bool prepare_vegetation();
+    // The ocean follows the scene's wind when its file gave none (Ocean::wind_from_scene).
+    void apply_wind_to_ocean();
     EnvironmentHandle acquire_environment(const Scene& scene, std::string_view file);
     void start_scripts();
     void start_physics();
@@ -215,7 +227,11 @@ private:
     PropertyValue scene_data_;  // scene.load data the current scene started with
     EnvironmentHandle environment_;
     std::vector<EffectHandle> preload_effects_;  // the current scene's Scene::preload_effects
-    glm::vec3 wind_{0.0f};                       // scene.set_wind; starts as environment.wind
+    // The wind (Phase 9c): the `wind` component (or environment.wind) as scripts change it
+    // (wind.*, scene.set_wind), and its gusts' phase, advanced every update.
+    wind::WindDesc wind_;
+    wind::WindPhase wind_phase_;
+    bool ocean_follows_wind_ = false;
     struct EffectVariant {
         std::uint32_t slot = 0;
         std::uint64_t version = 0;
@@ -242,6 +258,7 @@ private:
 
     CollisionMeshCache collision_meshes_;  // shared across scenes
     SceneTerrain terrain_;                 // the terrain's heights and physics height field (Phase 9a)
+    SceneVegetation vegetation_;           // the scattered vegetation layers (Phase 9c)
     std::unique_ptr<ScenePhysics> physics_;
     // The ocean (Phase 9b): its CPU waves, configured from the scene's `ocean` component when
     // the scene starts; scripts may change the wind (ocean.set_wind). Evaluated lazily at the

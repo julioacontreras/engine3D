@@ -411,6 +411,11 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::Checkbox("Particles", &s.particles);
         ImGui::SameLine();
         ImGui::Checkbox("Emitter gizmos", &s.particle_gizmos);
+        ImGui::Checkbox("Vegetation", &s.vegetation);
+        ImGui::SameLine();
+        ImGui::Checkbox("Grass", &s.grass);
+        ImGui::SameLine();
+        ImGui::Checkbox("Impostors", &s.impostors);
         ImGui::SeparatorText("Lighting");
         ImGui::SliderFloat("IBL intensity", &s.ibl_intensity, 0.0f, 4.0f, "%.2f");
         ImGui::SliderFloat("Sun intensity", &s.sun_intensity, 0.0f, 4.0f, "%.2f");

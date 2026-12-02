@@ -88,7 +88,7 @@ TEST_CASE("The render world has an instance per particles component", "[session]
     f.session.update(1.0 / 60.0);
     RenderWorld w;
     f.session.build_render_world(w);
-    REQUIRE(w.wind == glm::vec3(3, 0, 0));
+    REQUIRE(glm::length(w.wind - glm::vec3(3, 0, 0)) < 1e-5f);  // environment.wind: a steady wind field (Phase 9c)
     // the scene's two components and the script's one-shot (spawned in the first update, which already ran)
     REQUIRE(w.effects.size() == 3);
 

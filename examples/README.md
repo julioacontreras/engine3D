@@ -35,6 +35,13 @@ and common errors.
   wind. `scenes/viewer.json` is a free camera (`scripts/viewer.lua`). **Needs
   `python3 -I tools/fetch_test_assets.py` first** (copies the Fox and generates the crate and
   barrel into the gitignored `ocean/assets/`).
+- `vegetation/`: the vegetation showcase (Phase 9c): the Fox in a valley of the terrain example's
+  landscape with GPU grass, broadleaf groves in the meadows, a pine forest on the slopes that
+  turns into impostors toward the horizon, ferns and boulders, all swaying in a shared `wind`;
+  `scripts/weather.lua` cycles calm, breeze and storm (keys 1 / 2 / 3, 0 back to the cycle).
+  `scenes/viewer.json` is a free camera. **Needs `python3 -I tools/fetch_test_assets.py` first**
+  (copies the Fox, generates the pine and broadleaf trees with their textures, and downloads the
+  CC0 Poly Haven boulder and fern into the gitignored `vegetation/assets/`).
 
 ## Test assets (not in the repository)
 

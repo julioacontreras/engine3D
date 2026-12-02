@@ -2,12 +2,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <format>
 
 #include "animation/AnimationGraphJson.h"
 #include "assets/EffectFile.h"
 #include "ecs/TransformSystem.h"
 #include "rendering/ParticleLibrary.h"
+#include "simulation/VegetationScatter.h"
 
 namespace engine::scene_json {
 namespace {
@@ -485,7 +487,216 @@ void read_ocean(const Value& v, std::string_view path, Diagnostics& diag, Scene&
                                     id.value));
         return;
     }
+    o.wind_from_scene = !v.contains("wind_speed") && !v.contains("wind_direction");
     scene.registry().emplace<Ocean>(e, o);
+}
+
+// ---- Wind and vegetation (Phase 9c) -----------------------------------------------------------
+
+void read_wind(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
+    if (!expect_object(v, path, diag)) return;
+    Wind w;
+    wind::WindDesc& d = w.desc;
+    each_field(v, path, {"direction", "speed", "gusts", "gust_size", "turbulence", "updraft"}, diag,
+               [&](const std::string& key, const Value& f, const std::string& p) {
+                   if (key == "direction") read_number(f, p, diag, d.direction, -360.0f, 360.0f, " of degrees");
+                   if (key == "speed") read_number(f, p, diag, d.speed, 0.0f, 60.0f, " of m/s");
+                   if (key == "gusts") read_number(f, p, diag, d.gusts, 0.0f, 1.0f, "");
+                   if (key == "gust_size") read_number(f, p, diag, d.gust_size, 5.0f, 1000.0f, " of metres");
+                   if (key == "turbulence") read_number(f, p, diag, d.turbulence, 0.0f, 1.0f, "");
+                   if (key == "updraft") read_number(f, p, diag, d.updraft, -20.0f, 20.0f, " of m/s");
+               });
+    for (auto [other, existing, id] : scene.registry().view<const Wind, const EntityId>().each()) {
+        (void)other;
+        (void)existing;
+        diag.warn(path, std::format("a scene has one wind and entity \"{}\" already has it; this one is ignored", id.value));
+        return;
+    }
+    scene.registry().emplace<Wind>(e, w);
+}
+
+// [min, max] pair of numbers within [lo, hi].
+bool read_range(const Value& v, std::string_view path, Diagnostics& diag, glm::vec2& out, float lo, float hi,
+                std::string_view unit) {
+    bool ok = v.is_array() && v.size() == 2;
+    if (ok) {
+        for (const Value& x : v) ok = ok && x.is_number() && std::isfinite(x.get<double>());
+    }
+    if (!ok) {
+        diag.error(path, std::format("expected [min, max] (two numbers{}), got {}; using the default", unit, got(v)));
+        return false;
+    }
+    const float a = v[0].get<float>(), b = v[1].get<float>();
+    if (a > b || a < lo || b > hi) {
+        diag.error(path, std::format("expected [min, max] with {} <= min <= max <= {}{}, got [{}, {}]; using the default",
+                                     lo, hi, unit, a, b));
+        return false;
+    }
+    out = glm::vec2(a, b);
+    return true;
+}
+
+// "on": ["grass", "dirt"]: terrain material layers.
+bool read_surfaces(const Value& v, std::string_view path, Diagnostics& diag, std::uint32_t& out) {
+    if (!v.is_array() || v.empty()) {
+        diag.error(path, std::format("expected a list of terrain layers such as [\"grass\", \"dirt\"] (grass, dirt, "
+                                     "rock, snow), got {}; using the default",
+                                     got(v)));
+        return false;
+    }
+    std::uint32_t mask = 0;
+    for (const Value& x : v) {
+        const std::uint32_t bit = x.is_string() ? vegetation::surface_from_name(x.get<std::string>()) : 0u;
+        if (bit == 0) {
+            diag.error(path, std::format("unknown terrain layer {}: expected \"grass\", \"dirt\", \"rock\" or \"snow\"; "
+                                         "using the default",
+                                         got(x)));
+            return false;
+        }
+        mask |= bit;
+    }
+    out = mask;
+    return true;
+}
+
+void read_grass(const Value& v, std::string_view path, Diagnostics& diag, vegetation::GrassDesc& g) {
+    if (v.is_boolean()) {
+        g.enabled = v.get<bool>();
+        return;
+    }
+    if (!expect_object(v, path, diag)) return;
+    g.enabled = true;
+    each_field(v, path,
+               {"enabled", "density", "height", "height_variation", "width", "distance", "bend", "sway", "color",
+                "tip_color", "on", "max_slope", "height_range", "water_margin"},
+               diag, [&](const std::string& key, const Value& f, const std::string& p) {
+                   if (key == "enabled") read_bool(f, p, diag, g.enabled);
+                   if (key == "density") read_number(f, p, diag, g.density, 1.0f, 200.0f, " of blades per square metre");
+                   if (key == "height") read_number(f, p, diag, g.height, 0.05f, 2.0f, " of metres");
+                   if (key == "height_variation") read_number(f, p, diag, g.height_variation, 0.0f, 1.0f, "");
+                   if (key == "width") read_number(f, p, diag, g.width, 0.005f, 0.3f, " of metres");
+                   if (key == "distance") read_number(f, p, diag, g.distance, 10.0f, 250.0f, " of metres");
+                   if (key == "bend") read_number(f, p, diag, g.bend, 0.0f, 1.0f, "");
+                   if (key == "sway") read_number(f, p, diag, g.sway, 0.0f, 3.0f, "");
+                   if (key == "color") read_color(f, p, diag, g.color);
+                   if (key == "tip_color") read_color(f, p, diag, g.tip_color);
+                   if (key == "on") read_surfaces(f, p, diag, g.surfaces);
+                   if (key == "max_slope") read_number(f, p, diag, g.max_slope, 0.0f, 90.0f, " of degrees");
+                   if (key == "height_range") {
+                       glm::vec2 r(g.min_height, g.max_height);
+                       if (read_range(f, p, diag, r, -1.0e9f, 1.0e9f, " of metres")) {
+                           g.min_height = r.x;
+                           g.max_height = r.y;
+                       }
+                   }
+                   if (key == "water_margin") read_number(f, p, diag, g.water_margin, -100.0f, 100.0f, " of metres");
+               });
+}
+
+void read_impostor(const Value& v, std::string_view path, Diagnostics& diag, vegetation::ImpostorDesc& im) {
+    if (v.is_boolean()) {
+        im.enabled = v.get<bool>();
+        return;
+    }
+    if (!expect_object(v, path, diag)) return;
+    each_field(v, path, {"enabled", "distance", "frames", "resolution", "hemisphere"}, diag,
+               [&](const std::string& key, const Value& f, const std::string& p) {
+                   if (key == "enabled") read_bool(f, p, diag, im.enabled);
+                   if (key == "distance") read_number(f, p, diag, im.distance, 0.0f, 100000.0f, " of metres (0 = automatic)");
+                   if (key == "frames") read_uint(f, p, diag, im.frames, 4u, 16u);
+                   if (key == "resolution") {
+                       std::uint32_t r = im.resolution;
+                       if (read_uint(f, p, diag, r, 32u, 512u)) {
+                           if ((r & (r - 1)) == 0) {
+                               im.resolution = r;
+                           } else {
+                               diag.error(p, std::format("must be a power of two (32, 64, 128, 256 or 512), got {}; using {}",
+                                                         r, im.resolution));
+                           }
+                       }
+                   }
+                   if (key == "hemisphere") read_bool(f, p, diag, im.hemisphere);
+               });
+}
+
+void read_model_layer(const Value& v, std::string_view path, Diagnostics& diag, vegetation::ModelLayer& l) {
+    each_field(v, path,
+               {"name", "model", "density", "spacing", "scale", "slope", "height", "on", "water_margin", "cluster",
+                "cluster_size", "align", "sink", "sway", "casts_shadows", "max_distance", "lod_bias", "impostor", "seed"},
+               diag, [&](const std::string& key, const Value& f, const std::string& p) {
+                   if (key == "name") read_string(f, p, diag, l.name, "pines");
+                   if (key == "model") read_game_path(f, p, diag, l.model, "assets/trees/pine.gltf");
+                   if (key == "density") read_number(f, p, diag, l.density, 0.0f, 10.0f, " of instances per square metre");
+                   if (key == "spacing") read_number(f, p, diag, l.spacing, 0.0f, 1000.0f, " of metres");
+                   if (key == "scale") {
+                       if (f.is_number()) {
+                           float s = l.scale.x;
+                           if (read_number(f, p, diag, s, 0.01f, 100.0f, "")) l.scale = glm::vec2(s);
+                       } else {
+                           read_range(f, p, diag, l.scale, 0.01f, 100.0f, "");
+                       }
+                   }
+                   if (key == "slope") read_range(f, p, diag, l.slope, 0.0f, 90.0f, " of degrees");
+                   if (key == "height") read_range(f, p, diag, l.height, -1.0e9f, 1.0e9f, " of metres");
+                   if (key == "on") read_surfaces(f, p, diag, l.surfaces);
+                   if (key == "water_margin") read_number(f, p, diag, l.water_margin, -100.0f, 100.0f, " of metres");
+                   if (key == "cluster") read_number(f, p, diag, l.cluster, 0.0f, 1.0f, "");
+                   if (key == "cluster_size") read_number(f, p, diag, l.cluster_size, 1.0f, 10000.0f, " of metres");
+                   if (key == "align") read_number(f, p, diag, l.align, 0.0f, 1.0f, "");
+                   if (key == "sink") read_number(f, p, diag, l.sink, -10.0f, 10.0f, " of metres");
+                   if (key == "sway") read_number(f, p, diag, l.sway, 0.0f, 3.0f, "");
+                   if (key == "casts_shadows") read_bool(f, p, diag, l.casts_shadows);
+                   if (key == "max_distance") read_number(f, p, diag, l.max_distance, 0.0f, 100000.0f, " of metres (0 = no limit)");
+                   if (key == "lod_bias") read_number(f, p, diag, l.lod_bias, -4.0f, 4.0f, "");
+                   if (key == "impostor") read_impostor(f, p, diag, l.impostor);
+                   if (key == "seed") read_uint(f, p, diag, l.seed, 0u, 0xFFFFFFFFu);
+               });
+}
+
+void read_vegetation(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
+    if (!expect_object(v, path, diag)) return;
+    Vegetation veg;
+    vegetation::VegetationDesc& d = veg.desc;
+    each_field(v, path, {"grass", "layers", "seed"}, diag, [&](const std::string& key, const Value& f, const std::string& p) {
+        if (key == "grass") read_grass(f, p, diag, d.grass);
+        if (key == "seed") read_uint(f, p, diag, d.seed, 0u, 0xFFFFFFFFu);
+        if (key == "layers") {
+            if (!f.is_array()) {
+                diag.error(p, std::format("expected a list of layers [ {{ \"model\": ... }}, ... ], got {}", got(f)));
+                return;
+            }
+            for (std::size_t i = 0; i < f.size(); ++i) {
+                const std::string q = std::format("{}[{}]", p, i);
+                if (!f[i].is_object()) {
+                    diag.error(q, std::format("expected an object {{ \"model\": ..., \"density\": ... }}, got {}; layer "
+                                              "skipped",
+                                              got(f[i])));
+                    continue;
+                }
+                vegetation::ModelLayer l;
+                read_model_layer(f[i], q, diag, l);
+                if (l.model.empty()) {
+                    diag.error(q, "a layer needs a \"model\" (a glTF file such as \"assets/trees/pine.gltf\"); layer skipped");
+                    continue;
+                }
+                if (d.layers.size() >= vegetation::kMaxLayers) {
+                    diag.error(q, std::format("at most {} layers; layer skipped", vegetation::kMaxLayers));
+                    continue;
+                }
+                if (l.name.empty()) l.name = std::filesystem::path(l.model).stem().string();
+                d.layers.push_back(std::move(l));
+            }
+        }
+    });
+    for (auto [other, existing, id] : scene.registry().view<const Vegetation, const EntityId>().each()) {
+        (void)other;
+        (void)existing;
+        diag.warn(path, std::format("a scene has one vegetation component and entity \"{}\" already has it; this one is "
+                                    "ignored",
+                                    id.value));
+        return;
+    }
+    scene.registry().emplace<Vegetation>(e, std::move(veg));
 }
 
 void read_buoyancy(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
@@ -963,7 +1174,7 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
     each_field(v, path,
                {"id", "name", "parent", "parent_bone", "transform", "mesh_renderer", "camera", "light", "environment",
                 "script", "tags", "rigid_body", "collider", "character", "particles", "animator", "terrain", "ocean",
-                "buoyancy"},
+                "buoyancy", "wind", "vegetation"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "tags") {
                        read_tags(f, p, diag, scene, e);
@@ -999,6 +1210,10 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
                        read_ocean(f, p, diag, scene, e);
                    } else if (key == "buoyancy") {
                        read_buoyancy(f, p, diag, scene, e);
+                   } else if (key == "wind") {
+                       read_wind(f, p, diag, scene, e);
+                   } else if (key == "vegetation") {
+                       read_vegetation(f, p, diag, scene, e);
                    } else if (key == "parent_bone") {
                        std::string bone;
                        if (!read_string(f, p, diag, bone, "b_Head_05")) return;
@@ -1044,6 +1259,83 @@ void resolve_parents(Scene& scene, const std::vector<PendingParent>& parents, Di
 namespace {
 
 Value vec3_json(const glm::vec3& v) { return Value::array({json::tidy(v.x), json::tidy(v.y), json::tidy(v.z)}); }
+
+Value surfaces_json(std::uint32_t mask) {
+    Value out = Value::array();
+    for (std::uint32_t bit : {vegetation::kGrass, vegetation::kDirt, vegetation::kRock, vegetation::kSnow}) {
+        if ((mask & bit) != 0) out.push_back(vegetation::surface_name(bit));
+    }
+    return out;
+}
+
+Value range_json(const glm::vec2& r) { return Value::array({json::tidy(r.x), json::tidy(r.y)}); }
+
+// Values at their defaults are left out.
+Value write_vegetation(const vegetation::VegetationDesc& v) {
+    Value out = Value::object();
+    if (v.seed != vegetation::VegetationDesc{}.seed) out["seed"] = v.seed;
+    const vegetation::GrassDesc& g = v.grass;
+    const vegetation::GrassDesc gd;
+    if (g.enabled) {
+        Value gj = Value::object();
+        if (g.density != gd.density) gj["density"] = json::tidy(g.density);
+        if (g.height != gd.height) gj["height"] = json::tidy(g.height);
+        if (g.height_variation != gd.height_variation) gj["height_variation"] = json::tidy(g.height_variation);
+        if (g.width != gd.width) gj["width"] = json::tidy(g.width);
+        if (g.distance != gd.distance) gj["distance"] = json::tidy(g.distance);
+        if (g.bend != gd.bend) gj["bend"] = json::tidy(g.bend);
+        if (g.sway != gd.sway) gj["sway"] = json::tidy(g.sway);
+        if (g.color != gd.color) gj["color"] = vec3_json(g.color);
+        if (g.tip_color != gd.tip_color) gj["tip_color"] = vec3_json(g.tip_color);
+        if (g.surfaces != gd.surfaces) gj["on"] = surfaces_json(g.surfaces);
+        if (g.max_slope != gd.max_slope) gj["max_slope"] = json::tidy(g.max_slope);
+        if (g.min_height != gd.min_height || g.max_height != gd.max_height) {
+            gj["height_range"] = range_json(glm::vec2(g.min_height, g.max_height));
+        }
+        if (g.water_margin != gd.water_margin) gj["water_margin"] = json::tidy(g.water_margin);
+        out["grass"] = std::move(gj);
+    }
+    if (!v.layers.empty()) {
+        Value layers = Value::array();
+        const vegetation::ModelLayer ld;
+        for (const vegetation::ModelLayer& l : v.layers) {
+            Value lj = Value::object();
+            lj["name"] = l.name;
+            lj["model"] = l.model;
+            lj["density"] = json::tidy(l.density);
+            if (l.spacing != ld.spacing) lj["spacing"] = json::tidy(l.spacing);
+            if (l.scale != ld.scale) lj["scale"] = range_json(l.scale);
+            if (l.slope != ld.slope) lj["slope"] = range_json(l.slope);
+            if (l.height != ld.height) lj["height"] = range_json(l.height);
+            if (l.surfaces != ld.surfaces) lj["on"] = surfaces_json(l.surfaces);
+            if (l.water_margin != ld.water_margin) lj["water_margin"] = json::tidy(l.water_margin);
+            if (l.cluster != ld.cluster) lj["cluster"] = json::tidy(l.cluster);
+            if (l.cluster_size != ld.cluster_size) lj["cluster_size"] = json::tidy(l.cluster_size);
+            if (l.align != ld.align) lj["align"] = json::tidy(l.align);
+            if (l.sink != ld.sink) lj["sink"] = json::tidy(l.sink);
+            if (l.sway != ld.sway) lj["sway"] = json::tidy(l.sway);
+            if (!l.casts_shadows) lj["casts_shadows"] = false;
+            if (l.max_distance != ld.max_distance) lj["max_distance"] = json::tidy(l.max_distance);
+            if (l.lod_bias != ld.lod_bias) lj["lod_bias"] = json::tidy(l.lod_bias);
+            if (l.seed != ld.seed) lj["seed"] = l.seed;
+            const vegetation::ImpostorDesc& im = l.impostor;
+            const vegetation::ImpostorDesc imd;
+            if (!im.enabled) {
+                lj["impostor"] = false;
+            } else if (im != imd) {
+                Value ij = Value::object();
+                if (im.distance != imd.distance) ij["distance"] = json::tidy(im.distance);
+                if (im.frames != imd.frames) ij["frames"] = im.frames;
+                if (im.resolution != imd.resolution) ij["resolution"] = im.resolution;
+                if (im.hemisphere != imd.hemisphere) ij["hemisphere"] = im.hemisphere;
+                lj["impostor"] = std::move(ij);
+            }
+            layers.push_back(std::move(lj));
+        }
+        out["layers"] = std::move(layers);
+    }
+    return out;
+}
 
 Value axes_json(const glm::bvec3& a) {
     Value out = Value::array();
@@ -1332,8 +1624,10 @@ Value write_entity(const Scene& scene, entt::entity e) {
         const ocean::OceanLook& l = oc->desc.look;
         const Ocean d;
         Value oj = Value::object();
-        oj["wind_speed"] = json::tidy(w.wind_speed);
-        oj["wind_direction"] = json::tidy(w.wind_direction);
+        if (!oc->wind_from_scene) {
+            oj["wind_speed"] = json::tidy(w.wind_speed);
+            oj["wind_direction"] = json::tidy(w.wind_direction);
+        }
         oj["fetch"] = json::tidy(w.fetch);
         if (w.wave_scale != d.desc.waves.wave_scale) oj["wave_scale"] = json::tidy(w.wave_scale);
         if (w.choppiness != d.desc.waves.choppiness) oj["choppiness"] = json::tidy(w.choppiness);
@@ -1352,6 +1646,21 @@ Value write_entity(const Scene& scene, entt::entity e) {
         if (l.subsurface != d.desc.look.subsurface) oj["subsurface"] = json::tidy(l.subsurface);
         if (l.refraction != d.desc.look.refraction) oj["refraction"] = json::tidy(l.refraction);
         out["ocean"] = std::move(oj);
+    }
+    if (const Wind* wc = reg.try_get<Wind>(e)) {
+        const wind::WindDesc& w = wc->desc;
+        const wind::WindDesc d;
+        Value wj = Value::object();
+        wj["direction"] = json::tidy(w.direction);
+        wj["speed"] = json::tidy(w.speed);
+        if (w.gusts != d.gusts) wj["gusts"] = json::tidy(w.gusts);
+        if (w.gust_size != d.gust_size) wj["gust_size"] = json::tidy(w.gust_size);
+        if (w.turbulence != d.turbulence) wj["turbulence"] = json::tidy(w.turbulence);
+        if (w.updraft != d.updraft) wj["updraft"] = json::tidy(w.updraft);
+        out["wind"] = std::move(wj);
+    }
+    if (const Vegetation* vc = reg.try_get<Vegetation>(e)) {
+        out["vegetation"] = write_vegetation(vc->desc);
     }
     if (const Buoyancy* b = reg.try_get<Buoyancy>(e)) {
         const Buoyancy d;

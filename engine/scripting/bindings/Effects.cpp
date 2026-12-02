@@ -201,12 +201,15 @@ void bind_effects(ScriptHost::Impl& host) {
     entity["effect_playing"] = [](const LuaEntity& e) { return particles(e, "effect_playing").playing; };
 
     sol::table scene = host.lua["scene"];
+    // The mean wind as a velocity (Phase 6c); the wind.* module (Phase 9c) has the rest.
     scene["set_wind"] = [&host](const glm::vec3& wind) {
         if (host.context.wind == nullptr) throw sol::error("scene.set_wind is not available here");
         if (!std::isfinite(wind.x + wind.y + wind.z)) throw sol::error("scene.set_wind(v): v must be finite");
-        *host.context.wind = wind;
+        wind::set_from_velocity(*host.context.wind, wind);
     };
-    scene["wind"] = [&host] { return host.context.wind != nullptr ? *host.context.wind : glm::vec3(0.0f); };
+    scene["wind"] = [&host] {
+        return host.context.wind != nullptr ? wind::mean_velocity(*host.context.wind) : glm::vec3(0.0f);
+    };
 }
 
 }  // namespace engine::bindings
