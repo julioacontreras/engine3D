@@ -96,7 +96,11 @@
               "dirt"
             ],
             "cluster": 0.8,
-            "cluster_size": 180
+            "cluster_size": 180,
+            "collider": {
+              "radius": 0.3,
+              "height": 6
+            }
           },
           {
             "name": "broadleaf",
@@ -118,7 +122,11 @@
               "grass"
             ],
             "cluster": 1.0,
-            "cluster_size": 110
+            "cluster_size": 110,
+            "collider": {
+              "radius": 0.32,
+              "height": 4.4
+            }
           },
           {
             "name": "ferns",
@@ -170,6 +178,10 @@
             "sway": 0,
             "impostor": {
               "distance": 70
+            },
+            "collider": {
+              "radius": 0.55,
+              "height": 1.1
             }
           }
         ]

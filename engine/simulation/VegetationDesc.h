@@ -68,6 +68,15 @@ struct ImpostorDesc {
     friend bool operator==(const ImpostorDesc&, const ImpostorDesc&) = default;
 };
 
+// A solid trunk (or core) per instance: an upright capsule in model units (times the
+// instance's scale), standing on the instance's origin. Characters and bodies collide with
+// it; leaves and branches stay passable. radius 0 = no collider (grass, ferns).
+struct TrunkCollider {
+    float radius = 0.0f;  // model units
+    float height = 0.0f;  // model units, caps included; 0 = 8 times the radius
+    friend bool operator==(const TrunkCollider&, const TrunkCollider&) = default;
+};
+
 struct ModelLayer {
     std::string name;                // for logs and Lua
     std::string model;               // glTF path in the game folder
@@ -87,6 +96,7 @@ struct ModelLayer {
     float max_distance = 0.0f;       // metres beyond which instances are not drawn; 0 = no limit
     float lod_bias = 0.0f;           // added to the game's lod_bias for this layer
     ImpostorDesc impostor;
+    TrunkCollider collider;          // physics (none by default)
     std::uint32_t seed = 0;          // mixed with the vegetation seed
     friend bool operator==(const ModelLayer&, const ModelLayer&) = default;
 };

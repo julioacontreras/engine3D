@@ -155,6 +155,15 @@ CookedShapeRef cook_convex_hull(std::span<const glm::vec3> points, std::string& 
 // within `max_error` metres. Static bodies only.
 CookedShapeRef cook_heightfield(std::span<const float> heights, std::uint32_t samples, float spacing, float max_error,
                                 std::string& error);
+// Upright capsules in one static compound (trunks of scattered vegetation, Phase 9c):
+// `base` is each capsule's bottom point relative to the shape's origin, `radius` and
+// `height` (total, caps included) its size. Static bodies only. Null + `error` if empty.
+struct CapsulePlacement {
+    glm::vec3 base{0.0f};
+    float radius = 0.3f;
+    float height = 2.0f;
+};
+CookedShapeRef cook_capsule_compound(std::span<const CapsulePlacement> capsules, std::string& error);
 // Triangles of the cooked shape (0 for a convex hull).
 std::uint32_t cooked_triangle_count(const CookedShape& shape);
 // Whether a body (of any world) still uses the shape.

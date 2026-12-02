@@ -1,5 +1,6 @@
 #include "physics/JoltCommon.h"
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <format>
@@ -16,6 +17,7 @@
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/ScaledShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/RegisterTypes.h>
 
 #include "core/Log.h"
@@ -214,6 +216,30 @@ CookedShapeRef cook_heightfield(std::span<const float> heights, std::uint32_t sa
     auto out = std::make_shared<CookedShape>();
     out->shape = r.Get();
     out->triangles = 2u * (samples - 1) * (samples - 1);
+    return out;
+}
+
+CookedShapeRef cook_capsule_compound(std::span<const CapsulePlacement> capsules, std::string& error) {
+    jolt::ensure_initialized();
+    if (capsules.empty()) {
+        error = "a capsule compound needs at least one capsule";
+        return nullptr;
+    }
+    JPH::StaticCompoundShapeSettings settings;
+    for (const CapsulePlacement& c : capsules) {
+        const float radius = std::max(c.radius, 0.01f);
+        const float half_height = std::max(c.height * 0.5f - radius, 0.001f);  // cylinder part
+        // Shape settings are reference counted: the compound's settings own them.
+        settings.AddShape(jolt::to_jolt(c.base + glm::vec3(0.0f, half_height + radius, 0.0f)), JPH::Quat::sIdentity(),
+                          new JPH::CapsuleShapeSettings(half_height, radius));
+    }
+    auto r = settings.Create();
+    if (r.HasError()) {
+        error = std::format("capsule compound: {}", r.GetError().c_str());
+        return nullptr;
+    }
+    auto out = std::make_shared<CookedShape>();
+    out->shape = r.Get();
     return out;
 }
 

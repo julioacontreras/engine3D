@@ -1,6 +1,9 @@
 #include "runtime/SceneVegetation.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <unordered_map>
 #include <thread>
 
 #include "core/JobSystem.h"
@@ -32,8 +35,47 @@ void SceneVegetation::run(Build& b) {
         b.total += r.instances.size();
         b.instances[i] = std::make_shared<const std::vector<vegetation::Instance>>(std::move(r.instances));
     }
+    build_colliders(b);
     b.build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     b.done.store(true, std::memory_order_release);
+}
+
+void SceneVegetation::build_colliders(Build& b) {
+    // Bucket every trunk by tile, then cook one compound per tile (Jolt keeps a bounding
+    // volume tree per compound, so a tile far from everything costs the broad phase one box).
+    std::unordered_map<std::uint64_t, std::vector<CapsulePlacement>> tiles;
+    for (std::size_t i = 0; i < b.layers.size(); ++i) {
+        const vegetation::TrunkCollider& c = b.layers[i].collider;
+        if (!(c.radius > 0.0f) || !b.instances[i]) continue;
+        const float height = c.height > 0.0f ? c.height : 8.0f * c.radius;
+        for (const vegetation::Instance& in : *b.instances[i]) {
+            const auto tx = static_cast<std::int32_t>(std::floor(in.position.x / kColliderTile));
+            const auto tz = static_cast<std::int32_t>(std::floor(in.position.z / kColliderTile));
+            const std::uint64_t key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(tx)) << 32) |
+                                      static_cast<std::uint32_t>(tz);
+            tiles[key].push_back({in.position, c.radius * in.scale, height * in.scale});
+        }
+    }
+    b.colliders.reserve(tiles.size());
+    for (auto& [key, capsules] : tiles) {
+        (void)key;
+        // Local coordinates around the tile's lowest trunk base keep the floats small.
+        glm::vec3 origin = capsules.front().base;
+        for (const CapsulePlacement& c : capsules) origin = glm::min(origin, c.base);
+        for (CapsulePlacement& c : capsules) c.base -= origin;
+        std::string error;
+        CookedShapeRef shape = cook_capsule_compound(capsules, error);
+        if (!shape) {
+            ENGINE_LOG_ERROR("Vegetation colliders: {}", error);
+            continue;
+        }
+        b.collider_capsules += capsules.size();
+        b.colliders.push_back({origin, std::move(shape)});
+    }
+    // Same order every run (the map's order is not): physics results depend on body order.
+    std::sort(b.colliders.begin(), b.colliders.end(), [](const Build::ColliderTile& x, const Build::ColliderTile& y) {
+        return x.origin.x != y.origin.x ? x.origin.x < y.origin.x : x.origin.z < y.origin.z;
+    });
 }
 
 bool SceneVegetation::prepare(const Scene& scene, std::shared_ptr<const terrain::TerrainHeightfield> heights,
@@ -62,8 +104,8 @@ bool SceneVegetation::prepare(const Scene& scene, std::shared_ptr<const terrain:
         if (!b->done.load(std::memory_order_acquire)) return false;
         if (!b->logged) {
             b->logged = true;
-            ENGINE_LOG_INFO("Vegetation: {} layers, {} instances scattered in {:.0f} ms", b->layers.size(), b->total,
-                            b->build_ms);
+            ENGINE_LOG_INFO("Vegetation: {} layers, {} instances scattered in {:.0f} ms; {} trunk colliders in {} tiles",
+                            b->layers.size(), b->total, b->build_ms, b->collider_capsules, b->colliders.size());
             for (std::size_t i = 0; i < b->layers.size(); ++i) {
                 ENGINE_LOG_INFO("  layer \"{}\" ({}): {} instances", b->layers[i].name, b->layers[i].model,
                                 b->instances[i] ? b->instances[i]->size() : 0u);

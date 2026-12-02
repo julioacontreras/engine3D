@@ -32,7 +32,7 @@ TEST_CASE("wind and vegetation components: every key is read and saved back", "[
               { "name": "pines", "model": "assets/pine.gltf", "density": 0.004, "spacing": 6, "scale": [0.7, 1.4],
                 "slope": [0, 32], "height": [50, 600], "on": ["grass"], "water_margin": 3, "cluster": 0.8,
                 "cluster_size": 200, "align": 0.2, "sink": 0.3, "sway": 1.2, "casts_shadows": false,
-                "max_distance": 900, "lod_bias": 0.5, "seed": 4,
+                "max_distance": 900, "lod_bias": 0.5, "seed": 4, "collider": { "radius": 0.3, "height": 6 },
                 "impostor": { "distance": 150, "frames": 12, "resolution": 256, "hemisphere": false } },
               { "model": "assets/rocks/boulder.gltf", "density": 0.001, "scale": 2, "impostor": false }
             ] } }
@@ -74,10 +74,13 @@ TEST_CASE("wind and vegetation components: every key is read and saved back", "[
     CHECK(p.impostor.frames == 12);
     CHECK(p.impostor.resolution == 256);
     CHECK_FALSE(p.impostor.hemisphere);
+    CHECK(p.collider.radius == 0.3f);
+    CHECK(p.collider.height == 6.0f);
     const vegetation::ModelLayer& b = v->desc.layers[1];
     CHECK(b.name == "boulder");  // from the file name
     CHECK(b.scale == glm::vec2(2.0f));
     CHECK_FALSE(b.impostor.enabled);
+    CHECK(b.collider.radius == 0.0f);  // no collider unless asked
 
     const std::string saved = serialize_scene(*r.scene);
     const SceneLoadResult again = parse_scene(saved, "scenes/v.json");

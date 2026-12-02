@@ -216,6 +216,26 @@ bool ScenePhysics::add_terrain(entt::entity e, const CookedShapeRef& shape, cons
     return true;
 }
 
+bool ScenePhysics::add_static_shape(entt::entity e, const CookedShapeRef& shape, const glm::vec3& origin,
+                                    float friction) {
+    if (scene_ == nullptr || !scene_->valid(e) || !shape) return false;
+    BodyDesc d;
+    d.type = RigidBodyType::Static;
+    d.position = origin;
+    d.user_data = static_cast<std::uint64_t>(entt::to_integral(e));
+    d.material = {friction, 0.0f};
+    d.layer = kLayerStatic;
+    d.shape.type = ShapeType::Cooked;
+    d.shape.cooked = shape;
+    std::string error;
+    if (!world_.create_body(d, error).valid()) {
+        ++errors_;
+        ENGINE_LOG_ERROR("Physics: entity \"{}\": static shape: {}", scene_->id_of(e), error);
+        return false;
+    }
+    return true;
+}
+
 void ScenePhysics::add_entity(entt::entity e) {
     if (scene_ != nullptr && scene_->valid(e)) create(e);
 }

@@ -189,6 +189,13 @@ void GameSession::start_physics() {
             const Terrain& tc = scene_->registry().get<const Terrain>(owner);
             physics_->add_terrain(owner, t->shape_ref, SceneTerrain::origin_of(*scene_, owner, t->heights->size),
                                   tc.friction);
+            // Vegetation trunks (cooked with the scatter): owned by the terrain entity.
+            if (const SceneVegetation::Build* v = vegetation_.active(); v != nullptr && !v->colliders.empty()) {
+                for (const SceneVegetation::Build::ColliderTile& tile : v->colliders) {
+                    physics_->add_static_shape(owner, tile.shape, tile.origin, tc.friction);
+                }
+                physics_->optimize();
+            }
         }
     }
     collision_meshes_.collect_unused();  // shapes only the previous scene used
