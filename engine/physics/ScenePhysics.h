@@ -104,6 +104,12 @@ public:
     // A static terrain body for entity `e` (its `terrain` component): `shape` from
     // cook_heightfield, local (0, 0, 0) at `origin`. Layer "static"; raycasts report `e`.
     bool add_terrain(entt::entity e, const CookedShapeRef& shape, const glm::vec3& origin, float friction);
+    // Extra static geometry owned by entity `e` (vegetation trunks, Phase 9c): a static body
+    // per call, `shape` placed at `origin`, with no PhysicsBody component (the entity keeps
+    // its own collider, if any). Layer "static"; raycasts and contacts report `e`. The bodies
+    // live until the world shuts down. Call optimize() after adding many.
+    bool add_static_shape(entt::entity e, const CookedShapeRef& shape, const glm::vec3& origin, float friction);
+    void optimize() { world_.optimize_broad_phase(); }
     void remove_entity(entt::entity e);
 
     void fixed_step(float dt);

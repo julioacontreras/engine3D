@@ -619,10 +619,22 @@ void read_impostor(const Value& v, std::string_view path, Diagnostics& diag, veg
                });
 }
 
+void read_trunk_collider(const Value& v, std::string_view path, Diagnostics& diag, vegetation::TrunkCollider& c) {
+    if (v.is_boolean() && !v.get<bool>()) {
+        c = {};
+        return;
+    }
+    if (!expect_object(v, path, diag)) return;
+    each_field(v, path, {"radius", "height"}, diag, [&](const std::string& key, const Value& f, const std::string& p) {
+        if (key == "radius") read_number(f, p, diag, c.radius, 0.0f, 1000.0f, " of model units (0 = no collider)");
+        if (key == "height") read_number(f, p, diag, c.height, 0.0f, 10000.0f, " of model units (0 = 8 x radius)");
+    });
+}
+
 void read_model_layer(const Value& v, std::string_view path, Diagnostics& diag, vegetation::ModelLayer& l) {
     each_field(v, path,
                {"name", "model", "density", "spacing", "scale", "slope", "height", "on", "water_margin", "cluster",
-                "cluster_size", "align", "sink", "sway", "casts_shadows", "max_distance", "lod_bias", "impostor", "seed"},
+                "cluster_size", "align", "sink", "sway", "casts_shadows", "max_distance", "lod_bias", "impostor", "collider", "seed"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "name") read_string(f, p, diag, l.name, "pines");
                    if (key == "model") read_game_path(f, p, diag, l.model, "assets/trees/pine.gltf");
@@ -649,6 +661,7 @@ void read_model_layer(const Value& v, std::string_view path, Diagnostics& diag, 
                    if (key == "max_distance") read_number(f, p, diag, l.max_distance, 0.0f, 100000.0f, " of metres (0 = no limit)");
                    if (key == "lod_bias") read_number(f, p, diag, l.lod_bias, -4.0f, 4.0f, "");
                    if (key == "impostor") read_impostor(f, p, diag, l.impostor);
+                   if (key == "collider") read_trunk_collider(f, p, diag, l.collider);
                    if (key == "seed") read_uint(f, p, diag, l.seed, 0u, 0xFFFFFFFFu);
                });
 }
@@ -1318,6 +1331,12 @@ Value write_vegetation(const vegetation::VegetationDesc& v) {
             if (l.max_distance != ld.max_distance) lj["max_distance"] = json::tidy(l.max_distance);
             if (l.lod_bias != ld.lod_bias) lj["lod_bias"] = json::tidy(l.lod_bias);
             if (l.seed != ld.seed) lj["seed"] = l.seed;
+            if (l.collider.radius > 0.0f) {
+                Value cj = Value::object();
+                cj["radius"] = json::tidy(l.collider.radius);
+                if (l.collider.height > 0.0f) cj["height"] = json::tidy(l.collider.height);
+                lj["collider"] = std::move(cj);
+            }
             const vegetation::ImpostorDesc& im = l.impostor;
             const vegetation::ImpostorDesc imd;
             if (!im.enabled) {

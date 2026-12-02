@@ -18,6 +18,7 @@
 #include <memory>
 #include <vector>
 
+#include "physics/PhysicsTypes.h"
 #include "simulation/TerrainDesc.h"
 #include "simulation/VegetationDesc.h"
 #include "simulation/VegetationScatter.h"
@@ -29,6 +30,7 @@ class Scene;
 
 class SceneVegetation {
 public:
+    static constexpr float kColliderTile = 128.0f;  // metres
     struct Build {
         // Inputs (the key).
         std::vector<vegetation::ModelLayer> layers;
@@ -43,6 +45,14 @@ public:
         std::atomic<bool> done{false};
         std::vector<std::shared_ptr<const std::vector<vegetation::Instance>>> instances;  // per layer
         std::uint64_t total = 0;
+        // Trunk colliders of the layers that have one: upright capsules grouped by square
+        // tiles of kColliderTile metres, one static compound shape per tile placed at `origin`.
+        struct ColliderTile {
+            glm::vec3 origin{0.0f};
+            CookedShapeRef shape;
+        };
+        std::vector<ColliderTile> colliders;
+        std::uint64_t collider_capsules = 0;
         double build_ms = 0.0;
         bool logged = false;
     };
@@ -66,6 +76,7 @@ public:
 
 private:
     static void run(Build& b);
+    static void build_colliders(Build& b);
 
     std::shared_ptr<Build> active_;
     std::shared_ptr<Build> prepared_;
