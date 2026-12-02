@@ -40,6 +40,7 @@ add_library(engine STATIC
     rendering/ParticleSystem.cpp
     rendering/ParticleSystemFrame.cpp
     rendering/RenderGraph.cpp
+    rendering/OceanRenderer.cpp
     rendering/Renderer.cpp
     rendering/RendererAtmosphere.cpp
     rendering/RendererDraws.cpp
@@ -59,6 +60,8 @@ add_library(engine STATIC
     scene/Scene.cpp
     scene/SceneJson.cpp
     scene/SceneSerializer.cpp
+    simulation/OceanSpectrum.cpp
+    simulation/OceanWaves.cpp
     simulation/TerrainHeightfield.cpp
     simulation/TerrainNoise.cpp
     scripting/ScriptHost.cpp
@@ -71,6 +74,7 @@ add_library(engine STATIC
     scripting/bindings/Log.cpp
     scripting/bindings/Math.cpp
     scripting/bindings/Messages.cpp
+    scripting/bindings/Ocean.cpp
     scripting/bindings/Physics.cpp
     scripting/bindings/Random.cpp
     scripting/bindings/Scene.cpp
@@ -232,6 +236,10 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/ibl_equirect.slang
     rendering/shaders/ibl_sky_capture.slang
     rendering/shaders/imgui.slang
+    rendering/shaders/ocean.slang
+    rendering/shaders/ocean_copy.slang
+    rendering/shaders/ocean_simulate.slang
+    rendering/shaders/ocean_textures.slang
     rendering/shaders/particle_render.slang
     rendering/shaders/particle_sim.slang
     rendering/shaders/particle_textures.slang
@@ -264,6 +272,8 @@ set(ENGINE_SHADER_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/fog_apply.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/instancing.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ocean_common.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ocean_spectrum.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/particle_common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/pbr_lighting.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ssao_common.slang

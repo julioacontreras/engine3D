@@ -42,6 +42,12 @@ struct TerrainShape {
     // Mountains along the edges: the fraction of the size, from each edge, over which the
     // ground rises into a rim (0 = none, up to 0.4), so the world's edge is a ridge, not a cliff.
     float border = 0.0f;
+    // Island (Phase 9b): the fraction of the half size, from the edges inward, over which the
+    // ground sinks to the terrain's base (0 = none, up to 1), so the terrain ends under the sea
+    // instead of at a cliff. The inside keeps at least 20% of `height` (no inland ground near
+    // the base, which a sea plane would flood): place the entity about 10% of `height` below
+    // the sea level and the coast follows the falloff. Not combined with `border`.
+    float island = 0.0f;
     // A 16-bit grayscale PNG (or .r16 raw) in the game folder, resampled to the grid; empty
     // = procedural. Black = 0, white = `height`.
     std::string heightmap;
@@ -64,6 +70,10 @@ struct TerrainMaterial {
     float rock_blend = 8.0f;     // degrees of transition around rock_slope
     float dirt_amount = 0.35f;   // patches of dirt in the grass (0..1)
     float texture_scale = 1.0f;  // multiplies the size of the texture repeat (0.25..4)
+    // Beach (Phase 9b): below this height (metres above the terrain's base, wobbling by about a
+    // metre) the ground is the dirt layer (sand and pebbles: use dirt_tint), also under water.
+    // 0 = no beach.
+    float beach_height = 0.0f;
     glm::vec3 grass_tint{1.0f};  // linear multipliers of each layer's color
     glm::vec3 dirt_tint{1.0f};
     glm::vec3 rock_tint{1.0f};

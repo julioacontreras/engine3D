@@ -39,7 +39,8 @@ Renderer::GraphKey Renderer::graph_key() const {
     k.fog = settings_.fog && settings_.fog_density > 0.0f;
     // SSR reflects last frame's resolved image: needs TAA or the upscaler.
     k.terrain = terrain_.active();
-    k.ssr = settings_.ssr && aa_mode_ != AaMode::Off && (!models_.empty() || k.terrain);
+    k.ocean = ocean_.active();
+    k.ssr = settings_.ssr && aa_mode_ != AaMode::Off && (!models_.empty() || k.terrain || k.ocean);
     k.gpu_cull = settings_.gpu_culling && !models_.empty();
     k.occlusion = k.gpu_cull && settings_.occlusion_culling;
     k.contact = settings_.contact_shadows && settings_.shadows && (!models_.empty() || k.terrain);
@@ -177,6 +178,15 @@ bool Renderer::build_frame_graph() {
         particle_copy = g.create_texture("Scene color copy (distortion)",
                                          texture_2d(render_width_, render_height_, hdr_format_, U::RenderTarget | U::Sampled));
     }
+    // Ocean: half-resolution copy of the opaque scene's color and view depth (refraction).
+    Id ocean_color = RenderGraph::kInvalid, ocean_depth = RenderGraph::kInvalid;
+    if (key.ocean) {
+        const std::uint32_t w = std::max(render_width_ / 2, 1u), h = std::max(render_height_ / 2, 1u);
+        ocean_color = g.create_texture("Ocean refraction color", texture_2d(w, h, OceanRenderer::kRefractionColorFormat,
+                                                                            U::RenderTarget | U::Sampled));
+        ocean_depth = g.create_texture("Ocean refraction depth", texture_2d(w, h, OceanRenderer::kRefractionDepthFormat,
+                                                                            U::RenderTarget | U::Sampled));
+    }
     Id sky_view = RenderGraph::kInvalid;
     if (key.atmosphere) {
         rhi::TextureDesc d = texture_2d(Atmosphere::kSkyViewWidth, Atmosphere::kSkyViewHeight, rhi::Format::RGBA16Float,
@@ -198,6 +208,12 @@ bool Renderer::build_frame_graph() {
         // Frustum and cascade culling of this frame's LOD nodes (writes the terrain's indirect
         // arguments and visible lists: side effect).
         g.add_pass("Terrain culling", [this](rhi::CommandList& cmd) { terrain_.record_cull(cmd, kTimingTerrainCull); },
+                   true);
+    }
+    if (key.ocean) {
+        // Waves of this frame: FFT (or Gerstner), foam, mips (writes the ocean's own textures,
+        // which it transitions itself: side effect).
+        g.add_pass("Ocean simulation", [this](rhi::CommandList& cmd) { ocean_.record_simulation(cmd, kTimingOceanSim); },
                    true);
     }
     for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
@@ -286,6 +302,30 @@ bool Renderer::build_frame_graph() {
             g.read(p, ssao_depth, S::ShaderRead);
         }
         if (key.contact) g.read(p, contact, S::ShaderRead);
+        if (key.ssr) {
+            g.write(p, ssr_normals, S::RenderTarget);
+            g.write(p, ssr_reflection, S::RenderTarget);
+        }
+    }
+    if (key.ocean) {
+        // After the opaque scene (its color and depth are what the water refracts), before SSR
+        // (the water writes depth and SSR inputs, so reflections and their Hi-Z include it).
+        P p = g.add_pass("Ocean refraction source", [this](rhi::CommandList& cmd) {
+            ocean_.record_refraction(cmd, frame_alloc_, hdr_color_, depth_, ocean_refraction_color_,
+                                     ocean_refraction_depth_, linear_clamp_);
+        });
+        g.read(p, hdr, S::ShaderRead);
+        g.read(p, depth, S::ShaderRead);
+        g.write(p, ocean_color, S::RenderTarget);
+        g.write(p, ocean_depth, S::RenderTarget);
+        p = g.add_pass("Ocean", [this](rhi::CommandList& cmd) { record_ocean(cmd); });
+        g.write(p, hdr, S::RenderTarget);  // blends onto (loads) the scene
+        g.write(p, motion, S::RenderTarget);
+        g.write(p, depth, S::DepthWrite);
+        g.read(p, ocean_color, S::ShaderRead);
+        g.read(p, ocean_depth, S::ShaderRead);
+        g.read(p, shadow, S::ShaderRead);
+        if (key.fog) g.read(p, fog_integrated, S::ShaderRead);
         if (key.ssr) {
             g.write(p, ssr_normals, S::RenderTarget);
             g.write(p, ssr_reflection, S::RenderTarget);
@@ -422,6 +462,8 @@ bool Renderer::build_frame_graph() {
     contact_shadows_ = key.contact ? g.texture(contact) : rhi::TextureHandle{};
     particle_copy_ = key.particle_distortion ? g.texture(particle_copy) : rhi::TextureHandle{};
     particle_reactive_ = key.particles ? g.texture(particle_reactive) : rhi::TextureHandle{};
+    ocean_refraction_color_ = key.ocean ? g.texture(ocean_color) : rhi::TextureHandle{};
+    ocean_refraction_depth_ = key.ocean ? g.texture(ocean_depth) : rhi::TextureHandle{};
     if (key.particle_occlusion) g.bind(rg_particle_occlusion_, particles_.occlusion_map());
     ssao_depth_ = key.ssao ? g.texture(ssao_depth) : rhi::TextureHandle{};
     ssao_raw_ = key.ssao ? g.texture(ssao_raw) : rhi::TextureHandle{};
@@ -626,11 +668,46 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
     cmd.draw(3);
     cmd.pop_debug_group();
 
-    if (models_.empty() && !graph_built_.terrain && triangle_buffer_.valid() && !ssr_targets) {
+    if (models_.empty() && !graph_built_.terrain && !graph_built_.ocean && triangle_buffer_.valid() && !ssr_targets) {
         cmd.set_pipeline(triangle_pipeline_);
         cmd.set_vertex_buffer(0, triangle_buffer_);
         cmd.draw(3);
     }
+    cmd.end_render_pass();
+}
+
+void Renderer::record_ocean(rhi::CommandList& cmd) {
+    if (!ocean_.active() || (ocean_.visible_nodes() == 0 && !ocean_.camera_underwater())) return;
+    ENGINE_PROFILE_SCOPE("Record ocean");
+    rhi::RenderPassDesc pass;
+    pass.label = "Ocean";
+    pass.timing_slot = kTimingOcean;
+    pass.color_count = 2;
+    pass.colors[0] = {hdr_color_, rhi::LoadOp::Load, rhi::StoreOp::Store, {}};
+    pass.colors[1] = {motion_, rhi::LoadOp::Load, rhi::StoreOp::Store, {}};
+    const bool ssr_targets = graph_built_.ssr;
+    if (ssr_targets) {
+        pass.color_count = 4;
+        pass.colors[2] = {ssr_normals_, rhi::LoadOp::Load, rhi::StoreOp::Store, {}};
+        pass.colors[3] = {ssr_reflection_, rhi::LoadOp::Load, rhi::StoreOp::Store, {}};
+    }
+    pass.depth = {depth_, rhi::LoadOp::Load, rhi::StoreOp::Store, 0.0f};
+    cmd.begin_render_pass(pass);
+    const Environment& env = lighting_environment();
+    const bool ssao = graph_built_.ssao && ssao_params_;
+    OceanRenderer::LightingBindings lb;
+    lb.irradiance = env.irradiance_cube();
+    lb.prefiltered = env.prefiltered_cube();
+    lb.brdf_lut = env.brdf_lut();
+    lb.shadow_map = shadow_map_;
+    lb.ssao = ssao ? ssao_blurred_ : white_linear_;
+    lb.ssao_depth = ssao ? ssao_depth_ : white_linear_;
+    lb.fog = fog_volume_texture();
+    lb.contact = graph_built_.contact && contact_shadows_.valid() ? contact_shadows_ : white_linear_;
+    lb.linear_clamp = linear_clamp_;
+    lb.shadow = shadow_sampler_;
+    lb.data = data_sampler_;
+    ocean_.record_draw(cmd, frame_alloc_, lb, ocean_refraction_color_, ocean_refraction_depth_, ssr_targets);
     cmd.end_render_pass();
 }
 

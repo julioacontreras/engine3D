@@ -67,6 +67,37 @@ report it). Jolt splits each cell along the diagonal (i, j)-(i+1, j+1), as the C
 ground agree (test: `tests/runtime/TerrainSessionTests.cpp`, rays within 3 cm of `terrain.height`,
 a character standing on it). The body never follows its entity's transform (`PhysicsBody::fixed`).
 
+## Water: buoyancy and swimming (Phase 9b)
+
+`ScenePhysics::set_water(query)` gives the scene a water surface: `query(x, z)` returns the world
+height of the water there and the water's velocity (`WaterSample`). The session sets it to the
+ocean's CPU waves (`simulation/OceanWaves.h`, evaluated at the start of each fixed step) when the
+scene has an `ocean`; physics knows nothing about oceans. Each fixed step, before the world steps
+(`apply_water`):
+
+- **Buoyancy** (dynamic bodies with a `Buoyancy` component). The shape's local bounds
+  (`PhysicsWorld::shape_info`: Jolt's `GetLocalBounds`, around the centre of mass) are split into
+  `samples`^3 cells, each carrying `volume / samples^3` of the body's volume (the shape's
+  `GetVolume`, or the component's `volume`). A cell's submerged share is
+  `clamp((water - (y - h)) / 2h)` with `h` its world-space half height (rotated cells span more
+  vertically). Each cell pushes up with `water_density x g x volume x share` at the middle of its
+  submerged part and drags with `water_density x volume x share x drag x (point velocity - water
+  velocity)`; a torque `-angular_drag x share x mass x |extent|^2 / 12 x angular velocity` damps
+  spin. A level box's buoyancy is then exactly linear in its draft, so it settles where its weight
+  balances (tests: a 1 m box of 500 kg in fresh water floats with its centre at the waterline, a
+  2 x 0.5 x 2 m plank of 500 kg 12.5 cm deep and rights itself from a tilt, a 1500 kg box sinks;
+  a cube of density 0.25 really floats tilted: cubes between about 0.21 and 0.79 are unstable flat).
+  Bodies are carried by the water's velocity (the waves' orbital motion).
+- **Swimming** (characters). A character's feet deeper than 65% of its height below the surface
+  rise toward that depth (vertical speed eased toward `min(3 x depth, 1.5)` m/s plus the water's,
+  and the step's gravity cancelled), so it floats with its head out and can swim to shore; in
+  shallower water it walks on the ground. It never stands on the water (no collider). Walking speed
+  is unchanged in water (a game can slow it from its script: `ocean.height` tells whether it swims).
+  The motion is the same at 60 and 120 frames per second (it happens in the fixed steps).
+
+Cost: a few hundred nanoseconds per sample cell (one CPU wave query each); the waves are
+evaluated once per step when anything floats (about 0.4 ms, `OceanWaves`).
+
 ## Physics view (U)
 
 `PhysicsWorld::collect_debug_lines` / `ScenePhysics::collect_debug_lines` fill a

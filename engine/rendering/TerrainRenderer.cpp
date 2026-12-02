@@ -315,7 +315,7 @@ void TerrainRenderer::record_upload(UploadQueue& queue, double gpu_ms) {
         GenParamsGpu g{};
         g.shape0 = glm::vec4(np.inv_feature, np.lacunarity, np.gain, np.ridges);
         g.shape1 = glm::vec4(np.warp, np.erosion, np.valley_shape, np.height);
-        g.grid = glm::vec4(staged_.data->spacing, np.size, np.border, 0.0f);
+        g.grid = glm::vec4(staged_.data->spacing, np.size, np.border, np.island);
         g.counts = glm::uvec4(np.octaves, np.ridge_octaves, np.seed, n);
         g.band = glm::uvec4(next_row_, rows, 0u, 0u);
         std::memcpy(params.data, &g, sizeof(g));
@@ -474,7 +474,7 @@ void TerrainRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
     const float rock = glm::radians(std::clamp(m.rock_slope, 5.0f, 85.0f));
     const float rock_blend = std::sin(rock) * glm::radians(std::clamp(m.rock_blend, 0.5f, 30.0f)) * 0.5f;
     u.material0 = glm::vec4(m.snow_height * height, std::max(m.snow_blend * height, 0.5f), std::cos(rock), rock_blend);
-    u.material1 = glm::vec4(std::clamp(m.dirt_amount, 0.0f, 1.0f), h.min_height, h.max_height, 0.0f);
+    u.material1 = glm::vec4(std::clamp(m.dirt_amount, 0.0f, 1.0f), h.min_height, h.max_height, std::max(m.beach_height, 0.0f));
     u.grass = glm::vec4(m.grass_tint, 0.0f);
     u.dirt = glm::vec4(m.dirt_tint, 0.0f);
     u.rock = glm::vec4(m.rock_tint, 0.0f);

@@ -21,6 +21,7 @@ add_executable(engine_tests
     core/LogTests.cpp
     core/TimeTests.cpp
     ecs/TransformTests.cpp
+    physics/BuoyancyTests.cpp
     physics/PhysicsWorldTests.cpp
     platform/InputTests.cpp
     rendering/AtmosphereTests.cpp
@@ -35,7 +36,9 @@ add_executable(engine_tests
     runtime/AnimationSessionTests.cpp
     runtime/EffectsSessionTests.cpp
     runtime/GameSessionTests.cpp
+    runtime/OceanSessionTests.cpp
     runtime/TerrainSessionTests.cpp
+    scene/OceanComponentTests.cpp
     scene/ParticlesComponentTests.cpp
     scene/PhysicsComponentTests.cpp
     scene/SceneSerializerTests.cpp
@@ -44,6 +47,8 @@ add_executable(engine_tests
     scripting/PhysicsScriptTests.cpp
     scripting/ScriptApiTests.cpp
     scripting/ScriptHostTests.cpp
+    simulation/OceanGpuTests.cpp
+    simulation/OceanTests.cpp
     simulation/TerrainGpuTests.cpp
     simulation/TerrainTests.cpp
 )

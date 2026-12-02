@@ -21,6 +21,7 @@
 #include "animation/AnimationInstance.h"
 #include "assets/AssetHandle.h"
 #include "ecs/PropertyValue.h"
+#include "simulation/OceanDesc.h"
 #include "simulation/TerrainDesc.h"
 
 #include <entt/entity/entity.hpp>
@@ -337,6 +338,30 @@ struct Terrain {
     terrain::TerrainDesc desc;
     bool collider = true;    // a static height-field body (characters walk on it)
     float friction = 0.8f;
+};
+
+// ---- Ocean (Phase 9b; docs/scene-format.md "ocean" and "buoyancy") ------------------------
+
+// An endless sea at the entity's height (its x, z, rotation and scale are ignored): wind-driven
+// waves simulated on the GPU, the same long waves on the CPU for buoyancy and Lua
+// (ocean.height). One per scene. The wind can be changed at run time (ocean.set_wind); the
+// rest applies when the scene loads (a hot reload applies it at once).
+struct Ocean {
+    ocean::OceanDesc desc;
+};
+
+// Makes a dynamic rigid body float on the ocean. The body's volume (its collider's, or
+// `volume`) is split into a grid of `samples` x `samples` x `samples` cells; each cell that is
+// under the surface pushes up with the weight of the water it displaces and drags against the
+// water's motion. A body lighter than the water it can displace floats, at the draft where
+// they balance (a box of half the water's density floats half under). Without an ocean in the
+// scene it does nothing.
+struct Buoyancy {
+    float water_density = 1025.0f;  // kg/m^3 (sea water)
+    float volume = 0.0f;            // m^3; 0 = the collider's volume
+    float drag = 1.0f;              // 1/s: linear drag against the water, per submerged share
+    float angular_drag = 1.0f;      // 1/s: damping of spin while submerged
+    std::uint32_t samples = 2;      // sample cells per axis (1..4)
 };
 
 // Tag: destroyed at the end of the frame (Scene::destroy is deferred).

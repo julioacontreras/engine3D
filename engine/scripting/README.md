@@ -8,7 +8,7 @@ Gameplay scripting in Lua 5.4, with sol2 bindings. The Lua and sol2 types stay i
 | `ScriptHost.h/.cpp` | One sandboxed Lua state per scene: lifecycle, error policy, `require`, hot reload. |
 | `ScriptHostImpl.h` | Internal state that the binding files share (sol2 types). |
 | `bindings/Bindings.h` | Internal: the `bind_*` functions, `LuaEntity`, and the conversions between Lua values and `PropertyValue`. |
-| `bindings/<Area>.cpp` | One file for each API area: `Log`, `Math`, `Time`, `Input`, `Entity`, `Components` (components and tags), `Scene`, `Messages` (`entity:script()`, `scene.send`), `Timer`, `Random`, `Hud`, `Physics` (`physics.*`, entity physics methods), `Effects` (`effects.*`, entity effect methods, `scene.set_wind`), `Animation` (entity animation methods), `Terrain` (`terrain.*`). |
+| `bindings/<Area>.cpp` | One file for each API area: `Log`, `Math`, `Time`, `Input`, `Entity`, `Components` (components and tags), `Scene`, `Messages` (`entity:script()`, `scene.send`), `Timer`, `Random`, `Hud`, `Physics` (`physics.*`, entity physics methods), `Effects` (`effects.*`, entity effect methods, `scene.set_wind`), `Animation` (entity animation methods), `Terrain` (`terrain.*`), `Ocean` (`ocean.*`). |
 
 The `GameSession` (`engine/runtime/`) owns the host. A new host is created for each scene.
 
@@ -94,6 +94,7 @@ pitch about X (positive looks up). Time is in seconds.
 | `physics` | `raycast`, `sphere_cast`, `gravity`, `set_gravity`, `layers`; entity methods for velocity, forces and characters |
 | `effects` | `spawn`; entity methods `play`, `stop`, `emit`, `set_effect_rate`, `set_effect_tint`, `set_effect_intensity`, `effect_playing`; `scene.set_wind` |
 | `terrain` | `exists`, `height`, `normal`, `contains`, `size`, `center` |
+| `ocean` | `exists`, `height`, `normal`, `velocity`, `sea_level`, `wind`, `set_wind`, `set_waves` |
 | animation | entity methods `play_animation`, `cross_fade`, `stop_animation`, `set_animation_speed`, `set_anim_param`, `anim_trigger`, `set_anim_state`, `anim_state`, `anim_clip`, `anim_time`, ...; callback `on_animation_event` |
 | `require` | modules from `scripts/` |
 
@@ -150,7 +151,7 @@ Which components an entity has (an entity always has a transform):
 | Method | Returns |
 |---|---|
 | `e:has_mesh_renderer()`, `e:has_camera()`, `e:has_light()`, `e:has_script()`, `e:has_environment()`, `e:has_particles()`, `e:has_animator()` | boolean |
-| `e:has_component(name)` | boolean. `name`: `"mesh_renderer"`, `"camera"`, `"light"`, `"script"`, `"environment"`, `"particles"`, `"animator"`, or a physics component (`"rigid_body"`, `"collider"`, `"character"`), or `"terrain"`. Error for another name. |
+| `e:has_component(name)` | boolean. `name`: `"mesh_renderer"`, `"camera"`, `"light"`, `"script"`, `"environment"`, `"particles"`, `"animator"`, or a physics component (`"rigid_body"`, `"collider"`, `"character"`), or `"terrain"`, `"ocean"`, `"buoyancy"`. Error for another name. |
 
 Mesh renderer (error if the entity has none; check with `has_mesh_renderer()`):
 
@@ -660,6 +661,39 @@ if ground and p.y < ground + 2 then cam:set_position(vec3(p.x, ground + 2, p.z))
 
 -- How steep is the ground here? (0 = flat, 90 = a wall)
 local slope = math.deg(math.acos(terrain.normal(x, z).y))
+```
+
+### Ocean: `ocean.*`
+
+The scene's ocean (`docs/scene-format.md`, "ocean"). World coordinates in metres. The heights
+are the waves that floating bodies (`buoyancy`) follow: the long waves of the sea you see (the
+GPU adds ripples and waves shorter than a few metres, which these leave out: typically within a
+few centimetres, at most a quarter of a metre on a rough sea). They are the waves of the last
+physics step (at most 1/60 s old), and the first query after a step computes them (about
+0.4 ms); further queries cost well under a microsecond.
+
+| Function | Returns | Notes |
+|---|---|---|
+| `ocean.exists()` | boolean | The scene has an ocean. |
+| `ocean.height(x, z)` | number or nil | World height of the water surface at (x, z) now (the crests move sideways too: this is the surface point that is above (x, z) now); nil without an ocean. |
+| `ocean.normal(x, z)` | vec3 or nil | Unit normal of the surface there. |
+| `ocean.velocity(x, z)` | vec3 or nil | Velocity of the water at the surface there (m/s): the waves' orbital motion, which carries floating things. |
+| `ocean.sea_level()` | number or nil | Height of the calm sea (the ocean entity's y). |
+| `ocean.wind()` | speed, direction | m/s and degrees (yaw of where it blows toward); nil, nil without an ocean. |
+| `ocean.set_wind(speed[, direction])` | | New wind, 0 to 40 m/s; the direction keeps its value when omitted. The waves change at once everywhere (rendering, floating bodies, these queries): change it gradually (a little every frame) for a rising storm. Error without an ocean. |
+| `ocean.set_waves{ wave_scale =, choppiness =, fetch =, spread = }` | | Other wave settings (any subset; ranges as in the scene file), applied at once. |
+
+```lua
+-- A swimmer's head bobs on the waves.
+local p = self.entity:world_position()
+local water = ocean.height(p.x, p.z)
+if water and p.y < water - 0.3 then hud.text("swimming") end
+
+-- A storm rising over a minute: from 6 to 16 m/s.
+function on_update(self, dt)
+  self.t = math.min((self.t or 0) + dt / 60, 1)
+  ocean.set_wind(math.lerp(6, 16, self.t))
+end
 ```
 
 ### Log: `log.info(...)`, `log.warn(...)`, `log.error(...)`, `print(...)`

@@ -44,6 +44,7 @@ TEST_CASE("terrain: GPU heights and normals match the CPU", "[terrain][gpu]") {
     shape.seed = 1234;
     shape.feature_size = 700.0f;
     shape.border = 0.15f;
+    shape.island = 0.5f;  // not meant to be combined with a border, but both must match
     std::string error;
     const auto cpu = build_heightfield(shape, nullptr, error);
     REQUIRE(cpu != nullptr);
@@ -84,6 +85,7 @@ TEST_CASE("terrain: GPU heights and normals match the CPU", "[terrain][gpu]") {
     g.grid[0] = p.spacing;
     g.grid[1] = p.size;
     g.grid[2] = p.border;
+    g.grid[3] = p.island;
     g.counts[0] = p.octaves;
     g.counts[1] = p.ridge_octaves;
     g.counts[2] = p.seed;

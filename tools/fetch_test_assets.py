@@ -31,8 +31,10 @@ Sources and licenses (recorded for reference; these files are not redistributed)
 
 The animation models are downloaded next to Sponza (the gitignored download folder). When a
 game folder examples/animation/ exists (it needs a .gitignore with "assets/"), they are copied
-to examples/animation/assets/ as well. The Fox is also copied to examples/terrain/assets/ (the
-terrain game's walking character).
+to examples/animation/assets/ as well. The Fox is also copied to examples/terrain/assets/ and
+examples/ocean/assets/ (the walking character of those games). examples/ocean/assets/props/ also
+gets a crate and a barrel that this script generates (simple glTF meshes with flat materials,
+written here, nothing downloaded).
 
 The files that examples/collector needs are also copied to examples/collector/assets/ (run
 with --ktx first if you want it to use the KTX2 Sponza: it is copied when present).
@@ -47,6 +49,9 @@ Getting `ktx`: https://github.com/KhronosGroup/KTX-Software/releases, or
 (the KTX tools need C++17, so the engine's own Conan graph builds the library only).
 """
 import argparse
+import base64
+import math
+import struct
 import concurrent.futures
 import hashlib
 import json
@@ -305,6 +310,143 @@ def place_terrain_assets():
     print("placed examples/terrain/assets/")
 
 
+def write_prop_gltf(path, parts):
+    """Writes a glTF with one mesh per part: (name, positions, normals, uvs, indices, material)."""
+    buffer = bytearray()
+    accessors, views, meshes, nodes, materials = [], [], [], [], []
+
+    def add_view(data, target):
+        while len(buffer) % 4:
+            buffer.append(0)
+        views.append({"buffer": 0, "byteOffset": len(buffer), "byteLength": len(data), "target": target})
+        buffer.extend(data)
+        return len(views) - 1
+
+    for name, pos, nrm, uvs, idx, material in parts:
+        base = len(accessors)
+        lo = [min(p[i] for p in pos) for i in range(3)]
+        hi = [max(p[i] for p in pos) for i in range(3)]
+        accessors.append({"bufferView": add_view(b"".join(struct.pack("<3f", *p) for p in pos), 34962),
+                          "componentType": 5126, "count": len(pos), "type": "VEC3", "min": lo, "max": hi})
+        accessors.append({"bufferView": add_view(b"".join(struct.pack("<3f", *n) for n in nrm), 34962),
+                          "componentType": 5126, "count": len(nrm), "type": "VEC3"})
+        accessors.append({"bufferView": add_view(b"".join(struct.pack("<2f", *t) for t in uvs), 34962),
+                          "componentType": 5126, "count": len(uvs), "type": "VEC2"})
+        accessors.append({"bufferView": add_view(b"".join(struct.pack("<H", i) for i in idx), 34963),
+                          "componentType": 5123, "count": len(idx), "type": "SCALAR"})
+        materials.append(material)
+        meshes.append({"name": name, "primitives": [{"attributes": {"POSITION": base, "NORMAL": base + 1,
+                                                                    "TEXCOORD_0": base + 2},
+                                                     "indices": base + 3, "material": len(materials) - 1}]})
+        nodes.append({"name": name, "mesh": len(meshes) - 1})
+    gltf = {"asset": {"version": "2.0", "generator": "tools/fetch_test_assets.py"},
+            "scene": 0, "scenes": [{"nodes": list(range(len(nodes)))}], "nodes": nodes, "meshes": meshes,
+            "materials": materials, "accessors": accessors, "bufferViews": views,
+            "buffers": [{"byteLength": len(buffer),
+                         "uri": "data:application/octet-stream;base64," + base64.b64encode(bytes(buffer)).decode()}]}
+    path.write_text(json.dumps(gltf))
+
+
+def box_part(name, half, center, material):
+    pos, nrm, uvs, idx = [], [], [], []
+    for axis in range(3):
+        for sign in (1.0, -1.0):
+            n = [0.0, 0.0, 0.0]
+            n[axis] = sign
+            u_axis, v_axis = [a for a in range(3) if a != axis]
+            first = len(pos)
+            for du, dv in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+                p = [0.0, 0.0, 0.0]
+                p[axis] = sign * half[axis]
+                p[u_axis] = du * half[u_axis] * (sign if axis != 1 else 1.0)
+                p[v_axis] = dv * half[v_axis]
+                pos.append([center[i] + p[i] for i in range(3)])
+                nrm.append(n)
+                uvs.append([(du + 1) * 0.5, (dv + 1) * 0.5])
+            # Counter-clockwise seen from outside.
+            a, b, c, d = first, first + 1, first + 2, first + 3
+            e0 = [pos[b][i] - pos[a][i] for i in range(3)]
+            e1 = [pos[c][i] - pos[a][i] for i in range(3)]
+            cross = [e0[1] * e1[2] - e0[2] * e1[1], e0[2] * e1[0] - e0[0] * e1[2], e0[0] * e1[1] - e0[1] * e1[0]]
+            if sum(cross[i] * n[i] for i in range(3)) > 0:
+                idx += [a, b, c, a, c, d]
+            else:
+                idx += [a, c, b, a, d, c]
+    return (name, pos, nrm, uvs, idx, material)
+
+
+def cylinder_part(name, radius, y0, y1, segments, material, caps=True, bulge=0.0):
+    pos, nrm, uvs, idx = [], [], [], []
+    rings = 6
+    for r in range(rings + 1):
+        t = r / rings
+        y = y0 + (y1 - y0) * t
+        rad = radius * (1.0 + bulge * math.sin(math.pi * t))
+        slope = -bulge * radius * math.pi * math.cos(math.pi * t) / (y1 - y0)
+        for s in range(segments + 1):
+            a = 2.0 * math.pi * s / segments
+            pos.append([rad * math.cos(a), y, rad * math.sin(a)])
+            ln = math.hypot(1.0, slope)
+            nrm.append([math.cos(a) / ln, slope / ln, math.sin(a) / ln])
+            uvs.append([s / segments, t])
+    for r in range(rings):
+        for s in range(segments):
+            a = r * (segments + 1) + s
+            b, c, d = a + 1, a + segments + 1, a + segments + 2
+            idx += [a, c, b, b, c, d]
+    if caps:
+        for y, ny in ((y0, -1.0), (y1, 1.0)):
+            centre = len(pos)
+            pos.append([0.0, y, 0.0])
+            nrm.append([0.0, ny, 0.0])
+            uvs.append([0.5, 0.5])
+            for s in range(segments + 1):
+                a = 2.0 * math.pi * s / segments
+                pos.append([radius * math.cos(a), y, radius * math.sin(a)])
+                nrm.append([0.0, ny, 0.0])
+                uvs.append([0.5 + 0.5 * math.cos(a), 0.5 + 0.5 * math.sin(a)])
+            for s in range(segments):
+                a, b = centre + 1 + s, centre + 2 + s
+                idx += [centre, a, b] if ny < 0 else [centre, b, a]
+    return (name, pos, nrm, uvs, idx, material)
+
+
+def pbr(color, roughness, metallic=0.0):
+    return {"pbrMetallicRoughness": {"baseColorFactor": color + [1.0], "roughnessFactor": roughness,
+                                     "metallicFactor": metallic}}
+
+
+def place_ocean_assets():
+    """examples/ocean/assets/ gets the Fox and two generated props, if that game folder exists (gitignored there)."""
+    game = ROOT / "examples/ocean"
+    if not (game / "game.json").is_file():
+        return
+    dest = game / "assets" / FOX_DIR.name
+    dest.mkdir(parents=True, exist_ok=True)
+    for src in FOX_DIR.iterdir():
+        if src.is_file():
+            shutil.copy2(src, dest / src.name)
+    props = game / "assets" / "props"
+    props.mkdir(parents=True, exist_ok=True)
+    # A 1 m wooden crate: planks of two shades and darker edge battens.
+    wood, dark = pbr([0.45, 0.28, 0.13], 0.8), pbr([0.24, 0.14, 0.07], 0.85)
+    crate = [box_part("body", [0.47, 0.47, 0.47], [0, 0, 0], wood)]
+    for a in (-1, 1):
+        for b in (-1, 1):
+            crate.append(box_part("edge_y", [0.05, 0.5, 0.05], [a * 0.46, 0, b * 0.46], dark))
+            crate.append(box_part("edge_x", [0.5, 0.05, 0.05], [0, a * 0.46, b * 0.46], dark))
+            crate.append(box_part("edge_z", [0.05, 0.05, 0.5], [a * 0.46, b * 0.46, 0], dark))
+    write_prop_gltf(props / "crate.gltf", crate)
+    # A barrel 1 m tall, 0.6 m across: painted staves, steel hoops.
+    paint, steel = pbr([0.55, 0.09, 0.05], 0.55), pbr([0.35, 0.35, 0.36], 0.4, 1.0)
+    barrel = [cylinder_part("staves", 0.3, -0.5, 0.5, 32, paint, caps=True, bulge=0.08)]
+    for y in (-0.38, -0.12, 0.12, 0.38):
+        r = 0.3 * (1.0 + 0.08 * math.sin(math.pi * (y + 0.5))) + 0.006
+        barrel.append(cylinder_part("hoop", r, y - 0.025, y + 0.025, 32, steel, caps=False))
+    write_prop_gltf(props / "barrel.gltf", barrel)
+    print("placed examples/ocean/assets/ (Fox, generated crate and barrel)")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ktx", help="path to the KTX-Software `ktx` CLI; builds the KTX2 Sponza variant")
@@ -318,6 +460,7 @@ def main():
     place_effects_assets()
     place_animation_assets()
     place_terrain_assets()
+    place_ocean_assets()
     return 0
 
 

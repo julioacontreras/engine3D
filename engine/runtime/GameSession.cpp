@@ -120,6 +120,7 @@ void GameSession::start_scripts() {
     }
     read_scene_wind();
     ctx.wind = &wind_;
+    ctx.ocean = has_ocean_ ? &ocean_ : nullptr;
     ctx.effect_available = [this](const std::string& reference, std::string& error) {
         if (assets_.find_effect(reference).valid()) return true;
         error = std::format("the effect \"{}\" is not loaded by this scene; effects load with the scene, so list it in "
@@ -136,9 +137,42 @@ void GameSession::start_scripts() {
     scripts_.start_pending();
 }
 
+void GameSession::start_ocean() {
+    has_ocean_ = false;
+    physics_time_ = 0.0;
+    std::uint64_t first = ~0ull;
+    for (auto [e, oc, id] : scene_->registry().view<const Ocean, const EntityId>().each()) {
+        if (id.order >= first) continue;
+        first = id.order;
+        // World height of the entity (parents included); its x, z and rotation do not matter.
+        glm::mat4 world(1.0f);
+        for (entt::entity x = e; x != entt::null; x = scene_->parent(x)) {
+            world = scene_->registry().get<Transform>(x).local_matrix() * world;
+        }
+        ocean_desc_ = oc.desc;
+        ocean_.configure(oc.desc.waves, world[3].y);
+        ocean_.set_time(0.0);
+        has_ocean_ = true;
+        ++ocean_generation_;
+    }
+    if (has_ocean_) {
+        const ocean::SpectrumParams p = ocean::make_spectrum_params(ocean_.waves());
+        ENGINE_LOG_INFO("Ocean: sea level {:.2f} m, wind {:.1f} m/s, significant wave height {:.2f} m (CPU waves for "
+                        "buoyancy and Lua)",
+                        ocean_.sea_level(), ocean_.waves().wind_speed, ocean::significant_wave_height(p));
+    }
+}
+
 void GameSession::start_physics() {
+    start_ocean();
     physics_ = std::make_unique<ScenePhysics>();
     physics_->init(*scene_, &collision_meshes_, &assets_, desc_.jobs);
+    if (has_ocean_) {
+        physics_->set_water([this](float x, float z) {
+            const ocean::OceanWaves::Sample s = ocean_.sample(x, z);
+            return WaterSample{s.height, s.velocity};
+        });
+    }
     // The terrain's height field (cooked on a worker while the scene loaded).
     if (const SceneTerrain::Build* t = terrain_.active(); t != nullptr && t->shape_ref) {
         std::uint64_t first = ~0ull;
@@ -652,11 +686,15 @@ bool GameSession::apply_pending() {
 
 void GameSession::fixed_update(double step_seconds) {
     time_.fixed_delta = step_seconds;
+    // The waves at the start of this step. Lua and the renderer's underwater test also read
+    // these (at most one step old), so the CPU evaluates the waves at most once per step.
+    if (has_ocean_) ocean_.set_time(physics_time_);
     scripts_.fixed_update(step_seconds);
     if (physics_) {
         physics_->fixed_step(static_cast<float>(step_seconds));
         dispatch_physics_events();
     }
+    physics_time_ += step_seconds;
 }
 
 void GameSession::update(double dt, double alpha) {
@@ -781,6 +819,19 @@ void GameSession::build_render_world(RenderWorld& out) const {
         r.tint = pc.tint;
         r.intensity = pc.intensity;
         r.emit = emit;
+    }
+    if (has_ocean_) {
+        RenderOcean& o = out.ocean;
+        o.enabled = true;
+        o.desc = ocean_desc_;
+        o.desc.waves = ocean_.waves();  // the wind scripts set
+        o.sea_level = ocean_.sea_level();
+        o.time = time_.elapsed;
+        o.generation = ocean_generation_;
+        if (out.has_camera) {
+            const glm::vec3 eye(out.camera.world[3]);
+            o.camera_underwater = eye.y < ocean_.height(eye.x, eye.z);
+        }
     }
     out.wind = wind_;
     out.overlay_text = overlay_text_;

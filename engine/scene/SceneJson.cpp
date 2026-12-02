@@ -344,7 +344,7 @@ void read_terrain(const Value& v, std::string_view path, Diagnostics& diag, Scen
     terrain::TerrainMaterial& m = t.desc.material;
     each_field(v, path,
                {"size", "resolution", "height", "seed", "feature_size", "octaves", "lacunarity", "gain", "ridges", "warp",
-                "erosion", "valley_shape", "border", "heightmap", "material", "casts_shadows", "lod_distance", "collider",
+                "erosion", "valley_shape", "border", "island", "heightmap", "material", "casts_shadows", "lod_distance", "collider",
                 "friction"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "size") read_number(f, p, diag, s.size, 16.0f, 65536.0f, " of metres");
@@ -371,6 +371,7 @@ void read_terrain(const Value& v, std::string_view path, Diagnostics& diag, Scen
                    if (key == "erosion") read_number(f, p, diag, s.erosion, 0.0f, 1.0f, "");
                    if (key == "valley_shape") read_number(f, p, diag, s.valley_shape, 0.5f, 3.0f, "");
                    if (key == "border") read_number(f, p, diag, s.border, 0.0f, 0.4f, "");
+                   if (key == "island") read_number(f, p, diag, s.island, 0.0f, 1.0f, "");
                    if (key == "heightmap") read_game_path(f, p, diag, s.heightmap, "assets/terrain/height.png");
                    if (key == "casts_shadows") read_bool(f, p, diag, t.desc.casts_shadows);
                    if (key == "lod_distance") read_number(f, p, diag, t.desc.lod_distance, 1.5f, 4.0f, "");
@@ -380,7 +381,7 @@ void read_terrain(const Value& v, std::string_view path, Diagnostics& diag, Scen
                        if (!expect_object(f, p, diag)) return;
                        each_field(f, p,
                                   {"snow_height", "snow_blend", "rock_slope", "rock_blend", "dirt_amount", "texture_scale",
-                                   "grass_tint", "dirt_tint", "rock_tint", "snow_tint"},
+                                   "beach_height", "grass_tint", "dirt_tint", "rock_tint", "snow_tint"},
                                   diag, [&](const std::string& k, const Value& g, const std::string& q) {
                                       if (k == "snow_height") read_number(g, q, diag, m.snow_height, 0.0f, 2.0f, "");
                                       if (k == "snow_blend") read_number(g, q, diag, m.snow_blend, 0.0f, 1.0f, "");
@@ -388,6 +389,7 @@ void read_terrain(const Value& v, std::string_view path, Diagnostics& diag, Scen
                                       if (k == "rock_blend") read_number(g, q, diag, m.rock_blend, 0.5f, 30.0f, " of degrees");
                                       if (k == "dirt_amount") read_number(g, q, diag, m.dirt_amount, 0.0f, 1.0f, "");
                                       if (k == "texture_scale") read_number(g, q, diag, m.texture_scale, 0.25f, 4.0f, "");
+                                      if (k == "beach_height") read_number(g, q, diag, m.beach_height, 0.0f, 20000.0f, " of metres");
                                       glm::vec3* tint = k == "grass_tint" ? &m.grass_tint
                                                         : k == "dirt_tint" ? &m.dirt_tint
                                                         : k == "rock_tint" ? &m.rock_tint
@@ -414,6 +416,90 @@ void read_terrain(const Value& v, std::string_view path, Diagnostics& diag, Scen
         return;
     }
     scene.registry().emplace<Terrain>(e, std::move(t));
+}
+
+bool read_color(const Value& v, std::string_view path, Diagnostics& diag, glm::vec3& out) {
+    glm::vec3 c = out;
+    if (!read_vec3(v, path, diag, c)) return false;
+    if (c.x < 0.0f || c.y < 0.0f || c.z < 0.0f) {
+        diag.error(path, "color components must not be negative; using the default");
+        return false;
+    }
+    out = c;
+    return true;
+}
+
+void read_ocean(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
+    if (!expect_object(v, path, diag)) return;
+    Ocean o;
+    ocean::WaveDesc& w = o.desc.waves;
+    ocean::OceanLook& l = o.desc.look;
+    each_field(v, path,
+               {"wind_speed", "wind_direction", "fetch", "wave_scale", "choppiness", "spread", "seed", "waves", "quality",
+                "deep_color", "shallow_color", "clarity", "foam_amount", "shore_foam", "foam_color", "subsurface",
+                "refraction"},
+               diag, [&](const std::string& key, const Value& f, const std::string& p) {
+                   if (key == "wind_speed") read_number(f, p, diag, w.wind_speed, 0.0f, 40.0f, " of m/s");
+                   if (key == "wind_direction") read_number(f, p, diag, w.wind_direction, -360.0f, 360.0f, " of degrees");
+                   if (key == "fetch") read_number(f, p, diag, w.fetch, 1000.0f, 1.0e7f, " of metres");
+                   if (key == "wave_scale") read_number(f, p, diag, w.wave_scale, 0.0f, 4.0f, "");
+                   if (key == "choppiness") read_number(f, p, diag, w.choppiness, 0.0f, 2.0f, "");
+                   if (key == "spread") read_number(f, p, diag, w.spread, 0.0f, 1.0f, "");
+                   if (key == "seed") read_uint(f, p, diag, w.seed, 0u, 0xFFFFFFFFu);
+                   if (key == "waves") {
+                       const std::string t = f.is_string() ? f.get<std::string>() : std::string();
+                       if (t == "fft") {
+                           w.model = ocean::WaveModel::Fft;
+                       } else if (t == "gerstner") {
+                           w.model = ocean::WaveModel::Gerstner;
+                       } else {
+                           diag.error(p, std::format("expected \"fft\" or \"gerstner\", got {}; using \"fft\"", got(f)));
+                       }
+                   }
+                   if (key == "quality") {
+                       const std::string t = f.is_string() ? f.get<std::string>() : std::string();
+                       if (t == "low") {
+                           o.desc.quality = ocean::Quality::Low;
+                       } else if (t == "medium") {
+                           o.desc.quality = ocean::Quality::Medium;
+                       } else if (t == "high") {
+                           o.desc.quality = ocean::Quality::High;
+                       } else {
+                           diag.error(p, std::format("expected \"low\", \"medium\" or \"high\", got {}; using \"medium\"",
+                                                     got(f)));
+                       }
+                   }
+                   if (key == "deep_color") read_color(f, p, diag, l.deep_color);
+                   if (key == "shallow_color") read_color(f, p, diag, l.shallow_color);
+                   if (key == "foam_color") read_color(f, p, diag, l.foam_color);
+                   if (key == "clarity") read_number(f, p, diag, l.clarity, 0.5f, 50.0f, " of metres");
+                   if (key == "foam_amount") read_number(f, p, diag, l.foam_amount, 0.0f, 1.0f, "");
+                   if (key == "shore_foam") read_number(f, p, diag, l.shore_foam, 0.0f, 1.0f, "");
+                   if (key == "subsurface") read_number(f, p, diag, l.subsurface, 0.0f, 2.0f, "");
+                   if (key == "refraction") read_number(f, p, diag, l.refraction, 0.0f, 2.0f, "");
+               });
+    for (auto [other, existing, id] : scene.registry().view<const Ocean, const EntityId>().each()) {
+        (void)other;
+        (void)existing;
+        diag.warn(path, std::format("a scene has one ocean and entity \"{}\" already has it; this one is ignored",
+                                    id.value));
+        return;
+    }
+    scene.registry().emplace<Ocean>(e, o);
+}
+
+void read_buoyancy(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
+    if (!expect_object(v, path, diag)) return;
+    Buoyancy b;
+    each_field(v, path, {"water_density", "volume", "drag", "angular_drag", "samples"}, diag,
+               [&](const std::string& key, const Value& f, const std::string& p) {
+                   if (key == "water_density") read_number(f, p, diag, b.water_density, 1.0f, 20000.0f, " of kg/m^3");
+                   if (key == "volume") read_number(f, p, diag, b.volume, 0.0f, 1.0e6f, " of m^3 (0 = the collider's)");
+                   if (key == "drag") read_number(f, p, diag, b.drag, 0.0f, 100.0f, " per second");
+                   if (key == "angular_drag") read_number(f, p, diag, b.angular_drag, 0.0f, 100.0f, " per second");
+                   if (key == "samples") read_uint(f, p, diag, b.samples, 1u, 4u);
+               });
+    scene.registry().emplace<Buoyancy>(e, b);
 }
 
 void read_animator(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
@@ -766,6 +852,14 @@ void check_physics(std::string_view path, Diagnostics& diag, Scene& scene, entt:
         reg.remove<RigidBody>(e);
         reg.remove<Collider>(e);
     }
+    if (reg.all_of<Buoyancy>(e)) {
+        const RigidBody* rb = reg.try_get<RigidBody>(e);
+        if (rb == nullptr || rb->type != RigidBodyType::Dynamic || !reg.all_of<Collider>(e)) {
+            diag.error(json::join(path, "buoyancy"), "buoyancy floats a dynamic body: the entity needs a \"rigid_body\" "
+                                                     "of type \"dynamic\" and a \"collider\"; buoyancy is ignored");
+            reg.remove<Buoyancy>(e);
+        }
+    }
     if (reg.all_of<RigidBody>(e) && !reg.all_of<Collider>(e)) {
         diag.error(json::join(path, "rigid_body"), "a rigid_body needs a collider (its shape); the rigid_body is "
                                                    "ignored");
@@ -868,7 +962,8 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
 
     each_field(v, path,
                {"id", "name", "parent", "parent_bone", "transform", "mesh_renderer", "camera", "light", "environment",
-                "script", "tags", "rigid_body", "collider", "character", "particles", "animator", "terrain"},
+                "script", "tags", "rigid_body", "collider", "character", "particles", "animator", "terrain", "ocean",
+                "buoyancy"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "tags") {
                        read_tags(f, p, diag, scene, e);
@@ -900,6 +995,10 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
                        read_animator(f, p, diag, scene, e);
                    } else if (key == "terrain") {
                        read_terrain(f, p, diag, scene, e);
+                   } else if (key == "ocean") {
+                       read_ocean(f, p, diag, scene, e);
+                   } else if (key == "buoyancy") {
+                       read_buoyancy(f, p, diag, scene, e);
                    } else if (key == "parent_bone") {
                        std::string bone;
                        if (!read_string(f, p, diag, bone, "b_Head_05")) return;
@@ -1205,6 +1304,7 @@ Value write_entity(const Scene& scene, entt::entity e) {
             tj["erosion"] = json::tidy(s.erosion);
             tj["valley_shape"] = json::tidy(s.valley_shape);
             if (s.border > 0.0f) tj["border"] = json::tidy(s.border);
+            if (s.island > 0.0f) tj["island"] = json::tidy(s.island);
         }
         if (!tc->desc.casts_shadows) tj["casts_shadows"] = false;
         if (tc->desc.lod_distance != d.desc.lod_distance) tj["lod_distance"] = json::tidy(tc->desc.lod_distance);
@@ -1218,6 +1318,7 @@ Value write_entity(const Scene& scene, entt::entity e) {
             mj["rock_blend"] = json::tidy(m.rock_blend);
             mj["dirt_amount"] = json::tidy(m.dirt_amount);
             mj["texture_scale"] = json::tidy(m.texture_scale);
+            if (m.beach_height > 0.0f) mj["beach_height"] = json::tidy(m.beach_height);
             for (const auto& [name, tint] : {std::pair{"grass_tint", m.grass_tint}, std::pair{"dirt_tint", m.dirt_tint},
                                              std::pair{"rock_tint", m.rock_tint}, std::pair{"snow_tint", m.snow_tint}}) {
                 if (tint != glm::vec3(1.0f)) mj[name] = vec3_json(tint);
@@ -1225,6 +1326,42 @@ Value write_entity(const Scene& scene, entt::entity e) {
             tj["material"] = std::move(mj);
         }
         out["terrain"] = std::move(tj);
+    }
+    if (const Ocean* oc = reg.try_get<Ocean>(e)) {
+        const ocean::WaveDesc& w = oc->desc.waves;
+        const ocean::OceanLook& l = oc->desc.look;
+        const Ocean d;
+        Value oj = Value::object();
+        oj["wind_speed"] = json::tidy(w.wind_speed);
+        oj["wind_direction"] = json::tidy(w.wind_direction);
+        oj["fetch"] = json::tidy(w.fetch);
+        if (w.wave_scale != d.desc.waves.wave_scale) oj["wave_scale"] = json::tidy(w.wave_scale);
+        if (w.choppiness != d.desc.waves.choppiness) oj["choppiness"] = json::tidy(w.choppiness);
+        if (w.spread != d.desc.waves.spread) oj["spread"] = json::tidy(w.spread);
+        if (w.seed != d.desc.waves.seed) oj["seed"] = w.seed;
+        if (w.model == ocean::WaveModel::Gerstner) oj["waves"] = "gerstner";
+        if (oc->desc.quality != d.desc.quality) {
+            oj["quality"] = oc->desc.quality == ocean::Quality::Low ? "low" : oc->desc.quality == ocean::Quality::High ? "high" : "medium";
+        }
+        if (l.deep_color != d.desc.look.deep_color) oj["deep_color"] = vec3_json(l.deep_color);
+        if (l.shallow_color != d.desc.look.shallow_color) oj["shallow_color"] = vec3_json(l.shallow_color);
+        if (l.clarity != d.desc.look.clarity) oj["clarity"] = json::tidy(l.clarity);
+        if (l.foam_amount != d.desc.look.foam_amount) oj["foam_amount"] = json::tidy(l.foam_amount);
+        if (l.shore_foam != d.desc.look.shore_foam) oj["shore_foam"] = json::tidy(l.shore_foam);
+        if (l.foam_color != d.desc.look.foam_color) oj["foam_color"] = vec3_json(l.foam_color);
+        if (l.subsurface != d.desc.look.subsurface) oj["subsurface"] = json::tidy(l.subsurface);
+        if (l.refraction != d.desc.look.refraction) oj["refraction"] = json::tidy(l.refraction);
+        out["ocean"] = std::move(oj);
+    }
+    if (const Buoyancy* b = reg.try_get<Buoyancy>(e)) {
+        const Buoyancy d;
+        Value bj = Value::object();
+        if (b->water_density != d.water_density) bj["water_density"] = json::tidy(b->water_density);
+        if (b->volume != d.volume) bj["volume"] = json::tidy(b->volume);
+        if (b->drag != d.drag) bj["drag"] = json::tidy(b->drag);
+        if (b->angular_drag != d.angular_drag) bj["angular_drag"] = json::tidy(b->angular_drag);
+        if (b->samples != d.samples) bj["samples"] = b->samples;
+        out["buoyancy"] = std::move(bj);
     }
     if (const Script* sc = reg.try_get<Script>(e)) {
         Value sj = Value::object();

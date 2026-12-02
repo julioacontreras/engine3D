@@ -41,6 +41,7 @@ struct NoiseParams {
     float spacing = 1.0f;  // metres between samples
     float size = 2048.0f;  // metres per side
     float border = 0.0f;   // rim width, fraction of the size
+    float island = 0.0f;   // island falloff width, fraction of the half size
     std::uint32_t octaves = 9;
     std::uint32_t ridge_octaves = 6;
     std::uint32_t seed = 1;

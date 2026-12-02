@@ -29,6 +29,12 @@ and common errors.
   walk/run blend in a state machine (`animations/fox.json`), and the camera keeps out of walls.
   CesiumMan walks a circle nearby. **Needs `python3 -I tools/fetch_test_assets.py` first**
   (copies the Fox, CesiumMan, Sponza and the sky into the gitignored `animation/assets/`).
+- `ocean/`: the ocean showcase (Phase 9b): the Fox on the beach of a procedural island
+  (`terrain` with `island`) in an endless FFT sea at sunset, crates and barrels floating in the
+  surf (`buoyancy`); deep water makes the fox swim; keys 1 / 2 / 3 set a calm, fresh or strong
+  wind. `scenes/viewer.json` is a free camera (`scripts/viewer.lua`). **Needs
+  `python3 -I tools/fetch_test_assets.py` first** (copies the Fox and generates the crate and
+  barrel into the gitignored `ocean/assets/`).
 
 ## Test assets (not in the repository)
 

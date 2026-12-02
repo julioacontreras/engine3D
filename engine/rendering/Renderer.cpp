@@ -312,6 +312,13 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
         tf.ssr_normal = ScreenSpaceReflections::kNormalFormat;
         tf.ssr_reflection = ScreenSpaceReflections::kReflectionFormat;
         if (!terrain_.init(*device_, pipelines_, tf)) return false;
+        OceanRenderer::Formats of;
+        of.hdr = hdr_format_;
+        of.motion = motion_format_;
+        of.depth = depth_format_;
+        of.ssr_normal = ScreenSpaceReflections::kNormalFormat;
+        of.ssr_reflection = ScreenSpaceReflections::kReflectionFormat;
+        if (!ocean_.init(*device_, pipelines_, of)) return false;
     }
     {
         // Particles (README "Particles"): pool, pipelines and built-in textures, all at init.
@@ -400,6 +407,7 @@ void Renderer::shutdown() {
     fog_volume_.shutdown(*device_);
     ssr_.shutdown(*device_);
     terrain_.shutdown(*device_);
+    ocean_.shutdown(*device_);
     particles_.shutdown(*device_);
     occlusion_entry_ring_.shutdown(*device_);
     ibl_.destroy(*device_);
@@ -1692,6 +1700,7 @@ void Renderer::calibrate_scene(const RenderWorld& world) {
 }
 
 void Renderer::apply_world(const RenderWorld& world, const Input& input, float dt) {
+    ocean_.set(world.ocean);
     resolve_instances(world);
     apply_lights(world);
     if (!scene_calibrated_) calibrate_scene(world);
@@ -1775,12 +1784,14 @@ void Renderer::update_pass_timings() {
         shadows_valid ? shadows : -1.0, sum(ms[kTimingDepth], ms[kTimingDepth2]), ms[kTimingSsao], ms[kTimingForward],
         ms[kTimingResolve],             ms[kTimingBloom], ms[kTimingOutput], ms[kTimingVolumetrics],
         ms[kTimingSsr],                 sum(ms[kTimingCull1], ms[kTimingCull2]), ms[kTimingContact],
-        ms[kTimingParticleSim],         ms[kTimingParticleDraw], ms[kTimingSkinning], ms[kTimingTerrainCull]};
+        ms[kTimingParticleSim],         ms[kTimingParticleDraw], ms[kTimingSkinning], ms[kTimingTerrainCull],
+        ms[kTimingOceanSim],            ms[kTimingOcean]};
     const char* resolve = aa_mode_ == AaMode::Taa ? "TAA" : aa_mode_ == AaMode::Upscaler ? "upscale" : "resolve";
     const std::array<const char*, kPassGroups> names = {"shadows", "depth",       "SSAO", "forward",
                                                         resolve,   "bloom",       "output", "volumetrics",
                                                         "SSR",     "culling",     "contact",
-                                                        "particle sim", "particles", "skinning", "terrain cull"};
+                                                        "particle sim", "particles", "skinning", "terrain cull",
+                                                        "ocean sim", "ocean"};
     // The overlay shows a moving average (single frames vary with the GPU's clock). A
     // negative value means the pass was not measured: Metal samples stage boundaries, so a
     // render pass without draws (an empty scene's depth prepass, empty shadow cascades)
@@ -1815,12 +1826,13 @@ GpuTimeSummary Renderer::take_gpu_summary() {
         const double n = pass_frames_;
         ENGINE_LOG_DEBUG("GPU passes (avg of {} frames): shadows {:.2f}, depth {:.2f}, SSAO {:.2f}, forward {:.2f}, "
                          "{} {:.2f}, bloom {:.2f}, output {:.2f}, volumetrics {:.2f}, SSR {:.2f}, culling {:.2f}, "
-                         "contact {:.2f}, particle sim {:.2f}, particles {:.2f}, skinning {:.3f}, terrain cull {:.3f} ms",
+                         "contact {:.2f}, particle sim {:.2f}, particles {:.2f}, skinning {:.3f}, terrain cull {:.3f}, "
+                         "ocean sim {:.3f}, ocean {:.2f} ms",
                          pass_frames_, pass_sum_ms_[0] / n, pass_sum_ms_[1] / n, pass_sum_ms_[2] / n,
                          pass_sum_ms_[3] / n, overlay_info_.pass_names[4], pass_sum_ms_[4] / n, pass_sum_ms_[5] / n,
                          pass_sum_ms_[6] / n, pass_sum_ms_[7] / n, pass_sum_ms_[8] / n, pass_sum_ms_[9] / n,
                          pass_sum_ms_[10] / n, pass_sum_ms_[11] / n, pass_sum_ms_[12] / n, pass_sum_ms_[13] / n,
-                         pass_sum_ms_[14] / n);
+                         pass_sum_ms_[14] / n, pass_sum_ms_[15] / n, pass_sum_ms_[16] / n);
         ENGINE_LOG_DEBUG("Draws (last frame, culling {}): main {} draws / {} instances / {} triangles, shadows {} draws "
                          "/ {} instances, {} cull objects",
                          overlay_info_.culling, overlay_info_.draws, overlay_info_.instances, overlay_info_.triangles,
@@ -1834,6 +1846,12 @@ GpuTimeSummary Renderer::take_gpu_summary() {
                              terrain::kNodeCells * 2,
                          static_cast<double>(terrain_.gpu_bytes()) / (1024.0 * 1024.0),
                          static_cast<double>(device_->allocated_memory_bytes()) / (1024.0 * 1024.0));
+    }
+    if (ocean_.active()) {
+        ENGINE_LOG_DEBUG("Ocean: {} LOD nodes selected, {} drawn ({} triangles); {:.1f} MB of ocean GPU memory",
+                         ocean_.selected_nodes(), ocean_.visible_nodes(),
+                         static_cast<std::uint64_t>(ocean_.visible_nodes()) * 32u * 32u * 2u,
+                         static_cast<double>(ocean_.gpu_bytes()) / (1024.0 * 1024.0));
     }
     pass_sum_ms_ = {};
     pass_frames_ = 0;
@@ -1970,6 +1988,18 @@ void Renderer::update_frame_data(float aspect) {
         ti.time = static_cast<float>(frame_counter_ % 3600000) / 60.0f;
         ti.reset_history = !had_previous_view;
         terrain_.prepare(uniforms_, ti);
+    }
+    {
+        // Ocean (README "Ocean"): LOD selection, culling, this frame's simulation parameters.
+        OceanRenderer::FrameInputs oi;
+        oi.frame_index = warming_up_ ? 0u : device_->frame_index();
+        oi.camera = view_.position;
+        oi.planes = frustum_planes_;
+        oi.frustum_culling = settings_.frustum_culling && !warming_up_;
+        oi.reset_history = !had_previous_view;
+        oi.refraction_width = std::max(render_width_ / 2, 1u);
+        oi.refraction_height = std::max(render_height_ / 2, 1u);
+        ocean_.prepare(uniforms_, oi);
     }
     build_draw_lists();
     prepare_particles();
