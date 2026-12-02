@@ -416,6 +416,8 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::Checkbox("Grass", &s.grass);
         ImGui::SameLine();
         ImGui::Checkbox("Impostors", &s.impostors);
+        ImGui::SameLine();
+        ImGui::Checkbox("Clouds", &s.clouds);
         ImGui::SeparatorText("Lighting");
         ImGui::SliderFloat("IBL intensity", &s.ibl_intensity, 0.0f, 4.0f, "%.2f");
         ImGui::SliderFloat("Sun intensity", &s.sun_intensity, 0.0f, 4.0f, "%.2f");

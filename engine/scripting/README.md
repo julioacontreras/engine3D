@@ -732,6 +732,45 @@ local w = wind.at(lantern:world_position())
 lantern:set_rotation(vec3(w.z * 1.5, 0, -w.x * 1.5))
 ```
 
+### Weather: `weather.*`
+
+The scene's weather (`docs/scene-format.md`, "weather"): a state whose parameters drive the
+clouds, the light, the fog, the wind, rain and snow, wet ground and lightning together. Changes
+start blending on the next frame. Without a `weather` component the getters return neutral values
+(`"clear"`, 0) and the setters raise an error.
+
+| Function | Returns | Notes |
+|---|---|---|
+| `weather.state()` | string | The state last asked for: `"clear"`, `"cloudy"`, `"rain"`, `"fog"`, `"storm"`, `"snow"`. |
+| `weather.set_state(name[, seconds])` | | Blend every parameter to that state's preset over `seconds` (default 10; 0 = at once). Drops earlier `weather.set` changes. |
+| `weather.progress()` | number | 0..1 through the last `set_state` transition. |
+| `weather.get(name)` / `weather.target(name)` | number | A parameter's value now / where it is heading. |
+| `weather.set(name, value[, seconds])` | | Blend one parameter (default 5 s); it stays until the next `set_state`. |
+| `weather.set{ name = value, ..., seconds = s }` | | Several at once; a bad entry changes nothing. |
+| `weather.wetness()` / `weather.set_wetness(x)` | number | How wet the ground is, 0..1 (rain soaks it in ~25 s, it dries in ~2 min). |
+| `weather.snow_cover()` / `weather.set_snow_cover(x)` | number | Settled snow, 0..1. |
+| `weather.lightning()` | number | Lightning brightness this frame (0 = none, ~1 at a stroke). |
+| `weather.flash()` | | A lightning burst now (two or three strokes). |
+| `weather.drives_wind()` / `weather.set_drives_wind(on)` | bool | Whether the weather sets the wind's speed, gusts and turbulence. |
+| `weather.states()` / `weather.parameters()` | table | The names. |
+
+Parameters (ranges and presets in `docs/scene-format.md`, "weather"): `cloud_coverage`,
+`cloud_density`, `cloud_darkness`, `sun`, `sky`, `exposure`, `fog`, `wind_speed`, `gusts`,
+`turbulence`, `rain`, `snow`, `lightning`.
+
+```lua
+-- Keys 1..6 pick a state with a 6 s blend.
+local states = { "clear", "cloudy", "rain", "fog", "storm", "snow" }
+function on_update(self, dt)
+  for i, s in ipairs(states) do
+    if input.key_pressed(tostring(i)) then weather.set_state(s, 6) end
+  end
+  -- Thunder for a sound system: a flash just started.
+  if weather.lightning() > 0.5 and not self.flashing then scene.broadcast("thunder") end
+  self.flashing = weather.lightning() > 0.5
+end
+```
+
 ### Log: `log.info(...)`, `log.warn(...)`, `log.error(...)`, `print(...)`
 
 Arguments are joined like `hud.text` (the same number formatting). Lines go to the engine log,

@@ -546,6 +546,7 @@ void OceanRenderer::record_draw(rhi::CommandList& cmd, const UniformRing::Alloca
     cmd.set_texture(10, l.ssao_depth);
     cmd.set_texture(11, l.fog);
     cmd.set_texture(12, l.contact);
+    cmd.set_texture(14, l.cloud_shadow);
     cmd.set_texture(13, displacement_[previous_]);
     cmd.set_sampler(0, ocean_sampler_);
     cmd.set_sampler(1, l.linear_clamp);

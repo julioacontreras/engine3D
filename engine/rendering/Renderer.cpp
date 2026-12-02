@@ -158,6 +158,10 @@ void apply_environment_overrides(RenderSettings& rs, StartupSettings& s) {
         rs.fog = fog[0] != '0';
         ENGINE_LOG_INFO("ENGINE_FOG={} (development override)", rs.fog ? 1 : 0);
     }
+    if (const char* clouds = std::getenv("ENGINE_CLOUDS"); clouds != nullptr && clouds[0] == '0') {
+        rs.clouds = false;
+        ENGINE_LOG_INFO("ENGINE_CLOUDS=0 (development override)");
+    }
     if (const char* alias = std::getenv("ENGINE_RG_ALIAS"); alias != nullptr) {
         rs.alias_transients = alias[0] != '0';
         ENGINE_LOG_INFO("ENGINE_RG_ALIAS={} (development override)", rs.alias_transients ? 1 : 0);
@@ -306,6 +310,11 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
     if (!create_pipelines()) return false;
     if (!atmosphere_.init(*device_, pipelines_, hdr_format_, motion_format_, depth_format_)) return false;
     if (!fog_volume_.init(*device_, pipelines_)) return false;
+    if (!clouds_.init(*device_, pipelines_)) return false;
+    if (const char* c = std::getenv("ENGINE_CLOUDS"); c != nullptr && c[0] == '1') {
+        force_clouds_ = true;  // development override: a default cloud layer in any atmosphere scene
+        ENGINE_LOG_INFO("ENGINE_CLOUDS=1 (development override)");
+    }
     if (!ssr_.init(*device_, pipelines_, hdr_format_)) return false;
     {
         TerrainRenderer::Formats tf;
@@ -410,6 +419,7 @@ void Renderer::shutdown() {
     environment_.shutdown(*device_);
     atmosphere_.shutdown(*device_);
     fog_volume_.shutdown(*device_);
+    clouds_.shutdown(*device_);
     ssr_.shutdown(*device_);
     terrain_.shutdown(*device_);
     vegetation_.shutdown(*device_);
@@ -556,6 +566,7 @@ bool Renderer::create_render_targets(std::uint32_t output_width, std::uint32_t o
         bloom_height_[i] = std::max(1u, bh >> i);
     }
     ok = ok && fog_volume_.resize(*device_, render_width_, render_height_);
+    ok = ok && clouds_.configure(*device_, render_width_, render_height_, cloud_quality_);
     ok = ok && ssr_.resize(*device_, render_width_, render_height_);
     ssr_history_valid_ = false;
     fog_history_valid_ = false;
@@ -1451,6 +1462,20 @@ void Renderer::commit_scene_upload() {
     atmosphere_mode_ = assets.environment.sky == RenderSky::Atmosphere;
     hdri_blend_ = assets.environment.hdri_blend;
     fog_ = assets.environment.fog;
+    // Clouds and weather (README "Volumetric clouds", "Weather"): part of the graph from now on.
+    clouds_scene_ = assets.clouds;
+    weather_scene_ = assets.weather;
+    cloud_quality_ = assets.cloud_quality;
+    if (clouds_scene_ || force_clouds_) {
+        if (!clouds_.configure(*device_, render_width_, render_height_, cloud_quality_)) {
+            ENGINE_LOG_ERROR("Clouds: history targets could not be created; no clouds");
+            clouds_scene_ = false;
+        }
+        if (!atmosphere_mode_ && clouds_scene_) {
+            ENGINE_LOG_WARN("Clouds: the scene's sky is an image (environment.sky \"hdri\"); clouds need \"sky\": "
+                            "\"atmosphere\" and are not drawn");
+        }
+    }
     hdri_sky_luminance_ = image_sky_luminance_;
     if (atmosphere_mode_) {
         apply_atmosphere_lighting(initial_sun_direction(assets.environment));
@@ -1769,6 +1794,8 @@ void Renderer::calibrate_scene(const RenderWorld& world) {
     }
     settings_.fog_anisotropy = fog_.anisotropy;
     settings_.fog_range = fog_.range > 0.0f ? fog_.range : std::clamp(scene_size, 16.0f, 150.0f);
+    // Weather fog reaches into the distance even when the scene's own fog is off.
+    if (weather_scene_ && fog_.range <= 0.0f) settings_.fog_range = std::max(settings_.fog_range, 1500.0f);
     fog_history_valid_ = false;
 
     // Exposure. The environment map is in relative units; the sun in use (a scene
@@ -1800,6 +1827,20 @@ void Renderer::calibrate_scene(const RenderWorld& world) {
 
 void Renderer::apply_world(const RenderWorld& world, const Input& input, float dt) {
     ocean_.set(world.ocean);
+    frame_dt_ = std::max(dt, 0.0f);
+    world_clouds_ = world.clouds;
+    weather_ = world.weather;
+    if (force_clouds_ && !world.clouds.enabled) {
+        // ENGINE_CLOUDS=1: the default layer, drifting with the wind at the camera.
+        world_clouds_ = {};
+        world_clouds_.enabled = true;
+        if (const char* c = std::getenv("ENGINE_CLOUDS_COVERAGE"); c != nullptr) {
+            world_clouds_.desc.coverage = std::clamp(std::strtof(c, nullptr), 0.0f, 1.0f);  // development override
+        }
+        forced_cloud_drift_ += glm::dvec2(world.wind.x, world.wind.z) * (1.5 * static_cast<double>(frame_dt_));
+        forced_cloud_drift_ = glm::mod(forced_cloud_drift_, glm::dvec2(clouds::kTilePeriod));
+        world_clouds_.offset = glm::vec2(forced_cloud_drift_);
+    }
     wind_field_ = world.wind_field;
     vegetation_time_ = std::fmod(vegetation_time_ + std::max(dt, 0.0f), 3600.0f);
     resolve_instances(world);
@@ -1886,13 +1927,14 @@ void Renderer::update_pass_timings() {
         ms[kTimingResolve],             ms[kTimingBloom], ms[kTimingOutput], ms[kTimingVolumetrics],
         ms[kTimingSsr],                 sum(ms[kTimingCull1], ms[kTimingCull2]), ms[kTimingContact],
         ms[kTimingParticleSim],         ms[kTimingParticleDraw], ms[kTimingSkinning], ms[kTimingTerrainCull],
-        ms[kTimingOceanSim],            ms[kTimingOcean], ms[kTimingVegetationCull]};
+        ms[kTimingOceanSim],            ms[kTimingOcean], ms[kTimingVegetationCull],
+        sum(sum(ms[kTimingClouds], ms[kTimingCloudShadow]), ms[kTimingCloudTemporal])};
     const char* resolve = aa_mode_ == AaMode::Taa ? "TAA" : aa_mode_ == AaMode::Upscaler ? "upscale" : "resolve";
     const std::array<const char*, kPassGroups> names = {"shadows", "depth",       "SSAO", "forward",
                                                         resolve,   "bloom",       "output", "volumetrics",
                                                         "SSR",     "culling",     "contact",
                                                         "particle sim", "particles", "skinning", "terrain cull",
-                                                        "ocean sim", "ocean", "vegetation cull"};
+                                                        "ocean sim", "ocean", "vegetation cull", "clouds"};
     // The overlay shows a moving average (single frames vary with the GPU's clock). A
     // negative value means the pass was not measured: Metal samples stage boundaries, so a
     // render pass without draws (an empty scene's depth prepass, empty shadow cascades)
@@ -1928,12 +1970,13 @@ GpuTimeSummary Renderer::take_gpu_summary() {
         ENGINE_LOG_DEBUG("GPU passes (avg of {} frames): shadows {:.2f}, depth {:.2f}, SSAO {:.2f}, forward {:.2f}, "
                          "{} {:.2f}, bloom {:.2f}, output {:.2f}, volumetrics {:.2f}, SSR {:.2f}, culling {:.2f}, "
                          "contact {:.2f}, particle sim {:.2f}, particles {:.2f}, skinning {:.3f}, terrain cull {:.3f}, "
-                         "ocean sim {:.3f}, ocean {:.2f}, vegetation cull {:.3f} ms",
+                         "ocean sim {:.3f}, ocean {:.2f}, vegetation cull {:.3f}, clouds {:.3f} ms",
                          pass_frames_, pass_sum_ms_[0] / n, pass_sum_ms_[1] / n, pass_sum_ms_[2] / n,
                          pass_sum_ms_[3] / n, overlay_info_.pass_names[4], pass_sum_ms_[4] / n, pass_sum_ms_[5] / n,
                          pass_sum_ms_[6] / n, pass_sum_ms_[7] / n, pass_sum_ms_[8] / n, pass_sum_ms_[9] / n,
                          pass_sum_ms_[10] / n, pass_sum_ms_[11] / n, pass_sum_ms_[12] / n, pass_sum_ms_[13] / n,
-                         pass_sum_ms_[14] / n, pass_sum_ms_[15] / n, pass_sum_ms_[16] / n, pass_sum_ms_[17] / n);
+                         pass_sum_ms_[14] / n, pass_sum_ms_[15] / n, pass_sum_ms_[16] / n, pass_sum_ms_[17] / n,
+                         pass_sum_ms_[18] / n);
         ENGINE_LOG_DEBUG("Draws (last frame, culling {}): main {} draws / {} instances / {} triangles, shadows {} draws "
                          "/ {} instances, {} cull objects",
                          overlay_info_.culling, overlay_info_.draws, overlay_info_.instances, overlay_info_.triangles,
@@ -1981,6 +2024,7 @@ void Renderer::update_frame_data(float aspect) {
     ENGINE_PROFILE_SCOPE("Frame data and cascades");
     gpu::FrameData& f = frame_;
     const bool had_previous_view = have_prev_view_proj_;
+    view_reset_ = !had_previous_view;
     f.view = view_.view;
     unjittered_proj_ = perspective_reverse_z(view_.fov_y, aspect, view_.near_plane, view_.far_plane);
     // Jitter: Halton (2, 3); longer cycles when upscaling so each output pixel sees enough
@@ -2006,9 +2050,14 @@ void Renderer::update_frame_data(float aspect) {
     f.sun_color = glm::vec4(sun_illuminance_ * (light_scale_ * settings_.sun_intensity), 0.0f);
     atmosphere_alloc_ = {};
     if (atmosphere_mode_) {
-        update_atmosphere(sun_dir);  // sky-view data, IBL rebuilds when the sun moved
+        update_atmosphere(sun_dir);  // sky-view data and the sun's color at the camera
         f.sun_color = glm::vec4(atmosphere_sun_color_, 0.0f);
     }
+    // Clouds (README "Volumetric clouds"): lit by the sun above them, before the weather's
+    // multiplier; then the sky's IBL, which captures them, is rebuilt when they changed.
+    prepare_clouds(sun_dir);
+    if (atmosphere_mode_) update_atmosphere_ibl();
+    f.sun_color *= weather_.sun;
 
     // Shadow casters' depth range: the scene bounds since load (only grows, so the
     // cascades' depth mapping stays put while objects move inside it).
@@ -2051,9 +2100,15 @@ void Renderer::update_frame_data(float aspect) {
     }
     f.shadow_params = glm::vec4(settings_.normal_offset, settings_.cascade_blend,
                                 static_cast<float>(shadow_resolution_), shadows ? 1.0f : 0.0f);
-    f.ibl_params = glm::vec4(settings_.ibl_intensity,
+    // The weather scales the sky's light; a lightning flash lights everything up for a moment.
+    const float flash = std::max(weather_.lightning, 0.0f);
+    f.ibl_params = glm::vec4(settings_.ibl_intensity * weather_.sky * (1.0f + 2.5f * flash),
                              static_cast<float>(lighting_environment().prefiltered_mip_count() - 1),
-                             settings_.ibl_intensity, 0.0f);
+                             settings_.ibl_intensity * weather_.sky * (1.0f + 2.5f * flash), 0.0f);
+    const bool clouds_drawn = graph_built_.clouds && clouds_.active();
+    f.weather = glm::vec4(weather_.wetness, weather_.snow_cover, flash, clouds_drawn ? 1.0f : 0.0f);
+    f.cloud_shadow = graph_built_.clouds && settings_.clouds ? clouds_.frame_shadow() : glm::vec4(0.0f);
+    f.cloud_shadow2 = clouds_.frame_shadow2();
     f.debug = glm::uvec4(static_cast<std::uint32_t>(settings_.debug_view), settings_.show_cascades ? 1u : 0u,
                          light_count_, 0u);
     const float rw = static_cast<float>(render_width_), rh = static_cast<float>(render_height_);

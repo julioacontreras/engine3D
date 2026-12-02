@@ -2,8 +2,11 @@
 // the far plane, like sky.slang, reading the per-frame sky-view LUT plus the sun disk,
 // optionally blended with an HDRI. Volumetric fog in front of the sky is applied by the
 // same function the forward pass uses (fogAtInfinity).
+// The volumetric clouds (README "Volumetric clouds") are composited over the sky before the
+// fog: their reduced-resolution accumulated result, upsampled bilinearly.
 // Bindings: b0 FrameData, b1 AtmosphereData, t0 sky-view LUT, t1 transmittance LUT,
-// t2 HDRI environment cube, t3 integrated fog volume, s0 linear clamp.
+// t2 HDRI environment cube, t3 integrated fog volume, t4 clouds (rgb scattering, a
+// transmittance), s0 linear clamp.
 
 #include "include/common.slang"
 #include "include/atmosphere.slang"
@@ -15,6 +18,7 @@
 [[vk::binding(17)]] Texture2D<float4> transmittanceLut : register(t1);
 [[vk::binding(18)]] TextureCube hdri : register(t2);
 [[vk::binding(19)]] Texture3D<float4> fogVolume : register(t3);
+[[vk::binding(20)]] Texture2D<float4> cloudTexture : register(t4);
 [[vk::binding(32)]] SamplerState linearClamp : register(s0);
 
 struct VSOutput
@@ -47,6 +51,11 @@ SkyOutput shadeSky(VSOutput input)
     color += sunDisk(atmosphere, transmittanceLut, linearClamp, dir);
     if (atmosphere.hdri.x > 0.0)
         color = lerp(color, hdri.SampleLevel(linearClamp, dir, 0).rgb * atmosphere.hdri.y, atmosphere.hdri.x);
+    if (frame.weather.w != 0.0)
+    {
+        float4 c = cloudTexture.SampleLevel(linearClamp, input.position.xy * frame.renderSize.zw, 0);
+        color = color * c.a + c.rgb;
+    }
     color *= atmosphere.hdri.z;
     color = applyFogAtInfinity(frame, fogVolume, linearClamp, input.position.xy, color);
     SkyOutput output;

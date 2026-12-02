@@ -49,6 +49,15 @@ struct IblShared {
     void destroy(rhi::Device& device);
 };
 
+// A cloud layer in a procedural sky capture (CloudRenderer::capture(); README "Volumetric
+// clouds"): its data and textures, bound to the capture dispatches.
+struct ProceduralClouds {
+    bool enabled = false;
+    gpu::CloudData data{};
+    rhi::TextureHandle weather, base, detail;
+    rhi::SamplerHandle sampler;
+};
+
 class Environment {
 public:
     Environment() = default;
@@ -68,7 +77,8 @@ public:
     // sky is smooth).
     bool begin_procedural(rhi::Device& device, const IblShared& shared, std::uint32_t face_size,
                           const gpu::AtmosphereData& data, rhi::TextureHandle transmittance,
-                          rhi::TextureHandle multi_scattering, rhi::TextureHandle hdri_cube);
+                          rhi::TextureHandle multi_scattering, rhi::TextureHandle hdri_cube,
+                          const ProceduralClouds& clouds = {});
     // Records the next dispatches into the queue's background command list: bands of
     // rows totalling about `max_samples` (output texels x samples per texel; at least one
     // band of 8 rows). Does nothing until the source upload has been recorded. Returns
@@ -110,6 +120,7 @@ private:
     bool procedural_ = false;
     gpu::AtmosphereData atmosphere_{};
     rhi::TextureHandle transmittance_, multi_scattering_, hdri_cube_;
+    ProceduralClouds clouds_;
     std::uint32_t irradiance_samples_ = 0, prefilter_samples_ = 0;
     std::uint32_t owner_ = 0;
     rhi::TextureHandle environment_;

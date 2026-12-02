@@ -137,6 +137,9 @@ float4 shade(VSOutput input, bool frontFacing, out ReflectionInputs refl)
     float roughness = clamp(mr.g * material.params.y, kMinRoughness, 1.0);
     float ao = lerp(1.0, occlusionTexture.SampleBias(dataSampler, input.uv, frame.ssrParams.z).r, material.params.w);
     float3 emissive = emissiveTexture.SampleBias(dataSampler, input.uv, frame.ssrParams.z).rgb * material.emissiveFactor.rgb;
+    // Rain and snow (README "Weather"): wet, darker, glossier upward faces and puddles.
+    applySurfaceWeather(baseColor.rgb, roughness, metallic, N, geometricNormal, input.worldPosition, 1.0);
+    roughness = max(roughness, kMinRoughness);
 
     float3 V = normalize(frame.cameraPosition.xyz - input.worldPosition);
     float NoV = max(dot(N, V), 1e-4);

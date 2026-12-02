@@ -14,6 +14,15 @@
           "height_falloff": 0.004,
           "range": 3000
         }
+      },
+      "clouds": {
+        "coverage": 0.3,
+        "type": 0.6,
+        "bottom": 1400,
+        "top": 3800
+      },
+      "weather": {
+        "state": "clear"
       }
     },
     {
@@ -48,7 +57,9 @@
       "script": {
         "path": "scripts/weather.lua",
         "properties": {
-          "cycle": true
+          "cycle": true,
+          "period": 60,
+          "transition": 15
         }
       }
     },

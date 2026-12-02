@@ -159,6 +159,7 @@ Environment& Environment::operator=(Environment&& o) noexcept {
     transmittance_ = o.transmittance_;
     multi_scattering_ = o.multi_scattering_;
     hdri_cube_ = o.hdri_cube_;
+    clouds_ = o.clouds_;
     irradiance_samples_ = o.irradiance_samples_;
     prefilter_samples_ = o.prefilter_samples_;
     return *this;
@@ -263,7 +264,8 @@ void Environment::build_steps(std::uint32_t prefilter_size, std::uint32_t source
 
 bool Environment::begin_procedural(rhi::Device& device, const IblShared& shared, std::uint32_t face_size,
                                    const gpu::AtmosphereData& data, rhi::TextureHandle transmittance,
-                                   rhi::TextureHandle multi_scattering, rhi::TextureHandle hdri_cube) {
+                                   rhi::TextureHandle multi_scattering, rhi::TextureHandle hdri_cube,
+                                   const ProceduralClouds& clouds) {
     if (!procedural_ || face_ != face_size || !environment_.valid()) {
         shutdown(device);
         face_ = face_size;
@@ -285,9 +287,11 @@ bool Environment::begin_procedural(rhi::Device& device, const IblShared& shared,
     transmittance_ = transmittance;
     multi_scattering_ = multi_scattering;
     hdri_cube_ = hdri_cube;
-    // Cost weight of the capture: ~48 atmosphere steps per texel. A smooth sky needs far
-    // fewer convolution samples than a photographed one (filtered importance sampling).
-    build_steps(face_, 48, 128, 128);
+    clouds_ = clouds;
+    // Cost weight of the capture: ~48 atmosphere steps per texel, ~150 more samples with a cloud
+    // layer (README "Volumetric clouds"). A smooth sky needs far fewer convolution samples than a
+    // photographed one (filtered importance sampling).
+    build_steps(face_, clouds.enabled ? 200 : 48, 128, 128);
     state_ = State::Recording;
     return true;
 }
@@ -343,7 +347,9 @@ double Environment::record(UploadQueue& queue, const IblShared& shared, double m
         TextureHandle source;
         switch (s.pass) {
             case Pass::Equirect:
-                p = {{face_, source_width_, 0, 1}, {}, {s.face, next_row_, 0, 0}};
+                p = {{face_, source_width_, 0, 1},
+                     {0.0f, procedural_ && clouds_.enabled && clouds_.weather.valid() ? 1.0f : 0.0f, 0.0f, 0.0f},
+                     {s.face, next_row_, 0, 0}};
                 pipeline = procedural_ ? shared.sky_capture : shared.equirect;
                 source = equirect_;
                 out = env_view_;
@@ -381,6 +387,18 @@ double Environment::record(UploadQueue& queue, const IblShared& shared, double m
             cmd.set_texture(1, multi_scattering_);
             cmd.set_texture(2, hdri_cube_.valid() ? hdri_cube_ : transmittance_);
             cmd.set_sampler(0, shared.sampler);
+            // Cloud layer (b2, t4..t6, s1): bound whenever the renderer has its textures; the
+            // shader marches it only when IblParams::values.y is set.
+            if (clouds_.weather.valid()) {
+                UploadQueue::Span cd;
+                if (!queue.allocate(sizeof(gpu::CloudData), cd)) break;
+                std::memcpy(cd.data, &clouds_.data, sizeof(clouds_.data));
+                cmd.set_uniform_buffer(2, cd.buffer, cd.offset);
+                cmd.set_texture(4, clouds_.weather);
+                cmd.set_texture(5, clouds_.base);
+                cmd.set_texture(6, clouds_.detail);
+                cmd.set_sampler(1, clouds_.sampler);
+            }
             cmd.set_storage_texture(3, out);
         } else {
             cmd.set_texture(0, source);

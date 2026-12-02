@@ -254,6 +254,9 @@ float4 shadeTerrain(TerrainVSOutput input, out ReflectionInputs refl)
 {
     TerrainSurface m = terrainMaterial(input);
     float3 N = m.N;
+    // Rain and snow (README "Weather"): soaked soil and grass, puddles in the flats.
+    float metallic = 0.0;
+    applySurfaceWeather(m.albedo, m.roughness, metallic, N, m.macroN, input.worldPosition, 1.0);
     float3 V = normalize(frame.cameraPosition.xyz - input.worldPosition);
     float NoV = max(dot(N, V), 1e-4);
     float roughness = clamp(m.roughness, kMinRoughness, 1.0);

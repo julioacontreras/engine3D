@@ -45,6 +45,7 @@ public:
     // The lighting inputs of the forward pass (the same as the scene's PBR draws).
     struct LightingBindings {
         rhi::TextureHandle irradiance, prefiltered, brdf_lut, shadow_map, ssao, ssao_depth, fog, contact;
+        rhi::TextureHandle cloud_shadow;  // t14 (README "Volumetric clouds")
         rhi::SamplerHandle linear_clamp, shadow, data;
     };
     struct FrameInputs {

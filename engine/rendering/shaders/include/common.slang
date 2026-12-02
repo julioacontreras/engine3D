@@ -40,6 +40,9 @@ struct FrameData
     float4 fogParams;           // x volumetric fog on, y first slice depth (m), z last (m), w 1 / log(z / y)
     float4 fogGrid;             // xyz froxel grid size, w unused
     float4 ssrParams;           // x SSR on (forward writes the SSR inputs), y contact shadows on, zw unused
+    float4 cloudShadow;         // xy cloud shadow map corner (world x z), z 1 / extent (m), w strength (0 = off)
+    float4 cloudShadow2;        // x the map's plane height (m), y transmittance outside the map, zw unused
+    float4 weather;             // x wetness, y snow cover, z lightning flash, w clouds drawn in the sky (0/1)
     Light lights[kMaxLights];
 };
 

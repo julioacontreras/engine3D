@@ -44,6 +44,9 @@ struct FrameData {
     glm::vec4 fog_grid;       // xyz froxel grid size
     glm::vec4 ssr_params;     // x SSR on, y contact shadows on (t12 of the forward pass is valid),
                               // z material texture mip bias (log2 of the render scale), w unused
+    glm::vec4 cloud_shadow;   // xy cloud shadow map corner (world x z), z 1 / extent (m), w strength (0 = off)
+    glm::vec4 cloud_shadow2;  // x the map's plane height (m), y transmittance outside the map
+    glm::vec4 weather;        // x wetness, y snow cover, z lightning flash, w clouds drawn in the sky (0/1)
     Light lights[kMaxLights];
 };
 
@@ -147,6 +150,30 @@ struct FogData {
     glm::vec4 atmosphere;          // rgb atmosphere scattering at the ground (1/m), w its extinction
 };
 
+// shaders/include/clouds_common.slang (README "Volumetric clouds")
+struct CloudData {
+    glm::vec4 layer;           // x bottom (m), y top (m), z planet radius (m), w 1 / (top - bottom)
+    glm::vec4 shape;           // x coverage, y extinction per metre at density 1, z type, w darkness
+    glm::vec4 scale;           // x 1 / weather tile, y 1 / base tile, z 1 / detail tile (1/m), w detail erosion
+    glm::vec4 offset;          // xy offset of the weather map (m, x z), zw of the details (x z)
+    glm::vec4 detail_offset;   // x vertical offset of the details (m), y details on, zw offset of the base shapes
+    glm::vec4 sun_color;       // rgb sun illuminance reaching the clouds
+    glm::vec4 sun_direction;   // xyz toward the sun
+    glm::vec4 ambient_top;     // rgb sky radiance from above, w multiple-scattering strength
+    glm::vec4 ambient_bottom;  // rgb light from below
+    glm::vec4 march;           // x min steps, y max steps, z max distance (m), w light steps
+    glm::vec4 camera;          // xyz camera (world), w camera altitude for the shell (m)
+    glm::vec4 lightning;       // xyz flash position (world), w flash radiance
+    glm::vec4 shadow;          // xy shadow map corner (world x z), z 1 / extent, w on
+    glm::vec4 shadow2;         // x plane height (m), y strength, z resolution, w steps
+    glm::vec4 frame;           // x frame index, y history weight, z history valid, w haze distance (m)
+    glm::vec4 size;            // xy march target size, zw reciprocal
+    glm::vec4 motion;          // xyz drift since last frame (m)
+    glm::vec4 sky;             // rgb mean horizon sky radiance
+    glm::mat4 inv_view_proj;   // unjittered
+    glm::mat4 prev_view_proj;  // unjittered, last frame
+};
+
 // GPU culling (gpu_cull.slang, README "GPU-driven rendering").
 struct CullData {
     glm::mat4 view_proj;  // unjittered
@@ -236,6 +263,7 @@ static_assert(sizeof(CullData) % 16 == 0);
 static_assert(sizeof(FrameData) % 16 == 0);
 static_assert(sizeof(AtmosphereData) % 16 == 0);
 static_assert(sizeof(FogData) % 16 == 0);
+static_assert(sizeof(CloudData) % 16 == 0);
 static_assert(sizeof(Light) == 64);
 static_assert(sizeof(InstanceData) == 208);
 static_assert(sizeof(SkinJob) == 16);

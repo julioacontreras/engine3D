@@ -1,5 +1,5 @@
 // Lighting shared by the scene's forward shaders (pbr.slang, terrain.slang): the frame
-// uniforms and the lighting textures with their bindings (b0, t5..t12, s1..s3), SSAO
+// uniforms and the lighting textures with their bindings (b0, t5..t12, t14, s1..s3), SSAO
 // upsampling, cascaded sun shadows, the BRDF terms of the sun and the punctual lights, and
 // the screen-space reflection inputs. A shader that includes it declares its own material
 // bindings (b1, t0..t4, s0) and storage buffers. Bindings: see pbr.slang.
@@ -7,6 +7,7 @@
 
 #include "common.slang"
 #include "fog_apply.slang"
+#include "cloud_shadow.slang"
 
 [[vk::binding(0)]] ConstantBuffer<FrameData> frame : register(b0);
 [[vk::binding(21)]] TextureCube irradianceMap : register(t5);
@@ -17,6 +18,7 @@
 [[vk::binding(26)]] Texture2D<float> ssaoDepth : register(t10);
 [[vk::binding(27)]] Texture3D<float4> fogVolume : register(t11);
 [[vk::binding(28)]] Texture2D<float> contactShadows : register(t12);
+[[vk::binding(30)]] Texture2D<float> cloudShadowMap : register(t14);  // README "Volumetric clouds"
 [[vk::binding(33)]] SamplerState linearClamp : register(s1);
 [[vk::binding(34)]] SamplerComparisonState shadowSampler : register(s2);
 [[vk::binding(35)]] SamplerState dataSampler : register(s3);
@@ -105,8 +107,14 @@ float cascadeShadow(uint cascade, float3 worldPosition, float3 geometricNormal, 
     return sampleShadowPCF(uv, clip.z, cascade);
 }
 
-// Returns the sun's visibility and the cascade used (for the debug visualization).
-float sunShadow(float3 worldPosition, float3 geometricNormal, float NoL, float viewDepth, out uint cascade)
+// The sun through the cloud layer at a world point (1 without clouds).
+float sunCloudShadow(float3 worldPosition)
+{
+    return cloudShadow(frame, cloudShadowMap, linearClamp, worldPosition);
+}
+
+// The cascaded shadow map's visibility and the cascade used (for the debug visualization).
+float sunShadowCascades(float3 worldPosition, float3 geometricNormal, float NoL, float viewDepth, out uint cascade)
 {
     cascade = kCascadeCount;
     if (frame.shadowParams.w == 0.0) return 1.0;
@@ -129,6 +137,72 @@ float sunShadow(float3 worldPosition, float3 geometricNormal, float NoL, float v
         shadow = lerp(shadow, next, t);
     }
     return shadow;
+}
+
+// Returns the sun's visibility (cascaded shadow map times the clouds' shadow) and the cascade
+// used (for the debug visualization).
+float sunShadow(float3 worldPosition, float3 geometricNormal, float NoL, float viewDepth, out uint cascade)
+{
+    return sunShadowCascades(worldPosition, geometricNormal, NoL, viewDepth, cascade) * sunCloudShadow(worldPosition);
+}
+
+// ---- Weather on surfaces (README "Weather") -------------------------------------------------
+float weatherHash(float2 p)
+{
+    uint2 q = uint2(int2(floor(p)) + 32768);
+    uint h = q.x * 0x8da6b343u ^ q.y * 0xd8163841u;
+    h = (h ^ (h >> 13)) * 0x5bd1e995u;
+    return float(h >> 8) * (1.0 / 16777216.0);
+}
+
+float weatherNoise(float2 p)
+{
+    float2 i = floor(p);
+    float2 f = p - i;
+    f = f * f * (3.0 - 2.0 * f);
+    float a = weatherHash(i), b = weatherHash(i + float2(1.0, 0.0));
+    float c = weatherHash(i + float2(0.0, 1.0)), d = weatherHash(i + float2(1.0, 1.0));
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+
+// Wet and snowy surfaces (Lagarde 2013, "Water drop"): rain darkens porous materials (the water
+// fills their pores and less light scatters back out) and smooths them (a film of water on top),
+// most on faces turned up to the sky; on flat ground water gathers in puddles (mirror-smooth,
+// flat normal, dark). Snow settles on upward faces. `porosity` 0 = metal or glass, 1 = soil.
+void applySurfaceWeather(inout float3 baseColor, inout float roughness, inout float metallic, inout float3 N,
+                         float3 geometricNormal, float3 worldPosition, float porosity)
+{
+    float wet = frame.weather.x;
+    float snow = frame.weather.y;
+    if (wet <= 0.0 && snow <= 0.0) return;
+    float up = geometricNormal.y;
+    if (wet > 0.0)
+    {
+        float exposure = saturate(up * 0.6 + 0.5);  // vertical faces get some rain too
+        float w = wet * exposure;
+        float p = porosity * (1.0 - metallic);
+        baseColor *= lerp(1.0, 0.5, w * p);
+        roughness = lerp(roughness, roughness * 0.3 + 0.05, w * smoothstep(0.1, 0.7, up));
+        // Puddles: flat ground, where a low noise dips; they spread as the ground soaks.
+        float flat = smoothstep(0.93, 0.985, up);
+        if (flat > 0.0)
+        {
+            float n = weatherNoise(worldPosition.xz * 0.45) * 0.7 + weatherNoise(worldPosition.xz * 1.9) * 0.3;
+            float puddle = saturate((n - (1.08 - wet * 0.55)) * 9.0) * flat * p;
+            baseColor *= lerp(1.0, 0.6, puddle);
+            roughness = lerp(roughness, 0.03, puddle);
+            N = normalize(lerp(N, geometricNormal, puddle));
+        }
+    }
+    if (snow > 0.0)
+    {
+        float n = weatherNoise(worldPosition.xz * 2.3);
+        float cover = saturate((up - 0.55 + n * 0.25) * 4.0) * saturate(snow * 1.4 - n * 0.4);
+        baseColor = lerp(baseColor, float3(0.82, 0.84, 0.88), cover);
+        roughness = lerp(roughness, 0.7, cover);
+        metallic = lerp(metallic, 0.0, cover);
+        N = normalize(lerp(N, geometricNormal, cover * 0.7));
+    }
 }
 
 // ---- Lighting --------------------------------------------------------------------------------

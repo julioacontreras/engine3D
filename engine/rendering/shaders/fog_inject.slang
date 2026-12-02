@@ -6,9 +6,11 @@
 // with last frame's volume, reprojected (temporal accumulation removes the jitter noise and
 // shadow-map aliasing). Output: rgb in-scattered radiance per metre, a extinction per metre.
 // Bindings: b0 FrameData, b1 FogData, t0 cascaded shadow map, t1 irradiance cube,
-// t2 last frame's volume, s0 linear clamp, s1 shadow comparison sampler, u3 output.
+// t2 last frame's volume, t4 cloud shadow map, s0 linear clamp, s1 shadow comparison sampler,
+// u3 output.
 
 #include "include/common.slang"
+#include "include/cloud_shadow.slang"
 
 struct FogData
 {
@@ -29,6 +31,7 @@ struct FogData
 [[vk::binding(16)]] Texture2DArray<float> shadowMap : register(t0);
 [[vk::binding(17)]] TextureCube irradianceMap : register(t1);
 [[vk::binding(18)]] Texture3D<float4> history : register(t2);
+[[vk::binding(20)]] Texture2D<float> cloudShadowMap : register(t4);
 [[vk::binding(32)]] SamplerState linearClamp : register(s0);
 [[vk::binding(33)]] SamplerComparisonState shadowSampler : register(s1);
 [[vk::binding(51)]] RWTexture3D<float4> output : register(u3);
@@ -78,7 +81,8 @@ void computeMain(uint3 id : SV_DispatchThreadID)
     float extinction = density;
     float3 toSun = -frame.sunDirection.xyz;
     float cosSun = dot(toSun, dir);
-    float visibility = sunVisibility(p, viewDepth);
+    // Cloud shadows too: shafts of light between the clouds.
+    float visibility = sunVisibility(p, viewDepth) * cloudShadow(frame, cloudShadowMap, linearClamp, p);
     float3 sunLight = frame.sunColor.rgb * visibility;
     // Sky light: the irradiance cube stores E / pi, the radiance of a uniform sky; the
     // average of the upper and lower hemispheres stands for the light arriving from all

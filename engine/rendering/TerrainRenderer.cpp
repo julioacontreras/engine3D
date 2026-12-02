@@ -535,6 +535,7 @@ void TerrainRenderer::record_forward(rhi::CommandList& cmd, const UniformRing::A
     cmd.set_texture(10, l.ssao_depth);
     cmd.set_texture(11, l.fog);
     cmd.set_texture(12, l.contact);
+    cmd.set_texture(14, l.cloud_shadow);
     cmd.set_sampler(0, material_sampler_);
     cmd.set_sampler(1, l.linear_clamp);
     cmd.set_sampler(2, l.shadow);

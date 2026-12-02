@@ -419,6 +419,7 @@ void Renderer::record_batches(rhi::CommandList& cmd, std::uint32_t set, BatchPas
                 cmd.set_texture(10, ssao ? ssao_depth_ : white_linear_);
                 cmd.set_texture(11, fog_volume_texture());
                 cmd.set_texture(12, graph_built_.contact && contact_shadows_.valid() ? contact_shadows_ : white_linear_);
+                cmd.set_texture(14, cloud_shadow_texture());
                 cmd.set_sampler(1, linear_clamp_);
                 cmd.set_sampler(2, shadow_sampler_);
                 cmd.set_sampler(3, data_sampler_);

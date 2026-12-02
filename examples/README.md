@@ -38,7 +38,9 @@ and common errors.
 - `vegetation/`: the vegetation showcase (Phase 9c): the Fox in a valley of the terrain example's
   landscape with GPU grass, broadleaf groves in the meadows, a pine forest on the slopes that
   turns into impostors toward the horizon, ferns and boulders, all swaying in a shared `wind`;
-  `scripts/weather.lua` cycles calm, breeze and storm (keys 1 / 2 / 3, 0 back to the cycle).
+  volumetric clouds and a `weather` component: `scripts/weather.lua` cycles clear, cloudy, rain,
+  storm (lightning) and fog every minute with 15 s blends (keys 1 clear, 2 cloudy, 3 rain, 4 fog,
+  5 storm, 6 snow, 0 back to the cycle).
   `scenes/viewer.json` is a free camera. **Needs `python3 -I tools/fetch_test_assets.py` first**
   (copies the Fox, generates the pine and broadleaf trees with their textures, and downloads the
   CC0 Poly Haven boulder and fern into the gitignored `vegetation/assets/`).

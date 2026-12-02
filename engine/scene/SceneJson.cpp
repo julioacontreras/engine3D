@@ -515,6 +515,103 @@ void read_wind(const Value& v, std::string_view path, Diagnostics& diag, Scene& 
     scene.registry().emplace<Wind>(e, w);
 }
 
+// ---- Clouds and weather (Phase 9c) -------------------------------------------------------------
+
+void read_clouds(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
+    if (!expect_object(v, path, diag)) return;
+    Clouds c;
+    clouds::CloudsDesc& d = c.desc;
+    each_field(v, path,
+               {"coverage", "density", "type", "bottom", "top", "speed", "size", "evolution", "darkness", "shadows",
+                "shadow_strength", "quality"},
+               diag, [&](const std::string& key, const Value& f, const std::string& p) {
+                   if (key == "coverage") read_number(f, p, diag, d.coverage, 0.0f, 1.0f, "");
+                   if (key == "density") read_number(f, p, diag, d.density, 0.1f, 4.0f, "");
+                   if (key == "type") read_number(f, p, diag, d.type, 0.0f, 1.0f, "");
+                   if (key == "bottom") read_number(f, p, diag, d.bottom, 0.0f, 20000.0f, " of metres");
+                   if (key == "top") read_number(f, p, diag, d.top, 100.0f, 30000.0f, " of metres");
+                   if (key == "speed") read_number(f, p, diag, d.speed, 0.0f, 10.0f, "");
+                   if (key == "size") read_number(f, p, diag, d.size, 0.25f, 4.0f, "");
+                   if (key == "evolution") read_number(f, p, diag, d.evolution, 0.0f, 4.0f, "");
+                   if (key == "darkness") read_number(f, p, diag, d.darkness, 0.0f, 1.0f, "");
+                   if (key == "shadows") read_bool(f, p, diag, d.shadows);
+                   if (key == "shadow_strength") read_number(f, p, diag, d.shadow_strength, 0.0f, 1.0f, "");
+                   if (key == "quality") {
+                       const std::string t = f.is_string() ? f.get<std::string>() : std::string();
+                       if (t == "low") {
+                           d.quality = clouds::Quality::Low;
+                       } else if (t == "medium") {
+                           d.quality = clouds::Quality::Medium;
+                       } else if (t == "high") {
+                           d.quality = clouds::Quality::High;
+                       } else {
+                           diag.error(p, std::format("expected \"low\", \"medium\" or \"high\", got {}; using \"medium\"",
+                                                     got(f)));
+                       }
+                   }
+               });
+    if (d.top < d.bottom + 100.0f) {
+        diag.error(json::join(path, "top"), std::format("must be at least 100 m above \"bottom\" ({}); using {}",
+                                                        json::tidy(d.bottom), json::tidy(d.bottom + 1000.0f)));
+        d.top = d.bottom + 1000.0f;
+    }
+    for (auto [other, existing, id] : scene.registry().view<const Clouds, const EntityId>().each()) {
+        (void)other;
+        (void)existing;
+        diag.warn(path, std::format("a scene has one cloud layer and entity \"{}\" already has it; this one is ignored",
+                                    id.value));
+        return;
+    }
+    scene.registry().emplace<Clouds>(e, c);
+}
+
+void read_weather(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
+    if (!expect_object(v, path, diag)) return;
+    Weather w;
+    weather::WeatherDesc& d = w.desc;
+    // The fixed keys, then every blended parameter as a starting value.
+    for (auto it = v.begin(); it != v.end(); ++it) {
+        const std::string& key = it.key();
+        const Value& f = it.value();
+        const std::string p = json::join(path, key);
+        if (key == "state") {
+            const std::string s = f.is_string() ? f.get<std::string>() : std::string();
+            if (const std::optional<weather::State> st = weather::parse_state(s)) {
+                d.state = *st;
+            } else {
+                diag.error(p, std::format("expected one of {}, got {}; using \"clear\"", weather::state_names(), got(f)));
+            }
+        } else if (key == "drive_wind") {
+            read_bool(f, p, diag, d.drive_wind);
+        } else if (key == "wetness") {
+            read_number(f, p, diag, d.wetness, 0.0f, 1.0f, "");
+        } else if (key == "snow_cover") {
+            read_number(f, p, diag, d.snow_cover, 0.0f, 1.0f, "");
+        } else if (key == "seed") {
+            read_uint(f, p, diag, d.seed, 0u, 0xFFFFFFFFu);
+        } else if (const std::optional<weather::Param> param = weather::parse_param(key)) {
+            const auto i = static_cast<std::size_t>(*param);
+            const weather::ParamInfo& info = weather::params()[i];
+            float value = weather::preset(d.state)[i];
+            if (read_number(f, p, diag, value, info.min, info.max, "")) {
+                d.has_override[i] = true;
+                d.overrides[i] = value;
+            }
+        } else {
+            diag.warn(p, std::format("unknown key \"{}\" (state, drive_wind, wetness, snow_cover, seed, {}); ignored",
+                                     key, weather::param_names()));
+        }
+    }
+    for (auto [other, existing, id] : scene.registry().view<const Weather, const EntityId>().each()) {
+        (void)other;
+        (void)existing;
+        diag.warn(path, std::format("a scene has one weather and entity \"{}\" already has it; this one is ignored",
+                                    id.value));
+        return;
+    }
+    scene.registry().emplace<Weather>(e, w);
+}
+
 // [min, max] pair of numbers within [lo, hi].
 bool read_range(const Value& v, std::string_view path, Diagnostics& diag, glm::vec2& out, float lo, float hi,
                 std::string_view unit) {
@@ -1187,7 +1284,7 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
     each_field(v, path,
                {"id", "name", "parent", "parent_bone", "transform", "mesh_renderer", "camera", "light", "environment",
                 "script", "tags", "rigid_body", "collider", "character", "particles", "animator", "terrain", "ocean",
-                "buoyancy", "wind", "vegetation"},
+                "buoyancy", "wind", "vegetation", "clouds", "weather"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "tags") {
                        read_tags(f, p, diag, scene, e);
@@ -1227,6 +1324,10 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
                        read_wind(f, p, diag, scene, e);
                    } else if (key == "vegetation") {
                        read_vegetation(f, p, diag, scene, e);
+                   } else if (key == "clouds") {
+                       read_clouds(f, p, diag, scene, e);
+                   } else if (key == "weather") {
+                       read_weather(f, p, diag, scene, e);
                    } else if (key == "parent_bone") {
                        std::string bone;
                        if (!read_string(f, p, diag, bone, "b_Head_05")) return;
@@ -1680,6 +1781,37 @@ Value write_entity(const Scene& scene, entt::entity e) {
     }
     if (const Vegetation* vc = reg.try_get<Vegetation>(e)) {
         out["vegetation"] = write_vegetation(vc->desc);
+    }
+    if (const Clouds* cc = reg.try_get<Clouds>(e)) {
+        const clouds::CloudsDesc& c = cc->desc;
+        const clouds::CloudsDesc d;
+        Value cj = Value::object();
+        cj["coverage"] = json::tidy(c.coverage);
+        if (c.density != d.density) cj["density"] = json::tidy(c.density);
+        if (c.type != d.type) cj["type"] = json::tidy(c.type);
+        if (c.bottom != d.bottom) cj["bottom"] = json::tidy(c.bottom);
+        if (c.top != d.top) cj["top"] = json::tidy(c.top);
+        if (c.speed != d.speed) cj["speed"] = json::tidy(c.speed);
+        if (c.size != d.size) cj["size"] = json::tidy(c.size);
+        if (c.evolution != d.evolution) cj["evolution"] = json::tidy(c.evolution);
+        if (c.darkness != d.darkness) cj["darkness"] = json::tidy(c.darkness);
+        if (c.shadows != d.shadows) cj["shadows"] = c.shadows;
+        if (c.shadow_strength != d.shadow_strength) cj["shadow_strength"] = json::tidy(c.shadow_strength);
+        if (c.quality != d.quality) cj["quality"] = c.quality == clouds::Quality::Low ? "low" : "high";
+        out["clouds"] = std::move(cj);
+    }
+    if (const Weather* wc = reg.try_get<Weather>(e)) {
+        const weather::WeatherDesc& w = wc->desc;
+        Value wj = Value::object();
+        wj["state"] = std::string(weather::state_name(w.state));
+        if (!w.drive_wind) wj["drive_wind"] = false;
+        if (w.wetness >= 0.0f) wj["wetness"] = json::tidy(w.wetness);
+        if (w.snow_cover >= 0.0f) wj["snow_cover"] = json::tidy(w.snow_cover);
+        if (w.seed != 1u) wj["seed"] = w.seed;
+        for (std::size_t i = 0; i < weather::kParamCount; ++i) {
+            if (w.has_override[i]) wj[std::string(weather::params()[i].name)] = json::tidy(w.overrides[i]);
+        }
+        out["weather"] = std::move(wj);
     }
     if (const Buoyancy* b = reg.try_get<Buoyancy>(e)) {
         const Buoyancy d;

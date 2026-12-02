@@ -192,7 +192,7 @@ WaterShading shadeWater(OceanVSOutput input)
     float NoL = saturate(dot(N, L));
     uint cascade = kCascadeCount;
     float shadow = 1.0;
-    if (L.y > 0.0) shadow = waterShadow(world, input.viewDepth, cascade);
+    if (L.y > 0.0) shadow = waterShadow(world, input.viewDepth, cascade) * sunCloudShadow(world);
     float3 sun = frame.sunColor.rgb * shadow;
     float3 skyIrradiance = irradianceMap.SampleLevel(linearClamp, float3(0.0, 1.0, 0.0), 0).rgb * frame.iblParams.x;
 
