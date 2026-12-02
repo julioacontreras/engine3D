@@ -22,7 +22,7 @@ struct TerrainUniforms
     float4 prevCamera;  // the same for the previous frame
     float4 grid;        // x cells per node side (64), y 1 / 64, z texture scale, w frame time (s)
     float4 material0;   // x snow height (m), y snow line width (m), z cos(rock slope), w rock blend (cos units)
-    float4 material1;   // x dirt amount, y min height (m), z max height (m), w unused
+    float4 material1;   // x dirt amount, y min height (m), z max height (m), w beach height (m, 0 = none)
     float4 grassTint;   // rgb
     float4 dirtTint;
     float4 rockTint;

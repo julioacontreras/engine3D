@@ -43,6 +43,7 @@
 #include "rendering/DrawCulling.h"
 #include "assets/TextureLoader.h"
 #include "rendering/Environment.h"
+#include "rendering/OceanRenderer.h"
 #include "rendering/ParticleSystem.h"
 #include "rendering/PresentPacer.h"
 #include "rendering/RenderGraph.h"
@@ -410,6 +411,7 @@ private:
         bool particle_distortion = false;  // scene color copy for the heat haze
         bool particle_occlusion = false;   // top-down occlusion map pass
         bool terrain = false;              // terrain culling pass and draws (README "Terrain")
+        bool ocean = false;                // ocean simulation, refraction source and surface (README "Ocean")
         friend bool operator==(const GraphKey&, const GraphKey&) = default;
     };
     GraphKey graph_key() const;
@@ -465,7 +467,8 @@ private:
     rhi::Format hdr_format_ = rhi::Format::RGBA16Float;
     rhi::Format motion_format_ = rhi::Format::RG16Float;
     rhi::Format depth_format_ = rhi::Format::D32Float;
-    rhi::Format bloom_format_ = rhi::Format::RG11B10Float;
+    // RGBA16F: RG11B10 (5-6 bit mantissas) showed rings in the halo of a bright low sun.
+    rhi::Format bloom_format_ = rhi::Format::RGBA16Float;
     // Frame-lifetime targets are render graph transients (handles valid while the graph is
     // compiled); histories and the upscaler output persist across frames (imported).
     RenderGraph graph_;
@@ -717,6 +720,11 @@ private:
     // ---- Terrain (Phase 9a; README "Terrain", TerrainRenderer.h) ---------------------------------
     TerrainRenderer terrain_;
 
+    // ---- Ocean (Phase 9b; README "Ocean", OceanRenderer.h) ---------------------------------------
+    OceanRenderer ocean_;
+    rhi::TextureHandle ocean_refraction_color_, ocean_refraction_depth_;  // graph transients (half res)
+    void record_ocean(rhi::CommandList& cmd);
+
     // ---- Particles (Phase 6c; README "Particles", RendererParticles.cpp) -----------------------
     ParticleSystem particles_;
     float particle_time_ = 0.0f;
@@ -752,10 +760,12 @@ private:
     static constexpr std::uint32_t kTimingParticleDraw = kShadowCascades + 13;  // copy + draws
     static constexpr std::uint32_t kTimingSkinning = kShadowCascades + 14;  // CPU culling only (else in Cull1)
     static constexpr std::uint32_t kTimingTerrainCull = kShadowCascades + 15;  // terrain node culling (compute)
+    static constexpr std::uint32_t kTimingOceanSim = kShadowCascades + 16;  // ocean waves (FFT, mips)
+    static constexpr std::uint32_t kTimingOcean = kShadowCascades + 17;     // refraction source + surface
     // shadows, depth, SSAO, forward, resolve, bloom, output, volumetrics (sky-view LUT + fog), SSR,
     // culling (GPU culling + Hi-Z), contact shadows, particle simulation, particle draws, skinning,
-    // terrain culling
-    static constexpr std::size_t kPassGroups = 15;
+    // terrain culling, ocean simulation, ocean
+    static constexpr std::size_t kPassGroups = 17;
     std::array<double, kPassGroups> pass_sum_ms_{};
     std::uint32_t pass_frames_ = 0;
     std::array<float, kPassGroups> pass_smoothed_ms_{};  // overlay: moving average (~0.5 s)

@@ -18,6 +18,8 @@
 //                        3. the poses of dynamic bodies and characters are recorded
 //                        4. events (collision begin/end, trigger enter/exit) are
 //                           translated to entities: events()
+//                      (1b. before the world steps: buoyancy and swimming, when a water
+//                      surface is set: set_water)
 //   interpolate(alpha) once per frame, before on_update: dynamic bodies and characters
 //                      are drawn between their last two steps, at `alpha` (the fixed
 //                      timestep's remainder, 0..1), so motion is smooth at any frame rate
@@ -29,6 +31,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -69,6 +72,13 @@ struct SceneContactEvent {
     float speed = 0.0f;
 };
 
+// The water surface at a point (Phase 9b): world height and the water's velocity there.
+struct WaterSample {
+    float height = 0.0f;
+    glm::vec3 velocity{0.0f};
+};
+using WaterQuery = std::function<WaterSample(float x, float z)>;
+
 struct SceneRayHit {
     entt::entity entity{};  // entt::null if the body belongs to no entity
     glm::vec3 point{0.0f};
@@ -97,6 +107,13 @@ public:
     void remove_entity(entt::entity e);
 
     void fixed_step(float dt);
+    // The water surface (the scene's ocean; empty = none). Each fixed step, before the world
+    // steps: dynamic bodies with a Buoyancy component float (their shape's volume sampled on a
+    // grid, each submerged cell pushed up and dragged against the water's motion), and
+    // characters deeper than 65% of their height below the surface are pushed up to that depth
+    // (they swim instead of walking on the sea floor; they never stand on the water).
+    void set_water(WaterQuery query) { water_ = std::move(query); }
+    bool has_water() const { return static_cast<bool>(water_); }
     void interpolate(float alpha);
     std::span<const SceneContactEvent> events() const { return events_; }
 
@@ -120,6 +137,7 @@ public:
 
 private:
     void create(entt::entity e);
+    void apply_water(float dt);
     // World matrix from the local transform and the parent's world matrix (valid even
     // before the end-of-frame transform update).
     glm::mat4 world_matrix(entt::entity e) const;
@@ -150,6 +168,7 @@ private:
     mutable std::size_t next_query_ = 0;
     std::uint64_t debug_frame_ = 1;  // counts physics view frames; queries are stamped with it
     std::size_t errors_ = 0;
+    WaterQuery water_;
 };
 
 // Decomposes an affine matrix into position, rotation and scale (no shear).

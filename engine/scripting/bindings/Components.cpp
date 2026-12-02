@@ -75,9 +75,11 @@ void bind_components(ScriptHost::Impl& host) {
         if (name == "collider") return has<Collider>(e, "has_component");
         if (name == "character") return has<CharacterController>(e, "has_component");
         if (name == "terrain") return has<Terrain>(e, "has_component");
+        if (name == "ocean") return has<Ocean>(e, "has_component");
+        if (name == "buoyancy") return has<Buoyancy>(e, "has_component");
         throw sol::error(std::format("entity:has_component(name): unknown component \"{}\"; expected \"mesh_renderer\", "
                                      "\"camera\", \"light\", \"script\", \"environment\", \"particles\", \"animator\", "
-                                     "\"rigid_body\", \"collider\", \"character\" or \"terrain\"",
+                                     "\"rigid_body\", \"collider\", \"character\", \"terrain\", \"ocean\" or \"buoyancy\"",
                                      name));
     };
 

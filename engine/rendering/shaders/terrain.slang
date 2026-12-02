@@ -209,6 +209,8 @@ TerrainSurface terrainMaterial(TerrainVSOutput input)
     float dirt = smoothstep(1.0 - terrain.material1.x, 1.25 - terrain.material1.x, dirtNoise);
     dirt = max(dirt, smoothstep(0.55, 0.3, largeAO) * 0.5);                                 // hollows and gullies
     dirt = max(dirt, (1.0 - smoothstep(rockCos + 0.01, rockCos + 0.05, slopeCos + 0.03 * n3)) * 0.55);  // just below rock
+    if (terrain.material1.w > 0.0)  // beach: sand and pebbles below the beach line, also under water
+        dirt = max(dirt, 1.0 - smoothstep(terrain.material1.w - 0.8, terrain.material1.w + 0.8, p.y + 1.2 * n2 + 0.5 * n3));
 
     float4 w;
     w.w = snow;

@@ -9,7 +9,7 @@ struct TerrainGenParams
 {
     float4 shape0;  // x 1 / feature size, y lacunarity, z gain, w ridges
     float4 shape1;  // x warp, y erosion, z valley shape, w height (m)
-    float4 grid;    // x spacing (m), y size (m), z border (fraction of the size), w unused
+    float4 grid;    // x spacing (m), y size (m), z border (fraction of the size), w island (fraction of the half size)
     uint4 counts;   // x octaves, y ridge octaves, z seed, w samples per side
     uint4 band;     // x first row of this dispatch, y rows, zw unused
 };
@@ -180,5 +180,15 @@ float terrainHeight(TerrainGenParams p, float x, float z)
     }
     h += ridges * mask * r * (0.35 + 0.65 * h);
     h += rim * (0.25 + 0.55 * r);
+    // 6. Island: radial falloff toward the edges, the inside lifted to at least 20% of the height.
+    float island = p.grid.w;
+    if (island > 0.0)
+    {
+        float cx = x / size - 0.5;
+        float cz = z / size - 0.5;
+        float radius = 2.0 * sqrt(cx * cx + cz * cz) + 0.18 * island * (wx - wz);
+        float fall = smoothstep(1.0, 1.0 - island, radius);
+        h = (0.2 + 0.8 * h) * fall;
+    }
     return h * heightScale;
 }

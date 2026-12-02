@@ -67,6 +67,17 @@ public:
     bool is_active(BodyId id) const;  // false = sleeping (or static)
 
     void transform(BodyId id, glm::vec3& position, glm::quat& rotation) const;
+    // The body's shape: bounds in its local space around the centre of mass (scale applied),
+    // volume (m^3; 0 for triangle meshes and height fields), centre of mass and rotation
+    // (world), mass (kg; 0 unless dynamic). False for an invalid body.
+    struct ShapeInfo {
+        glm::vec3 bounds_min{0.0f}, bounds_max{0.0f};
+        float volume = 0.0f;
+        glm::vec3 center_of_mass{0.0f};
+        glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
+        float mass = 0.0f;
+    };
+    bool shape_info(BodyId id, ShapeInfo& out) const;
     // Teleports the body (wakes it unless static).
     void set_transform(BodyId id, const glm::vec3& position, const glm::quat& rotation);
     // Kinematic bodies: moves to the target over the next step of `dt` seconds (the body

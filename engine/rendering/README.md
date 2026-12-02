@@ -8,8 +8,8 @@ upload: staging ring, background queue, IBL precomputation in bands), Phase 6a (
 physics debug lines, atmosphere and procedural sky, volumetric fog, screen-space
 reflections), Phase 6b (GPU-driven instanced draws with two-phase occlusion culling, LODs,
 cascade cache, contact shadows), Phase 6c (GPU particles and visual effects, see "Particles"),
-Phase 8 GPU skinning (see "Skinning"), Phase 9a terrain (see "Terrain"). Build wiring is in
-`engine/CMakeLists.txt`.
+Phase 8 GPU skinning (see "Skinning"), Phase 9a terrain (see "Terrain"), Phase 9b ocean (see
+"Ocean"). Build wiring is in `engine/CMakeLists.txt`.
 
 ## Layout
 
@@ -24,6 +24,7 @@ Phase 8 GPU skinning (see "Skinning"), Phase 9a terrain (see "Terrain"). Build w
 | `Renderer.h/.cpp` | The frame: shadow, forward (HDR) and output passes; models, instances, draw lists, materials, lights, camera, overlay, screenshots. |
 | `DrawCulling.h` | Bounding boxes, frustum planes (reverse Z, optional far plane), culling, per-instance GPU data, draw sort key (header-only, unit tested). |
 | `TerrainRenderer.h/.cpp` | Terrain (Phase 9a): GPU heights and normal map at scene upload (banded), CDLOD node selection, GPU node culling, the terrain's draws in the depth prepass, forward pass and shadow cascades, the generated material layers. See "Terrain". |
+| `OceanRenderer.h/.cpp` | Ocean (Phase 9b): GPU wave simulation (FFT or Gerstner, foam, mips), camera-centred CDLOD selection and culling, the refraction source copy, the surface draw and the underwater tint. See "Ocean". |
 | `Skinning.h` | GPU skinning helpers: a model's skinned vertex range and palette size, the per-frame "may this instance be skinned" check, buffer sizes (header-only, unit tested). The pass itself is in `RendererDraws.cpp`. |
 | `ShaderTypes.h` | C++ mirrors of the shader uniform structs. |
 | `RenderGraph.h/.cpp` | Render graph: passes with texture accesses, culling, transient lifetimes and aliasing, barriers (Phase 6). |
@@ -45,6 +46,7 @@ Phase 8 GPU skinning (see "Skinning"), Phase 9a terrain (see "Terrain"). Build w
 | `shaders/include/common.slang` | Shared BRDF, sampling, direction mappings, motion vectors and the frame uniform layout (`#include`d). |
 | `shaders/include/pbr_lighting.slang` | The forward lighting shared by `pbr.slang` and `terrain.slang`: frame and lighting bindings (b0, t5..t12, s1..s3), SSAO upsample, cascaded sun shadows, BRDF of the sun and punctual lights, SSR inputs. Moved out of `pbr.slang` unchanged (the generated MSL is identical except `#line` directives). |
 | `shaders/terrain*.slang`, `shaders/include/terrain_*.slang` | Terrain: draws (`terrain`, `terrain_shadow`), node culling, height and normal generation, material layer generation; the GPU mirror of the CPU height function (`terrain_noise`) and the shared CDLOD vertex code (`terrain_common`). |
+| `shaders/ocean*.slang`, `shaders/include/ocean_*.slang` | Ocean: simulation (`ocean_simulate`: FFT rows, FFT columns + assembly + foam, Gerstner), surface and underwater draws (`ocean`), refraction source (`ocean_copy`), foam texture (`ocean_textures`); the GPU mirror of the CPU spectrum (`ocean_spectrum`) and the shared CDLOD vertex code (`ocean_common`). |
 | `shaders/include/ssao_common.slang` | SSAO parameter block and view-space reconstruction. |
 
 ## The frame
@@ -73,7 +75,7 @@ Phase 8 GPU skinning (see "Skinning"), Phase 9a terrain (see "Terrain"). Build w
 | TAA history x2 | RGBA16Float | internal | color + sampled | ping-pong; TAA mode only |
 | Upscaled color | RGBA16Float | output | storage + color + sampled | MetalFX output; upscaler mode only |
 | Exposure | R16Float 1x1 | 1x1 | color + sampled | tone mapper's exposure, written on the GPU for MetalFX |
-| Bloom chain | RG11B10Float, up to 6 mips | resolved / 2 | color + sampled | one view per mip |
+| Bloom chain | RGBA16Float, up to 6 mips | resolved / 2 | color + sampled | one view per mip (RG11B10Float until Phase 9b) |
 | Output | BGRA8Srgb | swapchain | color | hardware sRGB encode |
 
 Anti-aliasing modes (`RenderSettings::anti_aliasing`, overlay "Anti-aliasing"; `Auto` picks the
@@ -101,7 +103,9 @@ of its three dispatches), 6 forward, 7 resolve, 8 bloom (last upsample), 9 outpu
 
 Bracketed passes exist when their feature is on; the render graph (below) is rebuilt when a
 feature is toggled. GPU timing groups: shadows, depth, SSAO, forward, TAA/upscale, bloom,
-output, volumetrics (sky-view LUT + fog), SSR (all four passes).
+output, volumetrics (sky-view LUT + fog), SSR (all four passes). With an ocean (Phase 9b):
+"Ocean simulation" before the shadows (group "ocean sim") and "Ocean refraction source" + "Ocean"
+between the forward pass and SSR (group "ocean"); see "Ocean".
 
 ## Physics debug lines (U)
 
@@ -778,12 +782,17 @@ the targets and the scaler (like a resize, outside steady state).
 ## Bloom
 
 Jimenez 2014 (Call of Duty: Advanced Warfare): no threshold. A chain of up to 6 levels from
-half the resolved resolution (`RG11B10Float`): 13-tap downsample (Karis average on the first
+half the resolved resolution (`RGBA16Float`): 13-tap downsample (Karis average on the first
 level against fireflies), then 3x3 tent upsample added onto the next larger level (additive
 blending), so mip 0 holds the sum of all levels. The output pass divides by the level count
 and mixes `lerp(color, bloom, intensity)`, which conserves energy; default intensity 0.04
 (overlay). Bloom reads the resolved (anti-aliased) image, so it does not flicker on aliased
 highlights. Level views use `create_texture_view`; Vulkan barriers on a view cover its mip only.
+The chain was `RG11B10Float` until Phase 9b: with a low sun in a fogged sky (examples/ocean) the
+halo of the sun, whose radiance is thousands of times the sky's, was quantized by that format's
+5-6 bit mantissas into rings visible across the whole sky. `RGBA16Float` (10 bits) removes them;
+cost on examples/effects (Release, headless 1440p native TAA): bloom 0.36 -> 0.39 ms, frame
+8.93 -> 8.96 ms; 5 MB more transient memory.
 
 ## Shader hot reloading (debug builds)
 
@@ -1066,6 +1075,12 @@ lights, IBL with SSAO and the terrain occlusion, volumetric fog / aerial perspec
 lookups move off the surface by 0.15 m + 0.5% of the view distance (coarser triangles further
 away). Debug views: 1 base color, 2 normals, 4 occlusion, 5 shadow, 10 LOD level.
 
+**Island and beach (Phase 9b).** `shape.island` sinks the ground toward the edges with a radial,
+warped falloff (`TerrainNoise.cpp` step 6, mirrored in `terrain_noise.slang`; the GPU test checks it
+with `island` 0.5), the inside lifted to at least 20% of the height so a sea plane floods only the
+coast. `material.beach_height` (in `material1.w`) forces the dirt layer below a wobbly line, also
+under the water (sand and pebbles with a sandy `dirt_tint`).
+
 **Not done.** No far-terrain shadows beyond the cascades (200 m): distant hills are lit by
 N.L only (a heightfield horizon map would add them); no erosion simulation (the slope-damped fBm
 gives eroded-looking valleys without one, and CPU and GPU stay identical); no holes; the terrain
@@ -1114,6 +1129,143 @@ Frames from a camera gliding at 20 m/s, consecutive frames: mean difference 3.3 
 of pixels over 40 levels (no pop clusters); static camera 0.49 levels (TAA jitter).
 Memory: terrain textures 149 MB, material layers 28 MB, CPU heights 67 MB (the Jolt height field's
 size was not measured); GPU allocation 633 MB, peak process footprint 1.17 GB for the example.
+
+## Ocean (Phase 9b)
+
+Files: `OceanRenderer.h/.cpp`; `shaders/ocean_simulate.slang`, `ocean.slang`, `ocean_copy.slang`,
+`ocean_textures.slang`, `include/ocean_spectrum.slang`, `include/ocean_common.slang`. The CPU side
+(parameters, spectrum, the CPU waves for buoyancy and Lua) is `engine/simulation/Ocean*.h`; the
+scene component, physics and Lua sides are in `docs/scene-format.md` ("ocean", "buoyancy"),
+`engine/physics/README.md` ("Water") and `engine/scripting/README.md` ("Ocean").
+
+**Data flow.** The session builds `RenderWorld::ocean` every frame (`RenderOcean`: description with
+the wind scripts set, sea level, wave clock = the scene's game time, a generation that changes per
+scene, the camera-under-water flag from the CPU waves). `OceanRenderer::set` recomputes the
+spectrum's derived tables (slope variance, foam thresholds, Gerstner waves: about 0.1 ms) only when
+the waves change, so a script can change the wind every frame. Everything GPU-side is created at
+renderer init (18.1 MB): no allocation, pipeline or texture creation later.
+
+**Spectrum** (`simulation/OceanSpectrum.h`, mirrored line for line in `include/ocean_spectrum.slang`).
+JONSWAP from wind speed and fetch with Donelan-Banner directional spreading (Horvath 2015) and a
+`spread` share of isotropic waves; deep-water dispersion with frequencies quantized to a 256 s
+period (the clock wraps without a jump and float phases stay exact); each mode's Gaussian amplitude
+comes from an integer hash of (seed, cascade, nx, nz), identical on both sides. Three cascades,
+tiles of 400, 63 and 11 m (not multiples of each other: no common repeat), 256^2 each; cascade c
+carries the wavenumbers from 4 texels of the previous tile to 4 texels of its own (wavelengths
+6.25 m and up, 0.98-6.25 m, 0.17-0.98 m). Waves travel downwind (h0 e^-iwt).
+
+**Simulation** (graph pass "Ocean simulation", before the shadows; timing group "ocean sim").
+`oceanFftRows`: one 256-thread group per row of every cascade evaluates the spectrum at this frame's
+time (no stored initial spectrum: a new wind applies on the next frame), packs the eight real fields
+(Dx, Dz, Dy, Dx_dz, Dy_dx, Dy_dz, Dx_dx, Dz_dz; Hermitian spectra, so two per complex transform)
+and runs a radix-2 inverse FFT along x in thread-group memory (16 KB). `oceanFftColumns`: the same
+along z, then the (-1)^(x+z) sign, the Jacobian of the horizontal displacement and the foam it
+leaves (fresh where the Jacobian falls below a threshold, kept as max(previous x e^(-0.4 dt), fresh)
+in a buffer: whitecaps linger about 2.5 s), written to the displacement array (rgb dx dy dz, a foam)
+and the derivatives array (Dy_dx, Dy_dz, Dx_dx, Dz_dz), RGBA16F, one layer per cascade; then mips
+(blit). Gerstner mode: `oceanGerstner` sums 8 waves per cascade (picked from the same spectrum,
+snapped to the tile's lattice) per texel and does the same assembly. Three displacement arrays are
+rotated (frame N writes one that frames N-1 and N-2, possibly still in flight, do not read: no
+frame-to-frame serialization) and the previous one feeds the motion vectors; two derivative arrays.
+Foam thresholds follow the wind: the share of fresh whitecaps is Monahan's 3.84e-6 U^3.41 (x 2 x
+`foam_amount`), and the threshold of each cascade is that quantile of its Jacobian (Gaussian with
+the cascade's slope deviation x choppiness), so a calm sea has no foam and a 15 m/s sea a few
+percent. Test `tests/simulation/OceanGpuTests.cpp`: GPU texels equal the CPU's full-spectrum FFT
+within 0.23 x the half-float tolerance (largest displacement 2.1 m); Gerstner identical at the origin.
+
+**Mesh: camera-centred CDLOD.** World-aligned quadtree nodes from 8 m (32 x 32 cells of 0.25 m) to
+32 km (level 12), the 3 x 3 roots around the camera's root tile (32-64 km of sea in every direction:
+past the horizon below about 300 m of altitude). A node of size S splits while the camera is closer
+than `lod` x S (low 1.5 with 16 m nodes, medium 2, high 3), with the terrain's distance metric
+(horizontal distance with the height above the waves' range), so neighbours differ by at most one
+level and odd vertices morph onto the coarser grid in the last 30% of the range: no cracks, no
+pops. CPU frustum culling of each node's box (sea level +- 0.9 Hs, widened by the choppy sideways
+motion), one instanced draw of the visible nodes (`kMaxNodes` 2048). The vertex shader displaces
+each vertex by the three cascades at a mip chosen from its distance (continuous, so shared edge
+vertices agree; distant vertices see only the long waves and do not alias), and again with last
+frame's displacement and camera for the motion vectors. Texture coordinates are relative to an
+anchor near the camera (4 km steps, offsets per cascade in double precision): no precision loss
+far from the origin. Beach view, medium: 729 nodes selected, 252 drawn, 516k triangles.
+
+**Passes in the frame** (after "Forward (HDR)", before SSR, so reflections, their Hi-Z, TAA,
+particles and fog see the water):
+1. "Ocean refraction source": half resolution, scene color (2 x 2 average, RG11B10F) and the
+   closest view depth of each 2 x 2 block (R32F, 1e6 for sky), graph transients. 0.12 ms.
+2. "Ocean": the surface into the HDR color with premultiplied blending, depth test and write,
+   motion vectors, and the SSR inputs (normal; weight = Fresnel x (1 - foam) x edge, roughness).
+   Timing group "ocean" = both passes.
+
+**Shading** (`ocean.slang`):
+- Normal from the summed derivatives of the cascades plus a detail layer (the finest cascade 4.7x
+  smaller, drifting downwind: ripples to ~4 cm near the camera), divided by the Jacobian terms.
+- Roughness from slope variance, LEAN-style: the variance each cascade's sampled mip no longer
+  shows (a CPU table per cascade and mip, from the spectrum's integral above 4 texels of that mip),
+  the variance of waves shorter than the detail layer down to 2 cm, and the normal's screen-space
+  variation (Tokuyoshi-Kaplanyan). Distant water widens the sun's reflection into the glitter path
+  instead of sparkling; no fireflies under TAA (consecutive frames, still camera on the glitter:
+  mean 1.3 levels, 0.13% of pixels over 40, all moving glints).
+- Fresnel (F0 0.02, reduced on rough water at grazing angles) between the reflection (prefiltered
+  environment, mirrored above the horizon; the SSR composite replaces it where it finds the scene,
+  only where the Fresnel is above ~0.04: looking down the water keeps the sky's reflection) plus the
+  sun's GGX highlight (clamped), and the light from below: the half-resolution scene color at the
+  pixel offset by the normal (scaled by the water in between; not where the offset finds something
+  in front of the water), attenuated per channel by `exp(-absorption x (view path + depth))` with
+  absorption = -ln(shallow_color) / clarity (turquoise shallows, blue depth), plus the light the
+  water scatters (deep color lit by the sun, refracted so a low sun still lights it, and the sky).
+- Subsurface: the sun behind a crest, through its thin top (height above the mean, faces turned
+  away from the sun, the view toward the sun).
+- Foam: whitecaps (the simulation's accumulated foam of cascades 0 and 1 and the Jacobian of the
+  summed cascades against its own threshold) carved by the procedural foam texture (512^2 RGBA8
+  from three octaves of periodic Worley edges, made at init: `ocean_textures.slang`), so thinning
+  foam becomes lacy lines; shore foam in bands that ride in with time within 1.2 m of depth.
+- Shoreline: the vertical depth to the ground behind (from the refraction depth) fades the water
+  in over its first 8 cm, so the full-resolution ground shows through at the waterline.
+- Sun shadows: one comparison tap of the cascade covering the pixel (the surface moves and TAA
+  blends frames; the 9-tap PCF cost 0.3 ms more for nothing visible), fading out at the shadow
+  distance. Volumetric fog applied at the surface.
+- Back faces (wave folds, crests between the camera and the water behind) are the surface seen
+  from below: the water's scattered light and the sky through Snell's window.
+- Camera under water (the session's CPU height at the camera): after the surface, two full-screen
+  draws multiply the scene by the water's transmittance along each view ray (to the scene, or the
+  calm surface for rays going up; capped at 400 m) and add the light it scatters. A simple tint: no
+  light shafts or caustics.
+
+**Debug views** (overlay): 2 normals, 3 roughness, 5 shadow, 8 motion vectors, 9 SSR only.
+
+**Not done.** No interaction (wakes, objects pushing water), no depth-dependent waves (shoaling,
+breaking waves; the waves run straight into the beach, where the edge fade and shore foam hide the
+intersection), no caustics or light shafts under water, no planar reflection fallback when SSR is
+off (the sky's reflection stays), the ocean is not drawn into the shadow maps (it receives, it does
+not cast), one ocean per scene, quality does not change the FFT size (always 256^2).
+Vulkan: no new RHI calls; the simulation records its own texture and buffer barriers.
+
+### Measurements (2026-12-02)
+
+M3 Pro, Release, headless 2560x1440 native TAA, examples/ocean (beach view toward a sun 9 degrees
+up, about half the screen water; the machine had a load average of 2.6-9), GPU busy per frame
+(median of per-second values over 25-40 s), one frame in flight for clean per-pass times:
+
+| Configuration | GPU busy per frame | ocean sim | ocean (copy + surface) | SSR |
+|---|---|---|---|---|
+| Same view without the ocean | 5.97 ms | - | - | 0.69 |
+| Ocean, quality low (371k triangles) | 8.18 ms | 0.17 | 1.48 | 1.37 |
+| Ocean, quality medium (516k triangles) | 8.21-8.37 ms | 0.17 | 1.52-1.66 | 1.35 |
+| Ocean, quality high (911k triangles) | 8.56 ms | 0.17 | 1.87 | 1.37 |
+
+The ocean's own passes cost 1.7-1.8 ms at medium (refraction copy 0.12 ms, surface ~1.4-1.5 ms,
+simulation 0.14-0.17 ms); the frame pays another ~0.65 ms of SSR for the water's reflections.
+Pipelined (3 frames in flight): 8.38 ms native (60 Hz with the adaptive present rate), 6.66 ms with
+`taa_render_scale` 0.8 (6.35 ms on the playable scene with the fox and the floaters): below the
+7.3 ms that holds 120 Hz in the Phase 6b measurements. What the optimization did (surface 1.87 ->
+1.37 ms before the detail layer and foam were added): the single-tap shadow (was the 9-tap PCF,
+-0.3 ms) and anisotropy 8 instead of 16 (-0.2 ms). CPU: node selection a few microseconds; the CPU
+waves 0.36 ms per evaluation (once per fixed step, only when something queries them).
+Memory: 18.1 MB of ocean GPU resources (3 + 2 wave arrays 256^2 x 3 RGBA16F with mips, FFT and foam
+buffers 7 MB, foam texture 1.4 MB), 7.4 MB of transient refraction targets (aliased), CPU waves
+about 1 MB; GPU allocation of the example 536 MB.
+Consecutive frames: still camera on the glitter path, mean 1.3 levels, 0.13% of pixels over 40
+levels (moving glints); camera gliding at 10 m/s, 3 m over the sea: 7.4 levels, 4.2% (the near
+water moves many pixels per frame); no swimming or popping seen in the frames.
 
 ## Reference measurements (Phase 6a)
 

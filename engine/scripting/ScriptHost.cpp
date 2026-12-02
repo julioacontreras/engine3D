@@ -300,6 +300,7 @@ bool ScriptHost::init(Scene& scene, ScriptContext context) {
     bindings::bind_effects(h);
     bindings::bind_animation(h);
     bindings::bind_terrain(h);
+    bindings::bind_ocean(h);
 
     for (auto [e, s] : scene.registry().view<Script>().each()) {
         s.instance = Script::kNoInstance;

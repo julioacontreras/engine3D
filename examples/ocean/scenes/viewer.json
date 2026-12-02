@@ -1,0 +1,11 @@
+{
+  "format_version": 1,
+  "name": "Ocean viewer",
+  "entities": [
+    {"id": "sky", "environment": {"sky": "atmosphere", "exposure": 0.8, "fog": {"density": 0.00018, "anisotropy": 0.75, "height": 20, "height_falloff": 0.006, "range": 2500}}},
+    {"id": "sun", "transform": {"rotation": [-9, 200, 0]}, "light": {"type": "directional", "color": [1, 0.96, 0.9], "intensity": 100000, "casts_shadows": true}},
+    {"id": "island", "transform": {"position": [0, -14, 0]}, "terrain": {"size": 2048, "resolution": 2048, "height": 140, "seed": 11, "feature_size": 800, "ridges": 0.45, "valley_shape": 1.1, "island": 0.6, "material": {"snow_height": 2, "beach_height": 16.5, "dirt_tint": [1.25, 1.12, 0.9]}}},
+    {"id": "sea", "ocean": {"wind_speed": 6, "wind_direction": 200, "fetch": 80000, "choppiness": 1.1, "foam_amount": 0.45, "shore_foam": 0.7}},
+    {"id": "camera", "camera": {"fov": 60, "near": 0.1}, "script": {"path": "scripts/viewer.lua", "properties": {"start": [0, 0], "coast": 20, "eye_height": 1.7, "yaw": 20, "pitch": -2, "speed": 12, "look_speed": 0.1, "glide": 0}}}
+  ]
+}

@@ -59,6 +59,7 @@ NoiseParams make_noise_params(const TerrainShape& s) {
     p.spacing = s.spacing();
     p.size = s.size;
     p.border = s.border;
+    p.island = s.island;
     p.octaves = std::clamp<std::uint32_t>(s.octaves, 1u, 12u);
     // Ridges carry the large mountain shapes; three fewer octaves than the base (they are
     // damped by the previous octave anyway).
@@ -190,6 +191,15 @@ float height(const NoiseParams& p, float x, float z) {
     }
     h += p.ridges * mask * r * (0.35f + 0.65f * h);
     h += rim * (0.25f + 0.55f * r);
+    // 6. Island: radial falloff toward the edges (the coast wobbles with the warp), the inside
+    // lifted to at least 20% of the height.
+    if (p.island > 0.0f) {
+        const float cx = x / p.size - 0.5f;
+        const float cz = z / p.size - 0.5f;
+        const float radius = 2.0f * std::sqrt(cx * cx + cz * cz) + 0.18f * p.island * (wx - wz);
+        const float fall = smoothstep(1.0f, 1.0f - p.island, radius);
+        h = (0.2f + 0.8f * h) * fall;
+    }
     return h * p.height;
 }
 

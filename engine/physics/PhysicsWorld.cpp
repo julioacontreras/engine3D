@@ -936,6 +936,25 @@ void PhysicsWorld::transform(BodyId id, glm::vec3& position, glm::quat& rotation
     rotation = to_glm(q);
 }
 
+bool PhysicsWorld::shape_info(BodyId id, ShapeInfo& out) const {
+    if (!impl_ || !id.valid()) return false;
+    JPH::BodyLockRead lock(impl_->system.GetBodyLockInterface(), JPH::BodyID(id.value));
+    if (!lock.Succeeded()) return false;
+    const JPH::Body& body = lock.GetBody();
+    const JPH::Shape* shape = body.GetShape();
+    const JPH::AABox box = shape->GetLocalBounds();
+    out.bounds_min = to_glm(box.mMin);
+    out.bounds_max = to_glm(box.mMax);
+    out.volume = shape->GetVolume();
+    const JPH::RVec3 com = body.GetCenterOfMassPosition();
+    out.center_of_mass = glm::vec3(static_cast<float>(com.GetX()), static_cast<float>(com.GetY()),
+                                   static_cast<float>(com.GetZ()));
+    out.rotation = to_glm(body.GetRotation());
+    const JPH::MotionProperties* mp = body.GetMotionPropertiesUnchecked();
+    out.mass = body.IsDynamic() && mp != nullptr && mp->GetInverseMass() > 0.0f ? 1.0f / mp->GetInverseMass() : 0.0f;
+    return true;
+}
+
 void PhysicsWorld::set_transform(BodyId id, const glm::vec3& position, const glm::quat& rotation) {
     if (!valid(id)) return;
     const JPH::BodyID bid(id.value);

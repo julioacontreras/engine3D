@@ -48,6 +48,9 @@ class ScenePhysics;
 namespace terrain {
 struct TerrainHeightfield;
 }
+namespace ocean {
+class OceanWaves;
+}
 
 // Clock values the `time` API returns; the owner updates them each frame.
 struct ScriptTime {
@@ -84,6 +87,9 @@ struct ScriptContext {
     // (0, 0, 0). Null = the scene has no terrain (terrain.height returns nil).
     const terrain::TerrainHeightfield* terrain = nullptr;
     glm::vec3 terrain_origin{0.0f};
+    // ocean.* (Phase 9b): the scene's ocean waves on the CPU (ocean.height, ocean.set_wind).
+    // Null = the scene has no ocean (ocean.height returns nil).
+    ocean::OceanWaves* ocean = nullptr;
     // Called for entities created by scene.spawn (for example to resolve their assets).
     std::function<void(entt::entity)> on_spawned;
     // effects.* and scene.set_wind. `wind`: the scene's wind (m/s), owned by the session and

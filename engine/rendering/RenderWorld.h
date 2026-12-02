@@ -28,6 +28,7 @@
 
 #include "physics/DebugLines.h"  // plain data (no physics-library types)
 #include "rendering/ParticleEffect.h"  // plain data (effect descriptions)
+#include "simulation/OceanDesc.h"       // plain data (ocean parameters)
 #include "simulation/TerrainDesc.h"     // plain data (terrain parameters)
 
 namespace engine {
@@ -113,6 +114,21 @@ struct RenderTerrain {
     // CPU heights (shared with physics and Lua): LOD node bounds, and the heights of
     // file-based terrains. Kept alive by the renderer while it draws them.
     std::shared_ptr<const terrain::TerrainHeightfield> data;
+};
+
+// The scene's ocean (Phase 9b; README "Ocean"), every frame: at most one per scene. The
+// renderer simulates the waves on the GPU at `time` from desc.waves (the same spectrum as the
+// session's CPU waves), so a wind that scripts change applies on the next frame.
+struct RenderOcean {
+    bool enabled = false;
+    ocean::OceanDesc desc;
+    float sea_level = 0.0f;   // world height of the calm surface
+    double time = 0.0;        // wave clock (s): the scene's game time
+    // Changes when another ocean starts (scene switch): foam and motion history restart.
+    std::uint64_t generation = 0;
+    // The camera is below the surface (the session's CPU height at the camera): the view
+    // gets the underwater tint.
+    bool camera_underwater = false;
 };
 
 struct SceneRenderAssets {
@@ -201,6 +217,8 @@ struct RenderWorld {
     // (animation/SkinningFrame.h). Null = nothing is skinned (characters draw in bind pose).
     // Owned by the scene runtime; valid until the next frame is built.
     const anim::SkinningFrame* skinning = nullptr;
+    // The ocean (Phase 9b); disabled when the scene has none.
+    RenderOcean ocean;
 
     void clear() {  // keeps capacity
         meshes.clear();
@@ -215,6 +233,8 @@ struct RenderWorld {
         effects.clear();
         wind = glm::vec3(0.0f);
         skinning = nullptr;
+        ocean.enabled = false;
+        ocean.camera_underwater = false;
     }
 };
 

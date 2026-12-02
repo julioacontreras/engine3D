@@ -65,6 +65,7 @@
 #include "runtime/SceneTerrain.h"
 #include "scene/Scene.h"
 #include "scripting/ScriptHost.h"
+#include "simulation/OceanWaves.h"
 
 namespace engine {
 
@@ -153,6 +154,8 @@ public:
     SceneAnimation& animation() { return animation_; }
     // The running scene's terrain (heights, physics shape); null when it has none.
     const SceneTerrain::Build* terrain() const { return terrain_.active(); }
+    // The running scene's ocean waves on the CPU (buoyancy, Lua); null when it has no ocean.
+    ocean::OceanWaves* ocean() { return has_ocean_ ? &ocean_ : nullptr; }
 
     // Physics debug view (U): wireframes of the bodies near the camera, rebuilt every
     // update while it is on; empty while it is off.
@@ -197,6 +200,7 @@ private:
     EnvironmentHandle acquire_environment(const Scene& scene, std::string_view file);
     void start_scripts();
     void start_physics();
+    void start_ocean();
     void dispatch_physics_events();
     void update_physics_debug_lines();
     void handle_file_changes();
@@ -239,6 +243,15 @@ private:
     CollisionMeshCache collision_meshes_;  // shared across scenes
     SceneTerrain terrain_;                 // the terrain's heights and physics height field (Phase 9a)
     std::unique_ptr<ScenePhysics> physics_;
+    // The ocean (Phase 9b): its CPU waves, configured from the scene's `ocean` component when
+    // the scene starts; scripts may change the wind (ocean.set_wind). Evaluated lazily at the
+    // physics steps' time (buoyancy); Lua and the renderer's underwater test read the same
+    // waves (at most one fixed step old).
+    mutable ocean::OceanWaves ocean_;
+    bool has_ocean_ = false;
+    ocean::OceanDesc ocean_desc_;
+    std::uint64_t ocean_generation_ = 0;
+    double physics_time_ = 0.0;  // seconds of fixed steps since the scene started
     SceneAnimation animation_;
     mutable anim::SkinningFrame skinning_;  // filled by build_render_world()
     DebugLineList physics_debug_lines_;

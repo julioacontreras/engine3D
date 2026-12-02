@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <format>
 
 #include "core/Log.h"
@@ -286,6 +287,9 @@ void ScenePhysics::fixed_step(float dt) {
         }
     }
 
+    // 1b. Water: buoyancy and swimming (forces and velocities for this step).
+    apply_water(dt);
+
     // 2. Step.
     world_.step(dt);
 
@@ -308,6 +312,73 @@ void ScenePhysics::fixed_step(float dt) {
         if (a == entt::null || b == entt::null) continue;
         if (events_.size() >= events_.capacity()) break;
         events_.push_back({ev.type, a, b, ev.point, ev.normal, ev.speed});
+    }
+}
+
+void ScenePhysics::apply_water(float dt) {
+    if (!water_) return;
+    ENGINE_PROFILE_SCOPE("Water forces");
+    auto& reg = scene_->registry();
+    const float gravity = glm::length(world_.gravity());
+    for (auto [e, b, pb] : reg.view<const Buoyancy, const PhysicsBody>().each()) {
+        if (pb.type != RigidBodyType::Dynamic || !pb.body.valid() || reg.all_of<PendingDestroy>(e)) continue;
+        PhysicsWorld::ShapeInfo si;
+        if (!world_.shape_info(pb.body, si) || si.mass <= 0.0f) continue;
+        const float volume = b.volume > 0.0f ? b.volume : si.volume;
+        if (volume <= 0.0f) continue;
+        const std::uint32_t n = std::clamp<std::uint32_t>(b.samples, 1u, 4u);
+        const glm::vec3 extent = si.bounds_max - si.bounds_min;
+        const glm::vec3 cell = extent / static_cast<float>(n);
+        const glm::mat3 r = glm::mat3_cast(si.rotation);
+        // Half height of a cell in world space (a rotated cell spans more of the vertical).
+        const float half_y = 0.5f * (std::abs(r[0].y) * cell.x + std::abs(r[1].y) * cell.y + std::abs(r[2].y) * cell.z);
+        if (half_y <= 0.0f) continue;
+        const float cell_volume = volume / static_cast<float>(n * n * n);
+        const glm::vec3 v = world_.linear_velocity(pb.body);
+        const glm::vec3 w = world_.angular_velocity(pb.body);
+        float submerged = 0.0f;
+        for (std::uint32_t k = 0; k < n; ++k) {
+            for (std::uint32_t j = 0; j < n; ++j) {
+                for (std::uint32_t i = 0; i < n; ++i) {
+                    const glm::vec3 local =
+                        si.bounds_min + (glm::vec3(static_cast<float>(i), static_cast<float>(j), static_cast<float>(k)) + 0.5f) * cell;
+                    const glm::vec3 p = si.center_of_mass + r * local;
+                    const WaterSample ws = water_(p.x, p.z);
+                    const float f = std::clamp((ws.height - (p.y - half_y)) / (2.0f * half_y), 0.0f, 1.0f);
+                    if (f <= 0.0f) continue;
+                    submerged += f;
+                    // Pushes at the middle of the submerged part of the cell.
+                    const glm::vec3 at = p + glm::vec3(0.0f, (f - 1.0f) * half_y, 0.0f);
+                    const float displaced = b.water_density * cell_volume * f;  // kg of water
+                    const glm::vec3 point_velocity = v + glm::cross(w, at - si.center_of_mass);
+                    glm::vec3 force(0.0f, displaced * gravity, 0.0f);
+                    force -= displaced * b.drag * (point_velocity - ws.velocity);
+                    world_.add_force(pb.body, force, at);
+                }
+            }
+        }
+        if (submerged > 0.0f && b.angular_drag > 0.0f) {
+            // Spin damping: about the moment of inertia of a uniform box of the shape's size.
+            const float share = submerged / static_cast<float>(n * n * n);
+            const float inertia = si.mass * glm::dot(extent, extent) / 12.0f;
+            world_.add_torque(pb.body, -b.angular_drag * share * inertia * w);
+        }
+    }
+    // Characters swim: below 65% of their height under the surface they rise (at most
+    // 1.5 m/s, easing in), and the step's gravity is cancelled, so they float with the head
+    // out of the water. Shallower water does not touch them: they walk on the ground.
+    const glm::vec3 up_gravity = -world_.gravity();
+    const float smoothing = 1.0f - std::exp(-6.0f * dt);
+    for (auto [e, cc, pb] : reg.view<const CharacterController, const PhysicsBody>().each()) {
+        if (!pb.character.valid() || reg.all_of<PendingDestroy>(e)) continue;
+        const glm::vec3 feet = world_.character_position(pb.character);
+        const WaterSample ws = water_(feet.x, feet.z);
+        const float depth = ws.height - 0.65f * cc.height - feet.y;
+        if (depth <= 0.0f) continue;
+        glm::vec3 vel = world_.character_velocity(pb.character);
+        const float target = std::clamp(depth * 3.0f, 0.15f, 1.5f) + ws.velocity.y;
+        vel.y += (target - vel.y) * smoothing + up_gravity.y * dt;
+        world_.set_character_velocity(pb.character, vel);
     }
 }
 
