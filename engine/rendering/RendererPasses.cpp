@@ -52,6 +52,7 @@ Renderer::GraphKey Renderer::graph_key() const {
     k.probes = probes_.supported() && probes_.scene_has_probes();
     k.probe_spheres = k.probes && settings_.show_probes;
     k.probe_gather = k.probes && probes_.volume_requested();
+    k.auto_exposure = auto_exposure_on();
     k.particles = particles_.has_effects();
     k.particle_distortion = k.particles && particles_.uses_distortion();
     k.particle_occlusion = k.particles && particles_.uses_occlusion_map();
@@ -615,6 +616,19 @@ bool Renderer::build_frame_graph() {
         if (key.lines_depth) g.read(output_pass_, depth, S::DepthRead);  // depth-tested physics view lines
         g.write(output_pass_, rg_backbuffer_, S::RenderTarget);
     }
+    if (key.auto_exposure) {
+        // Automatic exposure (README "Automatic exposure"): meters the resolved image after the
+        // tone mapper, so the next frame's TAA and tone mapper use it (one frame of latency, which
+        // an adaptation over a second does not show). Here its compute pass follows the frame's
+        // last render pass; between the bloom and the tone mapper it cost ~0.1 ms more (the
+        // render / compute switch), and metering last frame's resolve at the start of the frame
+        // made each frame wait for the previous one's TAA (+2.5 ms in Sponza). The state buffer it
+        // writes is outside the graph: a side effect.
+        const P p = g.add_pass("Auto exposure", [this](rhi::CommandList& cmd) {
+            auto_exposure_.record(cmd, resolved_, linear_clamp_, kTimingExposure);
+        }, true);
+        g.read(p, resolved, S::ShaderRead);
+    }
 
     RenderGraph::CompileOptions options;
     options.alias_memory = key.alias;
@@ -710,6 +724,7 @@ void Renderer::record_scene(rhi::CommandList& cmd) {
     bind_frame_graph({});
     prepare_fog();
     prepare_ssr();
+    prepare_auto_exposure();
     graph_.execute(cmd, 0, output_pass_);
     if (graph_built_.ssr) {
         ssr_.swap();
@@ -984,6 +999,7 @@ void Renderer::record_taa(rhi::CommandList& cmd) {
     const float ow = static_cast<float>(output_width_), oh = static_cast<float>(output_height_);
     tp.output = glm::vec4(ow, oh, 1.0f / ow, 1.0f / oh);
     tp.params = glm::vec4(settings_.taa_max_weight, settings_.taa_clip_gamma, settings_.taa_anti_flicker, exposure);
+    tp.exposure = glm::vec4(graph_built_.auto_exposure ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
     const UniformRing::Allocation params = uniforms_.push(tp);
     fullscreen_pass(cmd, out, rhi::LoadOp::DontCare, "TAA", kTimingResolve);
     if (params) {
@@ -996,6 +1012,7 @@ void Renderer::record_taa(rhi::CommandList& cmd) {
         cmd.set_texture(4, graph_built_.particles && particle_reactive_.valid() ? particle_reactive_
                                                                                  : particles_.black_texture());
         cmd.set_sampler(0, linear_clamp_);
+        cmd.set_storage_buffer(8, auto_exposure_.state(), 0);
         cmd.draw(3);
     }
     cmd.end_render_pass();
@@ -1008,11 +1025,13 @@ void Renderer::record_exposure(rhi::CommandList& cmd) {
     // the GPU so it never needs a CPU upload in the frame loop).
     gpu::TonemapParams ep{};
     ep.values = glm::vec4(std::exp2(exposure_ev()), 0.0f, 0.0f, 0.0f);
+    ep.bloom.w = graph_built_.auto_exposure ? 1.0f : 0.0f;  // last frame's adaptation (metered after the upscaler)
     const UniformRing::Allocation params = uniforms_.push(ep);
     fullscreen_pass(cmd, exposure_texture_, rhi::LoadOp::DontCare, "Exposure", rhi::kNoTiming);
     if (params) {
         cmd.set_pipeline(exposure_pipeline_);
         cmd.set_uniform_buffer(0, params.buffer, params.offset);
+        cmd.set_storage_buffer(8, auto_exposure_.state(), 0);
         cmd.draw(3);
     }
     cmd.end_render_pass();
@@ -1086,7 +1105,7 @@ void Renderer::record_output_pass(rhi::CommandList& cmd) {
     tp.values = glm::vec4(std::exp2(exposure_ev()), settings_.punchy_look ? 1.0f : 0.0f,
                           settings_.nan_check ? 1.0f : 0.0f, aa_mode_ != AaMode::Off ? settings_.sharpen : 0.0f);
     tp.bloom = glm::vec4(settings_.bloom_intensity, bloom ? 1.0f / static_cast<float>(bloom_level_count_) : 0.0f,
-                         bloom ? 1.0f : 0.0f, 0.0f);
+                         bloom ? 1.0f : 0.0f, graph_built_.auto_exposure ? 1.0f : 0.0f);
     tp.texel = glm::vec4(1.0f / static_cast<float>(resolved_width_), 1.0f / static_cast<float>(resolved_height_),
                          1.0f / static_cast<float>(output_width_), 1.0f / static_cast<float>(output_height_));
     const UniformRing::Allocation params = uniforms_.push(tp);
@@ -1096,6 +1115,7 @@ void Renderer::record_output_pass(rhi::CommandList& cmd) {
         cmd.set_texture(0, resolved_);
         cmd.set_texture(1, bloom ? bloom_levels_[0] : white_linear_);
         cmd.set_sampler(0, linear_clamp_);
+        cmd.set_storage_buffer(8, auto_exposure_.state(), 0);
         cmd.draw(3);
     }
     // Physics view lines over the tone-mapped image, under the overlay. The resolved image is
@@ -1163,6 +1183,49 @@ void Renderer::prepare_ssr() {
     p.hiz = glm::vec4(static_cast<float>(ssr_.hiz_mips()), 64.0f, static_cast<float>(render_width_),
                       static_cast<float>(render_height_));
     ssr_.prepare(uniforms_, p);
+}
+
+}  // namespace engine
+
+namespace engine {
+
+bool Renderer::auto_exposure_on() const {
+    switch (exposure_control_.auto_override) {
+        case exposure::AutoOverride::On: return true;
+        case exposure::AutoOverride::Off: return false;
+        case exposure::AutoOverride::Scene: break;
+    }
+    return settings_.auto_exposure;  // the scene's setting, or the overlay's
+}
+
+void Renderer::prepare_auto_exposure() {
+    AutoExposure::FrameInputs in;
+    const bool on = graph_built_.auto_exposure;
+    in.desc.enabled = on;
+    in.desc.min_ev = settings_.auto_exposure_min_ev;
+    in.desc.max_ev = settings_.auto_exposure_max_ev;
+    in.desc.speed_up = settings_.auto_exposure_speed_up;
+    in.desc.speed_down = settings_.auto_exposure_speed_down;
+    in.desc.target = settings_.auto_exposure_target;
+    in.fixed_ev = exposure_ev();
+    in.dt = frame_dt_;
+    // Jump to the target at the scene's start and when switched on; adapt from then on.
+    in.reset = exposure_reset_ || !auto_exposure_was_on_;
+    in.frame_index = warming_up_ ? 0u : device_->frame_index();
+    in.input_width = resolved_width_;
+    in.input_height = resolved_height_;
+    auto_exposure_.prepare(uniforms_, in);
+    if (on && in.desc.enabled) {
+        exposure_reset_ = false;
+        auto_exposure_was_on_ = true;
+    } else if (!on) {
+        auto_exposure_was_on_ = false;
+    }
+    const exposure::ExposureFeedback& fb = auto_exposure_.feedback();
+    settings_.auto_exposure_measured = fb.valid;
+    settings_.auto_exposure_adaptation = fb.adaptation_ev;
+    settings_.auto_exposure_metered = fb.metered;
+    if (exposure_control_.feedback != nullptr) *exposure_control_.feedback = fb;
 }
 
 }  // namespace engine

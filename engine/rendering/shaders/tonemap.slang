@@ -17,15 +17,19 @@
 //
 // Entry points: vertexMain, fragmentMain (to the swapchain), fragmentExposure (writes the
 // exposure into a 1x1 R16F target that MetalFX reads).
+// Exposure: values.x is the fixed part (calibration, compensation, weather, scripts); with
+// automatic exposure (bloom.w = 1) the adaptation the auto_exposure pass computed at the end of
+// the previous frame is multiplied in from its state buffer (README "Automatic exposure").
+//
 // Bindings: b0 TonemapParams, t0 resolved HDR color, t1 bloom (mip 0 holds the sum of all
-// levels), s0 linear clamp.
+// levels), s0 linear clamp; storage t8 automatic exposure state (x = adaptation EV).
 
 #include "include/common.slang"
 
 struct TonemapParams
 {
     float4 values;  // x exposure (linear scale), y look (0 base, 1 punchy), z NaN check, w sharpen amount
-    float4 bloom;   // x intensity, y 1 / number of summed levels, z enabled
+    float4 bloom;   // x intensity, y 1 / number of summed levels, z enabled, w automatic exposure
     float4 texel;   // xy 1 / source size, zw 1 / output size
 };
 
@@ -33,6 +37,12 @@ struct TonemapParams
 [[vk::binding(16)]] Texture2D hdrColor : register(t0);
 [[vk::binding(17)]] Texture2D bloomTexture : register(t1);
 [[vk::binding(32)]] SamplerState linearClamp : register(s0);
+[[vk::binding(72)]] StructuredBuffer<float4> exposureState : register(t8, space1);
+
+float exposureScale()
+{
+    return params.bloom.w != 0.0 ? params.values.x * exp2(exposureState[0].x) : params.values.x;
+}
 
 struct VSOutput
 {
@@ -80,7 +90,7 @@ float3 agx(float3 c, bool punchy)
     return pow(saturate(c), 2.2);  // display-encoded -> linear for the sRGB target
 }
 
-float3 sharpen(float2 uv, float3 center, float amount)
+float3 sharpen(float2 uv, float3 center, float amount, float exposure)
 {
     float2 t = params.texel.xy;
     float3 n = hdrColor.SampleLevel(linearClamp, uv + float2(0.0, -t.y), 0).rgb;
@@ -91,11 +101,11 @@ float3 sharpen(float2 uv, float3 center, float amount)
     float3 hi = max(center, max(max(n, s), max(e, w)));
     // Unsharp mask on luminance-compressed values (bright edges do not dominate), limited
     // to the neighbourhood's range.
-    float3 cc = center / (1.0 + luminance(center * params.values.x));
+    float3 cc = center / (1.0 + luminance(center * exposure));
     float3 blur = (n + s + e + w) * 0.25;
-    float3 bc = blur / (1.0 + luminance(blur * params.values.x));
+    float3 bc = blur / (1.0 + luminance(blur * exposure));
     float3 sharpened = cc + (cc - bc) * amount;
-    sharpened = sharpened / max(1.0 - luminance(sharpened * params.values.x), 1e-3);
+    sharpened = sharpened / max(1.0 - luminance(sharpened * exposure), 1e-3);
     return clamp(sharpened, lo, hi);
 }
 
@@ -104,18 +114,19 @@ float4 fragmentMain(VSOutput input) : SV_Target
 {
     float3 hdr = hdrColor.SampleLevel(linearClamp, input.uv, 0).rgb;
     if (params.values.z != 0.0 && (any(isnan(hdr)) || any(isinf(hdr)))) return float4(1.0, 0.0, 1.0, 1.0);
-    if (params.values.w > 0.0) hdr = sharpen(input.uv, hdr, params.values.w);
+    float exposure = exposureScale();
+    if (params.values.w > 0.0) hdr = sharpen(input.uv, hdr, params.values.w, exposure);
     if (params.bloom.z != 0.0)
     {
         float3 bloom = bloomTexture.SampleLevel(linearClamp, input.uv, 0).rgb * params.bloom.y;
         hdr = lerp(hdr, bloom, params.bloom.x);
     }
-    float3 c = agx(max(hdr, 0.0) * params.values.x, params.values.y != 0.0);
+    float3 c = agx(max(hdr, 0.0) * exposure, params.values.y != 0.0);
     return float4(c, 1.0);
 }
 
 [shader("fragment")]
 float4 fragmentExposure(VSOutput input) : SV_Target
 {
-    return float4(params.values.x, 0.0, 0.0, 1.0);
+    return float4(exposureScale(), 0.0, 0.0, 1.0);
 }

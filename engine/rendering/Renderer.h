@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "rendering/Atmosphere.h"
+#include "rendering/AutoExposure.h"
 #include "rendering/Camera.h"
 #include "rendering/CloudRenderer.h"
 #include "rendering/DebugLineRenderer.h"
@@ -438,6 +439,7 @@ private:
         bool probes = false;               // light probe pass (README "Light probes")
         bool probe_spheres = false;        // light probe debug spheres
         bool probe_gather = false;         // half-resolution probe irradiance (needs the SSAO depth)
+        bool auto_exposure = false;        // exposure histogram and adaptation (README "Automatic exposure")
         std::uint8_t cloud_quality = 0;    // sizes of the cloud targets
         friend bool operator==(const GraphKey&, const GraphKey&) = default;
     };
@@ -776,8 +778,16 @@ private:
     void prepare_clouds(const glm::vec3& sun_direction);
     // The cloud shadow map to bind (a dummy when no clouds are drawn this frame).
     rhi::TextureHandle cloud_shadow_texture() const;
-    // Exposure in stops: the calibration, the scene's (overlay) offset and the weather's.
+    // Exposure in stops: the calibration, the scene's (overlay) offset, the weather's and the
+    // scripts'; without the automatic exposure's adaptation (that one stays on the GPU).
     float exposure_ev() const;
+    // ---- Automatic exposure (README "Automatic exposure", AutoExposure.h) -----------------------
+    AutoExposure auto_exposure_;
+    exposure::ExposureControl exposure_control_;  // this frame's (RenderWorld::exposure)
+    bool exposure_reset_ = true;     // the next adaptation jumps to its target
+    bool auto_exposure_was_on_ = false;
+    bool auto_exposure_on() const;   // the scene, the overlay and the scripts allow it
+    void prepare_auto_exposure();
 
     // ---- Ocean (Phase 9b; README "Ocean", OceanRenderer.h) ---------------------------------------
     OceanRenderer ocean_;
@@ -855,11 +865,12 @@ private:
     static constexpr std::uint32_t kTimingProbeCapture = kShadowCascades + 25;  // reflection probe capture step
     static constexpr std::uint32_t kTimingProbeTrace = kShadowCascades + 26;    // probe rays (and the TLAS build)
     static constexpr std::uint32_t kTimingProbeGather = kShadowCascades + 27;   // probe irradiance at the pixels
+    static constexpr std::uint32_t kTimingExposure = kShadowCascades + 28;      // exposure histogram + adaptation
     // shadows, depth, SSAO, forward, resolve, bloom, output, volumetrics (sky-view LUT + fog), SSR,
     // culling (GPU culling + Hi-Z), contact shadows, particle simulation, particle draws, skinning,
     // terrain culling, ocean simulation, ocean, vegetation culling, clouds, fluid sim, fluid, probe
-    // rays, probe blend, reflection capture, probe gather
-    static constexpr std::size_t kPassGroups = 25;
+    // rays, probe blend, reflection capture, probe gather, exposure
+    static constexpr std::size_t kPassGroups = 26;
     std::array<double, kPassGroups> pass_sum_ms_{};
     std::uint32_t pass_frames_ = 0;
     std::array<float, kPassGroups> pass_smoothed_ms_{};  // overlay: moving average (~0.5 s)

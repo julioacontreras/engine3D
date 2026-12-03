@@ -224,6 +224,8 @@ private:
     void update_weather(double dt);
     // The `light_probes` and `reflection_probe` components of the running scene (Phase 10a).
     void read_scene_probes();
+    // Run-time exposure control (Lua exposure.*) back to the scene's settings.
+    void read_scene_exposure();
     // Starts (or checks) the pending scene's vegetation scatter; true when it is ready.
     bool prepare_vegetation();
     // The ocean follows the scene's wind when its file gave none (Ocean::wind_from_scene).
@@ -260,6 +262,11 @@ private:
     // Light probes (Phase 10a): run-time control and the reflection probes in renderer order.
     probes::ProbeControl probe_control_;
     bool has_light_probes_ = false;
+    // Exposure (Lua exposure.*): run-time control, the scene's automatic exposure setting, and
+    // what the renderer measured (written through RenderWorld::exposure.feedback).
+    exposure::ExposureControl exposure_control_;
+    bool scene_auto_exposure_ = true;
+    mutable exposure::ExposureFeedback exposure_feedback_;
     std::vector<entt::entity> reflection_probe_entities_;
     struct EffectVariant {
         std::uint32_t slot = 0;

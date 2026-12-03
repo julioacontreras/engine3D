@@ -25,6 +25,7 @@ add_executable(engine_tests
     physics/PhysicsWorldTests.cpp
     platform/InputTests.cpp
     rendering/AtmosphereTests.cpp
+    rendering/AutoExposureGpuTests.cpp
     rendering/CameraTests.cpp
     rendering/DrawBatchingTests.cpp
     rendering/ImpostorTests.cpp
@@ -45,6 +46,7 @@ add_executable(engine_tests
     runtime/TerrainSessionTests.cpp
     runtime/VegetationSessionTests.cpp
     runtime/WeatherSessionTests.cpp
+    scene/ExposureComponentTests.cpp
     scene/FluidComponentTests.cpp
     scene/OceanComponentTests.cpp
     scene/ParticlesComponentTests.cpp
@@ -55,6 +57,7 @@ add_executable(engine_tests
     scene/VegetationComponentTests.cpp
     scene/WeatherComponentTests.cpp
     scripting/EffectsScriptTests.cpp
+    scripting/ExposureScriptTests.cpp
     scripting/FluidScriptTests.cpp
     scripting/PhysicsScriptTests.cpp
     scripting/ProbeScriptTests.cpp

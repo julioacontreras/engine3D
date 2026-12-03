@@ -391,6 +391,10 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
         return false;
     }
     probe_instances_.reserve(RayTracedScene::kMaxInstances);
+    if (!auto_exposure_.init(*device_, pipelines_)) {
+        ENGINE_LOG_ERROR("Automatic exposure: initialization failed");
+        return false;
+    }
     if (!create_render_targets(sd.width, sd.height)) return false;
     if (!overlay_.init(*device_, output_format_, rhi::Format::Undefined, scale)) {
         ENGINE_LOG_ERROR("Debug overlay initialization failed");
@@ -464,6 +468,7 @@ void Renderer::shutdown() {
     ocean_.shutdown(*device_);
     fluid_.shutdown(*device_);
     probes_.shutdown();
+    auto_exposure_.shutdown(*device_);
     particles_.shutdown(*device_);
     occlusion_entry_ring_.shutdown(*device_);
     ibl_.destroy(*device_);
@@ -1647,6 +1652,19 @@ void Renderer::commit_scene_upload() {
     occlusion_first_.assign(batch_info_.size(), 0u);
 
     settings_.exposure_ev = assets.environment.exposure_ev;
+    {
+        const exposure::AutoExposureDesc& ae = assets.environment.auto_exposure;
+        settings_.auto_exposure = ae.enabled;
+        settings_.auto_exposure_min_ev = ae.min_ev;
+        settings_.auto_exposure_max_ev = ae.max_ev;
+        settings_.auto_exposure_speed_up = ae.speed_up;
+        settings_.auto_exposure_speed_down = ae.speed_down;
+        settings_.auto_exposure_target = ae.target;
+        if (const char* e = std::getenv("ENGINE_AUTO_EXPOSURE"); e != nullptr) {
+            settings_.auto_exposure = e[0] == '1';  // development override (README "Development overrides")
+        }
+        exposure_reset_ = true;
+    }
     history_valid_ = false;
     fog_history_valid_ = false;
     have_prev_view_proj_ = false;
@@ -1905,6 +1923,7 @@ void Renderer::calibrate_scene(const RenderWorld& world) {
 
 void Renderer::apply_world(const RenderWorld& world, const Input& input, float dt) {
     probe_control_ = world.probe_control;
+    exposure_control_ = world.exposure;
     ocean_.set(world.ocean);
     fluid_.set(world.fluid);
     frame_dt_ = std::max(dt, 0.0f);
@@ -2010,7 +2029,7 @@ void Renderer::update_pass_timings() {
         ms[kTimingOceanSim],            ms[kTimingOcean], ms[kTimingVegetationCull],
         sum(sum(ms[kTimingClouds], ms[kTimingCloudShadow]), ms[kTimingCloudTemporal]), ms[kTimingFluidSim],
         ms[kTimingFluid],               ms[kTimingProbeTrace], ms[kTimingProbes], ms[kTimingProbeCapture],
-        ms[kTimingProbeGather]};
+        ms[kTimingProbeGather],         ms[kTimingExposure]};
     const char* resolve = aa_mode_ == AaMode::Taa ? "TAA" : aa_mode_ == AaMode::Upscaler ? "upscale" : "resolve";
     const std::array<const char*, kPassGroups> names = {"shadows", "depth",       "SSAO", "forward",
                                                         resolve,   "bloom",       "output", "volumetrics",
@@ -2018,7 +2037,7 @@ void Renderer::update_pass_timings() {
                                                         "particle sim", "particles", "skinning", "terrain cull",
                                                         "ocean sim", "ocean", "vegetation cull", "clouds",
                                                         "fluid sim", "fluid", "probe rays", "probe blend",
-                                                        "probe capture", "probe gather"};
+                                                        "probe capture", "probe gather", "exposure"};
     // The overlay shows a moving average (single frames vary with the GPU's clock). A
     // negative value means the pass was not measured: Metal samples stage boundaries, so a
     // render pass without draws (an empty scene's depth prepass, empty shadow cascades)
@@ -2056,18 +2075,25 @@ GpuTimeSummary Renderer::take_gpu_summary() {
                          "contact {:.2f}, particle sim {:.2f}, particles {:.2f}, skinning {:.3f}, terrain cull {:.3f}, "
                          "ocean sim {:.3f}, ocean {:.2f}, vegetation cull {:.3f}, clouds {:.3f}, fluid sim {:.3f}, "
                          "fluid {:.3f}, probe rays {:.3f}, probe blend {:.3f}, probe capture {:.3f}, probe gather "
-                         "{:.3f} ms",
+                         "{:.3f}, exposure {:.3f} ms",
                          pass_frames_, pass_sum_ms_[0] / n, pass_sum_ms_[1] / n, pass_sum_ms_[2] / n,
                          pass_sum_ms_[3] / n, overlay_info_.pass_names[4], pass_sum_ms_[4] / n, pass_sum_ms_[5] / n,
                          pass_sum_ms_[6] / n, pass_sum_ms_[7] / n, pass_sum_ms_[8] / n, pass_sum_ms_[9] / n,
                          pass_sum_ms_[10] / n, pass_sum_ms_[11] / n, pass_sum_ms_[12] / n, pass_sum_ms_[13] / n,
                          pass_sum_ms_[14] / n, pass_sum_ms_[15] / n, pass_sum_ms_[16] / n, pass_sum_ms_[17] / n,
                          pass_sum_ms_[18] / n, pass_sum_ms_[19] / n, pass_sum_ms_[20] / n, pass_sum_ms_[21] / n,
-                         pass_sum_ms_[22] / n, pass_sum_ms_[23] / n, pass_sum_ms_[24] / n);
+                         pass_sum_ms_[22] / n, pass_sum_ms_[23] / n, pass_sum_ms_[24] / n, pass_sum_ms_[25] / n);
         ENGINE_LOG_DEBUG("Draws (last frame, culling {}): main {} draws / {} instances / {} triangles, shadows {} draws "
                          "/ {} instances, {} cull objects",
                          overlay_info_.culling, overlay_info_.draws, overlay_info_.instances, overlay_info_.triangles,
                          overlay_info_.shadow_draws, overlay_info_.shadow_instances, overlay_info_.cull_objects);
+    }
+    if (graph_built_.auto_exposure && auto_exposure_.feedback().valid) {
+        const exposure::ExposureFeedback& fb = auto_exposure_.feedback();
+        ENGINE_LOG_DEBUG("Exposure: {:.2f} EV total ({:.2f} calibration, {:+.2f} scene, {:+.2f} automatic), metered "
+                         "{:.3f} (target {:.3f})",
+                         exposure_ev() + fb.adaptation_ev, base_exposure_ev_, exposure_ev() - base_exposure_ev_,
+                         fb.adaptation_ev, fb.metered, settings_.auto_exposure_target);
     }
     if (terrain_.active()) {
         ENGINE_LOG_DEBUG("Terrain: {} LOD nodes selected, {} in the view ({} triangles before culling); {:.1f} MB of "
@@ -2379,6 +2405,7 @@ void Renderer::warm_up() {
     device_->destroy(target);
     instances_.clear();
     probes_.restart();  // the warm-up traced every model at its origin: start over
+    exposure_reset_ = true;  // the warm-up metered a different view
     // The warm-up image is not a history for the first real frame.
     history_valid_ = false;
     fog_history_valid_ = false;

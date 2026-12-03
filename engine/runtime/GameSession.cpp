@@ -133,6 +133,10 @@ void GameSession::start_scripts() {
     ctx.weather = has_weather_ ? &weather_ : nullptr;
     read_scene_probes();
     ctx.probe_control = &probe_control_;
+    read_scene_exposure();
+    ctx.exposure_control = &exposure_control_;
+    ctx.exposure_feedback = &exposure_feedback_;
+    ctx.scene_auto_exposure = scene_auto_exposure_;
     ctx.light_probe_volume = has_light_probes_;
     ctx.reflection_probes = reflection_probe_entities_;
     ctx.wind = &wind_;
@@ -369,6 +373,15 @@ bool static_geometry(const Scene& scene, entt::entity e) {
 }
 
 }  // namespace
+
+void GameSession::read_scene_exposure() {
+    exposure_control_ = exposure::ExposureControl{};
+    exposure_feedback_ = exposure::ExposureFeedback{};
+    scene_auto_exposure_ = true;
+    if (const auto env = scene_->registry().view<const EnvironmentSettings>(); !env.empty()) {
+        scene_auto_exposure_ = scene_->registry().get<const EnvironmentSettings>(env.front()).auto_exposure.enabled;
+    }
+}
 
 void GameSession::read_scene_probes() {
     probe_control_ = probes::ProbeControl{};
@@ -1128,6 +1141,8 @@ void GameSession::build_render_world(RenderWorld& out) const {
     out.wind_field.desc = wind_;
     out.wind_field.phase = wind_phase_;
     out.probe_control = probe_control_;
+    out.exposure = exposure_control_;
+    out.exposure.feedback = &exposure_feedback_;
     out.overlay_text = overlay_text_;
     out.physics_debug_view = physics_debug_view_;
     out.debug_lines = physics_debug_lines_.lines;
@@ -1194,6 +1209,7 @@ SceneRenderAssets GameSession::render_assets() const {
     if (const auto env = scene.registry().view<const EnvironmentSettings>(); !env.empty()) {
         const EnvironmentSettings& e = scene.registry().get<const EnvironmentSettings>(env.front());
         a.environment.exposure_ev = e.exposure_ev;
+        a.environment.auto_exposure = e.auto_exposure;
         a.environment.sky = e.atmosphere ? RenderSky::Atmosphere : RenderSky::Hdri;
         a.environment.hdri_blend = e.hdri_blend;
         a.environment.fog = {e.fog_density, e.fog_anisotropy, e.fog_height, e.fog_height_falloff,

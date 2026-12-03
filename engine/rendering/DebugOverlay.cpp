@@ -356,6 +356,23 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::PushItemWidth(180.0f);
         ImGui::SeparatorText("Camera");
         ImGui::SliderFloat("Exposure (EV)", &s.exposure_ev, -6.0f, 6.0f, "%+.2f");
+        ImGui::Checkbox("Automatic exposure", &s.auto_exposure);
+        if (s.auto_exposure) {
+            if (s.auto_exposure_measured) {
+                ImGui::TextDisabled("  adapting %+.2f EV, metered %.3f", s.auto_exposure_adaptation,
+                                    s.auto_exposure_metered);
+            } else {
+                ImGui::TextDisabled("  adapting (no measurement yet)");
+            }
+            ImGui::SliderFloat("Auto min (EV)", &s.auto_exposure_min_ev, -8.0f, 8.0f, "%+.2f");
+            ImGui::SliderFloat("Auto max (EV)", &s.auto_exposure_max_ev, -8.0f, 8.0f, "%+.2f");
+            ImGui::SliderFloat("Auto target", &s.auto_exposure_target, 0.01f, 1.0f, "%.3f",
+                               ImGuiSliderFlags_Logarithmic);
+            ImGui::SliderFloat("Speed up (1/s)", &s.auto_exposure_speed_up, 0.1f, 20.0f, "%.2f",
+                               ImGuiSliderFlags_Logarithmic);
+            ImGui::SliderFloat("Speed down (1/s)", &s.auto_exposure_speed_down, 0.1f, 20.0f, "%.2f",
+                               ImGuiSliderFlags_Logarithmic);
+        }
         ImGui::Checkbox("AgX punchy look", &s.punchy_look);
         {
             static const char* kPresent[] = {"Auto (steady divisor when the GPU is short)", "Every refresh",

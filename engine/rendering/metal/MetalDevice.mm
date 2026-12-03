@@ -274,7 +274,7 @@ public:
         timing_ = timing;
         timed_mask_ = 0;
     }
-    std::uint32_t timed_mask() const { return timed_mask_; }
+    std::uint64_t timed_mask() const { return timed_mask_; }
     id<MTLCommandBuffer> command_buffer() const { return cb_; }
     // Ends any open encoder; the command buffer is then ready to commit.
     void finish();
@@ -334,7 +334,7 @@ private:
     id<MTLComputeCommandEncoder> compute_ = nil;
     MTLComputePassDescriptor* compute_desc_ = nil;  // reused for every compute pass
     id<MTLCounterSampleBuffer> timing_ = nil;     // nil: no pass timing this frame
-    std::uint32_t timed_mask_ = 0;
+    std::uint64_t timed_mask_ = 0;
     const MetalComputePipeline* compute_pipeline_ = nullptr;
     MTLRenderPassDescriptor* pass_desc_ = nil;  // reused for every pass
     const MetalPipeline* pipeline_ = nullptr;
@@ -575,7 +575,7 @@ private:
     void read_frame_timings(std::uint32_t slot);
     bool timing_supported_ = false;
     std::array<id<MTLCounterSampleBuffer>, kMaxFramesInFlight> timing_samples_{};
-    std::array<std::uint32_t, kMaxFramesInFlight> timing_masks_{};
+    std::array<std::uint64_t, kMaxFramesInFlight> timing_masks_{};
     std::array<double, kMaxTimedPasses> pass_ms_{};
     MTLTimestamp calib_cpu_ = 0, calib_gpu_ = 0;  // first (CPU ns, GPU tick) pair
     double gpu_tick_ns_ = 1.0;
@@ -729,7 +729,7 @@ void MetalCommandList::begin_render_pass(const RenderPassDesc& desc) {
         sample.endOfVertexSampleIndex = MTLCounterDontSample;
         sample.startOfFragmentSampleIndex = MTLCounterDontSample;
         sample.endOfFragmentSampleIndex = desc.timing_slot * 2 + 1;
-        timed_mask_ |= 1u << desc.timing_slot;
+        timed_mask_ |= std::uint64_t{1} << desc.timing_slot;
 
     } else {
         sample.sampleBuffer = nil;
@@ -861,7 +861,7 @@ void MetalCommandList::begin_compute_pass(std::string_view name, std::uint32_t t
         sample.sampleBuffer = timing_;
         sample.startOfEncoderSampleIndex = timing_slot * 2;
         sample.endOfEncoderSampleIndex = timing_slot * 2 + 1;
-        timed_mask_ |= 1u << timing_slot;
+        timed_mask_ |= std::uint64_t{1} << timing_slot;
     } else {
         sample.sampleBuffer = nil;
     }
@@ -1185,7 +1185,7 @@ void MetalDevice::init_pass_timing() {
 }
 
 void MetalDevice::read_frame_timings(std::uint32_t slot) {
-    const std::uint32_t mask = timing_masks_[slot];
+    const std::uint64_t mask = timing_masks_[slot];
     timing_masks_[slot] = 0;
     if (!timing_supported_ || mask == 0) return;
     // GPU ticks -> ns, calibrated over the whole run so far.
@@ -1196,7 +1196,7 @@ void MetalDevice::read_frame_timings(std::uint32_t slot) {
     }
     std::uint32_t count = 0;
     for (std::uint32_t i = 0; i < kMaxTimedPasses; ++i) {
-        if (mask & (1u << i)) count = (i + 1) * 2;
+        if (mask & (std::uint64_t{1} << i)) count = (i + 1) * 2;
     }
     NSData* data = [timing_samples_[slot] resolveCounterRange:NSMakeRange(0, count)];
     if (data == nil || data.length < count * sizeof(MTLCounterResultTimestamp)) return;
@@ -1214,7 +1214,7 @@ void MetalDevice::read_frame_timings(std::uint32_t slot) {
     std::uint32_t n = 0;
     pass_ms_.fill(-1.0);
     for (std::uint32_t i = 0; i < kMaxTimedPasses; ++i) {
-        if ((mask & (1u << i)) == 0) continue;
+        if ((mask & (std::uint64_t{1} << i)) == 0) continue;
         const std::uint64_t t0 = r[i * 2].timestamp, t1 = r[i * 2 + 1].timestamp;
         if (t0 == MTLCounterErrorValue || t1 == MTLCounterErrorValue || t1 < t0) continue;
         spans[n++] = {i, t0, t1};

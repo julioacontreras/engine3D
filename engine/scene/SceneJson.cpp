@@ -243,16 +243,45 @@ void read_light(const Value& v, std::string_view path, Diagnostics& diag, Scene&
     scene.registry().emplace<Light>(e, l);
 }
 
+// environment.auto_exposure: true / false, or an object with the settings (ExposureDesc.h).
+void read_auto_exposure(const Value& v, std::string_view path, Diagnostics& diag, exposure::AutoExposureDesc& ae) {
+    if (v.is_boolean()) {
+        ae.enabled = v.get<bool>();
+        return;
+    }
+    if (!expect_object(v, path, diag)) return;
+    each_field(v, path, {"enabled", "min_ev", "max_ev", "speed_up", "speed_down", "target"}, diag,
+               [&](const std::string& key, const Value& f, const std::string& p) {
+                   if (key == "enabled") read_bool(f, p, diag, ae.enabled);
+                   if (key == "min_ev") {
+                       read_number(f, p, diag, ae.min_ev, exposure::kMinEvLimit, exposure::kMaxEvLimit, " of EV stops");
+                   }
+                   if (key == "max_ev") {
+                       read_number(f, p, diag, ae.max_ev, exposure::kMinEvLimit, exposure::kMaxEvLimit, " of EV stops");
+                   }
+                   if (key == "speed_up") read_number(f, p, diag, ae.speed_up, 0.01f, 100.0f, " per second");
+                   if (key == "speed_down") read_number(f, p, diag, ae.speed_down, 0.01f, 100.0f, " per second");
+                   if (key == "target") read_number(f, p, diag, ae.target, 0.001f, 10.0f, "");
+               });
+    if (ae.min_ev > ae.max_ev) {
+        diag.error(json::join(path, "min_ev"),
+                   std::format("must not be larger than max_ev ({}); using {}", json::tidy(ae.max_ev),
+                               json::tidy(ae.max_ev)));
+        ae.min_ev = ae.max_ev;
+    }
+}
+
 void read_environment(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
     if (!expect_object(v, path, diag)) return;
     EnvironmentSettings env;
-    each_field(v, path, {"hdri", "rotation", "exposure", "sky", "hdri_blend", "fog", "wind"}, diag,
+    each_field(v, path, {"hdri", "rotation", "exposure", "auto_exposure", "sky", "hdri_blend", "fog", "wind"}, diag,
                [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "hdri") read_game_path(f, p, diag, env.hdri, "assets/sky.hdr");
                    if (key == "rotation") read_number(f, p, diag, env.rotation_degrees, -360.0f, 360.0f, " of degrees");
                    if (key == "exposure") read_number(f, p, diag, env.exposure_ev, -20.0f, 20.0f, " of EV stops");
                    if (key == "hdri_blend") read_number(f, p, diag, env.hdri_blend, 0.0f, 1.0f, "");
                    if (key == "wind") read_vec3(f, p, diag, env.wind);
+                   if (key == "auto_exposure") read_auto_exposure(f, p, diag, env.auto_exposure);
                    if (key == "sky") {
                        if (f.is_string() && (f.get<std::string>() == "atmosphere" || f.get<std::string>() == "hdri")) {
                            env.atmosphere = f.get<std::string>() == "atmosphere";
@@ -1978,6 +2007,22 @@ Value write_entity(const Scene& scene, entt::entity e) {
         if (!env->hdri.empty()) ej["hdri"] = env->hdri;
         ej["rotation"] = json::tidy(env->rotation_degrees);
         ej["exposure"] = json::tidy(env->exposure_ev);
+        if (env->auto_exposure != exposure::AutoExposureDesc{}) {
+            const exposure::AutoExposureDesc& ae = env->auto_exposure;
+            const exposure::AutoExposureDesc defaults;
+            if (ae == exposure::AutoExposureDesc{.enabled = false}) {
+                ej["auto_exposure"] = false;
+            } else {
+                Value aj = Value::object();
+                if (ae.enabled != defaults.enabled) aj["enabled"] = ae.enabled;
+                if (ae.min_ev != defaults.min_ev) aj["min_ev"] = json::tidy(ae.min_ev);
+                if (ae.max_ev != defaults.max_ev) aj["max_ev"] = json::tidy(ae.max_ev);
+                if (ae.speed_up != defaults.speed_up) aj["speed_up"] = json::tidy(ae.speed_up);
+                if (ae.speed_down != defaults.speed_down) aj["speed_down"] = json::tidy(ae.speed_down);
+                if (ae.target != defaults.target) aj["target"] = json::tidy(ae.target);
+                ej["auto_exposure"] = std::move(aj);
+            }
+        }
         if (env->atmosphere) {
             ej["sky"] = "atmosphere";
             if (env->hdri_blend > 0.0f) ej["hdri_blend"] = json::tidy(env->hdri_blend);

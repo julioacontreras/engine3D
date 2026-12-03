@@ -99,6 +99,7 @@ pitch about X (positive looks up). Time is in seconds.
 | `wind` | `speed`, `set_speed`, `direction`, `set_direction`, `gusts`, `set_gusts`, `turbulence`, `set_turbulence`, `set`, `velocity`, `at`, `gust` |
 | `light_probes` | `exists`, `enabled`, `set_enabled`, `intensity`, `set_intensity`, `update_rate`, `set_update_rate`, `update` |
 | `reflection_probe` | `count`, `update` |
+| `exposure` | `auto`, `set_auto`, `offset`, `set_offset`, `adaptation` |
 | animation | entity methods `play_animation`, `cross_fade`, `stop_animation`, `set_animation_speed`, `set_anim_param`, `anim_trigger`, `set_anim_state`, `anim_state`, `anim_clip`, `anim_time`, ...; callback `on_animation_event` |
 | `require` | modules from `scripts/` |
 
@@ -838,6 +839,26 @@ function on_trigger_enter(self, other)
 end
 -- The cellar door opened: retake the cellar's reflections.
 reflection_probe.update(scene.find("cellar_reflections"))
+```
+
+### Exposure: `exposure.*`
+
+The image's brightness (`docs/scene-format.md`, "environment" and "auto_exposure"). Changes apply
+on the next frame.
+
+| Function | Returns | Notes |
+|---|---|---|
+| `exposure.auto()` / `exposure.set_auto(on)` | bool | The automatic exposure (eye adaptation): the scene's `auto_exposure` until a script switches it on or off. |
+| `exposure.offset()` / `exposure.set_offset(ev)` | number | Stops added on top of the scene's exposure, -8 to 8 (fades, flashes); the automatic exposure adapts on top. Error outside the range. |
+| `exposure.adaptation()` | number | Stops the automatic exposure adds right now (measured on the GPU, a few frames late; 0 when off). |
+
+```lua
+-- Fade to black over a second when the level is won.
+local t = 0
+function update(self, dt)
+  t = math.min(t + dt, 1)
+  exposure.set_offset(-8 * t)
+end
 ```
 
 ### Log: `log.info(...)`, `log.warn(...)`, `log.error(...)`, `print(...)`
