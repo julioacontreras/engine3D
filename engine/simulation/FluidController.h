@@ -53,6 +53,13 @@ struct Impulse {
 };
 static_assert(sizeof(Impulse) == 32);
 
+// One column of the water (the grid's x / z cells): what the GPU measured under it.
+struct WaterColumn {
+    float top = 0.0f;           // world height of the highest settled particle (not spray)
+    std::uint32_t count = 0;    // settled particles (0 = no water here)
+    glm::vec3 velocity{0.0f};   // their mean velocity (m/s)
+};
+
 // What the GPU counted, read back by the renderer a few frames late (2-3 frames at 60 Hz).
 struct FluidFeedback {
     bool valid = false;
@@ -66,6 +73,14 @@ struct FluidFeedback {
     std::uint32_t body_count = 0;
     std::array<std::uint32_t, kMaxShapes> body_ids{};  // CollisionShape::id
     std::array<glm::vec3, kMaxShapes> body_impulses{};
+    // The water columns (WaterSurface turns them into the surface bodies float on): columns_x x
+    // columns_z cells of `column_cell` from `column_origin` (world x, z), row-major (+x then +z).
+    // Sized once per scene, rewritten in place by every readback.
+    std::uint32_t columns_x = 0, columns_z = 0;
+    float column_cell = 0.1f;
+    glm::vec2 column_origin{0.0f};
+    float column_floor = 0.0f;  // world height of the domain's floor
+    std::vector<WaterColumn> columns;
 };
 
 // The frame's work, handed to the renderer (RenderWorld::fluid). Spans point into the
@@ -80,6 +95,48 @@ struct FluidFrame {
 };
 
 inline constexpr std::uint32_t kMaxStepsPerFrame = 4;
+
+// The extent of a body in the water (world): its columns do not show the water's surface (the
+// body carves a hole in the particles, so the highest particle under a floating ball is on its
+// hull).
+struct BodyBounds {
+    glm::vec3 min{0.0f}, max{0.0f};
+};
+
+// The surface of the water for floating bodies (ScenePhysics::set_water): a height and a mean
+// velocity per x / z column, from the GPU's columns a few frames old. Columns under a body that
+// reaches the water are filled in from the open water around it; a [1 2 1] filter smooths the
+// rest and queries interpolate between the column centres. Everything is preallocated at the
+// first update of a scene.
+class WaterSurface {
+public:
+    struct Sample {
+        bool wet = false;
+        float height = 0.0f;
+        glm::vec3 velocity{0.0f};
+    };
+
+    // Rebuilds the surface from `fb` (a new readback). `spacing`: the particles' spacing (the
+    // surface is half of it above the highest particle's centre).
+    void update(const FluidFeedback& fb, float spacing, std::span<const BodyBounds> bodies);
+    bool valid() const { return nx_ > 0; }
+    // The water at world (x, z); not wet without enough water around.
+    Sample sample(float x, float z) const;
+    // The mean height of the wet columns (tests, Lua).
+    float mean_height() const;
+
+private:
+    struct Cell {
+        float height = 0.0f;
+        glm::vec3 velocity{0.0f};
+        bool wet = false;
+    };
+    std::uint32_t nx_ = 0, nz_ = 0;
+    float cell_ = 0.1f;
+    glm::vec2 origin_{0.0f};
+    std::vector<Cell> raw_, filled_, smooth_;
+    std::vector<std::uint8_t> masked_;
+};
 
 class FluidController {
 public:

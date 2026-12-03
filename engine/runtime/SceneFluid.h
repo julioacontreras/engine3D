@@ -9,6 +9,8 @@
 //   fixed_step()      once per fixed step, before the physics step: the momentum the water gave
 //                     dynamic bodies (the renderer's feedback, a few frames old) goes to them as
 //                     impulses; then the controller's emitters
+//   water()           the water's surface for floating bodies (ScenePhysics::set_water): height
+//                     and mean velocity per column, from the GPU's columns a few frames old
 //   fill()            once per frame: the controller's queued work, the collision shapes of the
 //                     physics bodies (and characters) that reach into the domain
 //   asset()           what the renderer needs at the scene commit (description, origin, the
@@ -20,6 +22,7 @@
 #include <memory>
 #include <vector>
 
+#include <entt/entity/fwd.hpp>
 #include <glm/glm.hpp>
 
 #include "rendering/RenderWorld.h"
@@ -42,6 +45,9 @@ public:
     const fluid::FluidController& controller_ref() const { return controller_; }
 
     void fixed_step(float dt, ScenePhysics* physics);
+    // The water at world (x, z) (not wet outside the water, or without a readback yet).
+    fluid::WaterSurface::Sample water(float x, float z) const { return surface_.sample(x, z); }
+    const fluid::WaterSurface& surface() const { return surface_; }
     // `alpha`: where the frame is between the last two fixed steps (drawn positions).
     void fill(RenderFluid& out, const Scene& scene, const ScenePhysics* physics, float alpha) const;
 
@@ -56,9 +62,13 @@ public:
                                                           const glm::vec3& domain_max, float spacing);
 
 private:
+    bool in_water(entt::entity e) const;
     mutable fluid::FluidController controller_;
     mutable std::vector<fluid::CollisionShape> shapes_;
     std::uint64_t generation_ = 0;
+    fluid::WaterSurface surface_;
+    std::vector<fluid::BodyBounds> bounds_;  // the shapes' extents (capacity kMaxShapes)
+    std::uint64_t applied_surface_ = 0;  // FluidFeedback::frame the surface was built from
     std::uint64_t applied_feedback_ = 0;  // FluidFeedback::frame last turned into impulses
 };
 

@@ -8,8 +8,10 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
+#include "simulation/FluidController.h"
 #include "simulation/FluidDesc.h"
 #include "simulation/FluidSolver.h"
 
@@ -164,4 +166,74 @@ TEST_CASE("Fluid: a dam break settles at rest density inside the tank", "[fluid]
     CHECK(st.max_speed < 0.5f);
     CHECK(st.mean_density == Catch::Approx(1.0f).margin(0.06f));
     CHECK(st.min_pair > 0.5f * spacing(tank()));  // no clumping
+}
+
+namespace {
+
+// Columns of a flat pool: water up to `level` (the highest particle's centre) everywhere in a
+// 2 m x 2 m patch of 20 x 20 columns, dry outside the pool's x < 1.5 m part.
+FluidFeedback pool_columns(float level) {
+    FluidFeedback fb;
+    fb.valid = true;
+    fb.columns_x = fb.columns_z = 20;
+    fb.column_cell = 0.1f;
+    fb.column_origin = glm::vec2(0.0f);
+    fb.column_floor = 0.0f;
+    fb.columns.assign(400, WaterColumn{});
+    for (std::uint32_t z = 0; z < 20; ++z) {
+        for (std::uint32_t x = 0; x < 15; ++x) {
+            WaterColumn& c = fb.columns[z * 20 + x];
+            c.top = level;
+            c.count = 30;
+            c.velocity = glm::vec3(0.2f, 0.0f, 0.0f);
+        }
+    }
+    return fb;
+}
+
+}  // namespace
+
+TEST_CASE("Fluid: the water surface is the highest particle plus half a spacing, dry past the water's edge",
+          "[fluid][surface]") {
+    WaterSurface surface;
+    CHECK_FALSE(surface.valid());
+    CHECK_FALSE(surface.sample(0.5f, 0.5f).wet);
+    const FluidFeedback fb = pool_columns(0.375f);
+    surface.update(fb, 0.05f, {});
+    REQUIRE(surface.valid());
+    const WaterSurface::Sample mid = surface.sample(0.7f, 1.0f);
+    REQUIRE(mid.wet);
+    CHECK(mid.height == Catch::Approx(0.4f).margin(1e-4f));
+    CHECK(mid.velocity.x == Catch::Approx(0.2f).margin(1e-4f));
+    CHECK(surface.mean_height() == Catch::Approx(0.4f).margin(1e-4f));
+    // The edge: columns 0..14 are wet (to x = 1.5 m); a point a column beyond is not.
+    CHECK(surface.sample(1.45f, 1.0f).wet);
+    CHECK_FALSE(surface.sample(1.8f, 1.0f).wet);
+    CHECK_FALSE(surface.sample(-0.5f, 1.0f).wet);
+}
+
+TEST_CASE("Fluid: columns under a body at the surface are filled in from the open water", "[fluid][surface]") {
+    FluidFeedback fb = pool_columns(0.375f);
+    // A floating ball: under it the highest particle is on its hull (0.30 m), 5 x 5 columns wide.
+    BodyBounds ball;
+    ball.min = glm::vec3(0.5f, 0.28f, 0.5f);
+    ball.max = glm::vec3(0.9f, 0.58f, 0.9f);
+    for (std::uint32_t z = 5; z < 9; ++z) {
+        for (std::uint32_t x = 5; x < 9; ++x) fb.columns[z * 20 + x].top = 0.30f;
+    }
+    WaterSurface with, without;
+    const std::array<BodyBounds, 1> bodies{ball};
+    with.update(fb, 0.05f, bodies);
+    without.update(fb, 0.05f, {});
+    // Without the mask the hull is taken for the surface; with it the open water's height.
+    CHECK(without.sample(0.7f, 0.7f).height < 0.36f);
+    CHECK(with.sample(0.7f, 0.7f).height == Catch::Approx(0.4f).margin(0.01f));
+    // A body well above the water changes nothing.
+    BodyBounds high;
+    high.min = glm::vec3(0.5f, 1.0f, 0.5f);
+    high.max = glm::vec3(0.9f, 1.3f, 0.9f);
+    const std::array<BodyBounds, 1> above{high};
+    WaterSurface clear;
+    clear.update(fb, 0.05f, above);
+    CHECK(clear.sample(0.7f, 0.7f).height == without.sample(0.7f, 0.7f).height);
 }

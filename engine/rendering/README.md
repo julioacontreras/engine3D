@@ -29,7 +29,7 @@ with a screen-space surface (see "Fluid"). Build wiring is in
 | `TerrainRenderer.h/.cpp` | Terrain (Phase 9a): GPU heights and normal map at scene upload (banded), CDLOD node selection, GPU node culling, the terrain's draws in the depth prepass, forward pass and shadow cascades, the generated material layers. See "Terrain". |
 | `VegetationRenderer.h/.cpp` | Vegetation (Phase 9c): the scattered model layers (instance buffer, GPU culling into per-level lists, LODs, the cross-fade to impostors, shadows), grass generated on visible tiles around the camera, and the impostor bake. See "Vegetation" and "Impostors". |
 | `CloudRenderer.h/.cpp` | Volumetric clouds (Phase 9c): noise textures generated at init, the cloud shadow map, the reduced-resolution march and its temporal accumulation, the data for the sky's IBL capture. See "Volumetric clouds". |
-| `FluidRenderer.h/.cpp` | Particle fluid (Phase 9d): the pool and grid buffers made at the scene commit, the position-based fluid solver's compute passes, the statistics readback (counts, the momentum given to bodies), and the screen-space surface (particle depth, thickness, smoothing, scene copy, the surface and spray). See "Fluid". |
+| `FluidRenderer.h/.cpp` | Particle fluid (Phase 9d): the pool and grid buffers made at the scene commit, the position-based fluid solver's compute passes, the statistics readback (counts, the momentum given to bodies, the water columns floating bodies read), and the screen-space surface (particle depth, thickness, smoothing, scene copy, the surface and spray). See "Fluid". |
 | `Impostor.h/.cpp` | Octahedral impostor view mapping (pure math, unit tested; mirrored in `shaders/include/impostor_common.slang`). |
 | `OceanRenderer.h/.cpp` | Ocean (Phase 9b): GPU wave simulation (FFT or Gerstner, foam, mips), camera-centred CDLOD selection and culling, the refraction source copy, the surface draw and the underwater tint. See "Ocean". |
 | `Skinning.h` | GPU skinning helpers: a model's skinned vertex range and palette size, the per-frame "may this instance be skinned" check, buffer sizes (header-only, unit tested). The pass itself is in `RendererDraws.cpp`. |
@@ -1631,16 +1631,47 @@ FluidGpuTests.cpp` checks that three GPU steps match it (positions within 2e-4 m
 within 2e-2 m/s, densities within 1e-3) and that a GPU dam break conserves every particle, stays
 in its tank and settles at rest density with both solver settings.
 
-**One-way coupling.** At the prediction, a particle pushed out of a dynamic body gives it the
-opposite momentum (fixed-point atomics per shape); the statistics readback carries it to the CPU
-2-3 frames later, where the session applies it as an impulse (at most 0.5 m/s of the body's
-velocity per readback). Light bodies are carried and pushed by currents and splashes; it is not a
-buoyancy model (a ball of a tenth of water's density settles low in the water instead of floating
-high).
+**Coupling and floating bodies.** At the prediction, a particle pushed out of a dynamic body gives
+it the opposite momentum (fixed-point atomics per shape); the statistics readback carries it to the
+CPU 2-3 frames later, where the session applies it as an impulse (at most 0.5 m/s of the body's
+velocity per readback). That carries light bodies along currents and splashes, but it is not
+buoyancy (the pressure on a hull is counted a few frames late and capped), so the lift comes from
+the water's surface instead:
+- **Water columns.** In the last substep of a frame, `fluidFinish` adds every settled particle
+  (density >= 0.4 of rest, so not spray) to the column of the grid's x / z cell under it: highest
+  height, count and the sum of the velocities (atomic max / add on a small array in the grid
+  buffer, 5 uints per column: 46 x 40 columns in the example). `fluidColumns` copies the array to
+  the frame slot's readback region (after the statistics) and clears it. No extra dispatch walks
+  the particles; the cost is not separable from noise (< 0.05 ms).
+- **WaterSurface** (`simulation/FluidController.h/.cpp`, owned by `SceneFluid`): from the newest
+  readback it builds a height (highest particle's centre + half a spacing, which is where the
+  surface is drawn) and a mean velocity per column. A body floating at the surface carves a hole
+  in the particles (they collide with it), so the highest particle under it is on its hull:
+  columns under a collision shape whose extent contains that height are filled in from the open
+  water around them (up to 8 rings), then a [1 2 1] x [1 2 1] filter smooths the grid and
+  queries interpolate bilinearly (dry where less than a quarter of the weight is wet).
+- **Physics.** `GameSession` gives `ScenePhysics::set_water` a query that answers with the fluid's
+  surface where it has water, else the ocean's; bodies with a `Buoyancy` component float as on the
+  ocean, and with a fluid, light bodies without one do too (`set_implicit_buoyancy`, density under
+  900 kg/m^3, drag 5, 3 cells per axis). A floating body loses the upward part of the particles'
+  push while it is in the water (it would count the lift twice) and keeps the rest. The surface
+  is as old as the readback (2-3 frames), so a ball drops into the water, bobs for a second or so
+  and settles at its waterline (a ball of a tenth of water's density: a sixth of its diameter under),
+  drifting with the column velocity.
+Tests: `tests/simulation/FluidTests.cpp` (surface from columns, the hole under a body),
+`tests/runtime/FluidSessionTests.cpp` (a cube floats at 1.33 m on a fake surface, a stone sinks, a
+current carries it), `tests/simulation/FluidGpuTests.cpp` (the whole path on the GPU: a 0.3 m
+tank, a 400 kg/m^3 cube floats with its centre 3 cm over the water measured by the columns, a
+2000 kg/m^3 cube lies on the floor).
 
 **Screen-space surface** (after the opaque scene and the ocean, before SSR; timing group "fluid"):
 1. "Fluid depth": every non-spray particle as a camera-facing impostor (own D32F depth buffer,
-   reverse Z): nearest linear view depth (R32F) and that particle's motion vector (RG16F); fast
+   reverse Z): nearest linear view depth (R32F) and that particle's motion vector (RG16F). The
+   sphere is 1.7 particle radii wide (`kSurfaceSplat`) and moved back along the view by the
+   difference, so its crown is where the particle's own sphere would have it: neighbours overlap
+   and the lattice's valleys fill in (spheres of one radius left 2.5 cm-deep pits between particles
+   that no filter could remove, because the narrow-range test takes them for another layer; that was
+   the rough, quilted pool); fast
    particles are capsules stretched along their motion in the view plane, so jets and sheets are
    continuous instead of beads; fragments behind the opaque scene are dropped.
 2. "Fluid thickness" (half resolution, additive RG16F): soft spheres of twice the radius give the
@@ -1685,12 +1716,29 @@ not investigated further): 64k is the practical maximum next to a full scene at 
 surface costs ~0.9 ms even with few particles (full-resolution targets: the transient memory of
 the example's frame graph is 149 MB, 63 MB without the fluid).
 
-**Not done.** Anisotropic splats (Yu and Turk), real buoyancy for coupled bodies, two-way
-coupling with rigid bodies in the solver, surface tension beyond `cohesion`, cloud shadows on the
-spray, wet surfaces where the water touched, foam advected on the surface, caustics, MetalFX's
-reactive mask, the fluid in the shadow maps (it receives shadows but casts none), a half-resolution
-surface option for low-end GPUs, several fluids per scene. Vulkan: no new RHI calls; the passes
-record ShaderWrite -> ShaderWrite / IndirectArgument buffer barriers between dispatches.
+**Not done.** Anisotropic splats (Yu and Turk), two-way coupling with rigid bodies in the solver
+(floating bodies get buoyancy from the surface, not from the particles' pressure), a Lua query for
+the surface height, surface tension beyond `cohesion`, cloud shadows on the spray, wet surfaces where
+the water touched, foam advected on the surface, caustics, MetalFX's reactive mask, the fluid in the
+shadow maps (it receives shadows but casts none), a half-resolution surface option for low-end
+GPUs, several fluids per scene. Vulkan: no new RHI calls; the passes record ShaderWrite ->
+ShaderWrite / IndirectArgument barriers between dispatches.
+
+### Measurements (2026-12-03, floating bodies and the smoother surface)
+
+Same machine and method (one frame in flight, `examples/fluid`, medians of per-second GPU times
+over 3 runs of 1800 frames each, the previous build in a second worktree run alternately).
+Machine noise is about +-0.15 ms (the no-fluid scene read 6.3-7.5 ms across runs).
+
+| Configuration | Before (3f00bbe) | After |
+|---|---|---|
+| Example, fountain running (about 18k particles) | 8.53 ms (8.60, 8.50, 8.53) | 8.75 ms (8.66, 8.75, 8.85) |
+| Surface drawn, simulation off (`ENGINE_FLUID_SIM=0`) | 7.34 ms | 7.44 ms |
+| Simulation only (`ENGINE_FLUID_DRAW=0`) | 6.8-7.5 ms | 6.8 ms |
+| Neither (`ENGINE_FLUID_SIM=0 ENGINE_FLUID_DRAW=0`) | 6.4-7.5 ms | 6.3-6.5 ms |
+
+The whole change costs +0.2 ms in the example (the larger depth splats cover more pixels; the
+column accumulation and copy are in the noise). The smoothing filter and its range are unchanged.
 
 ## Reference measurements (Phase 6a)
 

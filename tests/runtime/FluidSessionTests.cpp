@@ -4,11 +4,13 @@
 // Lua's fluid.* reaches the same controller, the renderer's feedback reaches Lua and pushes light
 // dynamic bodies, and a scene without a fluid has none.
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <string>
 
 #include "TempGameFolder.h"
+#include "ecs/Components.h"
 #include "physics/ScenePhysics.h"
 #include "runtime/GameSession.h"
 
@@ -143,4 +145,73 @@ TEST_CASE("fluid in a session: a scene without a fluid has none", "[fluid][sessi
     session.build_render_world(world);
     CHECK_FALSE(world.fluid.enabled);
     lua(session, "assert(not fluid.exists()); assert(fluid.count() == 0)");
+}
+
+TEST_CASE("fluid in a session: a light body floats at its waterline on the fluid's surface and drifts with it",
+          "[fluid][session][buoyancy]") {
+    test::TempGameFolder game;
+    // A fluid whose domain floor is at y = 1 (the entity's y); a 0.3 m cube of 400 kg/m^3 above it.
+    game.write("scenes/main.json", R"({ "format_version": 1, "entities": [
+        { "id": "camera", "transform": { "position": [0, 3, 6] }, "camera": {} },
+        { "id": "water", "transform": { "position": [0, 1, 0] },
+          "fluid": { "bounds": { "min": [-1, 0, -1], "max": [1, 1.5, 1] }, "particle_radius": 0.025, "max_particles": 1024 } },
+        { "id": "cube", "transform": { "position": [0, 1.6, 0] }, "rigid_body": { "mass": 10.8 },
+          "collider": { "shape": "box", "size": [0.3, 0.3, 0.3] } },
+        { "id": "stone", "transform": { "position": [0.6, 1.6, 0.6] }, "rigid_body": { "mass": 270 },
+          "collider": { "shape": "box", "size": [0.3, 0.3, 0.3] } }
+    ] })");
+    GameSession session;
+    REQUIRE(session.init(desc_for(game, "scenes/main.json")));
+    fluid::FluidController* f = session.fluid();
+    REQUIRE(f != nullptr);
+    ScenePhysics* physics = session.physics();
+    REQUIRE(physics != nullptr);
+    REQUIRE(physics->has_water());
+    const entt::entity cube = session.scene().find("cube"), stone = session.scene().find("stone");
+    CHECK(physics->floats(cube));
+    CHECK_FALSE(physics->floats(stone));  // 10000 kg/m^3: a stone
+
+    // What the renderer would read back: flat water up to y = 1.3 (the highest particle's centre
+    // 1.275 m, half a spacing under the surface), flowing at `flow` m/s along x. The fluid's grid
+    // is 20 x 20 columns of 0.1 m over x, z = -1..1.
+    auto feed = [&](float flow) {
+        fluid::FluidFeedback& fb = f->feedback();
+        fb.valid = true;
+        fb.generation = f->generation();
+        ++fb.frame;
+        fb.columns_x = fb.columns_z = 20;
+        fb.column_cell = 0.1f;
+        fb.column_origin = glm::vec2(-1.0f);
+        fb.column_floor = 1.0f;
+        fb.columns.assign(400, fluid::WaterColumn{1.275f, 40u, glm::vec3(flow, 0.0f, 0.0f)});
+    };
+    auto pos = [&](entt::entity e) { return session.scene().registry().get<Transform>(e).world_position(); };
+    RenderWorld world;
+    auto run = [&](int steps, float flow) {
+        for (int i = 0; i < steps; ++i) {
+            feed(flow);
+            session.fixed_update(kStep);
+            session.update(kStep, 1.0);
+            session.build_render_world(world);  // the shapes of the bodies (masking and pushes)
+        }
+    };
+    run(300, 0.0f);
+    const PhysicsBody* cb = physics->find(cube);
+    const PhysicsBody* sb = physics->find(stone);
+    REQUIRE(cb != nullptr);
+    REQUIRE(sb != nullptr);
+    // The cube floats: 0.4 x 0.3 m under water, so its centre 3 cm above the waterline, at rest.
+    const glm::vec3 p = pos(cube);
+    INFO("cube at " << p.y);
+    CHECK(p.y == Catch::Approx(1.33f).margin(0.02f));
+    CHECK(glm::length(physics->world().linear_velocity(cb->body)) < 0.05f);
+    // The stone sinks through the water (its centre falls well below the surface).
+    CHECK(pos(stone).y < 1.3f - 0.3f);
+
+    // A current carries it.
+    run(120, 0.6f);
+    const glm::vec3 v = physics->world().linear_velocity(cb->body);
+    CHECK(v.x > 0.3f);
+    CHECK(pos(cube).y == Catch::Approx(1.33f).margin(0.03f));
+    CHECK(session.scripts().error_count() == 0);
 }

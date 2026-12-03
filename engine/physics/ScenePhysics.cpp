@@ -335,24 +335,37 @@ void ScenePhysics::fixed_step(float dt) {
     }
 }
 
+bool ScenePhysics::floats(entt::entity e) const {
+    if (scene_ == nullptr || !water_) return false;
+    const auto& reg = scene_->registry();
+    if (reg.all_of<Buoyancy>(e)) return true;
+    if (!implicit_buoyancy_) return false;
+    const PhysicsBody* pb = reg.try_get<PhysicsBody>(e);
+    if (pb == nullptr || pb->type != RigidBodyType::Dynamic || !pb->body.valid() || reg.all_of<PendingDestroy>(e)) return false;
+    PhysicsWorld::ShapeInfo si;
+    return world_.shape_info(pb->body, si) && si.volume > 0.0f && si.mass > 0.0f &&
+           si.mass / si.volume < kImplicitBuoyancyDensity;
+}
+
 void ScenePhysics::apply_water(float dt) {
     if (!water_) return;
     ENGINE_PROFILE_SCOPE("Water forces");
     auto& reg = scene_->registry();
     const float gravity = glm::length(world_.gravity());
-    for (auto [e, b, pb] : reg.view<const Buoyancy, const PhysicsBody>().each()) {
-        if (pb.type != RigidBodyType::Dynamic || !pb.body.valid() || reg.all_of<PendingDestroy>(e)) continue;
+    // One floating body: its Buoyancy component, or the defaults for a light body (implicit).
+    auto buoyancy = [&](entt::entity e, const Buoyancy& b, const PhysicsBody& pb) {
+        if (pb.type != RigidBodyType::Dynamic || !pb.body.valid() || reg.all_of<PendingDestroy>(e)) return;
         PhysicsWorld::ShapeInfo si;
-        if (!world_.shape_info(pb.body, si) || si.mass <= 0.0f) continue;
+        if (!world_.shape_info(pb.body, si) || si.mass <= 0.0f) return;
         const float volume = b.volume > 0.0f ? b.volume : si.volume;
-        if (volume <= 0.0f) continue;
+        if (volume <= 0.0f) return;
         const std::uint32_t n = std::clamp<std::uint32_t>(b.samples, 1u, 4u);
         const glm::vec3 extent = si.bounds_max - si.bounds_min;
         const glm::vec3 cell = extent / static_cast<float>(n);
         const glm::mat3 r = glm::mat3_cast(si.rotation);
         // Half height of a cell in world space (a rotated cell spans more of the vertical).
         const float half_y = 0.5f * (std::abs(r[0].y) * cell.x + std::abs(r[1].y) * cell.y + std::abs(r[2].y) * cell.z);
-        if (half_y <= 0.0f) continue;
+        if (half_y <= 0.0f) return;
         const float cell_volume = volume / static_cast<float>(n * n * n);
         const glm::vec3 v = world_.linear_velocity(pb.body);
         const glm::vec3 w = world_.angular_velocity(pb.body);
@@ -382,6 +395,16 @@ void ScenePhysics::apply_water(float dt) {
             const float share = submerged / static_cast<float>(n * n * n);
             const float inertia = si.mass * glm::dot(extent, extent) / 12.0f;
             world_.add_torque(pb.body, -b.angular_drag * share * inertia * w);
+        }
+    };
+    for (auto [e, b, pb] : reg.view<const Buoyancy, const PhysicsBody>().each()) buoyancy(e, b, pb);
+    if (implicit_buoyancy_) {
+        Buoyancy fresh;  // the component's defaults, in fresh water (more drag: a small body settles in a second or two)
+        fresh.water_density = 1000.0f;
+        fresh.drag = 5.0f;
+        fresh.samples = 3;
+        for (auto [e, pb] : reg.view<const PhysicsBody>(entt::exclude<Buoyancy>).each()) {
+            if (floats(e)) buoyancy(e, fresh, pb);
         }
     }
     // Characters swim: below 65% of their height under the surface they rise (at most

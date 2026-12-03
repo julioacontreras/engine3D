@@ -95,6 +95,15 @@ scene has an `ocean`; physics knows nothing about oceans. Each fixed step, befor
   is unchanged in water (a game can slow it from its script: `ocean.height` tells whether it swims).
   The motion is the same at 60 and 120 frames per second (it happens in the fixed steps).
 
+With a particle fluid (Phase 9d, `engine/rendering/README.md` "Fluid") the water query is the
+fluid's surface where it has water (`SceneFluid::water`, read back from the GPU a few frames late),
+else the ocean's. `set_implicit_buoyancy(true)` (the session sets it with a fluid) makes dynamic
+bodies without a `Buoyancy` component whose density (mass over the shape's volume) is under
+`kImplicitBuoyancyDensity` (900 kg/m^3) float with the component's defaults in fresh water,
+`drag` 5 and 3 samples per axis; `floats(entity)` tells which bodies do. The fluid's pushes on a
+floating body keep their sideways part and downward blows but lose the upward part while the body
+is in the water (the pressure on its hull would count the lift twice).
+
 Cost: a few hundred nanoseconds per sample cell (one CPU wave query each); the waves are
 evaluated once per step when anything floats (about 0.4 ms, `OceanWaves`).
 

@@ -182,10 +182,20 @@ void GameSession::start_physics() {
     physics_ = std::make_unique<ScenePhysics>();
     physics_->init(*scene_, &collision_meshes_, &assets_, desc_.jobs);
     fluid_.start(*scene_);
-    if (has_ocean_) {
+    if (has_ocean_ || fluid_.active()) {
+        // Bodies float on the particle fluid where it is (its surface, a few frames old), else on
+        // the ocean; light bodies float without a Buoyancy component next to a fluid.
+        physics_->set_implicit_buoyancy(fluid_.active());
         physics_->set_water([this](float x, float z) {
-            const ocean::OceanWaves::Sample s = ocean_.sample(x, z);
-            return WaterSample{s.height, s.velocity};
+            if (fluid_.active()) {
+                const fluid::WaterSurface::Sample w = fluid_.water(x, z);
+                if (w.wet) return WaterSample{w.height, w.velocity};
+            }
+            if (has_ocean_) {
+                const ocean::OceanWaves::Sample s = ocean_.sample(x, z);
+                return WaterSample{s.height, s.velocity};
+            }
+            return WaterSample{-1.0e6f, glm::vec3(0.0f)};  // no water here
         });
     }
     // The terrain's height field (cooked on a worker while the scene loaded).

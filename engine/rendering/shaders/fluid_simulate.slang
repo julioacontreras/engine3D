@@ -530,6 +530,31 @@ void fluidFinish(uint3 id : SV_DispatchThreadID)
     work[o + 1u] = float4(v, density);
     if (density < sim.foam.z) InterlockedAdd(grid[kStateSpray], 1u);
     InterlockedMax(grid[kStateTop], asuint(max(xi.y - sim.domainMin.y, 0.0)));
+    // Water columns, once per frame (the last substep of the last step): the settled water's
+    // surface height and mean velocity under each x / z cell, for the bodies that float.
+    if ((sim.counts.w & 2u) != 0u && density >= kColumnDensity)
+    {
+        int3 c = cellCoord(xi);
+        uint col = sim.columns.x + (uint(c.z) * sim.gridDims.x + uint(c.x)) * kColumnStride;
+        InterlockedMax(grid[col], asuint(max(xi.y - sim.domainMin.y, 0.0)));
+        InterlockedAdd(grid[col + 1u], 1u);
+        int3 q = int3(clamp(v * kColumnVelScale, -1.0e5, 1.0e5));
+        InterlockedAdd(grid[col + 2u], asuint(q.x));
+        InterlockedAdd(grid[col + 3u], asuint(q.y));
+        InterlockedAdd(grid[col + 4u], asuint(q.z));
+    }
+}
+
+// The frame's water columns into the readback slot (after the statistics), and cleared for the
+// next frame.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void fluidColumns(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= sim.columns.z * kColumnStride) return;
+    stats[sim.columns.y + i] = grid[sim.columns.x + i];
+    grid[sim.columns.x + i] = 0u;
 }
 
 // Counts and body impulses of this frame into the readback slot (fluid_render reads the
