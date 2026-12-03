@@ -47,6 +47,10 @@ struct PresentPacerConfig {
     double raise_fraction = 0.75;      // raise directly when every frame of a window fits this x the faster budget
     std::uint32_t raise_allowed_over = 2;  // ...except this many
     double min_dwell_seconds = 2.0;    // no direct raise sooner than this after a change
+    // Auto: the rate after reset() (0 = the display's). Starting low and raising (directly
+    // when the GPU fits with a wide margin, else by a probe) avoids the first seconds of a
+    // heavy scene at a rate it cannot hold: frames queued ahead, then a long wait.
+    double start_hz = 0.0;
     double probe_delay = 5.0;          // seconds at a lower rate before trying the faster one
     double probe_delay_max = 60.0;
     std::uint32_t probe_settle_frames = 30;  // ignored at the start of a probe (clocks ramp up)
@@ -78,7 +82,12 @@ public:
                 interval_ = std::clamp(static_cast<std::uint32_t>(std::ceil(refresh_hz_ / config_.fixed_hz - 1e-3)), 1u,
                                        kMaxInterval);
                 break;
-            case PresentRateMode::Auto: interval_ = std::min(interval_, max_interval_); break;
+            case PresentRateMode::Auto:
+                interval_ = config_.start_hz > 0.0
+                                ? std::clamp(static_cast<std::uint32_t>(std::ceil(refresh_hz_ / config_.start_hz - 1e-3)), 1u,
+                                             max_interval_)
+                                : std::min(interval_, max_interval_);
+                break;
         }
         probe_delay_ = config_.probe_delay;
         probing_ = false;

@@ -434,8 +434,10 @@ int Application::run() {
         if (timer_.frame_count() <= kStartupFramesLogged) {
             // Startup diagnostics: the first frames are where window activation and first
             // presents show up. Interval = since the previous frame's start.
-            ENGINE_LOG_DEBUG("Startup frame {}: interval {:.2f} ms; events {:.2f} ms, scene {:.2f} ms, render {:.2f} ms",
-                             timer_.frame_count(), ns_to_ms(timer_.raw_delta_ns()), ns_to_ms(t_scene - t_events),
+            ENGINE_LOG_DEBUG("Startup frame {}: interval {:.2f} ms (game {:.2f} ms); events {:.2f} ms, scene {:.2f} ms, "
+                             "render {:.2f} ms",
+                             timer_.frame_count(), ns_to_ms(timer_.raw_delta_ns()), ns_to_ms(timer_.delta_ns()),
+                             ns_to_ms(t_scene - t_events),
                              ns_to_ms(t_render - t_scene), ns_to_ms(t_end - t_render));
         }
 

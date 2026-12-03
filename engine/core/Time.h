@@ -65,6 +65,14 @@ public:
     // advances in even steps that match what the display shows instead of carrying the
     // loop's jitter. The difference is kept as a debt and paid back once it reaches half
     // a cadence, so game time does not drift from the wall clock. Ignored with a fixed delta.
+    //
+    // A delta shorter than that means the loop ran ahead of the display (the swapchain's
+    // queue filling, as at startup): the display still shows the frame one cadence after the
+    // last, so it also counts as one cadence, and the time gained is remembered (at most
+    // kMaxAheadFrames cadences). The next long frame (the loop waiting for the queue to
+    // drain) gives it back, but never reports less than one cadence; what is left is
+    // forgiven, since it is latency (frames queued ahead), not displayed time.
+    static constexpr std::int64_t kMaxAheadFrames = 3;
     void set_cadence_ns(std::int64_t ns) { cadence_ns_ = ns > 0 ? ns : 0; }
     std::int64_t cadence_ns() const { return cadence_ns_; }
 
@@ -73,6 +81,7 @@ private:
     std::int64_t fixed_delta_ns_ = 0;
     std::int64_t cadence_ns_ = 0;
     std::int64_t cadence_debt_ns_ = 0;  // measured minus reported time while snapping
+    std::int64_t ahead_ns_ = 0;         // reported minus measured time of frames that ran ahead (>= 0)
     std::int64_t last_ns_ = 0;
     std::int64_t delta_ns_ = 0;
     std::int64_t raw_delta_ns_ = 0;

@@ -206,3 +206,48 @@ TEST_CASE("FrameTimer ignores the cadence with a fixed delta or none", "[time]")
     timer.tick(ms(34));
     REQUIRE(timer.delta_ns() == ms(10));
 }
+
+TEST_CASE("FrameTimer: frames that run ahead of the display count as one cadence", "[time]") {
+    FrameTimer timer;
+    timer.reset(0);
+    const std::int64_t period = 16'666'667;  // 60 Hz
+    timer.set_cadence_ns(period);
+
+    // Startup in a window (measured): the loop fills the swapchain's queue in 5, 7 and 9 ms,
+    // then waits 33 ms for it to drain. The display shows those frames one period apart.
+    std::int64_t now = 0;
+    for (std::int64_t d : {ms(5), ms(7), ms(9)}) {
+        now += d;
+        timer.tick(now);
+        REQUIRE(timer.delta_ns() == period);
+    }
+    now += ms(33);
+    timer.tick(now);
+    REQUIRE(timer.delta_ns() == period);  // the wait gives back the time run ahead, keeping one period
+    // Then steady frames: one period each, and no debt left over that would bend them.
+    for (int i = 0; i < 5; ++i) {
+        now += period;
+        timer.tick(now);
+        REQUIRE(timer.delta_ns() == period);
+    }
+
+    // A real hitch with nothing run ahead still reports the measured time.
+    now += ms(50);
+    timer.tick(now);
+    REQUIRE(timer.delta_ns() == ms(50));
+
+    // A loop that keeps running faster than the cadence (the cadence is wrong) stops being
+    // snapped after kMaxAheadFrames periods ahead: game time then follows the clock.
+    FrameTimer fast;
+    fast.reset(0);
+    fast.set_cadence_ns(period);
+    std::int64_t t = 0;
+    int snapped = 0;
+    for (int i = 0; i < 20; ++i) {
+        t += ms(8);
+        fast.tick(t);
+        if (fast.delta_ns() == period) ++snapped;
+    }
+    REQUIRE(snapped <= 6);  // 8.7 ms ahead each: 5 fit in 3 periods
+    REQUIRE(fast.delta_ns() == ms(8));
+}
