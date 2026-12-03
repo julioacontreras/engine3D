@@ -21,6 +21,7 @@
 #include "animation/AnimationInstance.h"
 #include "assets/AssetHandle.h"
 #include "ecs/PropertyValue.h"
+#include "rendering/ExposureDesc.h"  // plain data (automatic exposure)
 #include "rendering/ProbeDesc.h"  // plain data (light probes)
 #include "simulation/FluidDesc.h"
 #include "simulation/OceanDesc.h"
@@ -166,7 +167,8 @@ struct Light {
 struct EnvironmentSettings {
     std::string hdri;               // equirectangular .hdr, relative to the game folder; empty = built-in sky
     float rotation_degrees = 0.0f;  // about +Y, to place the sun of the HDRI
-    float exposure_ev = 0.0f;       // exposure offset in EV stops
+    float exposure_ev = 0.0f;       // exposure offset in EV stops (compensation with automatic exposure)
+    exposure::AutoExposureDesc auto_exposure;  // "auto_exposure": eye adaptation (ExposureDesc.h)
     bool atmosphere = false;        // "sky": "atmosphere" (physically based sky lit by the sun)
     float hdri_blend = 0.0f;        // atmosphere sky: weight of the hdri image blended in
     // Volumetric height fog ("fog" object); density 0 = none.

@@ -575,7 +575,7 @@ winding conventions of the two APIs do not matter. Vulkan mapping: `VK_KHR_accel
 build inputs) and a barrier `ACCELERATION_STRUCTURE_WRITE -> READ` after each build.
 `TextureType::TextureCubeArray` (reflection probes) maps to `MTLTextureTypeCubeArray` and
 `VK_IMAGE_VIEW_TYPE_CUBE_ARRAY`. `copy_buffer` also copies GPU to GPU (`BufferUsage::CopySrc`).
-`kMaxTimedPasses` is 32.
+`kMaxTimedPasses` is 40.
 
 **Coordinate conventions.** Right-handed world, +Y up. Clip space +Y up, depth 0..1
 (`GLM_FORCE_DEPTH_ZERO_TO_ONE`). The Vulkan backend must flip Y with a negative viewport height
@@ -706,8 +706,54 @@ contrast curve) plus its optional "punchy" look (on by default). Chosen over ACE
 because AgX desaturates very bright, saturated light toward white instead of skewing hues
 (ACES turns bright blues purple and bright oranges yellow), which matters with a strong sun
 and HDR skies. Exposure = automatic base from the environment (a white Lambertian surface lit
-by sun + sky maps to 1) + an EV offset (`camera.exposure` in game.json, overlay slider). The
+by sun + sky maps to 1) + an EV offset (`environment.exposure` in the scene, overlay slider) + the
+automatic exposure's adaptation ("Automatic exposure"). The
 "NaN check" overlay toggle paints NaN/Inf pixels magenta.
+
+## Automatic exposure (Phase 10b)
+
+`AutoExposure.h/.cpp`, `shaders/auto_exposure.slang`, `ExposureDesc.h` (plain data: the scene's
+`environment.auto_exposure`, Lua's `exposure.*`). Probes (10a) made interiors as dark as they
+are; a fixed exposure then fits either the courtyard or the galleries. The image's exposure is
+now `calibration + environment.exposure + weather + script offset + adaptation`: the calibration
+("Lights and exposure") and the scene's `exposure` (now its compensation) are unchanged, the
+adaptation is measured on the GPU.
+
+- **Metering** (one compute dispatch, the frame graph's last pass, after the tone mapper): a
+  128-cell-wide grid over the resolved HDR image (TAA or upscaler output; the HDR target with
+  anti-aliasing off), 4 bilinear taps per cell, luminance x the fixed exposure, into 128 log2
+  bins from 2^-14 to 2^6 (6.4 bins per stop) with a Gaussian center weight (sigma 0.4 frame
+  heights, corners 0.1): group-shared atomics, one global add per bin.
+- **Adaptation** (the last thread group, by a global counter: no second pass): the weighted
+  average log2 luminance between the 40th and 95th percentiles (deep shadows and the sky or
+  lamps do not pull it), goal = clamp(log2(target) - average, min_ev, max_ev), and
+  `current += (goal - current) x (1 - e^(-dt x speed))` with `speed_up` (opening, 1.5/s) or
+  `speed_down` (closing, 3/s); frame times clamped to 0.25 s. It jumps to the goal on the first
+  measured frame of a scene and when switched on. It writes a state buffer (GPU only) and a copy
+  per frame in flight in a readback buffer; the CPU reads the copy of the frame `begin_frame`
+  just waited for (overlay, Lua `exposure.adaptation()`, the debug log line "Exposure: ..."), so
+  nothing waits.
+- **Use**: the next frame's TAA (its exposure-weighted working space), the tone mapper (and the
+  sharpening before it) and the upscaler's exposure texture multiply their fixed exposure by
+  2^state (a flag in their parameters; off: unchanged). One frame of latency.
+- **Defaults** (chosen on the examples): `min_ev` 0 (never darker than the calibration),
+  `max_ev` 3, `target` 0.08. Metered at their start views: sunlit outdoor scenes 0.13 (effects),
+  0.14 (terrain), 0.15 (vegetation), 0.34 (fluid), 0.60 (ocean), the hello bottle 0.39: all above
+  the target, so they get no adaptation; Sponza 0.026, the animation example 0.021 and the
+  collector 0.018 at `exposure` 1.5: +1.6, +1.9 and +2.1 EV. The hand-tuned +1 EV of 10a in
+  those three is reverted (2.5 -> 1.5). Mean level of the start view (of 255) before -> after:
+  collector (west gallery) 16.5 -> 36.0, animation 20.9 -> 38.0, Sponza 23.1 -> 33.8; outdoor
+  examples and hello unchanged (mean difference 0.00-0.26).
+- **Placement and cost** (Sponza, 1440p native TAA, M3 Pro): 0.067 ms. Measured on the way: the
+  same dispatch between the bloom and the tone mapper cost ~0.2 ms (a compute encoder between
+  render passes drains the pipeline); metering last frame's resolve at the start of the frame
+  made each frame wait for the previous one's TAA (no overlap between frames, +2.5 ms of busy
+  time); a 256-cell grid cost 0.12 ms at the end, a 64-cell one 0.035 ms.
+- **Debug**: overlay "Rendering" window, "Camera": "Automatic exposure" (the adaptation and the
+  metered average, a few frames late), min / max / target / speeds; `ENGINE_AUTO_EXPOSURE=0|1`.
+- **Vulkan**: storage buffers and `buffer_barrier` (read by TAA and the tone mapper, written by the
+  metering pass); the last-group pattern needs device-scope atomics (`InterlockedAdd` on storage
+  buffers), which every Vulkan 1.1 device has.
 
 ## Textures and KTX2
 
@@ -888,6 +934,7 @@ Phase 6a: `ENGINE_SSR=0|1`, `ENGINE_SSR_MAX_ROUGHNESS=x`, `ENGINE_FOG=0|1`,
 Phase 9c: `ENGINE_VEGETATION=0|1` (model layers and impostors), `ENGINE_GRASS=0|1`,
 `ENGINE_IMPOSTORS=0|1` (off: meshes all the way out); also the overlay's "Vegetation", "Grass" and
 "Impostors" checkboxes. Phase 9d: `ENGINE_FLUID_SIM=0`, `ENGINE_FLUID_DRAW=0` (see "Fluid").
+Phase 10b: `ENGINE_AUTO_EXPOSURE=0|1` (automatic exposure; see "Automatic exposure").
 Phase 10a: `ENGINE_LIGHT_PROBES=0|1` (the volume), `ENGINE_REFLECTION_PROBES=0|1`,
 `ENGINE_PROBE_SPHERES=0|1|2` (debug spheres by irradiance, distance or state),
 `ENGINE_PROBE_BUDGET=x` (update budget scale, 0..4), `ENGINE_PROBE_RECAPTURE=1` (capture the
@@ -1947,8 +1994,7 @@ Terrain and vegetation in the ray tracing scene (they receive the probes' light 
 or bounce it); `mesh_renderer.mesh` instances in it; several probe volumes per scene (one, the
 first); probe-lit grass, impostors, particles, ocean and fluid; probe scrolling around the camera
 for very large open worlds; probe update prioritisation near the camera (round robin); automatic
-exposure (scenes with probes are darker indoors, as they should be, and want +0.5-1 EV:
-`examples/sponza`, collector and animation went from 1.5 to 2.5); baked lightmaps (Phase 10b: a
+exposure (done in 10b: "Automatic exposure"; the +1 EV of 10a was reverted); baked lightmaps (Phase 10b: a
 static object's lightmap would replace `indirectLight()`'s diffuse term where it has one; the
 probes keep lighting dynamic objects through the same gather).
 

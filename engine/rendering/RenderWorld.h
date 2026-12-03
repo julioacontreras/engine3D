@@ -27,6 +27,7 @@
 #include <glm/glm.hpp>
 
 #include "physics/DebugLines.h"  // plain data (no physics-library types)
+#include "rendering/ExposureDesc.h"    // plain data (automatic exposure)
 #include "rendering/ParticleEffect.h"  // plain data (effect descriptions)
 #include "rendering/ProbeDesc.h"       // plain data (light probes)
 #include "simulation/CloudsDesc.h"      // plain data (cloud layer)
@@ -84,6 +85,7 @@ struct RenderEnvironment {
     std::filesystem::path hdri;     // absolute path to an equirectangular .hdr; empty = built-in sky
     float rotation_degrees = 0.0f;  // about +Y; rotates lighting, reflections and background
     float exposure_ev = 0.0f;       // exposure offset in stops on top of the automatic base
+    exposure::AutoExposureDesc auto_exposure;  // eye adaptation (README "Automatic exposure")
     RenderSky sky = RenderSky::Hdri;
     float hdri_blend = 0.0f;        // Atmosphere: weight of the environment image (0 = none)
     RenderFog fog;
@@ -341,6 +343,9 @@ struct RenderWorld {
     RenderFluid fluid;
     // Light probes at run time (Phase 10a): Lua's light_probes.* and reflection_probe.*.
     probes::ProbeControl probe_control;
+    // Exposure at run time: Lua's exposure.* (automatic exposure on or off, an offset), and
+    // where the renderer reports what the automatic exposure measured.
+    exposure::ExposureControl exposure;
 
     void clear() {  // keeps capacity
         meshes.clear();
@@ -362,6 +367,7 @@ struct RenderWorld {
         weather = {};
         fluid = {};
         probe_control = {};
+        exposure = {};
     }
 };
 

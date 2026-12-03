@@ -4,7 +4,7 @@
   "entities": [
     {
       "id": "sky",
-      "environment": { "hdri": "assets/kloofendal_48d_partly_cloudy_2k.hdr", "rotation": 105, "exposure": 2.5 }
+      "environment": { "hdri": "assets/kloofendal_48d_partly_cloudy_2k.hdr", "rotation": 105, "exposure": 1.5 }
     },
     {
       "id": "sun",

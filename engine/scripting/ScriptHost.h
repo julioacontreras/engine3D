@@ -39,6 +39,7 @@
 #include <glm/glm.hpp>
 
 #include "ecs/PropertyValue.h"
+#include "rendering/ExposureDesc.h"  // plain data (exposure control)
 #include "rendering/ProbeDesc.h"  // plain data (light probe control)
 #include "simulation/Weather.h"
 #include "simulation/Wind.h"
@@ -119,6 +120,11 @@ struct ScriptContext {
     probes::ProbeControl* probe_control = nullptr;
     bool light_probe_volume = false;
     std::vector<entt::entity> reflection_probes;
+    // exposure.*: the exposure's run-time control and what the renderer measured, owned by the
+    // session; whether the scene's automatic exposure is on. Null control = unavailable.
+    exposure::ExposureControl* exposure_control = nullptr;
+    const exposure::ExposureFeedback* exposure_feedback = nullptr;
+    bool scene_auto_exposure = true;
     std::function<bool(const std::string& reference, std::string& error)> effect_available;
     // Instruction budget per callback (endless-loop protection); 0 = unlimited.
     std::uint64_t instruction_budget = 200'000'000;

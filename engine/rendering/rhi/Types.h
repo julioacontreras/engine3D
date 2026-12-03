@@ -75,7 +75,7 @@ inline constexpr std::uint32_t kMaxColorTargets = 4;
 inline constexpr std::uint32_t kMaxFramesInFlight = 3;
 // GPU pass timing: passes may carry a timing slot (RenderPassDesc::timing_slot,
 // begin_compute_pass); Device::read_pass_timings() returns each slot's GPU time.
-inline constexpr std::uint32_t kMaxTimedPasses = 32;
+inline constexpr std::uint32_t kMaxTimedPasses = 40;
 inline constexpr std::uint32_t kNoTiming = ~0u;
 
 // ---- Formats -----------------------------------------------------------------------------

@@ -305,6 +305,7 @@ bool ScriptHost::init(Scene& scene, ScriptContext context) {
     bindings::bind_weather(h);
     bindings::bind_fluid(h);
     bindings::bind_probes(h);
+    bindings::bind_exposure(h);
 
     for (auto [e, s] : scene.registry().view<Script>().each()) {
         s.instance = Script::kNoInstance;

@@ -152,6 +152,8 @@ rhi::TextureHandle Renderer::cloud_shadow_texture() const {
                                                                                      : clouds_.dummy_shadow();
 }
 
-float Renderer::exposure_ev() const { return base_exposure_ev_ + settings_.exposure_ev + weather_.exposure_ev; }
+float Renderer::exposure_ev() const {
+    return base_exposure_ev_ + settings_.exposure_ev + weather_.exposure_ev + exposure_control_.offset_ev;
+}
 
 }  // namespace engine

@@ -32,6 +32,7 @@ add_library(engine STATIC
     physics/ScenePhysics.cpp
     platform/Window.cpp
     rendering/Atmosphere.cpp
+    rendering/AutoExposure.cpp
     rendering/Camera.cpp
     rendering/DebugLineRenderer.cpp
     rendering/DebugOverlay.cpp
@@ -94,6 +95,7 @@ add_library(engine STATIC
     scripting/bindings/Ocean.cpp
     scripting/bindings/Physics.cpp
     scripting/bindings/Probes.cpp
+    scripting/bindings/Exposure.cpp
     scripting/bindings/Random.cpp
     scripting/bindings/Scene.cpp
     scripting/bindings/Terrain.cpp
@@ -244,6 +246,7 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/atmosphere_multiscatter.slang
     rendering/shaders/atmosphere_skyview.slang
     rendering/shaders/atmosphere_transmittance.slang
+    rendering/shaders/auto_exposure.slang
     rendering/shaders/bloom.slang
     rendering/shaders/clouds_march.slang
     rendering/shaders/clouds_noise.slang

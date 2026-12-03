@@ -31,7 +31,8 @@
 //    leave history trails.
 //
 // Bindings: b0 TaaParams, t0 current color, t1 history, t2 motion, t3 depth, t4 particle
-// reactive mask (black when there are no particles), s0 linear clamp.
+// reactive mask (black when there are no particles), s0 linear clamp; storage t8 automatic
+// exposure state.
 
 #include "include/common.slang"
 
@@ -41,6 +42,7 @@ struct TaaParams
     float4 size;    // xy render size, zw reciprocal
     float4 params;  // x max current weight, y clip gamma, z anti-flicker strength, w exposure
     float4 output;  // xy output (and history) size, zw reciprocal
+    float4 exposure;  // x automatic exposure (1: multiply params.w by 2^state.x)
 };
 
 [[vk::binding(0)]] ConstantBuffer<TaaParams> params : register(b0);
@@ -50,6 +52,9 @@ struct TaaParams
 [[vk::binding(19)]] Texture2D<float> depthTexture : register(t3);
 [[vk::binding(20)]] Texture2D<float> reactiveTexture : register(t4);
 [[vk::binding(32)]] SamplerState linearClamp : register(s0);
+// Automatic exposure state (README "Automatic exposure"): last frame's adaptation (this frame's
+// is computed after the resolve); x = adaptation EV.
+[[vk::binding(72)]] StructuredBuffer<float4> exposureState : register(t8, space1);
 
 struct VSOutput
 {
@@ -76,16 +81,21 @@ float3 yCoCgToRgb(float3 c)
     return float3(t + c.y, c.x + c.z, t - c.y);
 }
 
+float taaExposure()
+{
+    return params.exposure.x != 0.0 ? params.params.w * exp2(exposureState[0].x) : params.params.w;
+}
+
 // Exposure-scaled, luminance-compressed working space and its inverse.
 float3 compress(float3 c)
 {
-    c = max(c, 0.0) * params.params.w;
+    c = max(c, 0.0) * taaExposure();
     return c / (1.0 + luminance(c));
 }
 
 float3 decompress(float3 c)
 {
-    return c / (max(1.0 - luminance(c), 1e-4) * params.params.w);
+    return c / (max(1.0 - luminance(c), 1e-4) * taaExposure());
 }
 
 float3 loadWorking(int2 p)

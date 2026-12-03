@@ -73,7 +73,7 @@ struct OverlayInfo {
     std::uint32_t particles_alive = 0, particle_pool = 0, particle_instances = 0, particle_emitters = 0;
     std::uint32_t particle_dropped = 0, particle_effects = 0;
     // GPU time per pass group, moving average over ~0.5 s (ms, < 0 = not measured).
-    static constexpr std::size_t kMaxPassGroups = 26;
+    static constexpr std::size_t kMaxPassGroups = 32;
     std::array<const char*, kMaxPassGroups> pass_names{};
     std::array<float, kMaxPassGroups> pass_ms{};
     std::size_t pass_count = 0;
@@ -101,6 +101,17 @@ struct RenderSettings {
     float ssao_radius = 0.6f;       // world units; set from the scene size at load
     bool camera_motion_test = false;  // slow automatic orbit, to judge TAA ghosting
     float exposure_ev = 0.0f;       // exposure offset in stops
+    // Automatic exposure (README "Automatic exposure"): the scene's settings, editable here.
+    bool auto_exposure = true;
+    float auto_exposure_min_ev = 0.0f;
+    float auto_exposure_max_ev = 3.0f;
+    float auto_exposure_speed_up = 1.5f;
+    float auto_exposure_speed_down = 3.0f;
+    float auto_exposure_target = 0.08f;
+    // Shown, not edited: what the GPU measured (a few frames late).
+    bool auto_exposure_measured = false;
+    float auto_exposure_adaptation = 0.0f;  // stops added
+    float auto_exposure_metered = 0.0f;     // metered average
     bool punchy_look = true;        // AgX "punchy" look
     float ibl_intensity = 1.0f;
     float sun_intensity = 1.0f;     // scale on the environment's sun

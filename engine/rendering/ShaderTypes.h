@@ -91,7 +91,7 @@ struct ShadowPassData {
 
 struct TonemapParams {
     glm::vec4 values;  // x exposure scale, y look (0 base, 1 punchy), z NaN check, w sharpen amount
-    glm::vec4 bloom;   // x intensity (mix), y 1 / summed levels, z bloom enabled
+    glm::vec4 bloom;   // x intensity (mix), y 1 / summed levels, z bloom enabled, w automatic exposure
     glm::vec4 texel;   // xy 1 / source size, zw 1 / output size
 };
 
@@ -109,6 +109,7 @@ struct TaaParams {
     glm::vec4 size;     // xy render size, zw 1 / render size
     glm::vec4 params;   // x max current weight, y clip gamma, z anti-flicker strength, w exposure
     glm::vec4 output;   // xy output (history) size, zw 1 / output size; = size at native resolution
+    glm::vec4 exposure{0.0f};  // x automatic exposure (1: params.w x 2^state; README "Automatic exposure")
 };
 
 struct BloomParams {
