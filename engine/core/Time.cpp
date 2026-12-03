@@ -17,6 +17,7 @@ void FrameTimer::reset(std::int64_t now_ns) {
     total_ns_ = 0;
     frame_count_ = 0;
     cadence_debt_ns_ = 0;
+    ahead_ns_ = 0;
     started_ = true;
 }
 
@@ -38,6 +39,16 @@ void FrameTimer::tick(std::int64_t now_ns) {
                 delta_ns_ = std::max<std::int64_t>(0, delta_ns_ + cadence_debt_ns_);
                 cadence_debt_ns_ = 0;
             }
+        } else if (cadence_ns_ > 0 && measured < cadence_ns_ - tolerance &&
+                   ahead_ns_ + (cadence_ns_ - measured) <= kMaxAheadFrames * cadence_ns_) {
+            // Ran ahead of the display (queue filling): shown one cadence after the last frame.
+            delta_ns_ = cadence_ns_;
+            ahead_ns_ += cadence_ns_ - measured;
+        } else if (cadence_ns_ > 0 && measured > cadence_ns_ + tolerance && ahead_ns_ > 0) {
+            // Waited for the queue to drain: give back the time reported ahead, keeping at
+            // least one cadence; the rest was latency and is forgiven.
+            delta_ns_ = std::max(cadence_ns_, measured - ahead_ns_);
+            ahead_ns_ = 0;
         } else {
             delta_ns_ = measured;
         }

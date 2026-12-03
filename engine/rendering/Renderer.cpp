@@ -2459,6 +2459,7 @@ void Renderer::update_present_rate(double gpu_ms) {
         PresentPacerConfig c = present_pacer_.config();
         c.mode = mode;
         c.fixed_hz = fixed_hz;
+        c.start_hz = 60.0;  // auto starts at 60 Hz and raises once the GPU shows it fits (no queue fill at a rate it cannot hold)
         present_pacer_.set_config(c, now);
         applied_present_mode_ = mode;
         applied_present_fixed_hz_ = fixed_hz;

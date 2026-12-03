@@ -205,3 +205,25 @@ TEST_CASE("present pacer ignores frames during the grace period", "[present]") {
     f.run(p, 9.7, 30);
     CHECK(p.interval() == 2);
 }
+
+TEST_CASE("present pacer: auto can start at 60 Hz on a 120 Hz display and raise from there", "[present]") {
+    PresentPacerConfig c;
+    c.mode = PresentRateMode::Auto;
+    c.start_hz = 60.0;
+    PresentPacer p(c);
+    p.reset(120.0, 0.0);
+    CHECK(p.interval() == 2);  // 60 Hz
+    // A light scene (GPU well inside the 120 Hz budget) is raised directly after the dwell.
+    double t = 0.0;
+    for (int i = 0; i < 600 && p.interval() == 2; ++i) {
+        t += 1.0 / 60.0;
+        p.update(4.0, t);
+    }
+    CHECK(p.interval() == 1);
+    CHECK(t < 5.0);  // before the first probe would have been due
+    // A 60 Hz display starts at its own rate; a 144 Hz one at the nearest rate not below 55 Hz.
+    p.reset(60.0, 0.0);
+    CHECK(p.interval() == 1);
+    p.reset(144.0, 0.0);
+    CHECK(p.interval() == 2);  // 72 Hz
+}
