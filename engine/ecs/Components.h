@@ -21,6 +21,7 @@
 #include "animation/AnimationInstance.h"
 #include "assets/AssetHandle.h"
 #include "ecs/PropertyValue.h"
+#include "rendering/ProbeDesc.h"  // plain data (light probes)
 #include "simulation/FluidDesc.h"
 #include "simulation/OceanDesc.h"
 #include "simulation/TerrainDesc.h"
@@ -418,6 +419,24 @@ struct Weather {
 // starts; scripts drive it at run time (fluid.*).
 struct Fluid {
     fluid::FluidDesc desc;
+};
+
+// ---- Light probes (Phase 10a; docs/scene-format.md "light_probes" and "reflection_probe") ----
+
+// An irradiance probe volume (one per scene; the first in file order is used): a grid of probes
+// in a box centred on the entity (world axes; its rotation and scale are ignored), or around
+// the scene's static geometry when the size is zero. The probes learn the light bouncing
+// around them by ray tracing on the GPU and light every surface inside the box. Scripts tune
+// it at run time (light_probes.*).
+struct LightProbes {
+    probes::LightProbeVolumeDesc desc;
+};
+
+// A local reflection probe: a cubemap captured at the entity's position, used by the surfaces
+// inside its box (centred on the entity, world axes) for their reflections, projected onto the
+// box. Captured when the scene starts and when a script asks (reflection_probe.update).
+struct ReflectionProbe {
+    probes::ReflectionProbeDesc desc;
 };
 
 // Tag: destroyed at the end of the frame (Scene::destroy is deferred).

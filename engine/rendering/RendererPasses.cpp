@@ -49,6 +49,9 @@ Renderer::GraphKey Renderer::graph_key() const {
     k.gpu_cull = settings_.gpu_culling && !models_.empty();
     k.occlusion = k.gpu_cull && settings_.occlusion_culling;
     k.contact = settings_.contact_shadows && settings_.shadows && (!models_.empty() || k.terrain || k.vegetation);
+    k.probes = probes_.supported() && probes_.scene_has_probes();
+    k.probe_spheres = k.probes && settings_.show_probes;
+    k.probe_gather = k.probes && probes_.volume_requested();
     k.particles = particles_.has_effects();
     k.particle_distortion = k.particles && particles_.uses_distortion();
     k.particle_occlusion = k.particles && particles_.uses_occlusion_map();
@@ -100,9 +103,13 @@ bool Renderer::build_frame_graph() {
                                                                  U::Storage | U::Sampled));
     }
     Id ssao_depth = RenderGraph::kInvalid, ssao_raw = RenderGraph::kInvalid, ssao_blurred = RenderGraph::kInvalid;
+    if (key.ssao || key.probe_gather) {
+        // The half-resolution linear depth: SSAO's input, and the light probe gather's.
+        ssao_depth = g.create_texture("SSAO linear depth", texture_2d(ssao_width_, ssao_height_, rhi::Format::R32Float,
+                                                                      U::Storage | U::Sampled));
+    }
     if (key.ssao) {
         const rhi::TextureUsage su = U::Storage | U::Sampled;
-        ssao_depth = g.create_texture("SSAO linear depth", texture_2d(ssao_width_, ssao_height_, rhi::Format::R32Float, su));
         ssao_raw = g.create_texture("SSAO raw", texture_2d(ssao_width_, ssao_height_, rhi::Format::R16Float, su));
         ssao_blurred = g.create_texture("SSAO", texture_2d(ssao_width_, ssao_height_, rhi::Format::R16Float, su));
     }
@@ -225,6 +232,12 @@ bool Renderer::build_frame_graph() {
         rg_cloud_out_ = g.import_texture("Cloud history (out)", S::Undefined, S::ShaderRead);
         rg_cloud_prev_ = g.import_texture("Cloud history (previous)", S::ShaderRead, S::ShaderRead);
     }
+    Id probe_gather = RenderGraph::kInvalid;
+    if (key.probe_gather) {
+        probe_gather = g.create_texture("Probe irradiance (quarter resolution)",
+                                        texture_2d((ssao_width_ + 1) / 2, (ssao_height_ + 1) / 2,
+                                                   rhi::Format::RGBA16Float, U::Storage | U::Sampled));
+    }
     Id sky_view = RenderGraph::kInvalid;
     if (key.atmosphere) {
         rhi::TextureDesc d = texture_2d(Atmosphere::kSkyViewWidth, Atmosphere::kSkyViewHeight, rhi::Format::RGBA16Float,
@@ -265,6 +278,14 @@ bool Renderer::build_frame_graph() {
         // Spawns, the substeps' solver passes, statistics (writes the fluid's own buffers: side effect).
         g.add_pass("Fluid simulation", [this](rhi::CommandList& cmd) { fluid_.record_simulation(cmd, kTimingFluidSim); },
                    true);
+    }
+    if (key.probes) {
+        // Light probes (README "Light probes"): this frame's top-level structure, the probe rays
+        // and their blend, a step of a reflection capture. Writes the probes' own atlas and cube
+        // array, which it transitions itself (side effect); the lit passes read them.
+        g.add_pass("Light probes", [this](rhi::CommandList& cmd) {
+            probes_.record(cmd, kTimingProbeTrace, kTimingProbes, kTimingProbeCapture);
+        }, true);
     }
     for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
         const P p = g.add_pass("Shadow cascade", [this, c](rhi::CommandList& cmd) { record_shadow_cascade(cmd, c); });
@@ -355,11 +376,22 @@ bool Renderer::build_frame_graph() {
         g.read(p, rg_cloud_prev_, S::ShaderRead);
         g.write(p, rg_cloud_out_, S::ShaderWrite);
     }
-    if (key.ssao) {
+    if (key.ssao || key.probe_gather) {
         P p = g.add_pass("SSAO linear depth", [this](rhi::CommandList& cmd) { record_ssao_depth(cmd); });
         g.read(p, depth, S::ShaderRead);
         g.write(p, ssao_depth, S::ShaderWrite);
-        p = g.add_pass("GTAO", [this](rhi::CommandList& cmd) { record_ssao_gtao(cmd); });
+        if (key.probe_gather) {
+            // Light probes (README "Light probes"): the volume's irradiance at half resolution.
+            const P q = g.add_pass("Light probe gather", [this](rhi::CommandList& cmd) {
+                probes_.record_gather(cmd, ssao_params_, ssao_depth_, probe_gather_, ssao_width_, ssao_height_,
+                                      kTimingProbeGather);
+            });
+            g.read(q, ssao_depth, S::ShaderRead);
+            g.write(q, probe_gather, S::ShaderWrite);
+        }
+    }
+    if (key.ssao) {
+        P p = g.add_pass("GTAO", [this](rhi::CommandList& cmd) { record_ssao_gtao(cmd); });
         g.read(p, ssao_depth, S::ShaderRead);
         g.write(p, ssao_raw, S::ShaderWrite);
         p = g.add_pass("SSAO blur", [this](rhi::CommandList& cmd) { record_ssao_blur(cmd); });
@@ -380,6 +412,10 @@ bool Renderer::build_frame_graph() {
             g.read(p, ssao_depth, S::ShaderRead);
         }
         if (key.contact) g.read(p, contact, S::ShaderRead);
+        if (key.probe_gather) {
+            g.read(p, probe_gather, S::ShaderRead);
+            g.read(p, ssao_depth, S::ShaderRead);  // the gather's depth-aware upsample
+        }
         if (key.clouds) {
             g.read(p, rg_cloud_out_, S::ShaderRead);  // composited over the sky
             g.read(p, cloud_shadow, S::ShaderRead);
@@ -497,7 +533,7 @@ bool Renderer::build_frame_graph() {
         p = g.add_pass("SSR composite", [this](rhi::CommandList& cmd) {
             ssr_.record_composite(cmd, frame_alloc_, hdr_color_, ssr_normals_, ssr_reflection_, depth_,
                                   lighting_environment().prefiltered_cube(), fog_volume_texture(), linear_clamp_,
-                                  kTimingSsr);
+                                  kTimingSsr, probe_lighting(), probes_.reflection_cubes());
         });
         g.read(p, rg_ssr_out_, S::ShaderRead);
         g.read(p, ssr_normals, S::ShaderRead);
@@ -505,6 +541,21 @@ bool Renderer::build_frame_graph() {
         g.read(p, depth, S::DepthRead);
         if (key.fog) g.read(p, fog_integrated, S::ShaderRead);
         g.write(p, hdr, S::RenderTarget);  // blends onto (loads) the forward result
+    }
+    if (key.probe_spheres) {
+        // Debug: the probes as spheres, depth-tested against the opaque scene.
+        const P p = g.add_pass("Light probe spheres", [this](rhi::CommandList& cmd) {
+            rhi::RenderPassDesc pass;
+            pass.label = "Light probe spheres";
+            pass.color_count = 1;
+            pass.colors[0] = {hdr_color_, rhi::LoadOp::Load, rhi::StoreOp::Store, {}};
+            pass.depth = {depth_, rhi::LoadOp::Load, rhi::StoreOp::Store, 0.0f};
+            cmd.begin_render_pass(pass);
+            probes_.record_debug(cmd, frame_alloc_);
+            cmd.end_render_pass();
+        });
+        g.write(p, hdr, S::RenderTarget);
+        g.read(p, depth, S::DepthRead);
     }
     if (key.particles) {
         // After the opaque scene and its reflections, before TAA / upscaling (particles are
@@ -608,7 +659,8 @@ bool Renderer::build_frame_graph() {
     fluid_copy_color_ = key.fluid ? g.texture(fl_copy) : rhi::TextureHandle{};
     fluid_copy_depth_ = key.fluid ? g.texture(fl_copy_depth) : rhi::TextureHandle{};
     if (key.particle_occlusion) g.bind(rg_particle_occlusion_, particles_.occlusion_map());
-    ssao_depth_ = key.ssao ? g.texture(ssao_depth) : rhi::TextureHandle{};
+    ssao_depth_ = key.ssao || key.probe_gather ? g.texture(ssao_depth) : rhi::TextureHandle{};
+    probe_gather_ = key.probe_gather ? g.texture(probe_gather) : rhi::TextureHandle{};
     ssao_raw_ = key.ssao ? g.texture(ssao_raw) : rhi::TextureHandle{};
     ssao_blurred_ = key.ssao ? g.texture(ssao_blurred) : rhi::TextureHandle{};
     bloom_levels_ = {};
@@ -791,13 +843,16 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
         lb.brdf_lut = env.brdf_lut();
         lb.shadow_map = shadow_map_;
         lb.ssao = ssao ? ssao_blurred_ : white_linear_;
-        lb.ssao_depth = ssao ? ssao_depth_ : white_linear_;
+        lb.ssao_depth = ssao_depth_.valid() ? ssao_depth_ : white_linear_;
         lb.fog = fog_volume_texture();
         lb.contact = graph_built_.contact && contact_shadows_.valid() ? contact_shadows_ : white_linear_;
         lb.cloud_shadow = cloud_shadow_texture();
         lb.linear_clamp = linear_clamp_;
         lb.shadow = shadow_sampler_;
         lb.data = data_sampler_;
+        lb.probes = probe_lighting();
+        lb.probe_cubes = probes_.reflection_cubes();
+        lb.probe_atlas = probe_irradiance_texture();
         terrain_.record_forward(cmd, frame_alloc_, lb, ssr_targets);
     }
     if (graph_built_.vegetation) {
@@ -809,13 +864,16 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
         lb.brdf_lut = env.brdf_lut();
         lb.shadow_map = shadow_map_;
         lb.ssao = ssao ? ssao_blurred_ : white_linear_;
-        lb.ssao_depth = ssao ? ssao_depth_ : white_linear_;
+        lb.ssao_depth = ssao_depth_.valid() ? ssao_depth_ : white_linear_;
         lb.fog = fog_volume_texture();
         lb.contact = graph_built_.contact && contact_shadows_.valid() ? contact_shadows_ : white_linear_;
         lb.cloud_shadow = cloud_shadow_texture();
         lb.linear_clamp = linear_clamp_;
         lb.shadow = shadow_sampler_;
         lb.data = data_sampler_;
+        lb.probes = probe_lighting();
+        lb.probe_cubes = probes_.reflection_cubes();
+        lb.probe_atlas = probe_irradiance_texture();
         vegetation_.record_forward(cmd, frame_alloc_, lb, ssr_targets, terrain_);
     }
 
@@ -891,7 +949,7 @@ void Renderer::record_ocean(rhi::CommandList& cmd) {
     lb.brdf_lut = env.brdf_lut();
     lb.shadow_map = shadow_map_;
     lb.ssao = ssao ? ssao_blurred_ : white_linear_;
-    lb.ssao_depth = ssao ? ssao_depth_ : white_linear_;
+    lb.ssao_depth = ssao_depth_.valid() ? ssao_depth_ : white_linear_;
     lb.fog = fog_volume_texture();
     lb.contact = graph_built_.contact && contact_shadows_.valid() ? contact_shadows_ : white_linear_;
     lb.cloud_shadow = cloud_shadow_texture();

@@ -167,9 +167,11 @@ float4 vegShade(VegVSOutput input, bool frontFacing)
     if (foliage) irradiance = 0.7 * irradiance + 0.3 * irradianceMap.SampleLevel(linearClamp, -N, 0).rgb;  // sky through the leaf
     float3 R = reflect(-V, N);
     float3 prefiltered = prefilteredMap.SampleLevel(linearClamp, R, roughness * frame.iblParams.y).rgb;
+    // Light probes (README "Light probes"), where a volume or reflection probe covers the plant.
+    IndirectLight env = indirectLight(input.worldPosition, N, V, R, roughness, irradiance * frame.iblParams.x,
+                                      prefiltered * frame.iblParams.x, input.position.xy, input.viewDepth);
     float specularAO = saturate(pow(NoV + ao, exp2(-16.0 * s.alpha - 1.0)) - 1.0 + ao);
-    color += (s.diffuseColor * irradiance * (1.0 - E) * diffuseAO + prefiltered * E * s.energyCompensation * specularAO) *
-             frame.iblParams.x;
+    color += s.diffuseColor * env.irradiance * (1.0 - E) * diffuseAO + env.specular * E * s.energyCompensation * specularAO;
 
     switch (frame.debug.x)
     {

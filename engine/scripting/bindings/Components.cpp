@@ -78,9 +78,12 @@ void bind_components(ScriptHost::Impl& host) {
         if (name == "ocean") return has<Ocean>(e, "has_component");
         if (name == "buoyancy") return has<Buoyancy>(e, "has_component");
         if (name == "fluid") return has<Fluid>(e, "has_component");
+        if (name == "light_probes") return has<LightProbes>(e, "has_component");
+        if (name == "reflection_probe") return has<ReflectionProbe>(e, "has_component");
         throw sol::error(std::format("entity:has_component(name): unknown component \"{}\"; expected \"mesh_renderer\", "
                                      "\"camera\", \"light\", \"script\", \"environment\", \"particles\", \"animator\", "
-                                     "\"rigid_body\", \"collider\", \"character\", \"terrain\", \"ocean\", \"buoyancy\" or \"fluid\"",
+                                     "\"rigid_body\", \"collider\", \"character\", \"terrain\", \"ocean\", \"buoyancy\", "
+                                     "\"fluid\", \"light_probes\" or \"reflection_probe\"",
                                      name));
     };
 

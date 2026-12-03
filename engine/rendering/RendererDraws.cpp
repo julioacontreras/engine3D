@@ -416,10 +416,14 @@ void Renderer::record_batches(rhi::CommandList& cmd, std::uint32_t set, BatchPas
                 cmd.set_texture(7, env.brdf_lut());
                 cmd.set_texture(8, shadow_map_);
                 cmd.set_texture(9, ssao ? ssao_blurred_ : white_linear_);
-                cmd.set_texture(10, ssao ? ssao_depth_ : white_linear_);
+                cmd.set_texture(10, ssao_depth_.valid() ? ssao_depth_ : white_linear_);
                 cmd.set_texture(11, fog_volume_texture());
                 cmd.set_texture(12, graph_built_.contact && contact_shadows_.valid() ? contact_shadows_ : white_linear_);
                 cmd.set_texture(14, cloud_shadow_texture());
+                // Light probes (README "Light probes"): b5, t13 reflection cubes, t15 atlas.
+                cmd.set_texture(13, probes_.reflection_cubes());
+                cmd.set_texture(15, probe_irradiance_texture());
+                if (const UniformRing::Allocation& pl = probe_lighting(); pl) cmd.set_uniform_buffer(5, pl.buffer, pl.offset);
                 cmd.set_sampler(1, linear_clamp_);
                 cmd.set_sampler(2, shadow_sampler_);
                 cmd.set_sampler(3, data_sampler_);

@@ -269,4 +269,51 @@ static_assert(sizeof(InstanceData) == 208);
 static_assert(sizeof(SkinJob) == 16);
 static_assert(sizeof(SkinDispatch) == 16 + 16 * kSkinJobsPerDispatch);
 
+// ---- Light probes (Phase 10a; shaders/include/probe_common.slang, probe_*.slang) --------------
+inline constexpr std::uint32_t kMaxReflectionProbes = 8;
+
+struct ProbeVolume {
+    glm::vec4 origin;      // xyz world position of probe (0, 0, 0), w 1 = sample the volume
+    glm::vec4 spacing;     // xyz metres between probes, w smallest spacing
+    glm::uvec4 counts;     // xyz probes per axis, w total
+    glm::uvec4 atlas;      // x tile columns, y first distance-tile row, z first data row, w atlas width
+    glm::vec4 atlas_size;  // xy 1 / atlas size, z intensity, w volume edge fade (m)
+    glm::vec4 params;      // x self-shadow bias, y max distance (moments), z hysteresis, w unused
+};
+
+struct ReflectionProbe {
+    glm::vec4 box_min;  // xyz, w influence fade (m)
+    glm::vec4 box_max;  // xyz, w intensity
+    glm::vec4 capture;  // xyz capture position, w cube index
+    glm::vec4 params;   // x parallax, y captured
+};
+
+// Bound to every lit pass (b5) and the probe passes (b2).
+struct ProbeLightingData {
+    ProbeVolume volume;
+    glm::uvec4 reflection;  // x probes (blend order), y prefiltered mip count
+    ReflectionProbe probes[kMaxReflectionProbes];
+};
+
+struct ProbeTraceParams {
+    glm::vec4 rotation0;  // rows of the ray rotation
+    glm::vec4 rotation1;
+    glm::vec4 rotation2;
+    glm::uvec4 range;     // x first probe, y probes this update, z rays per probe, w probes in the volume
+    glm::vec4 params;     // x max ray distance, y sky scale, z sky mip for probe rays, w bounce
+    glm::uvec4 flags;     // x punctual lights, y frame, z albedo mip, w capture: first face; blend: bits relocate, classify, relearn
+    glm::vec4 capture;    // xyz capture position, w face size
+};
+
+struct ProbeMaterialBuild {
+    glm::uvec4 info;       // x material (layer), y layer size, z masked
+    glm::vec4 base_color;  // factor
+    glm::vec4 emissive;    // rgb factor, w alpha cutoff
+    glm::vec4 params;      // x metallic factor
+};
+
+struct ProbeDebugParams {
+    glm::vec4 params;  // x sphere radius (m), y mode
+};
+
 }  // namespace engine::gpu

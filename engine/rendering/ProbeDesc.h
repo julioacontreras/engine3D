@@ -1,0 +1,62 @@
+#pragma once
+
+// Light probes (Phase 10a): what a scene asks for. Plain data shared by the scene format
+// (ecs/Components.h, scene/SceneJson.cpp), the session, Lua and the renderer; no GPU types.
+// See docs/scene-format.md "light_probes" and "reflection_probe", and engine/rendering/README.md
+// "Light probes".
+
+#include <cstdint>
+
+#include <glm/glm.hpp>
+
+namespace engine::probes {
+
+inline constexpr std::uint32_t kMaxProbes = 16384;           // probes in one volume
+inline constexpr std::uint32_t kMinRaysPerProbe = 32;
+inline constexpr std::uint32_t kMaxRaysPerProbe = 256;
+inline constexpr std::uint32_t kMaxReflectionProbes = 8;     // per scene (the lit passes loop over them)
+
+// An irradiance probe volume (DDGI): a grid of probes, each with octahedral irradiance and
+// distance moments, updated on the GPU by ray tracing a budget of probes every frame.
+struct LightProbeVolumeDesc {
+    // Box covered by the grid, centred on the entity (metres). A zero size = automatic: the
+    // bounds of the scene's static geometry (meshes without a moving body or animator).
+    glm::vec3 size{0.0f};
+    glm::vec3 spacing{1.5f};          // metres between probes (grown when max_probes would be passed)
+    std::uint32_t max_probes = 8192;  // at most this many probes (1 .. kMaxProbes)
+    std::uint32_t rays_per_probe = 128;   // per update, multiple of 32 (32 .. 256)
+    std::uint32_t probes_per_frame = 0;   // update budget; 0 = automatic (README "Light probes")
+    float hysteresis = 0.95f;   // weight of the previous value per update (0 .. 0.995)
+    float intensity = 1.0f;     // multiplies the probes' indirect light
+    float bias = 0.3f;          // self-shadow bias, a fraction of the spacing (light leaks vs. shadows)
+    float bounce = 1.0f;        // light that bounces more than once (0 = one bounce only)
+    bool relocate = true;       // move probes out of walls and away from close surfaces
+    bool classify = true;       // turn off probes stuck inside geometry
+    friend bool operator==(const LightProbeVolumeDesc&, const LightProbeVolumeDesc&) = default;
+};
+
+// A local reflection probe: a cubemap captured at the entity's position, projected onto its
+// box (parallax correction) for surfaces inside the box.
+struct ReflectionProbeDesc {
+    glm::vec3 size{10.0f};   // box (projection and influence), centred on the entity, world axes
+    float fade = 1.0f;       // metres inside the box over which its influence fades in
+    std::int32_t priority = 0;  // higher wins where boxes overlap (then the smaller box)
+    float intensity = 1.0f;
+    bool parallax = true;    // box projection (false: an infinitely distant cubemap)
+    friend bool operator==(const ReflectionProbeDesc&, const ReflectionProbeDesc&) = default;
+};
+
+// Run-time control of the scene's probes (session state, changed by Lua light_probes.* and
+// reflection_probe.*; the renderer reads it every frame).
+struct ProbeControl {
+    bool enabled = true;          // false: the volume is neither updated nor sampled (sky only)
+    float intensity = 1.0f;       // multiplies the volume's own intensity
+    float update_rate = 1.0f;     // multiplies the update budget (0 = frozen, up to 4)
+    std::uint32_t relight_serial = 0;   // light_probes.update(): every probe relearns fast
+    std::uint32_t capture_serial = 0;   // reflection_probe.update(): recapture every probe
+    // reflection_probe.update(entity): recapture one probe (the serial of each probe, by the
+    // order the probes were handed to the renderer).
+    std::uint32_t probe_capture_serial[kMaxReflectionProbes] = {};
+};
+
+}  // namespace engine::probes

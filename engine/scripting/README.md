@@ -97,6 +97,8 @@ pitch about X (positive looks up). Time is in seconds.
 | `ocean` | `exists`, `height`, `normal`, `velocity`, `sea_level`, `wind`, `set_wind`, `set_waves` |
 | `fluid` | `exists`, `count`, `capacity`, `dropped`, `volume`, `fill_level`, `bounds`, `spawn_block`, `impulse`, `clear`, `emitter_count`, `emitter_rate`, `full_rate`, `set_emitter_rate`, `emitter_enabled`, `set_emitter_enabled`, `set_drain_enabled` |
 | `wind` | `speed`, `set_speed`, `direction`, `set_direction`, `gusts`, `set_gusts`, `turbulence`, `set_turbulence`, `set`, `velocity`, `at`, `gust` |
+| `light_probes` | `exists`, `enabled`, `set_enabled`, `intensity`, `set_intensity`, `update_rate`, `set_update_rate`, `update` |
+| `reflection_probe` | `count`, `update` |
 | animation | entity methods `play_animation`, `cross_fade`, `stop_animation`, `set_animation_speed`, `set_anim_param`, `anim_trigger`, `set_anim_state`, `anim_state`, `anim_clip`, `anim_time`, ...; callback `on_animation_event` |
 | `require` | modules from `scripts/` |
 
@@ -809,6 +811,33 @@ end
 function on_collision(self, other, info)
   if info.speed > 2 then fluid.impulse(info.point, 0.4, vec3(0, info.speed * 0.5, 0)) end
 end
+```
+
+### Light probes: `light_probes.*` and `reflection_probe.*`
+
+The scene's bounced light (`docs/scene-format.md`, "light_probes") and local reflections
+("reflection_probe"). Changes apply on the next frame. Without a `light_probes` component (or
+without any probe) the getters return neutral values and the setters raise an error; on a GPU
+without ray tracing the calls work but change nothing on screen.
+
+| Function | Returns | Notes |
+|---|---|---|
+| `light_probes.exists()` | bool | The scene has a probe volume. |
+| `light_probes.enabled()` / `light_probes.set_enabled(on)` | bool | Off: the volume is neither updated nor used (sky light only). |
+| `light_probes.intensity()` / `light_probes.set_intensity(x)` | number | Multiplies the volume's light, 0 to 16 (on top of the component's `intensity`). |
+| `light_probes.update_rate()` / `light_probes.set_update_rate(x)` | number | Multiplies the probes updated per frame, 0 to 4 (0 = frozen: no cost, the light stays as it is). |
+| `light_probes.update()` | | Every probe relearns its light over the next sweep without keeping the old light (after a big change: lights switched off, a door opened, a wall gone). |
+| `reflection_probe.count()` | number | Reflection probes in use (at most 8). |
+| `reflection_probe.update([entity])` | | Retake every reflection probe, or the entity's (spread over a few frames each). Error if the entity has no `reflection_probe`. |
+
+```lua
+-- A switch that darkens the hall: the probes relearn at once instead of fading over a second.
+function on_trigger_enter(self, other)
+  scene.find("torch"):set_light_enabled(false)
+  light_probes.update()
+end
+-- The cellar door opened: retake the cellar's reflections.
+reflection_probe.update(scene.find("cellar_reflections"))
 ```
 
 ### Log: `log.info(...)`, `log.warn(...)`, `log.error(...)`, `print(...)`

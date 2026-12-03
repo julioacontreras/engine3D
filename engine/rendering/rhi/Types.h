@@ -32,6 +32,10 @@ using GraphicsPipelineHandle = Handle<struct GraphicsPipelineTag>;
 using ComputePipelineHandle = Handle<struct ComputePipelineTag>;
 using UpscalerHandle = Handle<struct UpscalerTag>;
 using HeapHandle = Handle<struct HeapTag>;
+// Ray tracing (Phase 10a): a bottom-level structure (triangles of one model, object space) or
+// a top-level one (instances of bottom-level structures). See "Ray tracing" in
+// engine/rendering/README.md.
+using AccelerationStructureHandle = Handle<struct AccelerationStructureTag>;
 
 // ---- Limits and binding slots ---------------------------------------------------------
 // Resources are bound to numbered slots per kind, visible to every stage of the current
@@ -71,7 +75,7 @@ inline constexpr std::uint32_t kMaxColorTargets = 4;
 inline constexpr std::uint32_t kMaxFramesInFlight = 3;
 // GPU pass timing: passes may carry a timing slot (RenderPassDesc::timing_slot,
 // begin_compute_pass); Device::read_pass_timings() returns each slot's GPU time.
-inline constexpr std::uint32_t kMaxTimedPasses = 28;
+inline constexpr std::uint32_t kMaxTimedPasses = 32;
 inline constexpr std::uint32_t kNoTiming = ~0u;
 
 // ---- Formats -----------------------------------------------------------------------------
@@ -128,6 +132,10 @@ enum class BufferUsage : std::uint32_t {
     CopySrc = 1u << 4,
     CopyDst = 1u << 5,
     Indirect = 1u << 6,  // draw arguments (CommandList::draw_indexed_indirect)
+    // Read by acceleration structure builds (vertex and index data of bottom-level
+    // structures). Metal: no flag needed. Vulkan:
+    // ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | SHADER_DEVICE_ADDRESS_BIT.
+    AccelerationStructureInput = 1u << 7,
 };
 constexpr BufferUsage operator|(BufferUsage a, BufferUsage b) {
     return static_cast<BufferUsage>(static_cast<std::uint32_t>(a) | static_cast<std::uint32_t>(b));
@@ -176,7 +184,11 @@ constexpr bool has_flag(TextureUsage set, TextureUsage flag) {
 // orientation on Metal and Vulkan. Vulkan creates cubes with CUBE_COMPATIBLE so that
 // they can also be viewed as 2D arrays (compute writes). Texture3D: `depth` slices, one
 // layer (froxel volumes, 3D LUTs); sampled with trilinear filtering, written by compute.
-enum class TextureType : std::uint8_t { Texture2D, Texture2DArray, TextureCube, Texture3D };
+// TextureCubeArray: array_layers = 6 x cubes, cube i is layers 6i .. 6i + 5 (local reflection
+// probes; Metal MTLTextureTypeCubeArray, Vulkan VK_IMAGE_VIEW_TYPE_CUBE_ARRAY on a
+// CUBE_COMPATIBLE image). Views of the 6 layers of one cube and mip as a Texture2DArray take
+// compute writes.
+enum class TextureType : std::uint8_t { Texture2D, Texture2DArray, TextureCube, Texture3D, TextureCubeArray };
 
 struct TextureDesc {
     std::uint32_t width = 1;
@@ -415,6 +427,57 @@ struct ScissorRect {
 };
 
 enum class IndexType : std::uint8_t { Uint16, Uint32 };
+
+// ---- Ray tracing (Phase 10a) ---------------------------------------------------------------
+// Hardware ray tracing through inline ray queries in compute shaders (Slang RayQuery: Metal
+// intersection_query, Vulkan VK_KHR_ray_query); no ray tracing pipelines or shader tables.
+// Check Device::supports_ray_tracing() first. Structures are created at load time (sized
+// from their geometry) and built on the GPU by CommandList::build_*(); see README "Ray
+// tracing".
+
+// One triangle geometry of a bottom-level structure: positions (three floats at the start of
+// each `vertex_stride`-byte vertex) and 32-bit indices. Buffers need
+// BufferUsage::AccelerationStructureInput. Ray queries report its index in the structure
+// (CommittedGeometryIndex). `opaque = false` lets shaders accept or reject candidate hits
+// (alpha-tested materials); each candidate is reported at most once.
+struct RayTracingGeometry {
+    BufferHandle vertex_buffer;
+    std::size_t vertex_offset = 0;   // bytes to the first vertex
+    std::uint32_t vertex_stride = 12;
+    std::uint32_t vertex_count = 0;  // highest index + 1
+    BufferHandle index_buffer;
+    std::size_t index_offset = 0;    // bytes, multiple of 4
+    std::uint32_t triangle_count = 0;
+    bool opaque = true;
+};
+
+struct BottomLevelDesc {
+    const RayTracingGeometry* geometries = nullptr;
+    std::uint32_t geometry_count = 0;
+    std::string_view debug_name;
+};
+
+// A top-level structure holds up to `max_instances` instances of the bottom-level structures
+// listed here (fixed at creation; RayTracingInstance::blas_index points into the list). The
+// backend keeps its own instance memory (one region per frame in flight) and scratch space,
+// so building it every frame allocates nothing.
+struct TopLevelDesc {
+    std::uint32_t max_instances = 0;
+    const AccelerationStructureHandle* bottom_levels = nullptr;
+    std::uint32_t bottom_level_count = 0;
+    std::string_view debug_name;
+};
+
+// One instance of a top-level build: object-to-world transform as three rows of a 3x4
+// row-major matrix (Vulkan VkTransformMatrixKHR; Metal stores it column-major, converted by
+// the backend), the bottom-level structure, a 24-bit user id (CommittedInstanceID) and an
+// 8-bit visibility mask (ANDed with the ray's mask).
+struct RayTracingInstance {
+    std::array<float, 12> transform{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    std::uint32_t blas_index = 0;
+    std::uint32_t user_id = 0;
+    std::uint8_t mask = 0xFF;
+};
 
 // ---- Temporal upscaling ---------------------------------------------------------------------
 // A temporal upscaler turns a jittered, aliased color image at the internal resolution into

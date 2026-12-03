@@ -48,6 +48,7 @@
 #include "rendering/OceanRenderer.h"
 #include "rendering/ParticleSystem.h"
 #include "rendering/PresentPacer.h"
+#include "rendering/ProbeLighting.h"
 #include "rendering/RenderGraph.h"
 #include "rendering/ScreenSpaceReflections.h"
 #include "rendering/RenderWorld.h"
@@ -213,6 +214,11 @@ private:
         rhi::TextureHandle base_color, metallic_roughness, normal, occlusion, emissive;
         std::size_t uniform_offset = 0;  // into the model's material buffer
         bool masked = false;
+        // Factors, for the ray tracing scene's material records (Phase 10a).
+        glm::vec4 base_color_factor{1.0f};
+        glm::vec3 emissive_factor{0.0f};
+        float alpha_cutoff = 0.5f;
+        float metallic = 1.0f;
     };
 
     // A glTF mesh that mesh_renderer.mesh can select: the primitives of its first node.
@@ -256,6 +262,12 @@ private:
         rhi::BufferHandle skin_buffer;
         SkinnedVertexRange skin_range;
         StaticBounds static_bounds;  // unskinned items of the whole model
+        // Ray tracing (Phase 10a; README "Ray tracing scene"): the bottom-level structure of the
+        // unskinned level-0 items (built on the background queue during the upload).
+        rhi::AccelerationStructureHandle rt_blas;
+        std::vector<RayTracedScene::Geometry> rt_geometries;
+        std::vector<RayTracedScene::Material> rt_materials;  // filled at the commit (resolved textures)
+        std::uint32_t vertex_count = 0, index_count = 0;
         std::uint32_t triangles = 0;
         std::uint64_t texture_bytes = 0;
         std::string texture_label;
@@ -269,6 +281,7 @@ private:
         glm::mat4 previous_world{1.0f};
         glm::vec3 bounds_min{0.0f}, bounds_max{0.0f};  // world space
         bool casts_shadows = true;
+        bool static_geometry = false;  // RenderMeshInstance::static_geometry (ray tracing scene)
         std::uint32_t entity = 0;
         float scale = 1.0f;  // largest axis scale of `world` (LOD error scale)
         // Skinned this frame (README "Skinning"): InstanceData::skin, and the posed box of the
@@ -422,6 +435,9 @@ private:
         bool vegetation = false;           // vegetation culling pass and draws (README "Vegetation")
         bool clouds = false;               // cloud shadow map, march and temporal passes (README "Volumetric clouds")
         bool fluid = false;                // fluid simulation, splats, smoothing, copy and surface (README "Fluid")
+        bool probes = false;               // light probe pass (README "Light probes")
+        bool probe_spheres = false;        // light probe debug spheres
+        bool probe_gather = false;         // half-resolution probe irradiance (needs the SSAO depth)
         std::uint8_t cloud_quality = 0;    // sizes of the cloud targets
         friend bool operator==(const GraphKey&, const GraphKey&) = default;
     };
@@ -776,6 +792,21 @@ private:
         fluid_smoothed_, fluid_copy_color_, fluid_copy_depth_;
     void record_fluid(rhi::CommandList& cmd);
 
+    // ---- Light probes (Phase 10a; README "Light probes", ProbeLighting.h) ---------------------------
+    ProbeLighting probes_;
+    std::vector<RayTracedScene::Instance> probe_instances_;  // this frame's static instances (reserved)
+    // This frame's probe inputs (update_frame_data); in warm-up every model at its origin.
+    void prepare_probes(const glm::vec3& sun_direction);
+    // The probe uniforms every lit pass binds (always valid once a frame was prepared).
+    const UniformRing::Allocation& probe_lighting() const { return probes_.lighting(); }
+    void commit_probes(const RenderLightProbes& probes);
+    probes::ProbeControl probe_control_;  // this frame's (RenderWorld::probe_control)
+    rhi::TextureHandle probe_gather_;     // graph transient: half-resolution probe irradiance
+    // What the lit passes bind at t15: the half-resolution gather, or the atlas (per-pixel sampling).
+    rhi::TextureHandle probe_irradiance_texture() const {
+        return graph_built_.probe_gather && probe_gather_.valid() ? probe_gather_ : probes_.atlas();
+    }
+
     // ---- Particles (Phase 6c; README "Particles", RendererParticles.cpp) -----------------------
     ParticleSystem particles_;
     float particle_time_ = 0.0f;
@@ -820,10 +851,15 @@ private:
     static constexpr std::uint32_t kTimingCloudTemporal = kShadowCascades + 21;
     static constexpr std::uint32_t kTimingFluidSim = kShadowCascades + 22;  // fluid simulation (all its passes)
     static constexpr std::uint32_t kTimingFluid = kShadowCascades + 23;     // splats, smoothing, copy, surface
+    static constexpr std::uint32_t kTimingProbes = kShadowCascades + 24;        // TLAS, probe rays, blend
+    static constexpr std::uint32_t kTimingProbeCapture = kShadowCascades + 25;  // reflection probe capture step
+    static constexpr std::uint32_t kTimingProbeTrace = kShadowCascades + 26;    // probe rays (and the TLAS build)
+    static constexpr std::uint32_t kTimingProbeGather = kShadowCascades + 27;   // probe irradiance at the pixels
     // shadows, depth, SSAO, forward, resolve, bloom, output, volumetrics (sky-view LUT + fog), SSR,
     // culling (GPU culling + Hi-Z), contact shadows, particle simulation, particle draws, skinning,
-    // terrain culling, ocean simulation, ocean, vegetation culling, clouds
-    static constexpr std::size_t kPassGroups = 21;
+    // terrain culling, ocean simulation, ocean, vegetation culling, clouds, fluid sim, fluid, probe
+    // rays, probe blend, reflection capture, probe gather
+    static constexpr std::size_t kPassGroups = 25;
     std::array<double, kPassGroups> pass_sum_ms_{};
     std::uint32_t pass_frames_ = 0;
     std::array<float, kPassGroups> pass_smoothed_ms_{};  // overlay: moving average (~0.5 s)

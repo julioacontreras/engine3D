@@ -1,5 +1,6 @@
 // Lighting shared by the scene's forward shaders (pbr.slang, terrain.slang): the frame
-// uniforms and the lighting textures with their bindings (b0, t5..t12, t14, s1..s3), SSAO
+// uniforms and the lighting textures with their bindings (b0, t5..t12, t14, s1..s3; light
+// probes: b5, t13, t15 unless NO_PROBE_LIGHTING is defined before the include), SSAO
 // upsampling, cascaded sun shadows, the BRDF terms of the sun and the punctual lights, and
 // the screen-space reflection inputs. A shader that includes it declares its own material
 // bindings (b1, t0..t4, s0) and storage buffers. Bindings: see pbr.slang.
@@ -8,6 +9,7 @@
 #include "common.slang"
 #include "fog_apply.slang"
 #include "cloud_shadow.slang"
+#include "probe_common.slang"
 
 [[vk::binding(0)]] ConstantBuffer<FrameData> frame : register(b0);
 [[vk::binding(21)]] TextureCube irradianceMap : register(t5);
@@ -22,6 +24,14 @@
 [[vk::binding(33)]] SamplerState linearClamp : register(s1);
 [[vk::binding(34)]] SamplerComparisonState shadowSampler : register(s2);
 [[vk::binding(35)]] SamplerState dataSampler : register(s3);
+#ifndef NO_PROBE_LIGHTING
+// Light probes (Phase 10a; README "Light probes"): the volume (its quarter-resolution irradiance
+// at t15 when reflection.z is 1) and the reflection probes.
+[[vk::binding(5)]] ConstantBuffer<ProbeLightingData> probeLighting : register(b5);
+[[vk::binding(29)]] TextureCubeArray<float4> reflectionProbes : register(t13);
+[[vk::binding(31)]] Texture2D<float4> probeAtlas : register(t15);
+#include "probe_reflections.slang"
+#endif
 
 // ---- Ambient occlusion ------------------------------------------------------------------------
 // Bilateral upsample of the half-resolution SSAO: the four nearest AO texels, bilinear
@@ -285,3 +295,74 @@ float2 octEncode(float3 n)
     return p * 0.5 + 0.5;
 }
 
+
+// ---- Indirect light (Phase 10a) ---------------------------------------------------------------
+// Diffuse irradiance (E / pi) and specular radiance of the environment at a surface: the probe
+// volume's irradiance where it covers the point (faded to the sky at its edge), the local
+// reflection probes, then the sky. The sky values come in already scaled by the IBL intensity.
+struct IndirectLight
+{
+    float3 irradiance;
+    float3 specular;
+    float probeWeight;      // how much of the irradiance came from the volume (0..1)
+    float visibility;       // mean Chebyshev visibility of the probes (debug)
+    float localReflection;  // how much of the specular came from local probes (0..1)
+};
+
+#ifndef NO_PROBE_LIGHTING
+// The quarter-resolution probe irradiance of probe_gather.slang (t15 when
+// ProbeLightingData.reflection.z is 1), upsampled like the SSAO: the four nearest
+// texels, bilinear weights times depth similarity (their depth: the SSAO depth texel the gather
+// used). rgb premultiplied by a (the volume's weight).
+float4 sampleProbeGather(float2 pixel, float viewDepth)
+{
+    float2 aoSize = frame.aoParams.zw;
+    float2 size = ceil(aoSize * 0.5);
+    float2 p = pixel * aoSize * 0.5 * frame.renderSize.zw - 0.5;
+    float2 base = floor(p);
+    float2 f = p - base;
+    int2 maxCoord = int2(size) - 1;
+    float4 sum = 0.0;
+    float weightSum = 0.0;
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        int2 o = int2(i & 1, i >> 1);
+        int2 c = clamp(int2(base) + o, int2(0, 0), maxCoord);
+        float d = ssaoDepth.Load(int3(min(c * 2, int2(aoSize) - 1), 0));
+        float bilinear = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+        float w = bilinear * exp(-abs(d - viewDepth) / (0.03 * viewDepth + 1e-3)) + 1e-5;
+        sum += probeAtlas.Load(int3(c, 0)) * w;
+        weightSum += w;
+    }
+    return sum / weightSum;
+}
+#endif
+
+// `pixel` / `viewDepth`: the fragment's position (the half-resolution probe irradiance).
+IndirectLight indirectLight(float3 position, float3 N, float3 V, float3 R, float roughness, float3 skyIrradiance,
+                            float3 skySpecular, float2 pixel, float viewDepth)
+{
+    IndirectLight o;
+    o.irradiance = skyIrradiance;
+    o.specular = skySpecular;
+    o.probeWeight = 0.0;
+    o.visibility = 0.0;
+    o.localReflection = 0.0;
+#ifndef NO_PROBE_LIGHTING
+    // The volume's irradiance comes from the quarter-resolution gather (probe_gather.slang): sampling
+    // 8 probes here would cost ~3 ms at 1440p in the forward shaders.
+    if (probeLighting.reflection.z == 1u)
+    {
+        float4 g = sampleProbeGather(pixel, viewDepth);
+        o.probeWeight = saturate(g.a);
+        o.visibility = 1.0;
+        o.irradiance = skyIrradiance * (1.0 - o.probeWeight) + g.rgb;
+    }
+    if (probeLighting.reflection.x > 0)
+    {
+        o.specular = blendReflectionProbes(position, R, roughness, skySpecular, o.localReflection);
+    }
+#endif
+    return o;
+}

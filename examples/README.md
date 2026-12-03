@@ -12,7 +12,8 @@ and common errors.
 - `hello/assets/WaterBottle/`: CC0 textured glTF (Khronos sample asset, by Microsoft), kept
   in the repository.
 - `sponza/`: the rendering reference scene (Phase 3): Sponza with a sky HDRI, sun shadows
-  and KTX2 textures. `game.json` and `scenes/main.json` are in the repository; the assets are
+  and KTX2 textures; since Phase 10a lit with bounced light (a `light_probes` volume and four
+  `reflection_probe` boxes, also in `collector/` and `animation/`). `game.json` and `scenes/main.json` are in the repository; the assets are
   downloaded (below).
 - `collector/`: a first-person collector game (Phase 4, physics in Phase 7): walk through Sponza
   (a solid level mesh; Space jumps) and collect 12 floating water bottles (triggers) against the

@@ -47,6 +47,9 @@ public:
         rhi::TextureHandle irradiance, prefiltered, brdf_lut, shadow_map, ssao, ssao_depth, fog, contact;
         rhi::TextureHandle cloud_shadow;  // t14 (README "Volumetric clouds")
         rhi::SamplerHandle linear_clamp, shadow, data;
+        // Light probes (Phase 10a; README "Light probes"): b5 uniforms, t13 reflection cubes, t15 atlas.
+        UniformRing::Allocation probes;
+        rhi::TextureHandle probe_cubes, probe_atlas;
     };
     struct FrameInputs {
         std::uint32_t frame_index = 0;   // ring region (frame in flight)

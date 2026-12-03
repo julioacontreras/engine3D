@@ -113,7 +113,9 @@ public:
                                         std::size_t row_pitch) = 0;
 
     // ---- Copies from staging memory (uploads) ----------------------------------------------
-    // Outside passes. `src` is an Upload buffer. Offsets must be multiples of 256 bytes
+    // Outside passes. `src` is an Upload buffer, or for copy_buffer() also a GpuOnly buffer
+    // with BufferUsage::CopySrc (GPU to GPU: the ray tracing scene's combined geometry,
+    // frame command lists). Offsets must be multiples of 256 bytes
     // (covers Metal's pixel-size rule and Vulkan's optimalBufferCopyOffsetAlignment).
     // Metal: one MTLBlitCommandEncoder is kept open across consecutive copies.
     // Vulkan: vkCmdCopyBuffer / vkCmdCopyBufferToImage (legal on a transfer queue).
@@ -133,6 +135,29 @@ public:
     // into the frame's command buffer. Vulkan (planned): ffxFsr*ContextDispatch with the
     // frame's VkCommandBuffer; the FidelityFX Vulkan backend records its own barriers.
     virtual void upscale(UpscalerHandle upscaler, const UpscaleParams& params) = 0;
+
+    // ---- Ray tracing (Phase 10a; Device::supports_ray_tracing()) ---------------------------
+    // Builds a bottom-level structure from the geometry it was created with (vertex and
+    // index buffers filled by earlier commands of this list or earlier submissions). Outside
+    // passes. Metal: an MTLAccelerationStructureCommandEncoder build with the structure's own
+    // scratch buffer (released once recorded: the command buffer keeps it alive). Vulkan:
+    // vkCmdBuildAccelerationStructuresKHR, then a barrier ACCELERATION_STRUCTURE_WRITE ->
+    // ACCELERATION_STRUCTURE_READ for the ray queries that read it.
+    virtual void build_bottom_level(AccelerationStructureHandle blas) = 0;
+    // Rebuilds a top-level structure from `instances` (at most its max_instances; the CPU
+    // writes them into the structure's instance region of this frame in flight). Outside
+    // passes; frame command lists only. Instances that reference a missing bottom-level
+    // structure are dropped. Metal: the instance descriptors (user id type) and a build
+    // with the structure's scratch buffer; the next frame's build waits for this frame's
+    // readers (hazard tracking). Vulkan: VkAccelerationStructureInstanceKHR in a
+    // host-visible buffer, vkCmdBuildAccelerationStructuresKHR and a barrier.
+    virtual void build_top_level(AccelerationStructureHandle tlas, std::span<const RayTracingInstance> instances) = 0;
+    // Binds a top-level structure for the ray queries of the current compute pass at a
+    // storage buffer slot (kFirstStorageBufferSlot..; Slang RaytracingAccelerationStructure
+    // at register(tN, space1)). Metal: setAccelerationStructure:atBufferIndex: plus
+    // useResources: of its bottom-level structures. Vulkan: a push descriptor of type
+    // ACCELERATION_STRUCTURE_KHR at binding 64 + slot.
+    virtual void set_acceleration_structure(std::uint32_t slot, AccelerationStructureHandle tlas) = 0;
 
     // Labels for GPU captures (Xcode, RenderDoc). `name` must outlive the call only.
     virtual void push_debug_group(std::string_view name) = 0;
@@ -250,6 +275,23 @@ public:
     // frames do not run a slower interim upscaler). Returns an invalid handle and logs the
     // reason when unsupported (sizes out of range, formats).
     virtual UpscalerHandle create_upscaler(const UpscalerDesc& desc) = 0;
+
+    // ---- Ray tracing (Phase 10a; load time) -----------------------------------------------
+    // Inline ray queries in compute shaders and acceleration structures. Metal:
+    // MTLDevice.supportsRaytracing (Apple silicon; hardware-accelerated from M3). Vulkan:
+    // VK_KHR_acceleration_structure + VK_KHR_ray_query. When false the create functions
+    // return invalid handles and renderers fall back (light probes are off).
+    virtual bool supports_ray_tracing() const = 0;
+    // Sizes and allocates a bottom-level structure (and its build scratch) for `desc`'s
+    // geometry; build it with CommandList::build_bottom_level(). The geometry's buffers must
+    // stay alive until the build has run. Invalid handle on failure (logged).
+    virtual AccelerationStructureHandle create_bottom_level(const BottomLevelDesc& desc) = 0;
+    // A top-level structure for up to desc.max_instances instances of the listed bottom-level
+    // structures (which must outlive it); built with CommandList::build_top_level().
+    virtual AccelerationStructureHandle create_top_level(const TopLevelDesc& desc) = 0;
+    // Bytes of a structure (statistics).
+    virtual std::uint64_t acceleration_structure_bytes(AccelerationStructureHandle handle) const = 0;
+    virtual void destroy(AccelerationStructureHandle handle) = 0;
 
     // True when `format` can be created as a sampled texture on this device.
     virtual bool supports_format(Format format) const = 0;

@@ -62,10 +62,13 @@ public:
                       rhi::SamplerHandle linear_clamp, std::uint32_t timing_slot);
     void record_temporal(rhi::CommandList& cmd, rhi::TextureHandle trace, rhi::TextureHandle motion,
                          rhi::SamplerHandle linear_clamp);
+    // `probes` / `probe_cubes`: the light probes' uniforms and reflection cube array (Phase 10a),
+    // so the environment the composite replaces is the forward pass's (local probes, then sky).
     void record_composite(rhi::CommandList& cmd, const UniformRing::Allocation& frame, rhi::TextureHandle hdr,
                           rhi::TextureHandle normals, rhi::TextureHandle reflection, rhi::TextureHandle depth,
                           rhi::TextureHandle prefiltered, rhi::TextureHandle fog, rhi::SamplerHandle linear_clamp,
-                          std::uint32_t timing_slot);
+                          std::uint32_t timing_slot, const UniformRing::Allocation& probes,
+                          rhi::TextureHandle probe_cubes);
 
 private:
     rhi::ComputePipelineHandle hiz_pipeline_, trace_pipeline_, temporal_pipeline_;

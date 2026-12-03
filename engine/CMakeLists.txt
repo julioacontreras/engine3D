@@ -40,6 +40,9 @@ add_library(engine STATIC
     rendering/ParticleLibrary.cpp
     rendering/ParticleSystem.cpp
     rendering/ParticleSystemFrame.cpp
+    rendering/ProbeGrid.cpp
+    rendering/ProbeLighting.cpp
+    rendering/RayTracedScene.cpp
     rendering/RenderGraph.cpp
     rendering/FluidRenderer.cpp
     rendering/OceanRenderer.cpp
@@ -47,6 +50,7 @@ add_library(engine STATIC
     rendering/RendererAtmosphere.cpp
     rendering/RendererDraws.cpp
     rendering/RendererParticles.cpp
+    rendering/RendererProbes.cpp
     rendering/RendererPasses.cpp
     rendering/ScreenSpaceReflections.cpp
     rendering/ShaderHotReload.cpp
@@ -89,6 +93,7 @@ add_library(engine STATIC
     scripting/bindings/Messages.cpp
     scripting/bindings/Ocean.cpp
     scripting/bindings/Physics.cpp
+    scripting/bindings/Probes.cpp
     scripting/bindings/Random.cpp
     scripting/bindings/Scene.cpp
     scripting/bindings/Terrain.cpp
@@ -272,6 +277,11 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/particle_sim.slang
     rendering/shaders/particle_textures.slang
     rendering/shaders/pbr.slang
+    rendering/shaders/probe_blend.slang
+    rendering/shaders/probe_debug.slang
+    rendering/shaders/probe_gather.slang
+    rendering/shaders/probe_materials.slang
+    rendering/shaders/probe_trace.slang
     rendering/shaders/shadow.slang
     rendering/shaders/sky.slang
     rendering/shaders/sky_atmosphere.slang
@@ -313,6 +323,8 @@ set(ENGINE_SHADER_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ocean_spectrum.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/particle_common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/pbr_lighting.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/probe_common.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/probe_reflections.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ssao_common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ssr_common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/terrain_common.slang

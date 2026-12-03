@@ -1,0 +1,696 @@
+#include "rendering/ProbeLighting.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#include "assets/GltfLoader.h"  // MeshVertex
+#include "core/Time.h"
+#include "core/Log.h"
+#include "core/Profiler.h"
+
+namespace engine {
+namespace {
+
+using S = rhi::ResourceState;
+
+constexpr std::uint32_t kProbeRelocate = 1u, kProbeClassify = 2u, kProbeRelearn = 4u;
+constexpr std::uint32_t kFastSweeps = 4;          // first sweeps of a volume blend with at most 0.5
+constexpr std::uint32_t kCaptureAfterSweeps = 3;  // reflection captures wait for the volume to converge
+constexpr std::uint32_t kPrefilterSamples = 64;
+constexpr float kSunRecaptureDegrees = 2.0f;
+constexpr float kSunRecaptureChange = 0.1f;
+
+std::uint32_t groups(std::uint32_t n, std::uint32_t g) { return (n + g - 1) / g; }
+
+float next_random(std::uint32_t& state) {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return static_cast<float>(state >> 8) * (1.0f / 16777216.0f);
+}
+
+}  // namespace
+
+bool ProbeLighting::init(rhi::Device& device, PipelineRegistry& pipelines, const IblShared& ibl, rhi::Format hdr_format,
+                         rhi::Format depth_format) {
+    ENGINE_PROFILE_FUNCTION();
+    device_ = &device;
+    ibl_ = &ibl;
+    supported_ = device.supports_ray_tracing();
+    instances_.reserve(RayTracedScene::kMaxInstances);
+
+    // Stand-ins the lit passes bind when the scene has no volume or reflection probes.
+    const std::array<std::uint16_t, 4 * 6> zeros{};
+    rhi::TextureDesc td;
+    td.format = rhi::Format::RGBA16Float;
+    td.usage = rhi::TextureUsage::Sampled;
+    td.debug_name = "Probe atlas (none)";
+    const rhi::TextureMipData mip{zeros.data(), 0};
+    dummy_atlas_ = device.create_texture(td, std::span<const rhi::TextureMipData>(&mip, 1));
+    td.type = rhi::TextureType::TextureCubeArray;
+    td.array_layers = 6;
+    td.debug_name = "Reflection probes (none)";
+    dummy_cubes_ = device.create_texture(td);
+    rhi::SamplerDesc sd;
+    sd.address_u = sd.address_v = sd.address_w = rhi::AddressMode::ClampToEdge;
+    sd.mip_filter = rhi::Filter::Linear;
+    sd.debug_name = "Probes (linear clamp)";
+    linear_clamp_ = device.create_sampler(sd);
+    if (!dummy_atlas_.valid() || !dummy_cubes_.valid() || !linear_clamp_.valid()) return false;
+    if (!supported_) {
+        ENGINE_LOG_INFO("Light probes: this GPU has no ray tracing; probe volumes and reflection probes are off");
+        return true;
+    }
+    if (!scene_.init(device, pipelines)) return false;
+    const rhi::ShaderLibraryHandle trace = pipelines.load(device, "probe_trace");
+    const rhi::ShaderLibraryHandle blend = pipelines.load(device, "probe_blend");
+    const rhi::ShaderLibraryHandle debug = pipelines.load(device, "probe_debug");
+    const rhi::ShaderLibraryHandle gather = pipelines.load(device, "probe_gather");
+    if (!trace.valid() || !blend.valid() || !debug.valid() || !gather.valid()) return false;
+    auto compute = [](rhi::ShaderLibraryHandle lib, std::string_view entry, std::string_view name, std::uint32_t gx,
+                      std::uint32_t gy) {
+        rhi::ComputePipelineDesc d;
+        d.compute = {lib, entry};
+        d.thread_group_size = {gx, gy, 1};
+        d.debug_name = name;
+        return d;
+    };
+    bool ok = pipelines.add(device, compute(trace, "traceProbes", "Light probes (trace)", 64, 1), trace_pipeline_);
+    ok = pipelines.add(device, compute(trace, "captureReflection", "Reflection probe capture", 8, 8), capture_pipeline_) && ok;
+    ok = pipelines.add(device, compute(blend, "blendProbes", "Light probes (blend)", 256, 1), blend_pipeline_) && ok;
+    ok = pipelines.add(device, compute(blend, "clearAtlas", "Light probes (clear)", 8, 8), clear_pipeline_) && ok;
+    ok = pipelines.add(device, compute(gather, "gatherProbes", "Light probes (gather)", 8, 8), gather_pipeline_) && ok;
+    rhi::GraphicsPipelineDesc gd;
+    gd.debug_name = "Light probe spheres";
+    gd.vertex = {debug, "vertexMain"};
+    gd.fragment = {debug, "fragmentMain"};
+    gd.cull_mode = rhi::CullMode::None;
+    gd.depth = {true, false, rhi::CompareOp::GreaterEqual};
+    gd.depth_format = depth_format;
+    gd.color_count = 1;
+    gd.color_formats[0] = hdr_format;
+    ok = pipelines.add(device, gd, debug_pipeline_) && ok;
+    if (ok) warm_up();
+    return ok;
+}
+
+void ProbeLighting::warm_up() {
+    // Metal compiles the ray query kernels' final code at their first dispatch (measured 114 ms
+    // of GPU time in Sponza's first frame on a cold shader cache): run every probe pass once on a
+    // one-triangle scene at init, so the first frame of a scene with probes, and an asynchronous
+    // switch to one, does not hitch.
+    ENGINE_PROFILE_FUNCTION();
+    rhi::Device& device = *device_;
+    const std::int64_t start = Clock::now_ns();
+    std::array<MeshVertex, 3> vertices{};
+    vertices[0].position = glm::vec3(-1.0f, 0.0f, -1.0f);
+    vertices[1].position = glm::vec3(1.0f, 0.0f, -1.0f);
+    vertices[2].position = glm::vec3(0.0f, 0.0f, 1.0f);
+    for (MeshVertex& v : vertices) v.normal = glm::vec3(0.0f, 1.0f, 0.0f);
+    const std::array<std::uint32_t, 3> indices = {0, 2, 1};
+    rhi::BufferDesc bd;
+    bd.size = sizeof(vertices);
+    bd.usage = rhi::BufferUsage::Vertex | rhi::BufferUsage::CopySrc | rhi::BufferUsage::AccelerationStructureInput;
+    bd.debug_name = "Probe warm-up vertices";
+    const rhi::BufferHandle vb = device.create_buffer(bd, vertices.data());
+    bd.size = sizeof(indices);
+    bd.usage = rhi::BufferUsage::Index | rhi::BufferUsage::CopySrc | rhi::BufferUsage::AccelerationStructureInput;
+    bd.debug_name = "Probe warm-up indices";
+    const rhi::BufferHandle ib = device.create_buffer(bd, indices.data());
+    const std::array<RayTracedScene::Geometry, 1> geometry = {RayTracedScene::Geometry{0, 3, 0, false, true}};
+    const rhi::AccelerationStructureHandle blas =
+        RayTracedScene::create_model_blas(device, vb, 3, ib, geometry, "Probe warm-up");
+    rhi::TextureDesc td;
+    td.format = rhi::Format::RGBA16Float;
+    td.type = rhi::TextureType::TextureCube;
+    td.array_layers = 6;
+    td.usage = rhi::TextureUsage::Sampled;
+    td.debug_name = "Probe warm-up sky";
+    const rhi::TextureHandle sky = device.create_texture(td);
+    rhi::TextureDesc dd;
+    dd.width = dd.height = 8;
+    dd.format = rhi::Format::R32Float;
+    dd.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
+    dd.debug_name = "Probe warm-up depth";
+    const rhi::TextureHandle depth = device.create_texture(dd);
+    dd.width = dd.height = 4;
+    dd.format = rhi::Format::RGBA16Float;
+    dd.debug_name = "Probe warm-up gather";
+    const rhi::TextureHandle gather = device.create_texture(dd);
+    UniformRing uniforms;
+    if (!vb.valid() || !ib.valid() || !blas.valid() || !sky.valid() || !depth.valid() || !gather.valid() ||
+        !uniforms.init(device, 64 * 1024, "Probe warm-up uniforms")) {
+        ENGINE_LOG_WARN("Light probes: warm-up skipped (resource creation failed)");
+    } else {
+        {
+            rhi::CommandList& cmd = device.begin_immediate();
+            cmd.build_bottom_level(blas);
+            device.submit_immediate();
+        }
+        RayTracedScene::Material material;
+        material.base_color = material.emissive = material.metallic_roughness = dummy_atlas_;
+        material.masked = true;
+        const std::array<RayTracedScene::Material, 1> materials = {material};
+        RayTracedScene::ModelView view;
+        view.vertex_buffer = vb;
+        view.index_buffer = ib;
+        view.vertex_count = 3;
+        view.index_count = 3;
+        view.blas = blas;
+        view.geometries = geometry;
+        view.materials = materials;
+        RenderLightProbes setup;
+        setup.volume = true;
+        setup.center = glm::vec3(0.0f, 1.0f, 0.0f);
+        setup.desc.size = glm::vec3(2.0f);
+        setup.desc.spacing = glm::vec3(2.0f);
+        setup.reflection_probes.push_back({probes::ReflectionProbeDesc{}, glm::vec3(0.0f, 1.0f, 0.0f)});
+        commit(setup, std::span(&view, 1));
+        const std::array<RayTracedScene::Instance, 1> instances = {RayTracedScene::Instance{0, glm::mat4(1.0f)}};
+        // Volume sweeps until the capture starts (after kCaptureAfterSweeps), then its 5 steps.
+        for (int f = 0; f < 12; ++f) {
+            uniforms.begin_frame(0);
+            FrameInputs in;
+            in.uniforms = &uniforms;
+            in.frame = uniforms.push(gpu::FrameData{});
+            in.sky_cube = sky;
+            in.instances = instances;
+            in.settings.gather = true;
+            prepare(in);
+            gpu::SsaoParams ssao{};
+            ssao.size = glm::vec4(8.0f, 8.0f, 0.125f, 0.125f);
+            const UniformRing::Allocation ssao_alloc = uniforms.push(ssao);
+            rhi::CommandList& cmd = device.begin_immediate();
+            record(cmd, rhi::kNoTiming, rhi::kNoTiming, rhi::kNoTiming);
+            cmd.barrier(gather, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderWrite);
+            record_gather(cmd, ssao_alloc, depth, gather, 8, 8, rhi::kNoTiming);
+            device.submit_immediate();
+        }
+        commit(RenderLightProbes{}, {});
+    }
+    device.wait_idle();
+    uniforms.shutdown(device);
+    for (rhi::TextureHandle t : {sky, depth, gather}) {
+        if (t.valid()) device.destroy(t);
+    }
+    if (blas.valid()) device.destroy(blas);
+    if (vb.valid()) device.destroy(vb);
+    if (ib.valid()) device.destroy(ib);
+    ENGINE_LOG_INFO("Light probes: pipelines warmed up in {:.1f} ms", static_cast<double>(Clock::now_ns() - start) * 1e-6);
+}
+
+void ProbeLighting::shutdown() {
+    if (device_ == nullptr) return;
+    destroy_volume();
+    destroy_reflections();
+    scene_.shutdown(*device_);
+    for (rhi::TextureHandle* t : {&dummy_atlas_, &dummy_cubes_}) {
+        if (t->valid()) device_->destroy(*t);
+        *t = {};
+    }
+    if (linear_clamp_.valid()) device_->destroy(linear_clamp_);
+    linear_clamp_ = {};
+    device_ = nullptr;
+}
+
+void ProbeLighting::destroy_volume() {
+    if (device_ == nullptr) return;
+    if (atlas_.valid()) device_->destroy(atlas_);
+    if (rays_.valid()) device_->destroy(rays_);
+    atlas_ = {};
+    rays_ = {};
+    volume_ready_ = false;
+    atlas_cleared_ = false;
+    grid_ = {};
+    atlas_layout_ = {};
+    schedule_.reset(0);
+    updates_done_ = 0;
+    relearn_until_ = 0;
+}
+
+void ProbeLighting::destroy_reflections() {
+    if (device_ == nullptr) return;
+    for (ReflectionState& r : reflection_) {
+        for (rhi::TextureHandle& v : r.views) {
+            if (v.valid()) device_->destroy(v);
+        }
+    }
+    reflection_.clear();
+    for (rhi::TextureHandle* t : {&capture_view_, &capture_cube_, &cubes_}) {
+        if (t->valid()) device_->destroy(*t);
+        *t = {};
+    }
+    capture_probe_ = ~0u;
+    capture_step_ = 0;
+}
+
+void ProbeLighting::restart() {
+    atlas_cleared_ = false;
+    updates_done_ = 0;
+    relearn_until_ = 0;
+    schedule_.reset(grid_.count());
+    for (ReflectionState& r : reflection_) {
+        r.captured = false;
+        r.pending = true;
+    }
+    capture_probe_ = ~0u;
+    capture_step_ = 0;
+}
+
+void ProbeLighting::commit(const RenderLightProbes& probes, std::span<const RayTracedScene::ModelView> models) {
+    ENGINE_PROFILE_FUNCTION();
+    if (device_ == nullptr) return;
+    destroy_volume();
+    destroy_reflections();
+    volume_requested_ = probes.volume;
+    volume_auto_ = false;
+    desc_ = probes.desc;
+    volume_center_ = probes.center;
+    const bool any = probes.volume || !probes.reflection_probes.empty();
+    if (!any) {
+        scene_.clear(*device_);
+        volume_requested_ = false;
+        return;
+    }
+    if (!supported_) {
+        ENGINE_LOG_WARN("Light probes: the scene has probes but this GPU has no ray tracing; they are off (sky light only)");
+        volume_requested_ = false;
+        return;
+    }
+    if (!scene_.commit(*device_, models)) {
+        ENGINE_LOG_WARN("Light probes: no static geometry to trace; probes are off");
+        volume_requested_ = false;
+        return;
+    }
+    if (volume_requested_) {
+        volume_auto_ = !(desc_.size.x > 0.0f && desc_.size.y > 0.0f && desc_.size.z > 0.0f);
+        if (!volume_auto_) configure_volume(volume_center_ - desc_.size * 0.5f, volume_center_ + desc_.size * 0.5f);
+    }
+
+    // Reflection probes, in blend order (higher priority, then smaller boxes first).
+    const std::size_t n = std::min<std::size_t>(probes.reflection_probes.size(), probes::kMaxReflectionProbes);
+    if (probes.reflection_probes.size() > n) {
+        ENGINE_LOG_WARN("Reflection probes: {} in the scene, the first {} are used", probes.reflection_probes.size(), n);
+    }
+    if (n == 0) return;
+    std::array<probes::BlendProbe, probes::kMaxReflectionProbes> blend{};
+    for (std::size_t i = 0; i < n; ++i) {
+        const RenderReflectionProbe& p = probes.reflection_probes[i];
+        blend[i] = {p.position - p.desc.size * 0.5f, p.position + p.desc.size * 0.5f, p.desc.fade, p.desc.priority};
+    }
+    std::array<std::uint32_t, probes::kMaxReflectionProbes> order{};
+    probes::blend_order(std::span(blend.data(), n), std::span(order.data(), n));
+    const auto count = static_cast<std::uint32_t>(n);
+    rhi::TextureDesc td;
+    td.width = td.height = kCaptureSize;
+    td.mip_levels = kReflectionMips;
+    td.array_layers = 6 * count;
+    td.type = rhi::TextureType::TextureCubeArray;
+    td.format = rhi::Format::RGBA16Float;
+    td.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
+    td.debug_name = "Reflection probes";
+    cubes_ = device_->create_texture(td);
+    td.mip_levels = kCaptureMips;
+    td.array_layers = 6;
+    td.type = rhi::TextureType::TextureCube;
+    td.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage | rhi::TextureUsage::RenderTarget;
+    td.debug_name = "Reflection probe capture";
+    capture_cube_ = device_->create_texture(td);
+    if (!cubes_.valid() || !capture_cube_.valid()) {
+        ENGINE_LOG_ERROR("Reflection probes: texture creation failed; they are off");
+        destroy_reflections();
+        return;
+    }
+    rhi::TextureViewDesc vd;
+    vd.texture = capture_cube_;
+    vd.type = rhi::TextureType::Texture2DArray;
+    vd.layer_count = 6;
+    vd.debug_name = "Reflection probe capture (faces)";
+    capture_view_ = device_->create_texture_view(vd);
+    reflection_.resize(n);
+    for (std::uint32_t k = 0; k < count; ++k) {
+        ReflectionState& r = reflection_[k];
+        const RenderReflectionProbe& src = probes.reflection_probes[order[k]];
+        r.desc = src.desc;
+        r.position = src.position;
+        r.source = order[k];
+        r.serial = 0;
+        r.pending = true;
+        r.captured = false;
+        for (std::uint32_t m = 0; m < kReflectionMips; ++m) {
+            rhi::TextureViewDesc v;
+            v.texture = cubes_;
+            v.type = rhi::TextureType::Texture2DArray;
+            v.base_mip = m;
+            v.base_layer = 6 * k;
+            v.layer_count = 6;
+            v.debug_name = "Reflection probe mip";
+            r.views[m] = device_->create_texture_view(v);
+        }
+    }
+    capture_serial_ = 0;
+    ENGINE_LOG_INFO("Reflection probes: {} ({}x{} cubes, {} mips), captured by ray tracing over 5 frames each", count,
+                    kCaptureSize, kCaptureSize, kReflectionMips);
+}
+
+bool ProbeLighting::configure_volume(const glm::vec3& min, const glm::vec3& max) {
+    destroy_volume();
+    grid_ = probes::make_grid(min, max, desc_.spacing, desc_.max_probes);
+    const std::uint32_t count = grid_.count();
+    if (count == 0) {
+        ENGINE_LOG_WARN("Light probes: the volume [{:.1f} {:.1f} {:.1f}] .. [{:.1f} {:.1f} {:.1f}] holds no probe; off",
+                        min.x, min.y, min.z, max.x, max.y, max.z);
+        return false;
+    }
+    atlas_layout_ = probes::make_atlas(count);
+    const std::uint32_t rays = std::clamp((desc_.rays_per_probe + 31) / 32 * 32, probes::kMinRaysPerProbe,
+                                          probes::kMaxRaysPerProbe);
+    desc_.rays_per_probe = rays;
+    const std::uint32_t base = desc_.probes_per_frame > 0 ? desc_.probes_per_frame
+                                                          : probes::automatic_budget(count, rays);
+    ray_capacity_probes_ = std::min(count, base * 4);  // update_rate and the overlay scale up to x4
+    rhi::TextureDesc td;
+    td.width = atlas_layout_.width;
+    td.height = atlas_layout_.height;
+    td.format = rhi::Format::RGBA16Float;
+    td.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
+    td.debug_name = "Light probe atlas";
+    atlas_ = device_->create_texture(td);
+    rhi::BufferDesc bd;
+    bd.size = std::size_t{ray_capacity_probes_} * rays * 16;
+    bd.usage = rhi::BufferUsage::Storage;
+    bd.debug_name = "Light probe rays";
+    rays_ = device_->create_buffer(bd);
+    if (!atlas_.valid() || !rays_.valid()) {
+        ENGINE_LOG_ERROR("Light probes: atlas or ray buffer creation failed; the volume is off");
+        destroy_volume();
+        return false;
+    }
+    schedule_.reset(count);
+    volume_ready_ = true;
+    atlas_cleared_ = false;
+    updates_done_ = 0;
+    relearn_until_ = 0;
+    ENGINE_LOG_INFO("Light probes: {} x {} x {} = {} probes from [{:.2f} {:.2f} {:.2f}], spacing {:.2f} x {:.2f} x "
+                    "{:.2f} m, {} rays, {} probes per frame (a sweep every {} frames), atlas {}x{} ({:.1f} MB)",
+                    grid_.counts.x, grid_.counts.y, grid_.counts.z, count, grid_.origin.x, grid_.origin.y,
+                    grid_.origin.z, grid_.spacing.x, grid_.spacing.y, grid_.spacing.z, rays, base, schedule_.frames_per_sweep(base), atlas_layout_.width,
+                    atlas_layout_.height,
+                    static_cast<double>(atlas_layout_.width) * atlas_layout_.height * 8.0 / (1024.0 * 1024.0));
+    return true;
+}
+
+void ProbeLighting::prepare(const FrameInputs& in) {
+    uniforms_ = in.uniforms;
+    frame_alloc_ = in.frame;
+    frame_index_ = in.frame_index;
+    sky_cube_ = in.sky_cube;
+    trace_this_frame_ = false;
+    capture_this_frame_ = false;
+    lighting_data_ = {};
+    lighting_data_.reflection.y = kReflectionMips;
+    const probes::ProbeControl defaults;
+    const probes::ProbeControl& control = in.control != nullptr ? *in.control : defaults;
+    stats_ = {};
+
+    if (supported_ && scene_.active()) {
+        // An automatic volume: the static geometry's bounds, known from the first frame's instances.
+        if (volume_requested_ && volume_auto_ && !volume_ready_ && in.has_static_bounds) {
+            ENGINE_LOG_INFO("Light probes: automatic volume from the static geometry (created at the first frame)");
+            if (!configure_volume(in.static_min, in.static_max)) volume_requested_ = false;
+        }
+        instances_.assign(in.instances.begin(), in.instances.end());
+    }
+
+    const std::uint32_t count = grid_.count();
+    const bool volume_on = volume_ready_ && in.settings.enabled && control.enabled;
+    show_spheres_ = in.settings.show_probes && volume_ready_;
+    sphere_mode_ = in.settings.sphere_mode;
+    if (volume_ready_) {
+        gpu::ProbeVolume& v = lighting_data_.volume;
+        const float min_spacing = std::min({grid_.spacing.x, grid_.spacing.y, grid_.spacing.z});
+        v.origin = glm::vec4(grid_.origin, volume_on ? 1.0f : 0.0f);
+        v.spacing = glm::vec4(grid_.spacing, min_spacing);
+        v.counts = glm::uvec4(grid_.counts, count);
+        v.atlas = glm::uvec4(atlas_layout_.columns, atlas_layout_.depth_y, atlas_layout_.data_y, atlas_layout_.width);
+        v.atlas_size = glm::vec4(1.0f / static_cast<float>(atlas_layout_.width),
+                                 1.0f / static_cast<float>(atlas_layout_.height),
+                                 desc_.intensity * control.intensity, 0.5f * min_spacing);
+        const std::uint64_t sweeps = count > 0 ? updates_done_ / count : 0;
+        float hysteresis = std::clamp(desc_.hysteresis, 0.0f, 0.995f);
+        if (sweeps < kFastSweeps) hysteresis = std::min(hysteresis, 0.5f);
+        v.params = glm::vec4(desc_.bias, 1.5f * glm::length(grid_.spacing), hysteresis, 0.0f);
+        stats_.probes = count;
+        stats_.spacing = min_spacing;
+    }
+
+    if (volume_on && scene_.active()) {
+        if (control.relight_serial != relight_serial_) {
+            relight_serial_ = control.relight_serial;
+            relearn_until_ = updates_done_ + count;
+        }
+        const std::uint32_t rays = desc_.rays_per_probe;
+        const std::uint32_t base = desc_.probes_per_frame > 0 ? desc_.probes_per_frame
+                                                              : probes::automatic_budget(count, rays);
+        const float scale = std::clamp(control.update_rate, 0.0f, 4.0f) * std::clamp(in.settings.budget_scale, 0.0f, 4.0f);
+        const auto budget = std::min(ray_capacity_probes_,
+                                     static_cast<std::uint32_t>(std::lround(static_cast<double>(base) * scale)));
+        if (budget > 0) {
+            range_ = schedule_.next(budget);
+            const glm::mat3 rot = probes::random_rotation(next_random(rng_), next_random(rng_), next_random(rng_));
+            gpu::ProbeTraceParams& p = trace_params_;
+            p = {};
+            // Rows of the rotation (glm is column-major).
+            p.rotation0 = glm::vec4(rot[0][0], rot[1][0], rot[2][0], 0.0f);
+            p.rotation1 = glm::vec4(rot[0][1], rot[1][1], rot[2][1], 0.0f);
+            p.rotation2 = glm::vec4(rot[0][2], rot[1][2], rot[2][2], 0.0f);
+            p.range = glm::uvec4(range_.first, range_.count, rays, count);
+            p.params = glm::vec4(1.0e4f, in.sky_scale, std::min(3.0f, static_cast<float>(in.sky_mips) - 1.0f),
+                                 std::clamp(desc_.bounce, 0.0f, 1.0f));
+            p.flags = glm::uvec4(in.light_count, static_cast<std::uint32_t>(in.frame_number), 3u, 0u);
+            trace_alloc_ = in.uniforms->push(p);
+            gpu::ProbeTraceParams b = p;
+            b.flags.w = (desc_.relocate ? kProbeRelocate : 0u) | (desc_.classify ? kProbeClassify : 0u) |
+                        (updates_done_ < relearn_until_ ? kProbeRelearn : 0u);
+            blend_alloc_ = in.uniforms->push(b);
+            trace_this_frame_ = trace_alloc_ && blend_alloc_;
+            if (trace_this_frame_) updates_done_ += range_.count;
+            stats_.updated = range_.count;
+            stats_.rays = range_.count * rays;
+            stats_.frames_per_sweep = schedule_.frames_per_sweep(budget);
+        }
+    }
+
+    // Reflection probes: captures pending (load, Lua, the sun moved) run one at a time.
+    if (!reflection_.empty() && scene_.active()) {
+        const bool all = control.capture_serial != capture_serial_;
+        capture_serial_ = control.capture_serial;
+        bool any_captured = false;
+        for (ReflectionState& r : reflection_) {
+            const std::uint32_t s = control.probe_capture_serial[std::min(r.source, probes::kMaxReflectionProbes - 1)];
+            if (all || s != r.serial || in.settings.recapture) r.pending = true;
+            r.serial = s;
+            any_captured = any_captured || r.captured;
+        }
+        if (any_captured) {
+            const float c = glm::dot(glm::normalize(in.sun_direction), glm::normalize(captured_sun_dir_));
+            const float change = glm::length(in.sun_color - captured_sun_color_) /
+                                 std::max(glm::length(captured_sun_color_), 1e-3f);
+            if (c < std::cos(glm::radians(kSunRecaptureDegrees)) || change > kSunRecaptureChange) {
+                for (ReflectionState& r : reflection_) r.pending = true;
+                captured_sun_dir_ = in.sun_direction;
+                captured_sun_color_ = in.sun_color;
+            }
+        }
+        const std::uint64_t sweeps = count > 0 ? updates_done_ / count : 0;
+        const bool volume_converged = !volume_requested_ || !volume_on || sweeps >= kCaptureAfterSweeps;
+        if (capture_probe_ == ~0u && volume_converged && in.settings.reflections) {
+            for (std::uint32_t i = 0; i < reflection_.size(); ++i) {
+                if (!reflection_[i].pending) continue;
+                capture_probe_ = i;
+                capture_step_ = 0;
+                reflection_[i].pending = false;
+                if (!any_captured) {
+                    captured_sun_dir_ = in.sun_direction;
+                    captured_sun_color_ = in.sun_color;
+                }
+                break;
+            }
+        }
+        capture_this_frame_ = capture_probe_ != ~0u;
+        if (capture_this_frame_) {
+            trace_params_.params = glm::vec4(1.0e4f, in.sky_scale, 0.0f, std::clamp(desc_.bounce, 0.0f, 1.0f));
+            trace_params_.flags.x = in.light_count;
+        }
+        const auto n = static_cast<std::uint32_t>(reflection_.size());
+        for (std::uint32_t i = 0; i < n; ++i) {
+            const ReflectionState& r = reflection_[i];
+            gpu::ReflectionProbe& g = lighting_data_.probes[i];
+            g.box_min = glm::vec4(r.position - r.desc.size * 0.5f, std::max(r.desc.fade, 0.0f));
+            g.box_max = glm::vec4(r.position + r.desc.size * 0.5f, r.desc.intensity);
+            g.capture = glm::vec4(r.position, static_cast<float>(i));
+            g.params = glm::vec4(r.desc.parallax ? 1.0f : 0.0f, r.captured ? 1.0f : 0.0f, 0.0f, 0.0f);
+            if (r.captured) ++stats_.captured;
+        }
+        lighting_data_.reflection.x = in.settings.reflections ? n : 0u;
+        stats_.reflection_probes = n;
+    }
+    lighting_data_.reflection.z = in.settings.gather && lighting_data_.volume.origin.w != 0.0f ? 1u : 0u;
+    lighting_alloc_ = in.uniforms->push(lighting_data_);
+}
+
+void ProbeLighting::record_gather(rhi::CommandList& cmd, const UniformRing::Allocation& ssao,
+                                  rhi::TextureHandle linear_depth, rhi::TextureHandle output, std::uint32_t width,
+                                  std::uint32_t height, std::uint32_t timing_slot) const {
+    if (lighting_data_.reflection.z == 0 || !ssao || !frame_alloc_ || !lighting_alloc_) return;
+    cmd.begin_compute_pass("Light probes (gather)", timing_slot);
+    cmd.set_compute_pipeline(gather_pipeline_);
+    cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
+    cmd.set_uniform_buffer(1, ssao.buffer, ssao.offset);
+    cmd.set_uniform_buffer(2, lighting_alloc_.buffer, lighting_alloc_.offset);
+    cmd.set_texture(0, linear_depth);
+    cmd.set_texture(1, atlas_);
+    cmd.set_sampler(0, linear_clamp_);
+    cmd.set_storage_texture(2, output);
+    cmd.dispatch(groups((width + 1) / 2, 8), groups((height + 1) / 2, 8), 1);
+    cmd.end_compute_pass();
+}
+
+void ProbeLighting::record(rhi::CommandList& cmd, std::uint32_t trace_timing_slot, std::uint32_t timing_slot,
+                           std::uint32_t capture_timing_slot) {
+    if (!trace_this_frame_ && !capture_this_frame_) return;
+    if (!lighting_alloc_ || !frame_alloc_) return;
+    ENGINE_PROFILE_SCOPE("Record light probes");
+    cmd.push_debug_group("Light probes");
+    if (!scene_.record(cmd, frame_index_, instances_, *uniforms_)) {
+        cmd.pop_debug_group();
+        return;
+    }
+    if (trace_this_frame_ && volume_ready_) {
+        if (!atlas_cleared_) {
+            // A new atlas: every probe starts "fresh" (state 0, no light).
+            cmd.barrier(atlas_, S::Undefined, S::ShaderWrite);
+            cmd.begin_compute_pass("Light probes (clear)");
+            cmd.set_compute_pipeline(clear_pipeline_);
+            cmd.set_storage_texture(0, atlas_);
+            cmd.dispatch(groups(atlas_layout_.width, 8), groups(atlas_layout_.height, 8), 1);
+            cmd.end_compute_pass();
+            cmd.barrier(atlas_, S::ShaderWrite, S::ShaderRead);
+            atlas_cleared_ = true;
+        }
+        const std::uint32_t rays = trace_params_.range.z;
+        cmd.buffer_barrier(rays_, S::ShaderRead, S::ShaderWrite);
+        cmd.begin_compute_pass("Light probes (trace)", trace_timing_slot);
+        cmd.set_compute_pipeline(trace_pipeline_);
+        cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
+        cmd.set_uniform_buffer(1, trace_alloc_.buffer, trace_alloc_.offset);
+        cmd.set_uniform_buffer(2, lighting_alloc_.buffer, lighting_alloc_.offset);
+        scene_.bind(cmd);
+        cmd.set_texture(1, atlas_);
+        cmd.set_texture(2, sky_cube_);
+        cmd.set_sampler(0, linear_clamp_);
+        cmd.set_storage_buffer(13, rays_, 0);
+        cmd.dispatch(groups(range_.count * rays, 64), 1, 1);
+        cmd.end_compute_pass();
+        cmd.buffer_barrier(rays_, S::ShaderWrite, S::ShaderRead);
+        cmd.barrier(atlas_, S::ShaderRead, S::ShaderWrite);
+        cmd.begin_compute_pass("Light probes (blend)", timing_slot);
+        cmd.set_compute_pipeline(blend_pipeline_);
+        cmd.set_uniform_buffer(1, blend_alloc_.buffer, blend_alloc_.offset);
+        cmd.set_uniform_buffer(2, lighting_alloc_.buffer, lighting_alloc_.offset);
+        cmd.set_storage_buffer(13, rays_, 0);
+        cmd.set_storage_texture(0, atlas_);
+        cmd.dispatch(range_.count, 1, 1);
+        cmd.end_compute_pass();
+        cmd.barrier(atlas_, S::ShaderWrite, S::ShaderRead);
+    }
+    if (capture_this_frame_) record_capture_step(cmd, capture_timing_slot);
+    cmd.pop_debug_group();
+}
+
+void ProbeLighting::record_capture_step(rhi::CommandList& cmd, std::uint32_t timing_slot) {
+    if (capture_probe_ >= reflection_.size()) return;
+    ReflectionState& r = reflection_[capture_probe_];
+    if (capture_step_ <= 2) {
+        // Trace two faces per frame from the probe into the capture cube's mip 0.
+        gpu::ProbeTraceParams p = trace_params_;
+        p.capture = glm::vec4(r.position, static_cast<float>(kCaptureSize));
+        p.flags.w = capture_step_ * 2;
+        const UniformRing::Allocation a = uniforms_->push(p);
+        if (!a) return;
+        if (capture_step_ == 0) cmd.barrier(capture_view_, S::Undefined, S::ShaderWrite);
+        cmd.begin_compute_pass("Reflection probe capture", timing_slot);
+        cmd.set_compute_pipeline(capture_pipeline_);
+        cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
+        cmd.set_uniform_buffer(1, a.buffer, a.offset);
+        cmd.set_uniform_buffer(2, lighting_alloc_.buffer, lighting_alloc_.offset);
+        scene_.bind(cmd);
+        cmd.set_texture(1, atlas());
+        cmd.set_texture(2, sky_cube_);
+        cmd.set_sampler(0, linear_clamp_);
+        cmd.set_storage_texture(3, capture_view_);
+        cmd.dispatch(kCaptureSize / 8, kCaptureSize / 8, 2);
+        cmd.end_compute_pass();
+        if (capture_step_ == 2) {
+            cmd.barrier(capture_cube_, S::ShaderWrite, S::CopyDst);
+            cmd.generate_mips(capture_cube_);
+            cmd.barrier(capture_cube_, S::CopyDst, S::ShaderRead);
+        }
+        ++capture_step_;
+        return;
+    }
+    // Prefilter (GGX, filtered importance sampling) into the probe's cube: mips 0-1, then 2-5.
+    const std::uint32_t first = capture_step_ == 3 ? 0u : 2u;
+    const std::uint32_t last = capture_step_ == 3 ? 2u : kReflectionMips;
+    for (std::uint32_t m = first; m < last; ++m) cmd.barrier(r.views[m], r.captured ? S::ShaderRead : S::Undefined, S::ShaderWrite);
+    cmd.begin_compute_pass("Reflection probe prefilter", timing_slot);
+    cmd.set_compute_pipeline(ibl_->prefilter);
+    cmd.set_sampler(0, ibl_->sampler);
+    cmd.set_texture(0, capture_cube_);
+    for (std::uint32_t m = first; m < last; ++m) {
+        const std::uint32_t size = std::max(1u, kCaptureSize >> m);
+        cmd.set_storage_texture(1, r.views[m]);
+        for (std::uint32_t f = 0; f < 6; ++f) {
+            gpu::IblParams p{};
+            p.sizes = glm::uvec4(size, kCaptureSize, m == 0 ? 1u : kPrefilterSamples, kCaptureMips);
+            p.values = glm::vec4(static_cast<float>(m) / static_cast<float>(kReflectionMips - 1), 0.0f, 0.0f, 0.0f);
+            p.region = glm::uvec4(f, 0u, 0u, 0u);
+            const UniformRing::Allocation a = uniforms_->push(p);
+            if (!a) break;
+            cmd.set_uniform_buffer(0, a.buffer, a.offset);
+            cmd.dispatch(groups(size, 8), groups(size, 8), 1);
+        }
+    }
+    cmd.end_compute_pass();
+    for (std::uint32_t m = first; m < last; ++m) cmd.barrier(r.views[m], S::ShaderWrite, S::ShaderRead);
+    if (capture_step_ == 4) {
+        if (!r.captured) {
+            ENGINE_LOG_DEBUG("Reflection probe {} captured at ({:.1f}, {:.1f}, {:.1f})", r.source, r.position.x,
+                             r.position.y, r.position.z);
+        }
+        r.captured = true;
+        capture_probe_ = ~0u;
+        capture_step_ = 0;
+    } else {
+        ++capture_step_;
+    }
+}
+
+void ProbeLighting::record_debug(rhi::CommandList& cmd, const UniformRing::Allocation& frame) const {
+    if (!show_spheres_ || !volume_ready_ || !debug_pipeline_.valid() || uniforms_ == nullptr || !lighting_alloc_) return;
+    gpu::ProbeDebugParams d{};
+    d.params = glm::vec4(0.12f * std::min({grid_.spacing.x, grid_.spacing.y, grid_.spacing.z}),
+                         static_cast<float>(sphere_mode_), 0.0f, 0.0f);
+    const UniformRing::Allocation a = uniforms_->push(d);
+    if (!a) return;
+    cmd.set_pipeline(debug_pipeline_);
+    cmd.set_uniform_buffer(0, frame.buffer, frame.offset);
+    cmd.set_uniform_buffer(1, a.buffer, a.offset);
+    cmd.set_uniform_buffer(2, lighting_alloc_.buffer, lighting_alloc_.offset);
+    cmd.set_texture(0, atlas_);
+    cmd.set_sampler(0, linear_clamp_);
+    cmd.draw(6, grid_.count(), 0, 0);
+}
+
+}  // namespace engine

@@ -172,6 +172,9 @@ public:
     // The running scene's particle fluid (Phase 9d); null when it has none.
     fluid::FluidController* fluid() { return fluid_.controller(); }
     const SceneFluid& scene_fluid() const { return fluid_; }  // the water surface bodies float on
+    // Light probes at run time (Phase 10a): what scripts set with light_probes.* and
+    // reflection_probe.*, handed to the renderer every frame.
+    const probes::ProbeControl& probe_control() const { return probe_control_; }
     // The running scene's scattered vegetation; null when it has none.
     const SceneVegetation::Build* vegetation() const { return vegetation_.active(); }
 
@@ -219,6 +222,8 @@ private:
     void read_scene_weather();
     // Every frame: the weather's blends, the wind it drives, the clouds' drift.
     void update_weather(double dt);
+    // The `light_probes` and `reflection_probe` components of the running scene (Phase 10a).
+    void read_scene_probes();
     // Starts (or checks) the pending scene's vegetation scatter; true when it is ready.
     bool prepare_vegetation();
     // The ocean follows the scene's wind when its file gave none (Ocean::wind_from_scene).
@@ -252,6 +257,10 @@ private:
     glm::dvec2 cloud_drift_{0.0};
     bool has_weather_ = false;
     weather::WeatherSystem weather_;
+    // Light probes (Phase 10a): run-time control and the reflection probes in renderer order.
+    probes::ProbeControl probe_control_;
+    bool has_light_probes_ = false;
+    std::vector<entt::entity> reflection_probe_entities_;
     struct EffectVariant {
         std::uint32_t slot = 0;
         std::uint64_t version = 0;
