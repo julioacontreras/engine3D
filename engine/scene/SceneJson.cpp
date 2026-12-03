@@ -612,6 +612,186 @@ void read_weather(const Value& v, std::string_view path, Diagnostics& diag, Scen
     scene.registry().emplace<Weather>(e, w);
 }
 
+// ---- Fluid (Phase 9d) -------------------------------------------------------------------------
+
+bool read_fluid_box(const Value& v, std::string_view path, Diagnostics& diag, glm::vec3& min, glm::vec3& max) {
+    if (!expect_object(v, path, diag)) return false;
+    bool has_min = false, has_max = false;
+    each_field(v, path, {"min", "max"}, diag, [&](const std::string& key, const Value& f, const std::string& p) {
+        if (key == "min") has_min = read_vec3(f, p, diag, min);
+        if (key == "max") has_max = read_vec3(f, p, diag, max);
+    });
+    if (!has_min || !has_max) {
+        diag.error(path, "needs \"min\" and \"max\" corners such as [-1, 0, -1] and [1, 1, 1]");
+        return false;
+    }
+    if (!(max.x > min.x && max.y > min.y && max.z > min.z)) {
+        diag.error(path, "\"max\" must be greater than \"min\" on every axis");
+        return false;
+    }
+    return true;
+}
+
+bool read_fluid_color(const Value& v, std::string_view path, Diagnostics& diag, glm::vec3& out) {
+    glm::vec3 c = out;
+    if (!read_vec3(v, path, diag, c)) return false;
+    if (!(c.x > 0.0f && c.y > 0.0f && c.z > 0.0f && c.x <= 1.0f && c.y <= 1.0f && c.z <= 1.0f)) {
+        diag.error(path, "color components must be in (0, 1]; using the default");
+        return false;
+    }
+    out = c;
+    return true;
+}
+
+template <typename T, typename ReadFn>
+void read_fluid_list(const Value& f, std::string_view p, Diagnostics& diag, std::vector<T>& out, std::size_t max,
+                     std::string_view what, ReadFn&& read) {
+    if (!f.is_array()) {
+        diag.error(p, std::format("expected a list of {}s [ {{ ... }}, ... ], got {}", what, got(f)));
+        return;
+    }
+    for (std::size_t i = 0; i < f.size(); ++i) {
+        const std::string q = std::format("{}[{}]", p, i);
+        if (!f[i].is_object()) {
+            diag.error(q, std::format("expected an object {{ ... }}, got {}; {} skipped", got(f[i]), what));
+            continue;
+        }
+        if (out.size() >= max) {
+            diag.error(q, std::format("at most {} {}s; {} skipped", max, what, what));
+            continue;
+        }
+        T item;
+        if (read(f[i], q, item)) out.push_back(std::move(item));
+    }
+}
+
+void read_fluid(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
+    if (!expect_object(v, path, diag)) return;
+    Fluid fc;
+    fluid::FluidDesc& d = fc.desc;
+    fluid::FluidLook& l = d.look;
+    each_field(
+        v, path,
+        {"bounds", "container", "particle_radius", "max_particles", "substeps", "iterations", "viscosity", "vorticity",
+         "cohesion", "friction", "gravity", "density", "coupling", "collide_terrain", "collide_bodies", "color",
+         "clarity", "scatter", "foam", "refraction", "smoothing", "emitters", "blocks", "drains"},
+        diag, [&](const std::string& key, const Value& f, const std::string& p) {
+            if (key == "bounds") {
+                glm::vec3 lo = d.bounds_min, hi = d.bounds_max;
+                if (read_fluid_box(f, p, diag, lo, hi)) {
+                    d.bounds_min = lo;
+                    d.bounds_max = hi;
+                }
+            }
+            if (key == "container") {
+                const std::string t = f.is_string() ? f.get<std::string>() : std::string();
+                if (t == "box") {
+                    d.container = fluid::Container::Box;
+                } else if (t == "open") {
+                    d.container = fluid::Container::Open;
+                } else {
+                    diag.error(p, std::format("expected \"box\" or \"open\", got {}; using \"box\"", got(f)));
+                }
+            }
+            if (key == "particle_radius") read_number(f, p, diag, d.particle_radius, 0.005f, 0.25f, " of metres");
+            if (key == "max_particles") read_uint(f, p, diag, d.max_particles, fluid::kMinParticles, fluid::kMaxParticles);
+            if (key == "substeps") read_uint(f, p, diag, d.substeps, 1u, 4u);
+            if (key == "iterations") read_uint(f, p, diag, d.iterations, 1u, 6u);
+            if (key == "viscosity") read_number(f, p, diag, d.viscosity, 0.0f, 0.5f, "");
+            if (key == "vorticity") read_number(f, p, diag, d.vorticity, 0.0f, 2.0f, "");
+            if (key == "cohesion") read_number(f, p, diag, d.cohesion, 0.0f, 1.0f, "");
+            if (key == "friction") read_number(f, p, diag, d.friction, 0.0f, 1.0f, "");
+            if (key == "gravity") read_vec3(f, p, diag, d.gravity);
+            if (key == "density") read_number(f, p, diag, d.density, 100.0f, 20000.0f, " of kg/m^3");
+            if (key == "coupling") read_number(f, p, diag, d.coupling, 0.0f, 4.0f, "");
+            if (key == "collide_terrain") read_bool(f, p, diag, d.collide_terrain);
+            if (key == "collide_bodies") read_bool(f, p, diag, d.collide_bodies);
+            if (key == "color") read_fluid_color(f, p, diag, l.color);
+            if (key == "clarity") read_number(f, p, diag, l.clarity, 0.05f, 20.0f, " of metres");
+            if (key == "scatter") read_color(f, p, diag, l.scatter);
+            if (key == "foam") read_number(f, p, diag, l.foam, 0.0f, 1.0f, "");
+            if (key == "refraction") read_number(f, p, diag, l.refraction, 0.0f, 2.0f, "");
+            if (key == "smoothing") read_number(f, p, diag, l.smoothing, 0.25f, 3.0f, " of particle radii");
+            if (key == "emitters") {
+                read_fluid_list(f, p, diag, d.emitters, fluid::kMaxEmitters, "emitter",
+                                [&](const Value& o, const std::string& q, fluid::Emitter& em) {
+                                    bool ok = true;
+                                    each_field(o, q, {"name", "position", "direction", "radius", "speed", "rate", "enabled"},
+                                               diag, [&](const std::string& k, const Value& g, const std::string& r) {
+                                                   if (k == "name") read_string(g, r, diag, em.name, "tap");
+                                                   if (k == "position") read_vec3(g, r, diag, em.position);
+                                                   if (k == "direction") {
+                                                       glm::vec3 dir(0.0f);
+                                                       if (read_vec3(g, r, diag, dir)) {
+                                                           const float len = glm::length(dir);
+                                                           if (!(len > 1e-6f)) {
+                                                               diag.error(r, "the direction must not be zero; emitter skipped");
+                                                               ok = false;
+                                                           } else {
+                                                               em.direction = dir / len;
+                                                           }
+                                                       }
+                                                   }
+                                                   if (k == "radius") read_number(g, r, diag, em.radius, 0.005f, 2.0f, " of metres");
+                                                   if (k == "speed") read_number(g, r, diag, em.speed, 0.05f, 30.0f, " of m/s");
+                                                   if (k == "rate") read_number(g, r, diag, em.rate, 0.0f, 1.0e7f, " of particles per second");
+                                                   if (k == "enabled") read_bool(g, r, diag, em.enabled);
+                                               });
+                                    return ok;
+                                });
+            }
+            if (key == "blocks") {
+                read_fluid_list(f, p, diag, d.blocks, fluid::kMaxBlocks, "block",
+                                [&](const Value& o, const std::string& q, fluid::Block& b) {
+                                    bool has_min = false, has_max = false;
+                                    each_field(o, q, {"min", "max", "velocity"}, diag,
+                                               [&](const std::string& k, const Value& g, const std::string& r) {
+                                                   if (k == "min") has_min = read_vec3(g, r, diag, b.min);
+                                                   if (k == "max") has_max = read_vec3(g, r, diag, b.max);
+                                                   if (k == "velocity") read_vec3(g, r, diag, b.velocity);
+                                               });
+                                    if (!has_min || !has_max || !(b.max.x > b.min.x && b.max.y > b.min.y && b.max.z > b.min.z)) {
+                                        diag.error(q, "a block needs \"min\" and \"max\" corners with max > min on every "
+                                                      "axis; block skipped");
+                                        return false;
+                                    }
+                                    return true;
+                                });
+            }
+            if (key == "drains") {
+                read_fluid_list(f, p, diag, d.drains, fluid::kMaxDrains, "drain",
+                                [&](const Value& o, const std::string& q, fluid::Drain& b) {
+                                    bool has_min = false, has_max = false;
+                                    each_field(o, q, {"min", "max", "enabled"}, diag,
+                                               [&](const std::string& k, const Value& g, const std::string& r) {
+                                                   if (k == "min") has_min = read_vec3(g, r, diag, b.min);
+                                                   if (k == "max") has_max = read_vec3(g, r, diag, b.max);
+                                                   if (k == "enabled") read_bool(g, r, diag, b.enabled);
+                                               });
+                                    if (!has_min || !has_max || !(b.max.x > b.min.x && b.max.y > b.min.y && b.max.z > b.min.z)) {
+                                        diag.error(q, "a drain needs \"min\" and \"max\" corners with max > min on every "
+                                                      "axis; drain skipped");
+                                        return false;
+                                    }
+                                    return true;
+                                });
+            }
+        });
+    std::string error;
+    if (!fluid::validate(d, error)) {
+        diag.error(path, std::format("{}; fluid skipped", error));
+        return;
+    }
+    for (auto [other, existing, id] : scene.registry().view<const Fluid, const EntityId>().each()) {
+        (void)other;
+        (void)existing;
+        diag.warn(path, std::format("a scene has one fluid and entity \"{}\" already has it; this one is ignored",
+                                    id.value));
+        return;
+    }
+    scene.registry().emplace<Fluid>(e, std::move(fc));
+}
+
 // [min, max] pair of numbers within [lo, hi].
 bool read_range(const Value& v, std::string_view path, Diagnostics& diag, glm::vec2& out, float lo, float hi,
                 std::string_view unit) {
@@ -1284,7 +1464,7 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
     each_field(v, path,
                {"id", "name", "parent", "parent_bone", "transform", "mesh_renderer", "camera", "light", "environment",
                 "script", "tags", "rigid_body", "collider", "character", "particles", "animator", "terrain", "ocean",
-                "buoyancy", "wind", "vegetation", "clouds", "weather"},
+                "buoyancy", "wind", "vegetation", "clouds", "weather", "fluid"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "tags") {
                        read_tags(f, p, diag, scene, e);
@@ -1328,6 +1508,8 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
                        read_clouds(f, p, diag, scene, e);
                    } else if (key == "weather") {
                        read_weather(f, p, diag, scene, e);
+                   } else if (key == "fluid") {
+                       read_fluid(f, p, diag, scene, e);
                    } else if (key == "parent_bone") {
                        std::string bone;
                        if (!read_string(f, p, diag, bone, "b_Head_05")) return;
@@ -1373,6 +1555,75 @@ void resolve_parents(Scene& scene, const std::vector<PendingParent>& parents, Di
 namespace {
 
 Value vec3_json(const glm::vec3& v) { return Value::array({json::tidy(v.x), json::tidy(v.y), json::tidy(v.z)}); }
+
+Value write_fluid(const fluid::FluidDesc& f) {
+    const fluid::FluidDesc d;
+    Value j = Value::object();
+    Value b = Value::object();
+    b["min"] = vec3_json(f.bounds_min);
+    b["max"] = vec3_json(f.bounds_max);
+    j["bounds"] = std::move(b);
+    if (f.container != d.container) j["container"] = f.container == fluid::Container::Open ? "open" : "box";
+    if (f.particle_radius != d.particle_radius) j["particle_radius"] = json::tidy(f.particle_radius);
+    if (f.max_particles != d.max_particles) j["max_particles"] = f.max_particles;
+    if (f.substeps != d.substeps) j["substeps"] = f.substeps;
+    if (f.iterations != d.iterations) j["iterations"] = f.iterations;
+    if (f.viscosity != d.viscosity) j["viscosity"] = json::tidy(f.viscosity);
+    if (f.vorticity != d.vorticity) j["vorticity"] = json::tidy(f.vorticity);
+    if (f.cohesion != d.cohesion) j["cohesion"] = json::tidy(f.cohesion);
+    if (f.friction != d.friction) j["friction"] = json::tidy(f.friction);
+    if (f.gravity != d.gravity) j["gravity"] = vec3_json(f.gravity);
+    if (f.density != d.density) j["density"] = json::tidy(f.density);
+    if (f.coupling != d.coupling) j["coupling"] = json::tidy(f.coupling);
+    if (f.collide_terrain != d.collide_terrain) j["collide_terrain"] = f.collide_terrain;
+    if (f.collide_bodies != d.collide_bodies) j["collide_bodies"] = f.collide_bodies;
+    const fluid::FluidLook& l = f.look;
+    if (l.color != d.look.color) j["color"] = vec3_json(l.color);
+    if (l.clarity != d.look.clarity) j["clarity"] = json::tidy(l.clarity);
+    if (l.scatter != d.look.scatter) j["scatter"] = vec3_json(l.scatter);
+    if (l.foam != d.look.foam) j["foam"] = json::tidy(l.foam);
+    if (l.refraction != d.look.refraction) j["refraction"] = json::tidy(l.refraction);
+    if (l.smoothing != d.look.smoothing) j["smoothing"] = json::tidy(l.smoothing);
+    if (!f.emitters.empty()) {
+        const fluid::Emitter de;
+        Value list = Value::array();
+        for (const fluid::Emitter& e : f.emitters) {
+            Value ej = Value::object();
+            if (!e.name.empty()) ej["name"] = e.name;
+            ej["position"] = vec3_json(e.position);
+            ej["direction"] = vec3_json(e.direction);
+            ej["radius"] = json::tidy(e.radius);
+            ej["speed"] = json::tidy(e.speed);
+            if (e.rate >= 0.0f) ej["rate"] = json::tidy(e.rate);
+            if (e.enabled != de.enabled) ej["enabled"] = e.enabled;
+            list.push_back(std::move(ej));
+        }
+        j["emitters"] = std::move(list);
+    }
+    if (!f.blocks.empty()) {
+        Value list = Value::array();
+        for (const fluid::Block& bl : f.blocks) {
+            Value bj = Value::object();
+            bj["min"] = vec3_json(bl.min);
+            bj["max"] = vec3_json(bl.max);
+            if (bl.velocity != glm::vec3(0.0f)) bj["velocity"] = vec3_json(bl.velocity);
+            list.push_back(std::move(bj));
+        }
+        j["blocks"] = std::move(list);
+    }
+    if (!f.drains.empty()) {
+        Value list = Value::array();
+        for (const fluid::Drain& dr : f.drains) {
+            Value dj = Value::object();
+            dj["min"] = vec3_json(dr.min);
+            dj["max"] = vec3_json(dr.max);
+            if (!dr.enabled) dj["enabled"] = false;
+            list.push_back(std::move(dj));
+        }
+        j["drains"] = std::move(list);
+    }
+    return j;
+}
 
 Value surfaces_json(std::uint32_t mask) {
     Value out = Value::array();
@@ -1812,6 +2063,9 @@ Value write_entity(const Scene& scene, entt::entity e) {
             if (w.has_override[i]) wj[std::string(weather::params()[i].name)] = json::tidy(w.overrides[i]);
         }
         out["weather"] = std::move(wj);
+    }
+    if (const Fluid* fc = reg.try_get<Fluid>(e)) {
+        out["fluid"] = write_fluid(fc->desc);
     }
     if (const Buoyancy* b = reg.try_get<Buoyancy>(e)) {
         const Buoyancy d;

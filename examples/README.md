@@ -45,6 +45,14 @@ and common errors.
   (copies the Fox, generates the pine and broadleaf trees with their textures, and downloads the
   CC0 Poly Haven boulder and fern into the gitignored `vegetation/assets/`).
 
+- `fluid/`: the fluid showcase (Phase 9d): a courtyard with a sunken pool of GPU particle water
+  (about 20k particles), a fountain, a wooden bucket of water hanging over the pool (T tips it), a
+  dam break (B), balls to throw into the water (Space), a spout (P), a plughole (D) and a refill
+  (R); arrows and W/S move the orbit camera. The script property `demo` runs all of it on a
+  timeline (for unattended runs). **Needs `python3 -I tools/fetch_test_assets.py` first**
+  (generates the courtyard, fountain, bucket and ball with their textures into the gitignored
+  `fluid/assets/`).
+
 ## Test assets (not in the repository)
 
 Test assets are for local testing only. They are not stored in the repository and not

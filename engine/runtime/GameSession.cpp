@@ -134,6 +134,7 @@ void GameSession::start_scripts() {
     ctx.wind = &wind_;
     ctx.wind_phase = &wind_phase_;
     ctx.ocean = has_ocean_ ? &ocean_ : nullptr;
+    ctx.fluid = fluid_.controller();
     ctx.effect_available = [this](const std::string& reference, std::string& error) {
         if (assets_.find_effect(reference).valid()) return true;
         error = std::format("the effect \"{}\" is not loaded by this scene; effects load with the scene, so list it in "
@@ -180,6 +181,7 @@ void GameSession::start_physics() {
     start_ocean();
     physics_ = std::make_unique<ScenePhysics>();
     physics_->init(*scene_, &collision_meshes_, &assets_, desc_.jobs);
+    fluid_.start(*scene_);
     if (has_ocean_) {
         physics_->set_water([this](float x, float z) {
             const ocean::OceanWaves::Sample s = ocean_.sample(x, z);
@@ -867,6 +869,8 @@ void GameSession::fixed_update(double step_seconds) {
     // these (at most one step old), so the CPU evaluates the waves at most once per step.
     if (has_ocean_) ocean_.set_time(physics_time_);
     scripts_.fixed_update(step_seconds);
+    // The fluid's emitters for this step, and the push the water gave light bodies (before they step).
+    fluid_.fixed_step(static_cast<float>(step_seconds), physics_.get());
     if (physics_) {
         physics_->fixed_step(static_cast<float>(step_seconds));
         dispatch_physics_events();
@@ -881,6 +885,7 @@ void GameSession::update(double dt, double alpha) {
         ENGINE_LOG_INFO("Physics debug view {}", physics_debug_view_ ? "on (U)" : "off (U)");
     }
     if (physics_) physics_->interpolate(static_cast<float>(alpha));
+    alpha_ = static_cast<float>(alpha);
     time_.delta = dt;
     time_.elapsed += dt;
     ++time_.frame;
@@ -1013,6 +1018,8 @@ void GameSession::build_render_world(RenderWorld& out) const {
             o.camera_underwater = eye.y < ocean_.height(eye.x, eye.z);
         }
     }
+    // The particle fluid (Phase 9d): the controller's work, the bodies the water meets.
+    fluid_.fill(out.fluid, *scene_, physics_.get(), alpha_);
     // Clouds and weather (Phase 9c).
     if (has_clouds_) {
         RenderClouds& c = out.clouds;
@@ -1140,6 +1147,13 @@ SceneRenderAssets GameSession::render_assets() const {
             a.terrain.version = t->version;
             a.terrain.data = t->heights;
         }
+    }
+    // The particle fluid (Phase 9d): its pool is created with the scene; the ground under it
+    // comes from the terrain's heights.
+    {
+        const SceneTerrain::Build* t = pending ? terrain_.prepared() : terrain_.active();
+        a.fluid = SceneFluid::asset(scene, a.terrain.enabled && t != nullptr ? t->heights.get() : nullptr,
+                                    a.terrain.origin);
     }
     // Vegetation (Phase 9c): grass settings and the scattered layers.
     for (auto [e, v, id] : scene.registry().view<const Vegetation, const EntityId>().each()) {

@@ -1,0 +1,76 @@
+{
+  "format_version": 1,
+  "name": "Fluid courtyard",
+  "entities": [
+    { "id": "sky", "environment": { "sky": "atmosphere", "exposure": 0.6 } },
+    { "id": "sun", "transform": { "rotation": [-38, 140, 0] },
+      "light": { "type": "directional", "color": [1, 0.96, 0.9], "intensity": 100000, "casts_shadows": true }
+    },
+    { "id": "courtyard", "mesh_renderer": { "model": "assets/courtyard.gltf" } },
+
+    { "id": "pool_floor", "transform": { "position": [0, -0.7, 0] }, "collider": { "shape": "box", "size": [3.0, 0.2, 2.4] } },
+    { "id": "wall_east", "transform": { "position": [1.625, -0.15, 0] }, "collider": { "shape": "box", "size": [0.25, 0.9, 2.9] } },
+    { "id": "wall_west", "transform": { "position": [-1.625, -0.15, 0] }, "collider": { "shape": "box", "size": [0.25, 0.9, 2.9] } },
+    { "id": "wall_north", "transform": { "position": [0, -0.15, 1.325] }, "collider": { "shape": "box", "size": [3.0, 0.9, 0.25] } },
+    { "id": "wall_south", "transform": { "position": [0, -0.15, -1.325] }, "collider": { "shape": "box", "size": [3.0, 0.9, 0.25] } },
+    { "id": "ground_north", "transform": { "position": [0, -0.1, 4.725] }, "collider": { "shape": "box", "size": [16, 0.2, 6.55] } },
+    { "id": "ground_south", "transform": { "position": [0, -0.1, -4.725] }, "collider": { "shape": "box", "size": [16, 0.2, 6.55] } },
+    { "id": "ground_east", "transform": { "position": [4.875, -0.1, 0] }, "collider": { "shape": "box", "size": [6.25, 0.2, 2.9] } },
+    { "id": "ground_west", "transform": { "position": [-4.875, -0.1, 0] }, "collider": { "shape": "box", "size": [6.25, 0.2, 2.9] } },
+
+    { "id": "fountain", "mesh_renderer": { "model": "assets/fountain.gltf" },
+      "collider": { "shape": "capsule", "radius": 0.13, "height": 0.9, "offset": [0, -0.2, 0] } },
+
+    { "id": "bucket_pivot", "transform": { "position": [0.45, 1.35, 0] } },
+    { "id": "bucket", "parent": "bucket_pivot", "transform": { "position": [0.3, -0.5, 0] },
+      "mesh_renderer": { "model": "assets/bucket.gltf" } },
+    { "id": "bucket_floor", "parent": "bucket", "transform": { "position": [0, 0.02, 0] },
+      "rigid_body": { "type": "kinematic" }, "collider": { "shape": "box", "size": [0.6, 0.04, 0.6] } },
+    { "id": "bucket_east", "parent": "bucket", "transform": { "position": [0.28, 0.25, 0] },
+      "rigid_body": { "type": "kinematic" }, "collider": { "shape": "box", "size": [0.04, 0.5, 0.6] } },
+    { "id": "bucket_west", "parent": "bucket", "transform": { "position": [-0.28, 0.25, 0] },
+      "rigid_body": { "type": "kinematic" }, "collider": { "shape": "box", "size": [0.04, 0.5, 0.6] } },
+    { "id": "bucket_north", "parent": "bucket", "transform": { "position": [0, 0.25, 0.28] },
+      "rigid_body": { "type": "kinematic" }, "collider": { "shape": "box", "size": [0.6, 0.5, 0.04] } },
+    { "id": "bucket_south", "parent": "bucket", "transform": { "position": [0, 0.25, -0.28] },
+      "rigid_body": { "type": "kinematic" }, "collider": { "shape": "box", "size": [0.6, 0.5, 0.04] } },
+
+    { "id": "ball_1", "tags": ["ball"], "transform": { "position": [5.5, 0.15, -0.6] },
+      "mesh_renderer": { "model": "assets/ball.gltf" },
+      "rigid_body": { "type": "dynamic", "mass": 1.5, "linear_damping": 0.1, "angular_damping": 0.2 },
+      "collider": { "shape": "sphere", "radius": 0.15 } },
+    { "id": "ball_2", "tags": ["ball"], "transform": { "position": [5.5, 0.15, 0] },
+      "mesh_renderer": { "model": "assets/ball.gltf" },
+      "rigid_body": { "type": "dynamic", "mass": 1.5, "linear_damping": 0.1, "angular_damping": 0.2 },
+      "collider": { "shape": "sphere", "radius": 0.15 } },
+    { "id": "ball_3", "tags": ["ball"], "transform": { "position": [5.5, 0.15, 0.6] },
+      "mesh_renderer": { "model": "assets/ball.gltf" },
+      "rigid_body": { "type": "dynamic", "mass": 1.5, "linear_damping": 0.1, "angular_damping": 0.2 },
+      "collider": { "shape": "sphere", "radius": 0.15 } },
+
+    { "id": "water",
+      "fluid": {
+        "bounds": { "min": [-2.3, -0.62, -2.0], "max": [2.3, 2.0, 2.0] },
+        "container": "open",
+        "particle_radius": 0.025,
+        "max_particles": 65536,
+        "color": [0.55, 0.82, 0.86],
+        "clarity": 0.8,
+        "emitters": [
+          { "name": "fountain", "position": [0, 0.33, 0], "direction": [0, 1, 0], "radius": 0.07, "speed": 3.2 },
+          { "name": "spout", "position": [-1.42, 0.22, 0.6], "direction": [0.8, -0.2, 0], "radius": 0.05, "speed": 2.2,
+            "enabled": false }
+        ],
+        "blocks": [
+          { "min": [-1.5, -0.6, -1.2], "max": [1.5, -0.27, 1.2] },
+          { "min": [0.5, 0.9, -0.25], "max": [1.0, 1.25, 0.25] }
+        ],
+        "drains": [ { "min": [-1.3, -0.62, -0.12], "max": [-1.06, -0.55, 0.12], "enabled": false } ]
+      }
+    },
+
+    { "id": "camera", "transform": { "position": [3.8, 2.3, 3.6] },
+      "camera": { "fov": 55, "near": 0.05 },
+      "script": { "path": "scripts/courtyard.lua", "properties": { "demo": false } } }
+  ]
+}
