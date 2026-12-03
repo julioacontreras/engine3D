@@ -956,6 +956,9 @@ void VegetationRenderer::record_draws(rhi::CommandList& cmd, std::uint32_t set, 
             cmd.set_texture(11, l->fog);
             cmd.set_texture(12, l->contact);
             cmd.set_texture(14, l->cloud_shadow);
+            cmd.set_texture(13, l->probe_cubes);
+            cmd.set_texture(15, l->probe_atlas);
+            if (l->probes) cmd.set_uniform_buffer(5, l->probes.buffer, l->probes.offset);
             cmd.set_sampler(1, l->linear_clamp);
             cmd.set_sampler(2, l->shadow);
             cmd.set_sampler(3, l->data);

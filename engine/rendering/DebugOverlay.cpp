@@ -423,6 +423,16 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::SliderFloat("Sun intensity", &s.sun_intensity, 0.0f, 4.0f, "%.2f");
         ImGui::SliderFloat("Sun elevation offset", &s.sun_elevation_offset, -60.0f, 60.0f, "%.0f deg");
         ImGui::SliderFloat("Sun azimuth offset", &s.sun_azimuth_offset, -180.0f, 180.0f, "%.0f deg");
+        ImGui::SeparatorText("Light probes (Phase 10a)");
+        ImGui::Checkbox("Probe volume", &s.light_probes);
+        ImGui::SameLine();
+        ImGui::Checkbox("Reflection probes", &s.reflection_probes);
+        ImGui::Checkbox("Show probes", &s.show_probes);
+        ImGui::SameLine();
+        static const char* kSphereModes[] = {"Irradiance", "Distance", "State"};
+        ImGui::Combo("Sphere color", &s.probe_sphere_mode, kSphereModes, IM_ARRAYSIZE(kSphereModes));
+        ImGui::SliderFloat("Probe update budget", &s.probe_budget_scale, 0.0f, 4.0f, "x%.2f");
+        ImGui::Checkbox("Recapture reflection probes continuously", &s.probe_recapture);
         ImGui::SeparatorText("Shadows");
         ImGui::Checkbox("Shadows", &s.shadows);
         ImGui::SameLine();
@@ -450,7 +460,8 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         static const char* kViews[] = {"Lit",        "Base color", "Normals",     "Roughness / metallic",
                                        "Material AO", "Sun shadow", "SSAO",       "Combined AO",
                                        "Motion vectors", "Screen-space reflections", "Level of detail",
-                                       "Contact shadows"};
+                                       "Contact shadows", "Probe irradiance", "Probe visibility",
+                                       "Specular environment", "Probe coverage"};
         ImGui::Combo("View", &s.debug_view, kViews, IM_ARRAYSIZE(kViews));
         ImGui::Checkbox("Frustum culling", &s.frustum_culling);
         ImGui::SameLine();

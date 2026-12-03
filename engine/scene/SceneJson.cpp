@@ -612,6 +612,95 @@ void read_weather(const Value& v, std::string_view path, Diagnostics& diag, Scen
     scene.registry().emplace<Weather>(e, w);
 }
 
+// ---- Light probes (Phase 10a) ----------------------------------------------------------------
+
+// A box size: three numbers >= 0 (all zero = automatic where allowed).
+bool read_size(const Value& v, std::string_view path, Diagnostics& diag, glm::vec3& out, float min, float max) {
+    glm::vec3 s(0.0f);
+    if (!read_vec3(v, path, diag, s)) return false;
+    if (glm::any(glm::lessThan(s, glm::vec3(min))) || glm::any(glm::greaterThan(s, glm::vec3(max)))) {
+        diag.error(path, std::format("expected sizes in [{}, {}] metres, got [{}, {}, {}]; using the default", min, max,
+                                     json::tidy(s.x), json::tidy(s.y), json::tidy(s.z)));
+        return false;
+    }
+    out = s;
+    return true;
+}
+
+void read_light_probes(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
+    if (!expect_object(v, path, diag)) return;
+    LightProbes c;
+    probes::LightProbeVolumeDesc& d = c.desc;
+    each_field(v, path,
+               {"size", "spacing", "max_probes", "rays_per_probe", "probes_per_frame", "hysteresis", "intensity", "bias",
+                "bounce", "relocate", "classify"},
+               diag, [&](const std::string& key, const Value& f, const std::string& p) {
+                   if (key == "size") read_size(f, p, diag, d.size, 0.0f, 10000.0f);
+                   if (key == "spacing") {
+                       if (f.is_number()) {
+                           float s = d.spacing.x;
+                           if (read_number(f, p, diag, s, 0.1f, 100.0f, " of metres")) d.spacing = glm::vec3(s);
+                       } else {
+                           read_size(f, p, diag, d.spacing, 0.1f, 100.0f);
+                       }
+                   }
+                   if (key == "max_probes") read_uint(f, p, diag, d.max_probes, 8u, probes::kMaxProbes);
+                   if (key == "rays_per_probe") {
+                       if (read_uint(f, p, diag, d.rays_per_probe, probes::kMinRaysPerProbe, probes::kMaxRaysPerProbe) &&
+                           d.rays_per_probe % 32 != 0) {
+                           d.rays_per_probe = (d.rays_per_probe + 31) / 32 * 32;
+                           diag.warn(p, std::format("rays_per_probe is rounded up to a multiple of 32: {}",
+                                                    d.rays_per_probe));
+                       }
+                   }
+                   if (key == "probes_per_frame") read_uint(f, p, diag, d.probes_per_frame, 0u, probes::kMaxProbes);
+                   if (key == "hysteresis") read_number(f, p, diag, d.hysteresis, 0.0f, 0.995f, "");
+                   if (key == "intensity") read_number(f, p, diag, d.intensity, 0.0f, 16.0f, "");
+                   if (key == "bias") read_number(f, p, diag, d.bias, 0.0f, 2.0f, "");
+                   if (key == "bounce") read_number(f, p, diag, d.bounce, 0.0f, 1.0f, "");
+                   if (key == "relocate") read_bool(f, p, diag, d.relocate);
+                   if (key == "classify") read_bool(f, p, diag, d.classify);
+               });
+    for (auto [other, existing, id] : scene.registry().view<const LightProbes, const EntityId>().each()) {
+        (void)other;
+        (void)existing;
+        diag.warn(path, std::format("a scene has one light probe volume and entity \"{}\" already has it; this one is "
+                                    "ignored",
+                                    id.value));
+        return;
+    }
+    scene.registry().emplace<LightProbes>(e, c);
+}
+
+void read_reflection_probe(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
+    if (!expect_object(v, path, diag)) return;
+    ReflectionProbe c;
+    probes::ReflectionProbeDesc& d = c.desc;
+    each_field(v, path, {"size", "fade", "priority", "intensity", "parallax"}, diag,
+               [&](const std::string& key, const Value& f, const std::string& p) {
+                   if (key == "size") read_size(f, p, diag, d.size, 0.1f, 10000.0f);
+                   if (key == "fade") read_number(f, p, diag, d.fade, 0.0f, 1000.0f, " of metres");
+                   if (key == "priority") {
+                       if (!f.is_number_integer() || f.get<std::int64_t>() < -1000 || f.get<std::int64_t>() > 1000) {
+                           diag.error(p, std::format("expected a whole number in [-1000, 1000], got {}; using the "
+                                                     "default {}",
+                                                     got(f), d.priority));
+                       } else {
+                           d.priority = static_cast<std::int32_t>(f.get<std::int64_t>());
+                       }
+                   }
+                   if (key == "intensity") read_number(f, p, diag, d.intensity, 0.0f, 16.0f, "");
+                   if (key == "parallax") read_bool(f, p, diag, d.parallax);
+               });
+    const auto existing = scene.registry().view<const ReflectionProbe>();
+    if (existing.size() >= probes::kMaxReflectionProbes) {
+        diag.warn(path, std::format("a scene uses at most {} reflection probes; this one is ignored",
+                                    probes::kMaxReflectionProbes));
+        return;
+    }
+    scene.registry().emplace<ReflectionProbe>(e, c);
+}
+
 // ---- Fluid (Phase 9d) -------------------------------------------------------------------------
 
 bool read_fluid_box(const Value& v, std::string_view path, Diagnostics& diag, glm::vec3& min, glm::vec3& max) {
@@ -1464,7 +1553,7 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
     each_field(v, path,
                {"id", "name", "parent", "parent_bone", "transform", "mesh_renderer", "camera", "light", "environment",
                 "script", "tags", "rigid_body", "collider", "character", "particles", "animator", "terrain", "ocean",
-                "buoyancy", "wind", "vegetation", "clouds", "weather", "fluid"},
+                "buoyancy", "wind", "vegetation", "clouds", "weather", "fluid", "light_probes", "reflection_probe"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "tags") {
                        read_tags(f, p, diag, scene, e);
@@ -1510,6 +1599,10 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
                        read_weather(f, p, diag, scene, e);
                    } else if (key == "fluid") {
                        read_fluid(f, p, diag, scene, e);
+                   } else if (key == "light_probes") {
+                       read_light_probes(f, p, diag, scene, e);
+                   } else if (key == "reflection_probe") {
+                       read_reflection_probe(f, p, diag, scene, e);
                    } else if (key == "parent_bone") {
                        std::string bone;
                        if (!read_string(f, p, diag, bone, "b_Head_05")) return;
@@ -2066,6 +2159,37 @@ Value write_entity(const Scene& scene, entt::entity e) {
     }
     if (const Fluid* fc = reg.try_get<Fluid>(e)) {
         out["fluid"] = write_fluid(fc->desc);
+    }
+    if (const LightProbes* lp = reg.try_get<LightProbes>(e)) {
+        const probes::LightProbeVolumeDesc& d = lp->desc;
+        const probes::LightProbeVolumeDesc def;
+        Value j = Value::object();
+        if (d.size != def.size) j["size"] = vec3_json(d.size);
+        if (d.spacing != def.spacing) {
+            j["spacing"] = d.spacing.x == d.spacing.y && d.spacing.y == d.spacing.z ? Value(json::tidy(d.spacing.x))
+                                                                                       : vec3_json(d.spacing);
+        }
+        if (d.max_probes != def.max_probes) j["max_probes"] = d.max_probes;
+        if (d.rays_per_probe != def.rays_per_probe) j["rays_per_probe"] = d.rays_per_probe;
+        if (d.probes_per_frame != def.probes_per_frame) j["probes_per_frame"] = d.probes_per_frame;
+        if (d.hysteresis != def.hysteresis) j["hysteresis"] = json::tidy(d.hysteresis);
+        if (d.intensity != def.intensity) j["intensity"] = json::tidy(d.intensity);
+        if (d.bias != def.bias) j["bias"] = json::tidy(d.bias);
+        if (d.bounce != def.bounce) j["bounce"] = json::tidy(d.bounce);
+        if (d.relocate != def.relocate) j["relocate"] = d.relocate;
+        if (d.classify != def.classify) j["classify"] = d.classify;
+        out["light_probes"] = std::move(j);
+    }
+    if (const ReflectionProbe* rp = reg.try_get<ReflectionProbe>(e)) {
+        const probes::ReflectionProbeDesc& d = rp->desc;
+        const probes::ReflectionProbeDesc def;
+        Value j = Value::object();
+        j["size"] = vec3_json(d.size);
+        if (d.fade != def.fade) j["fade"] = json::tidy(d.fade);
+        if (d.priority != def.priority) j["priority"] = d.priority;
+        if (d.intensity != def.intensity) j["intensity"] = json::tidy(d.intensity);
+        if (d.parallax != def.parallax) j["parallax"] = d.parallax;
+        out["reflection_probe"] = std::move(j);
     }
     if (const Buoyancy* b = reg.try_get<Buoyancy>(e)) {
         const Buoyancy d;

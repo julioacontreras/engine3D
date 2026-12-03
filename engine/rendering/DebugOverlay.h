@@ -73,7 +73,7 @@ struct OverlayInfo {
     std::uint32_t particles_alive = 0, particle_pool = 0, particle_instances = 0, particle_emitters = 0;
     std::uint32_t particle_dropped = 0, particle_effects = 0;
     // GPU time per pass group, moving average over ~0.5 s (ms, < 0 = not measured).
-    static constexpr std::size_t kMaxPassGroups = 22;
+    static constexpr std::size_t kMaxPassGroups = 26;
     std::array<const char*, kMaxPassGroups> pass_names{};
     std::array<float, kMaxPassGroups> pass_ms{};
     std::size_t pass_count = 0;
@@ -116,7 +116,9 @@ struct RenderSettings {
     float cascade_blend = 0.1f;     // fraction of a cascade blended into the next
     int debug_view = 0;  // 0 lit, 1 base color, 2 normals, 3 rough/metal, 4 material AO, 5 shadow,
                          // 6 SSAO, 7 combined AO, 8 motion vectors, 9 screen-space reflections,
-                         // 10 level of detail, 11 contact shadows
+                         // 10 level of detail, 11 contact shadows, 12 probe irradiance (indirect
+                         // diffuse), 13 probe visibility, 14 specular environment (local probes + sky),
+                         // 15 probe coverage (red: local reflection probes, green: the volume)
     bool nan_check = false;         // tone mapper paints NaN/Inf pixels magenta
     bool frustum_culling = true;
     // Phase 6b: GPU-driven culling and instanced draws (README "GPU-driven rendering").
@@ -156,6 +158,13 @@ struct RenderSettings {
     bool grass = true;
     bool impostors = true;          // off: meshes (coarsest LOD) all the way out
     bool clouds = true;             // volumetric clouds (scenes with a cloud layer; README "Volumetric clouds")
+    // Light probes (Phase 10a; README "Light probes"); scenes with a light_probes or reflection_probe.
+    bool light_probes = true;       // the irradiance volume (updated and sampled)
+    bool reflection_probes = true;  // local reflection probes in the specular
+    bool show_probes = false;       // debug spheres at the probes
+    int probe_sphere_mode = 0;      // 0 irradiance, 1 distance, 2 state
+    float probe_budget_scale = 1.0f;  // multiplies the probes updated per frame
+    bool probe_recapture = false;     // capture the reflection probes continuously (measurements)
 };
 
 class DebugOverlay {

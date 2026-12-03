@@ -177,16 +177,20 @@ float4 shade(VSOutput input, bool frontFacing, out ReflectionInputs refl)
     ao = min(ao, ssao);
     float3 diffuseAO = multiBounceAO(ao, s.diffuseColor);
     float3 E = s.f0 * dfg.x + dfg.y;
-    float3 irradiance = irradianceMap.SampleLevel(linearClamp, N, 0).rgb;
+    float3 irradiance = irradianceMap.SampleLevel(linearClamp, N, 0).rgb * frame.iblParams.x;
     float3 R = reflect(-V, N);
-    float3 prefiltered = prefilteredMap.SampleLevel(linearClamp, R, roughness * frame.iblParams.y).rgb;
+    float3 prefiltered = prefilteredMap.SampleLevel(linearClamp, R, roughness * frame.iblParams.y).rgb * frame.iblParams.x;
+    // Light probes (README "Light probes"): the volume's irradiance and the local reflection
+    // probes replace the sky's where they cover the point.
+    IndirectLight env = indirectLight(input.worldPosition, N, V, R, roughness, irradiance, prefiltered,
+                                      input.position.xy, input.viewDepth);
     float specularAO = saturate(pow(NoV + ao, exp2(-16.0 * s.alpha - 1.0)) - 1.0 + ao);  // Lagarde 2014
-    float3 indirect = s.diffuseColor * irradiance * (1.0 - E) * diffuseAO +
-                      prefiltered * E * s.energyCompensation * specularAO;
+    float3 indirect = s.diffuseColor * env.irradiance * (1.0 - E) * diffuseAO +
+                      env.specular * E * s.energyCompensation * specularAO;
     refl.normal = N;
     refl.roughness = roughness;
     refl.specularWeight = E * s.energyCompensation * specularAO;
-    color += indirect * frame.iblParams.x;
+    color += indirect;
     color += emissive;
 
     switch (frame.debug.x)
@@ -201,6 +205,10 @@ float4 shade(VSOutput input, bool frontFacing, out ReflectionInputs refl)
     case 9: color = 0.0; break;  // SSR view: ssr_composite.slang adds the raw reflections
     case 10: color = kLodColors[min(input.lod, 3u)] * (0.25 + 0.75 * saturate(dot(N, L) * 0.5 + 0.5)); break;
     case 11: color = contact.xxx; break;
+    case 12: color = env.irradiance; break;  // indirect diffuse irradiance (probes where they cover)
+    case 13: color = lerp(float3(0.05, 0.05, 0.2), env.visibility.xxx, env.probeWeight); break;  // probe visibility
+    case 14: color = env.specular; break;  // specular environment (local reflection probes, then the sky)
+    case 15: color = float3(env.localReflection, env.probeWeight, 0.0); break;  // coverage: red local probes, green volume
     default: break;
     }
     if (frame.debug.y != 0 && cascade < kCascadeCount) color *= kCascadeColors[cascade];

@@ -142,6 +142,31 @@ void apply_environment_overrides(RenderSettings& rs, StartupSettings& s) {
         rs.debug_view = std::atoi(view);
         ENGINE_LOG_INFO("ENGINE_DEBUG_VIEW={} (development override)", rs.debug_view);
     }
+    // Light probes (README "Light probes"): ENGINE_LIGHT_PROBES = 0 | 1 (the volume),
+    // ENGINE_REFLECTION_PROBES = 0 | 1, ENGINE_PROBE_SPHERES = 0 | 1 | 2 (debug spheres colored by
+    // irradiance, distance or state), ENGINE_PROBE_BUDGET = x (update budget scale, 0..4),
+    // ENGINE_PROBE_RECAPTURE = 1 (capture the reflection probes over and over: measurements).
+    if (const char* v = std::getenv("ENGINE_LIGHT_PROBES"); v != nullptr) {
+        rs.light_probes = v[0] != '0';
+        ENGINE_LOG_INFO("ENGINE_LIGHT_PROBES={} (development override)", rs.light_probes ? 1 : 0);
+    }
+    if (const char* v = std::getenv("ENGINE_REFLECTION_PROBES"); v != nullptr) {
+        rs.reflection_probes = v[0] != '0';
+        ENGINE_LOG_INFO("ENGINE_REFLECTION_PROBES={} (development override)", rs.reflection_probes ? 1 : 0);
+    }
+    if (const char* v = std::getenv("ENGINE_PROBE_SPHERES"); v != nullptr) {
+        rs.show_probes = v[0] >= '0' && v[0] <= '2';
+        rs.probe_sphere_mode = rs.show_probes ? v[0] - '0' : 0;
+        ENGINE_LOG_INFO("ENGINE_PROBE_SPHERES={} (development override)", v);
+    }
+    if (const char* v = std::getenv("ENGINE_PROBE_BUDGET"); v != nullptr) {
+        rs.probe_budget_scale = std::clamp(std::strtof(v, nullptr), 0.0f, 4.0f);
+        ENGINE_LOG_INFO("ENGINE_PROBE_BUDGET={:.2f} (development override)", rs.probe_budget_scale);
+    }
+    if (const char* v = std::getenv("ENGINE_PROBE_RECAPTURE"); v != nullptr && v[0] == '1') {
+        rs.probe_recapture = true;
+        ENGINE_LOG_INFO("ENGINE_PROBE_RECAPTURE=1 (development override)");
+    }
     if (const char* overlay = std::getenv("ENGINE_DEBUG_OVERLAY"); overlay != nullptr) {
         s.show_debug_overlay = overlay[0] != '0';
         ENGINE_LOG_INFO("ENGINE_DEBUG_OVERLAY={} (development override)", s.show_debug_overlay ? 1 : 0);
@@ -360,6 +385,12 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
     if (!create_default_textures()) return false;
     if (!uploads_.init(*device_, kStagingRingBytes)) return false;
     if (!ibl_.create(*device_)) return false;
+    // Light probes (Phase 10a): ray tracing pipelines; inactive without hardware ray tracing.
+    if (!probes_.init(*device_, pipelines_, ibl_, hdr_format_, depth_format_)) {
+        ENGINE_LOG_ERROR("Light probes: initialization failed");
+        return false;
+    }
+    probe_instances_.reserve(RayTracedScene::kMaxInstances);
     if (!create_render_targets(sd.width, sd.height)) return false;
     if (!overlay_.init(*device_, output_format_, rhi::Format::Undefined, scale)) {
         ENGINE_LOG_ERROR("Debug overlay initialization failed");
@@ -432,6 +463,7 @@ void Renderer::shutdown() {
     vegetation_.shutdown(*device_);
     ocean_.shutdown(*device_);
     fluid_.shutdown(*device_);
+    probes_.shutdown();
     particles_.shutdown(*device_);
     occlusion_entry_ring_.shutdown(*device_);
     ibl_.destroy(*device_);
@@ -963,6 +995,10 @@ bool Renderer::prepare_model_tables(const RenderModelAsset& asset, StagedModel& 
         GpuMaterial g;
         g.uniform_offset = i * align;
         g.masked = m.alpha_mode != AlphaMode::Opaque;  // BLEND is alpha-tested for now
+        g.base_color_factor = m.base_color_factor;
+        g.emissive_factor = m.emissive_factor;
+        g.alpha_cutoff = m.alpha_mode == AlphaMode::Mask ? m.alpha_cutoff : 0.5f;
+        g.metallic = m.metallic_factor;
         gpu::MaterialData d;
         d.base_color_factor = m.base_color_factor;
         d.emissive_factor = glm::vec4(m.emissive_factor, m.alpha_mode == AlphaMode::Mask ? m.alpha_cutoff : 0.5f);
@@ -1002,6 +1038,19 @@ bool Renderer::prepare_model_tables(const RenderModelAsset& asset, StagedModel& 
     std::sort(out.items.begin(), out.items.end(), [](const DrawItem& a, const DrawItem& b) {
         return a.kind != b.kind ? a.kind < b.kind : a.material < b.material;
     });
+    // Ray tracing geometry (README "Ray tracing scene"): the unskinned items at level 0.
+    out.vertex_count = static_cast<std::uint32_t>(model.vertices.size());
+    out.index_count = static_cast<std::uint32_t>(model.indices.size());
+    for (const DrawItem& d : out.items) {
+        if (d.skinned || d.index_count < 3) continue;
+        RayTracedScene::Geometry g;
+        g.first_index = d.first_index;
+        g.index_count = d.index_count;
+        g.material = d.material;
+        g.double_sided = d.kind == PassKind::OpaqueDoubleSided || d.kind == PassKind::MaskedDoubleSided;
+        g.masked = d.kind == PassKind::Masked || d.kind == PassKind::MaskedDoubleSided;
+        out.rt_geometries.push_back(g);
+    }
 
     // Meshes (mesh_renderer.mesh): the items of each mesh's first node, contiguous in
     // mesh_items, drawn in the mesh's own space (the node transform removed again).
@@ -1080,9 +1129,14 @@ bool Renderer::create_next_model_resource(StagedModel& staged) {
     GpuModel& out = staged.model;
     if (staged.next_resource == 0) {
         // Buffers (GpuOnly), filled through the staging ring.
+        // Ray tracing (Phase 10a): the buffers are also the bottom-level structure's build input
+        // and the source of the ray tracing scene's combined copies.
+        const rhi::BufferUsage rt = device_->supports_ray_tracing()
+                                        ? rhi::BufferUsage::AccelerationStructureInput | rhi::BufferUsage::CopySrc
+                                        : rhi::BufferUsage::None;
         rhi::BufferDesc vb;
         vb.size = model.vertices.size() * sizeof(MeshVertex);
-        vb.usage = rhi::BufferUsage::Vertex | rhi::BufferUsage::CopyDst;
+        vb.usage = rhi::BufferUsage::Vertex | rhi::BufferUsage::CopyDst | rt;
         vb.debug_name = "Model vertices";
         const bool skinned = out.skin_range.valid();
         if (skinned) vb.usage = vb.usage | rhi::BufferUsage::Storage;  // read by the skinning pass
@@ -1094,7 +1148,7 @@ bool Renderer::create_next_model_resource(StagedModel& staged) {
         if (skinned) out.skin_buffer = device_->create_buffer(sb);
         rhi::BufferDesc ib;
         ib.size = model.indices.size() * sizeof(std::uint32_t);
-        ib.usage = rhi::BufferUsage::Index | rhi::BufferUsage::CopyDst;
+        ib.usage = rhi::BufferUsage::Index | rhi::BufferUsage::CopyDst | rt;
         ib.debug_name = "Model indices";
         out.index_buffer = device_->create_buffer(ib);
         rhi::BufferDesc mb;
@@ -1179,6 +1233,7 @@ void Renderer::unload_model(GpuModel& model) {
         h = {};
     };
     for (rhi::TextureHandle& t : model.textures) destroy(t);
+    destroy(model.rt_blas);
     destroy(model.vertex_buffer);
     destroy(model.skin_buffer);
     destroy(model.index_buffer);
@@ -1351,6 +1406,17 @@ bool Renderer::advance_scene_upload(bool blocking) {
         // buffers and textures were copied (same queue: the bake runs after the copies).
         for (StagedModel& m : u.staged) {
             if (m.prepared && !m.failed) resolve_materials(m.model);
+        }
+        // Ray tracing (Phase 10a; README "Ray tracing scene"): each new model's bottom-level
+        // structure, built on the same queue after its copies.
+        if (device_->supports_ray_tracing()) {
+            for (StagedModel& m : u.staged) {
+                if (!m.prepared || m.failed || m.model.rt_geometries.empty() || m.model.rt_blas.valid()) continue;
+                m.model.rt_blas = RayTracedScene::create_model_blas(*device_, m.model.vertex_buffer, m.model.vertex_count,
+                                                                    m.model.index_buffer, m.model.rt_geometries,
+                                                                    m.model.label);
+                if (m.model.rt_blas.valid()) uploads_.commands().build_bottom_level(m.model.rt_blas);
+            }
         }
         std::vector<VegetationRenderer::ModelView> views;
         std::vector<RenderModelId> ids;
@@ -1563,6 +1629,7 @@ void Renderer::commit_scene_upload() {
         warned_stale_skin_ = false;
     }
     terrain_.commit(*device_, assets.terrain);
+    commit_probes(assets.probes);
     {
         // Vegetation (Phase 9c): the layers' models are the committed models.
         std::vector<VegetationRenderer::ModelView> views(models_.size());
@@ -1688,6 +1755,7 @@ void Renderer::resolve_instances(const RenderWorld& world) {
             static_bounds = &mi.static_bounds;
         }
         fi.mesh = mesh;
+        fi.static_geometry = m.static_geometry;
         fi.world = m.world * unbake;
         fi.previous_world = m.previous_world * unbake;
         fi.scale = max_axis_scale(fi.world);
@@ -1836,6 +1904,7 @@ void Renderer::calibrate_scene(const RenderWorld& world) {
 }
 
 void Renderer::apply_world(const RenderWorld& world, const Input& input, float dt) {
+    probe_control_ = world.probe_control;
     ocean_.set(world.ocean);
     fluid_.set(world.fluid);
     frame_dt_ = std::max(dt, 0.0f);
@@ -1940,14 +2009,16 @@ void Renderer::update_pass_timings() {
         ms[kTimingParticleSim],         ms[kTimingParticleDraw], ms[kTimingSkinning], ms[kTimingTerrainCull],
         ms[kTimingOceanSim],            ms[kTimingOcean], ms[kTimingVegetationCull],
         sum(sum(ms[kTimingClouds], ms[kTimingCloudShadow]), ms[kTimingCloudTemporal]), ms[kTimingFluidSim],
-        ms[kTimingFluid]};
+        ms[kTimingFluid],               ms[kTimingProbeTrace], ms[kTimingProbes], ms[kTimingProbeCapture],
+        ms[kTimingProbeGather]};
     const char* resolve = aa_mode_ == AaMode::Taa ? "TAA" : aa_mode_ == AaMode::Upscaler ? "upscale" : "resolve";
     const std::array<const char*, kPassGroups> names = {"shadows", "depth",       "SSAO", "forward",
                                                         resolve,   "bloom",       "output", "volumetrics",
                                                         "SSR",     "culling",     "contact",
                                                         "particle sim", "particles", "skinning", "terrain cull",
                                                         "ocean sim", "ocean", "vegetation cull", "clouds",
-                                                        "fluid sim", "fluid"};
+                                                        "fluid sim", "fluid", "probe rays", "probe blend",
+                                                        "probe capture", "probe gather"};
     // The overlay shows a moving average (single frames vary with the GPU's clock). A
     // negative value means the pass was not measured: Metal samples stage boundaries, so a
     // render pass without draws (an empty scene's depth prepass, empty shadow cascades)
@@ -1984,13 +2055,15 @@ GpuTimeSummary Renderer::take_gpu_summary() {
                          "{} {:.2f}, bloom {:.2f}, output {:.2f}, volumetrics {:.2f}, SSR {:.2f}, culling {:.2f}, "
                          "contact {:.2f}, particle sim {:.2f}, particles {:.2f}, skinning {:.3f}, terrain cull {:.3f}, "
                          "ocean sim {:.3f}, ocean {:.2f}, vegetation cull {:.3f}, clouds {:.3f}, fluid sim {:.3f}, "
-                         "fluid {:.3f} ms",
+                         "fluid {:.3f}, probe rays {:.3f}, probe blend {:.3f}, probe capture {:.3f}, probe gather "
+                         "{:.3f} ms",
                          pass_frames_, pass_sum_ms_[0] / n, pass_sum_ms_[1] / n, pass_sum_ms_[2] / n,
                          pass_sum_ms_[3] / n, overlay_info_.pass_names[4], pass_sum_ms_[4] / n, pass_sum_ms_[5] / n,
                          pass_sum_ms_[6] / n, pass_sum_ms_[7] / n, pass_sum_ms_[8] / n, pass_sum_ms_[9] / n,
                          pass_sum_ms_[10] / n, pass_sum_ms_[11] / n, pass_sum_ms_[12] / n, pass_sum_ms_[13] / n,
                          pass_sum_ms_[14] / n, pass_sum_ms_[15] / n, pass_sum_ms_[16] / n, pass_sum_ms_[17] / n,
-                         pass_sum_ms_[18] / n, pass_sum_ms_[19] / n, pass_sum_ms_[20] / n);
+                         pass_sum_ms_[18] / n, pass_sum_ms_[19] / n, pass_sum_ms_[20] / n, pass_sum_ms_[21] / n,
+                         pass_sum_ms_[22] / n, pass_sum_ms_[23] / n, pass_sum_ms_[24] / n);
         ENGINE_LOG_DEBUG("Draws (last frame, culling {}): main {} draws / {} instances / {} triangles, shadows {} draws "
                          "/ {} instances, {} cull objects",
                          overlay_info_.culling, overlay_info_.draws, overlay_info_.instances, overlay_info_.triangles,
@@ -2223,6 +2296,7 @@ void Renderer::update_frame_data(float aspect) {
         fi.simulate = !warming_up_;
         fluid_.prepare(uniforms_, fi);
     }
+    prepare_probes(sun_dir);
     build_draw_lists();
     prepare_particles();
 }
@@ -2277,6 +2351,9 @@ void Renderer::warm_up() {
         view_.far_plane = 0.0f;
     }
     ensure_instance_capacity(instances_.size());
+    // The committed scene's passes (light probes, terrain, ...): the frame graph as the first
+    // real frame will have it, so the warm-up uses every pass it will run.
+    if (graph_key() != graph_built_ && !build_frame_graph()) ENGINE_LOG_ERROR("Render graph: rebuild failed");
     // The first frames pay for first use of targets, textures and pipelines; see
     // g_warm_up_frames for why there are three.
     double first_ms = 0.0, gpu_ms = 0.0;
@@ -2301,6 +2378,7 @@ void Renderer::warm_up() {
     }
     device_->destroy(target);
     instances_.clear();
+    probes_.restart();  // the warm-up traced every model at its origin: start over
     // The warm-up image is not a history for the first real frame.
     history_valid_ = false;
     fog_history_valid_ = false;

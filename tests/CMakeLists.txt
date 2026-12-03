@@ -30,6 +30,8 @@ add_executable(engine_tests
     rendering/ImpostorTests.cpp
     rendering/ParticleTests.cpp
     rendering/PresentPacerTests.cpp
+    rendering/ProbeGpuTests.cpp
+    rendering/ProbeGridTests.cpp
     rendering/RenderGraphTests.cpp
     rendering/ShadowCascadesTests.cpp
     rendering/StagingRingTests.cpp
@@ -39,6 +41,7 @@ add_executable(engine_tests
     runtime/FluidSessionTests.cpp
     runtime/GameSessionTests.cpp
     runtime/OceanSessionTests.cpp
+    runtime/ProbeSessionTests.cpp
     runtime/TerrainSessionTests.cpp
     runtime/VegetationSessionTests.cpp
     runtime/WeatherSessionTests.cpp
@@ -46,6 +49,7 @@ add_executable(engine_tests
     scene/OceanComponentTests.cpp
     scene/ParticlesComponentTests.cpp
     scene/PhysicsComponentTests.cpp
+    scene/ProbeComponentTests.cpp
     scene/SceneSerializerTests.cpp
     scene/TerrainComponentTests.cpp
     scene/VegetationComponentTests.cpp
@@ -53,6 +57,7 @@ add_executable(engine_tests
     scripting/EffectsScriptTests.cpp
     scripting/FluidScriptTests.cpp
     scripting/PhysicsScriptTests.cpp
+    scripting/ProbeScriptTests.cpp
     scripting/ScriptApiTests.cpp
     scripting/ScriptHostTests.cpp
     scripting/WeatherScriptTests.cpp

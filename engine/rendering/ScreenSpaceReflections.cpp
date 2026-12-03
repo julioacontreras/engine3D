@@ -125,15 +125,18 @@ void ScreenSpaceReflections::record_composite(rhi::CommandList& cmd, const Unifo
                                               rhi::TextureHandle hdr, rhi::TextureHandle normals,
                                               rhi::TextureHandle reflection, rhi::TextureHandle depth,
                                               rhi::TextureHandle prefiltered, rhi::TextureHandle fog,
-                                              rhi::SamplerHandle linear_clamp, std::uint32_t timing_slot) {
+                                              rhi::SamplerHandle linear_clamp, std::uint32_t timing_slot,
+                                              const UniformRing::Allocation& probes, rhi::TextureHandle probe_cubes) {
     rhi::RenderPassDesc pass;
     pass.label = "SSR composite";
     pass.timing_slot = timing_slot;
     pass.color_count = 1;
     pass.colors[0] = {hdr, rhi::LoadOp::Load, rhi::StoreOp::Store, {}};
     cmd.begin_render_pass(pass);
-    if (params_ && frame) {
+    if (params_ && frame && probes) {
         cmd.set_pipeline(composite_pipeline_);
+        cmd.set_uniform_buffer(2, probes.buffer, probes.offset);
+        cmd.set_texture(6, probe_cubes);
         cmd.set_uniform_buffer(0, frame.buffer, frame.offset);
         cmd.set_uniform_buffer(1, params_.buffer, params_.offset);
         cmd.set_texture(0, current());

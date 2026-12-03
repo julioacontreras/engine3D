@@ -33,11 +33,13 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <entt/entity/fwd.hpp>
 #include <glm/glm.hpp>
 
 #include "ecs/PropertyValue.h"
+#include "rendering/ProbeDesc.h"  // plain data (light probe control)
 #include "simulation/Weather.h"
 #include "simulation/Wind.h"
 
@@ -111,6 +113,12 @@ struct ScriptContext {
     // fluid.* (Phase 9d): the scene's particle fluid, owned by the session (the renderer
     // simulates it). Null = the scene has no fluid component.
     fluid::FluidController* fluid = nullptr;
+    // light_probes.* and reflection_probe.* (Phase 10a): the probes' run-time control, owned by
+    // the session (the renderer reads it every frame); whether the scene has a probe volume; its
+    // reflection probes in the order the renderer has them. Null control = unavailable.
+    probes::ProbeControl* probe_control = nullptr;
+    bool light_probe_volume = false;
+    std::vector<entt::entity> reflection_probes;
     std::function<bool(const std::string& reference, std::string& error)> effect_available;
     // Instruction budget per callback (endless-loop protection); 0 = unlimited.
     std::uint64_t instruction_budget = 200'000'000;

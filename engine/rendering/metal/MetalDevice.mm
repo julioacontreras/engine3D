@@ -188,6 +188,7 @@ MTLTextureType to_mtl(TextureType t, std::uint32_t layers) {
         case TextureType::Texture2DArray: return MTLTextureType2DArray;
         case TextureType::TextureCube: return layers > 6 ? MTLTextureTypeCubeArray : MTLTextureTypeCube;
         case TextureType::Texture3D: return MTLTextureType3D;
+        case TextureType::TextureCubeArray: return MTLTextureTypeCubeArray;
     }
     return MTLTextureType2D;
 }
@@ -239,6 +240,24 @@ struct MetalHeap {
 struct MetalUpscaler {
     id<MTLFXTemporalScaler> scaler = nil;
     bool usage_error_logged = false;
+};
+
+// Ray tracing (Phase 10a). Bottom level: the primitive descriptor (kept for the build) and a
+// scratch buffer released once the build is recorded. Top level: the instance descriptor (its
+// instance count and buffer offset change per build), the bottom-level structures it may
+// reference (also the resources useResources: makes resident), the instance descriptors (one
+// region of max_instances per frame in flight, Shared memory) and the scratch buffer.
+struct MetalAccelerationStructure {
+    id<MTLAccelerationStructure> structure = nil;
+    MTLAccelerationStructureDescriptor* descriptor = nil;
+    id<MTLBuffer> scratch = nil;
+    std::uint64_t bytes = 0;
+    bool top_level = false;
+    bool built = false;
+    std::uint32_t max_instances = 0;
+    id<MTLBuffer> instances = nil;
+    std::vector<id<MTLAccelerationStructure>> bottom_levels;  // index = RayTracingInstance::blas_index
+    std::vector<id<MTLResource>> resident;                    // non-nil entries of bottom_levels
 };
 
 class MetalDevice;
@@ -296,9 +315,14 @@ public:
                                 std::uint32_t height) override;
     void push_debug_group(std::string_view name) override;
     void pop_debug_group() override;
+    void build_bottom_level(AccelerationStructureHandle blas) override;
+    void build_top_level(AccelerationStructureHandle tlas, std::span<const RayTracingInstance> instances) override;
+    void set_acceleration_structure(std::uint32_t slot, AccelerationStructureHandle tlas) override;
+    void set_frame_slot(std::uint32_t slot) { frame_slot_ = slot; }
 
 private:
     NSString* label(std::string_view s);
+    std::uint32_t frame_slot_ = 0;  // frame in flight (top-level instance region)
     // The blit encoder shared by consecutive copies; any other command ends it.
     id<MTLBlitCommandEncoder> blit();
     void end_blit();
@@ -378,6 +402,14 @@ public:
         compute_pipelines_.remove(h, dead);
     }
     void destroy(UpscalerHandle h) override { remove(upscalers_, h); }
+    bool supports_ray_tracing() const override { return ray_tracing_; }
+    AccelerationStructureHandle create_bottom_level(const BottomLevelDesc& desc) override;
+    AccelerationStructureHandle create_top_level(const TopLevelDesc& desc) override;
+    std::uint64_t acceleration_structure_bytes(AccelerationStructureHandle h) const override {
+        const MetalAccelerationStructure* a = acceleration_structures_.get(h);
+        return a != nullptr ? a->bytes : 0;
+    }
+    void destroy(AccelerationStructureHandle h) override { remove(acceleration_structures_, h); }
     bool supports_placed_resources() const override { return true; }
     MemoryRequirements texture_memory_requirements(const TextureDesc& desc) const override;
     HeapHandle create_heap(const HeapDesc& desc) override;
@@ -442,6 +474,10 @@ public:
         return compute_pipelines_.get(h);
     }
     MetalUpscaler* upscaler(UpscalerHandle h) { return upscalers_.get(h); }
+    MetalAccelerationStructure* acceleration_structure(AccelerationStructureHandle h) {
+        return acceleration_structures_.get(h);
+    }
+    std::uint32_t frames_in_flight_count() const { return frames_in_flight_; }
 
 private:
     template <typename H, typename T>
@@ -470,6 +506,8 @@ private:
     HandlePool<ComputePipelineHandle, MetalComputePipeline> compute_pipelines_;
     HandlePool<UpscalerHandle, MetalUpscaler> upscalers_;
     HandlePool<HeapHandle, MetalHeap> heaps_;
+    HandlePool<AccelerationStructureHandle, MetalAccelerationStructure> acceleration_structures_;
+    bool ray_tracing_ = false;
     // Texture descriptor for create_texture and texture_memory_requirements (nil if invalid).
     MTLTextureDescriptor* texture_descriptor(const TextureDesc& desc) const;
     std::mutex shader_mutex_;  // guards libraries_, pipelines_, compute_pipelines_
@@ -579,6 +617,74 @@ void MetalCommandList::finish() {
     if (compute_ != nil) end_compute_pass();
     while (debug_depth_ > 0) pop_debug_group();
     cb_ = nil;
+}
+
+// ---- Ray tracing (Phase 10a) ---------------------------------------------------------------
+
+void MetalCommandList::build_bottom_level(AccelerationStructureHandle handle) {
+    MetalAccelerationStructure* a = device_.acceleration_structure(handle);
+    if (a == nullptr || a->top_level || cb_ == nil || a->descriptor == nil || a->scratch == nil) return;
+    if (encoder_ != nil || compute_ != nil) {
+        ENGINE_LOG_ERROR("build_bottom_level inside a pass");
+        return;
+    }
+    end_blit();
+    id<MTLAccelerationStructureCommandEncoder> e = [cb_ accelerationStructureCommandEncoder];
+    [e buildAccelerationStructure:a->structure descriptor:a->descriptor scratchBuffer:a->scratch scratchBufferOffset:0];
+    [e endEncoding];
+    // The command buffer keeps the scratch buffer alive until the build has run.
+    a->scratch = nil;
+    a->descriptor = nil;
+    a->built = true;
+}
+
+void MetalCommandList::build_top_level(AccelerationStructureHandle handle, std::span<const RayTracingInstance> instances) {
+    MetalAccelerationStructure* a = device_.acceleration_structure(handle);
+    if (a == nullptr || !a->top_level || cb_ == nil || a->instances == nil) return;
+    if (encoder_ != nil || compute_ != nil) {
+        ENGINE_LOG_ERROR("build_top_level inside a pass");
+        return;
+    }
+    const std::size_t region = std::size_t{a->max_instances} * sizeof(MTLAccelerationStructureUserIDInstanceDescriptor);
+    const std::size_t offset = std::size_t{frame_slot_} * region;
+    auto* out = reinterpret_cast<MTLAccelerationStructureUserIDInstanceDescriptor*>(
+        static_cast<std::uint8_t*>(a->instances.contents) + offset);
+    std::uint32_t count = 0;
+    for (const RayTracingInstance& in : instances) {
+        if (count >= a->max_instances) break;
+        if (in.blas_index >= a->bottom_levels.size() || a->bottom_levels[in.blas_index] == nil) continue;
+        MTLAccelerationStructureUserIDInstanceDescriptor& d = out[count++];
+        // Rows of the 3x4 row-major matrix -> four packed columns.
+        for (int c = 0; c < 4; ++c) {
+            d.transformationMatrix.columns[c] =
+                MTLPackedFloat3Make(in.transform[c], in.transform[4 + c], in.transform[8 + c]);
+        }
+        d.options = MTLAccelerationStructureInstanceOptionDisableTriangleCulling;
+        d.mask = in.mask;
+        d.intersectionFunctionTableOffset = 0;
+        d.accelerationStructureIndex = in.blas_index;
+        d.userID = in.user_id;
+    }
+    auto* desc = static_cast<MTLInstanceAccelerationStructureDescriptor*>(a->descriptor);
+    desc.instanceCount = count;
+    desc.instanceDescriptorBufferOffset = offset;
+    end_blit();
+    id<MTLAccelerationStructureCommandEncoder> e = [cb_ accelerationStructureCommandEncoder];
+    [e buildAccelerationStructure:a->structure descriptor:desc scratchBuffer:a->scratch scratchBufferOffset:0];
+    [e endEncoding];
+    a->built = true;
+}
+
+void MetalCommandList::set_acceleration_structure(std::uint32_t slot, AccelerationStructureHandle handle) {
+    const MetalAccelerationStructure* a = device_.acceleration_structure(handle);
+    if (a == nullptr || !a->top_level || compute_ == nil || slot < kFirstStorageBufferSlot ||
+        slot >= kMaxStorageBufferSlots) {
+        return;
+    }
+    [compute_ setAccelerationStructure:a->structure atBufferIndex:slot];
+    if (!a->resident.empty()) {
+        [compute_ useResources:a->resident.data() count:a->resident.size() usage:MTLResourceUsageRead];
+    }
 }
 
 void MetalCommandList::begin_render_pass(const RenderPassDesc& desc) {
@@ -1000,6 +1106,7 @@ MetalDevice::~MetalDevice() {
     late_cb_ = nil;
     current_cb_ = nil;
     upscalers_.clear();
+    acceleration_structures_.clear();
     pipelines_.clear();
     compute_pipelines_.clear();
     libraries_.clear();
@@ -1039,6 +1146,7 @@ bool MetalDevice::init(const DeviceDesc& desc) {
         pass_ms_.fill(-1.0);
         init_pass_timing();
         if ([MTLFXTemporalScalerDescriptor supportsDevice:device_]) upscaler_kind_ = UpscalerKind::MetalFXTemporal;
+        ray_tracing_ = device_.supportsRaytracing;
 
         ENGINE_LOG_INFO("Metal device: {} ({} memory, {} frames in flight, max buffer {} MB)", device_name_,
                         unified_memory_ ? "unified" : "discrete", frames_in_flight_,
@@ -1216,7 +1324,8 @@ MTLTextureDescriptor* MetalDevice::texture_descriptor(const TextureDesc& desc) c
         ENGINE_LOG_ERROR("Metal: texture '{}' has an invalid description", desc.debug_name);
         return nil;
     }
-    if (desc.type == TextureType::TextureCube && (desc.array_layers % 6 != 0 || desc.width != desc.height)) {
+    const bool cube = desc.type == TextureType::TextureCube || desc.type == TextureType::TextureCubeArray;
+    if (cube && (desc.array_layers % 6 != 0 || desc.width != desc.height)) {
         ENGINE_LOG_ERROR("Metal: cube texture '{}' needs square faces and 6 layers", desc.debug_name);
         return nil;
     }
@@ -1237,7 +1346,7 @@ MTLTextureDescriptor* MetalDevice::texture_descriptor(const TextureDesc& desc) c
     td.height = desc.height;
     td.depth = desc.type == TextureType::Texture3D ? desc.depth : 1;
     td.textureType = to_mtl(desc.type, desc.array_layers);
-    td.arrayLength = desc.type == TextureType::TextureCube ? desc.array_layers / 6 : desc.array_layers;
+    td.arrayLength = cube ? desc.array_layers / 6 : desc.array_layers;
     td.mipmapLevelCount = desc.mip_levels;
     MTLTextureUsage usage = 0;
     if (has_flag(desc.usage, TextureUsage::Sampled)) usage |= MTLTextureUsageShaderRead;
@@ -1317,6 +1426,101 @@ TextureHandle MetalDevice::create_texture(const TextureDesc& desc, std::span<con
         MetalTexture entry{tex, desc};
         entry.desc.debug_name = {};  // the caller's string may not outlive the call
         return textures_.insert(std::move(entry));
+    }
+}
+
+AccelerationStructureHandle MetalDevice::create_bottom_level(const BottomLevelDesc& desc) {
+    if (!ray_tracing_ || desc.geometry_count == 0 || desc.geometries == nullptr) return {};
+    @autoreleasepool {
+        NSMutableArray<MTLAccelerationStructureGeometryDescriptor*>* geometries =
+            [NSMutableArray arrayWithCapacity:desc.geometry_count];
+        for (std::uint32_t i = 0; i < desc.geometry_count; ++i) {
+            const RayTracingGeometry& g = desc.geometries[i];
+            const MetalBuffer* vb = buffers_.get(g.vertex_buffer);
+            const MetalBuffer* ib = buffers_.get(g.index_buffer);
+            if (vb == nullptr || ib == nullptr || g.triangle_count == 0 || g.vertex_stride < 12 ||
+                g.index_offset % 4 != 0 || g.index_offset + std::size_t{g.triangle_count} * 12 > ib->size ||
+                g.vertex_offset + std::size_t{g.vertex_count} * g.vertex_stride > vb->size) {
+                ENGINE_LOG_ERROR("Metal: acceleration structure '{}': geometry {} is invalid", desc.debug_name, i);
+                return {};
+            }
+            MTLAccelerationStructureTriangleGeometryDescriptor* t = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+            t.vertexBuffer = vb->buffer;
+            t.vertexBufferOffset = g.vertex_offset;
+            t.vertexStride = g.vertex_stride;
+            t.vertexFormat = MTLAttributeFormatFloat3;
+            t.indexBuffer = ib->buffer;
+            t.indexBufferOffset = g.index_offset;
+            t.indexType = MTLIndexTypeUInt32;
+            t.triangleCount = g.triangle_count;
+            t.opaque = g.opaque;
+            // Alpha-tested geometry: each candidate is reported once (an any-hit test that
+            // accepts by a random draw must not get a second chance).
+            t.allowDuplicateIntersectionFunctionInvocation = NO;
+            [geometries addObject:t];
+        }
+        MTLPrimitiveAccelerationStructureDescriptor* d = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+        d.geometryDescriptors = geometries;
+        d.usage = MTLAccelerationStructureUsageNone;  // fast trace
+        const MTLAccelerationStructureSizes sizes = [device_ accelerationStructureSizesWithDescriptor:d];
+        MetalAccelerationStructure entry;
+        entry.structure = [device_ newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+        entry.scratch = [device_ newBufferWithLength:std::max<NSUInteger>(sizes.buildScratchBufferSize, 16)
+                                             options:MTLResourceStorageModePrivate];
+        if (entry.structure == nil || entry.scratch == nil) {
+            ENGINE_LOG_ERROR("Metal: acceleration structure '{}' ({} bytes) could not be allocated", desc.debug_name,
+                             sizes.accelerationStructureSize);
+            return {};
+        }
+        if (!desc.debug_name.empty()) entry.structure.label = to_ns(desc.debug_name);
+        entry.descriptor = d;
+        entry.bytes = sizes.accelerationStructureSize;
+        return acceleration_structures_.insert(std::move(entry));
+    }
+}
+
+AccelerationStructureHandle MetalDevice::create_top_level(const TopLevelDesc& desc) {
+    if (!ray_tracing_ || desc.max_instances == 0) return {};
+    @autoreleasepool {
+        MetalAccelerationStructure entry;
+        entry.top_level = true;
+        entry.max_instances = desc.max_instances;
+        NSMutableArray<id<MTLAccelerationStructure>>* list = [NSMutableArray arrayWithCapacity:desc.bottom_level_count];
+        entry.bottom_levels.resize(desc.bottom_level_count);
+        for (std::uint32_t i = 0; i < desc.bottom_level_count; ++i) {
+            const MetalAccelerationStructure* b = acceleration_structures_.get(desc.bottom_levels[i]);
+            id<MTLAccelerationStructure> s = b != nullptr && !b->top_level ? b->structure : nil;
+            if (s == nil) {
+                ENGINE_LOG_ERROR("Metal: top-level structure '{}': bottom-level structure {} is invalid", desc.debug_name, i);
+                return {};
+            }
+            entry.bottom_levels[i] = s;
+            entry.resident.push_back(s);
+            [list addObject:s];
+        }
+        const std::size_t region = std::size_t{desc.max_instances} * sizeof(MTLAccelerationStructureUserIDInstanceDescriptor);
+        entry.instances = [device_ newBufferWithLength:region * frames_in_flight_
+                                               options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined];
+        MTLInstanceAccelerationStructureDescriptor* d = [MTLInstanceAccelerationStructureDescriptor descriptor];
+        d.instancedAccelerationStructures = list;
+        d.instanceCount = desc.max_instances;
+        d.instanceDescriptorBuffer = entry.instances;
+        d.instanceDescriptorBufferOffset = 0;
+        d.instanceDescriptorStride = sizeof(MTLAccelerationStructureUserIDInstanceDescriptor);
+        d.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
+        d.usage = MTLAccelerationStructureUsageNone;
+        const MTLAccelerationStructureSizes sizes = [device_ accelerationStructureSizesWithDescriptor:d];
+        entry.structure = [device_ newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+        entry.scratch = [device_ newBufferWithLength:std::max<NSUInteger>(sizes.buildScratchBufferSize, 16)
+                                             options:MTLResourceStorageModePrivate];
+        if (entry.structure == nil || entry.scratch == nil || entry.instances == nil) {
+            ENGINE_LOG_ERROR("Metal: top-level structure '{}' could not be allocated", desc.debug_name);
+            return {};
+        }
+        if (!desc.debug_name.empty()) entry.structure.label = to_ns(desc.debug_name);
+        entry.descriptor = d;
+        entry.bytes = sizes.accelerationStructureSize;
+        return acceleration_structures_.insert(std::move(entry));
     }
 }
 
@@ -1890,6 +2094,7 @@ CommandList& MetalDevice::begin_frame() {
         read_frame_timings(frame_index_);
         current_cb_ = [queue_ commandBuffer];
         cmd_.begin(current_cb_, timing_samples_[frame_index_]);
+        cmd_.set_frame_slot(frame_index_);
         in_frame_ = true;
         return cmd_;
     }

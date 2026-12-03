@@ -5,12 +5,14 @@
 // the forward pass wrote. The forward pass already applied volumetric fog, so the term is
 // attenuated by the fog's transmittance in front of the surface.
 // Bindings: b0 FrameData, b1 SsrParams, t0 resolved SSR (half resolution), t1 normals,
-// t2 reflection inputs, t3 scene depth, t4 prefiltered environment, t5 fog volume,
-// s0 linear clamp.
+// t2 reflection inputs, t3 scene depth, t4 prefiltered environment, t5 fog volume, t6 reflection
+// probes (cube array), b2 ProbeLightingData, s0 linear clamp. The environment it replaces is the
+// one the forward pass used: the local reflection probes, then the sky (README "Light probes").
 
 #include "include/common.slang"
 #include "include/fog_apply.slang"
 #include "include/ssr_common.slang"
+#include "include/probe_common.slang"
 
 [[vk::binding(0)]] ConstantBuffer<FrameData> frame : register(b0);
 [[vk::binding(1)]] ConstantBuffer<SsrParams> ssr : register(b1);
@@ -20,7 +22,10 @@
 [[vk::binding(19)]] Texture2D<float> depthTexture : register(t3);
 [[vk::binding(20)]] TextureCube prefilteredMap : register(t4);
 [[vk::binding(21)]] Texture3D<float4> fogVolume : register(t5);
+[[vk::binding(22)]] TextureCubeArray<float4> reflectionProbes : register(t6);
+[[vk::binding(2)]] ConstantBuffer<ProbeLightingData> probeLighting : register(b2);
 [[vk::binding(32)]] SamplerState linearClamp : register(s0);
+#include "include/probe_reflections.slang"
 
 struct VSOutput
 {
@@ -75,6 +80,11 @@ float4 fragmentMain(VSOutput input) : SV_Target0
     float3 V = normalize(frame.cameraPosition.xyz - world);
     float3 R = reflect(-V, N);
     float3 environment = prefilteredMap.SampleLevel(linearClamp, R, refl.a * frame.iblParams.y).rgb * frame.iblParams.x;
+    if (probeLighting.reflection.x > 0)
+    {
+        float local;
+        environment = blendReflectionProbes(world, R, refl.a, environment, local);
+    }
     if (frame.debug.x == 9) return float4(r.rgb + environment * (1.0 - r.a) * 0.25, 0.0);  // debug: SSR (IBL dimmed)
     float3 term = refl.rgb * (r.rgb * ssr.params.w - environment * r.a);
     if (frame.fogParams.x != 0.0)

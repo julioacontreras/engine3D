@@ -28,6 +28,7 @@
 
 #include "physics/DebugLines.h"  // plain data (no physics-library types)
 #include "rendering/ParticleEffect.h"  // plain data (effect descriptions)
+#include "rendering/ProbeDesc.h"       // plain data (light probes)
 #include "simulation/CloudsDesc.h"      // plain data (cloud layer)
 #include "simulation/FluidController.h"  // plain data (fluid frame, feedback)
 #include "simulation/OceanDesc.h"       // plain data (ocean parameters)
@@ -183,6 +184,21 @@ struct RenderFluid {
     fluid::FluidFeedback* feedback = nullptr;
 };
 
+// The scene's light probes (Phase 10a; README "Light probes"): an irradiance volume (the first
+// `light_probes` component) and local reflection probes (`reflection_probe` components, file
+// order). Set up at the commit; RenderWorld::probe_control changes them at run time.
+struct RenderReflectionProbe {
+    probes::ReflectionProbeDesc desc;
+    glm::vec3 position{0.0f};  // capture point and box centre (world)
+};
+
+struct RenderLightProbes {
+    bool volume = false;
+    probes::LightProbeVolumeDesc desc;
+    glm::vec3 center{0.0f};  // world centre of the volume's box (unused when automatic)
+    std::vector<RenderReflectionProbe> reflection_probes;
+};
+
 struct SceneRenderAssets {
     std::vector<RenderModelAsset> models;  // each model once, however many entities use it
     RenderEnvironment environment;
@@ -198,6 +214,8 @@ struct SceneRenderAssets {
     // The scene has a `weather` component: the fog volume stays in the frame graph even when
     // the scene's own fog is off, so the weather can bring fog in without a rebuild.
     bool weather = false;
+    // Light probes (Phase 10a).
+    RenderLightProbes probes;
 };
 
 // The wind (Phase 9c) for this frame: the scene's wind field and where its gusts and swirls
@@ -241,6 +259,9 @@ struct RenderMeshInstance {
     glm::mat4 previous_world{1.0f};  // last frame's world matrix (motion vectors)
     std::uint32_t entity = 0;        // opaque id for debugging and picking
     bool casts_shadows = true;
+    // Static geometry (Phase 10a): no moving body, character or animator. Light probes and
+    // reflection probes trace rays against these instances only.
+    bool static_geometry = false;
 };
 
 struct RenderCamera {
@@ -318,6 +339,8 @@ struct RenderWorld {
     RenderWeather weather;
     // The particle fluid (Phase 9d); disabled when the scene has none.
     RenderFluid fluid;
+    // Light probes at run time (Phase 10a): Lua's light_probes.* and reflection_probe.*.
+    probes::ProbeControl probe_control;
 
     void clear() {  // keeps capacity
         meshes.clear();
@@ -338,6 +361,7 @@ struct RenderWorld {
         clouds.enabled = false;
         weather = {};
         fluid = {};
+        probe_control = {};
     }
 };
 

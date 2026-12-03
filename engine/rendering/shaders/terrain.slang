@@ -297,16 +297,19 @@ float4 shadeTerrain(TerrainVSOutput input, out ReflectionInputs refl)
     float ao = min(m.occlusion, ssao);
     float3 diffuseAO = multiBounceAO(ao, s.diffuseColor);
     float3 E = s.f0 * dfg.x + dfg.y;
-    float3 irradiance = irradianceMap.SampleLevel(linearClamp, N, 0).rgb;
+    float3 irradiance = irradianceMap.SampleLevel(linearClamp, N, 0).rgb * frame.iblParams.x;
     float3 R = reflect(-V, N);
-    float3 prefiltered = prefilteredMap.SampleLevel(linearClamp, R, roughness * frame.iblParams.y).rgb;
+    float3 prefiltered = prefilteredMap.SampleLevel(linearClamp, R, roughness * frame.iblParams.y).rgb * frame.iblParams.x;
+    // Light probes (README "Light probes"), where a volume or reflection probe covers the ground.
+    IndirectLight env = indirectLight(input.worldPosition, N, V, R, roughness, irradiance, prefiltered,
+                                      input.position.xy, input.viewDepth);
     float specularAO = saturate(pow(NoV + ao, exp2(-16.0 * s.alpha - 1.0)) - 1.0 + ao);
-    float3 indirect = s.diffuseColor * irradiance * (1.0 - E) * diffuseAO +
-                      prefiltered * E * s.energyCompensation * specularAO;
+    float3 indirect = s.diffuseColor * env.irradiance * (1.0 - E) * diffuseAO +
+                      env.specular * E * s.energyCompensation * specularAO;
     refl.normal = N;
     refl.roughness = roughness;
     refl.specularWeight = E * s.energyCompensation * specularAO;
-    color += indirect * frame.iblParams.x;
+    color += indirect;
 
     switch (frame.debug.x)
     {

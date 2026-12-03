@@ -11,7 +11,9 @@ cascade cache, contact shadows), Phase 6c (GPU particles and visual effects, see
 Phase 8 GPU skinning (see "Skinning"), Phase 9a terrain (see "Terrain"), Phase 9b ocean (see
 "Ocean"), Phase 9c-1 vegetation, impostors and wind (see "Vegetation" and "Impostors"), Phase 9c-2
 volumetric clouds and weather (see "Volumetric clouds" and "Weather"), Phase 9d GPU particle fluid
-with a screen-space surface (see "Fluid"). Build wiring is in
+with a screen-space surface (see "Fluid"), Phase 10a light probes: a DDGI irradiance volume and
+local reflection probes updated with hardware ray tracing (see "Light probes", "Ray tracing
+scene" and "Ray tracing" under "RHI design"). Build wiring is in
 `engine/CMakeLists.txt`.
 
 ## Layout
@@ -30,6 +32,11 @@ with a screen-space surface (see "Fluid"). Build wiring is in
 | `VegetationRenderer.h/.cpp` | Vegetation (Phase 9c): the scattered model layers (instance buffer, GPU culling into per-level lists, LODs, the cross-fade to impostors, shadows), grass generated on visible tiles around the camera, and the impostor bake. See "Vegetation" and "Impostors". |
 | `CloudRenderer.h/.cpp` | Volumetric clouds (Phase 9c): noise textures generated at init, the cloud shadow map, the reduced-resolution march and its temporal accumulation, the data for the sky's IBL capture. See "Volumetric clouds". |
 | `FluidRenderer.h/.cpp` | Particle fluid (Phase 9d): the pool and grid buffers made at the scene commit, the position-based fluid solver's compute passes, the statistics readback (counts, the momentum given to bodies, the water columns floating bodies read), and the screen-space surface (particle depth, thickness, smoothing, scene copy, the surface and spray). See "Fluid". |
+| `ProbeDesc.h` | Light probes (Phase 10a): what a scene asks for (`LightProbeVolumeDesc`, `ReflectionProbeDesc`) and the run-time control Lua changes (`ProbeControl`); plain data shared with the scene format, the session and Lua. |
+| `ProbeGrid.h/.cpp` | Light probe math (pure, unit tested; mirrored in `shaders/include/probe_common.slang`): grid placement and indexing, the atlas layout, octahedral texels and their borders, ray directions, the update schedule, reflection probe influence, box projection and blend order. |
+| `ProbeLighting.h/.cpp` | Light probes (Phase 10a): the irradiance volume (atlas, ray buffer, round-robin updates, relocation and classification), the reflection probes (cube array, captures spread over frames, prefiltering), the quarter-resolution gather, the debug spheres, the uniforms every lit pass binds. See "Light probes". |
+| `RayTracedScene.h/.cpp` | The scene as rays see it (Phase 10a): per-model bottom-level structures, the combined vertex and index buffers, geometry, instance and material records, the 128x128 albedo layer per material, the top-level structure rebuilt every frame from the static instances. See "Ray tracing scene". |
+| `RendererProbes.cpp` | The renderer's side of the light probes: the committed models as the ray tracing scene sees them, this frame's probe inputs. |
 | `Impostor.h/.cpp` | Octahedral impostor view mapping (pure math, unit tested; mirrored in `shaders/include/impostor_common.slang`). |
 | `OceanRenderer.h/.cpp` | Ocean (Phase 9b): GPU wave simulation (FFT or Gerstner, foam, mips), camera-centred CDLOD selection and culling, the refraction source copy, the surface draw and the underwater tint. See "Ocean". |
 | `Skinning.h` | GPU skinning helpers: a model's skinned vertex range and palette size, the per-frame "may this instance be skinned" check, buffer sizes (header-only, unit tested). The pass itself is in `RendererDraws.cpp`. |
@@ -58,6 +65,7 @@ with a screen-space surface (see "Fluid"). Build wiring is in
 | `shaders/clouds_*.slang`, `include/clouds_common.slang`, `include/cloud_shadow.slang` | Clouds (Phase 9c): noise generation (`clouds_noise`), shadow map, march, temporal pass; the layer's data, geometry, density and lighting shared with the IBL capture; the cloud shadow lookup of the lit shaders. |
 | `shaders/fluid_*.slang`, `include/fluid_common.slang`, `include/fluid_draw.slang` | Fluid (Phase 9d): solver (`fluid_simulate`), sphere/capsule splats (`fluid_splat`), depth smoothing (`fluid_smooth`), scene copies (`fluid_copy`), surface and spray (`fluid_composite`); the shared layout, kernels and collision shapes. |
 | `shaders/include/ssao_common.slang` | SSAO parameter block and view-space reconstruction. |
+| `shaders/probe_*.slang`, `include/probe_common.slang`, `include/probe_reflections.slang` | Light probes (Phase 10a): ray tracing of probe rays and reflection captures (`probe_trace`: inline ray queries, alpha-tested candidates, hit shading), blending, relocation, classification and the atlas clear (`probe_blend`), the per-material albedo layers (`probe_materials`), the quarter-resolution gather (`probe_gather`), the debug spheres (`probe_debug`); the shared layout, octahedral mapping, DDGI sampling with Chebyshev visibility, and the reflection probe blend of the lit passes. |
 
 ## The frame
 
@@ -120,7 +128,11 @@ shadow map" after the shadows, "Clouds (march)" and "Clouds (temporal)" after th
 "clouds"); see "Volumetric clouds". With vegetation (Phase 9c):
 "Vegetation culling" before the shadows (group "vegetation cull"); its draws are in the shadow
 cascades, the depth prepass (phase 1) and the forward pass, charged to those groups; see
-"Vegetation". With a fluid (Phase 9d): "Fluid simulation" before the shadows (group "fluid sim"),
+"Vegetation". With light probes (Phase 10a): "Light probes" before the shadows (the top-level
+structure, the probe rays and blend, a step of a reflection capture; groups "probe rays", "probe
+blend", "probe capture"), "Light probe gather" after the SSAO linear depth (group "probe
+gather"; the linear depth pass then runs even with SSAO off), "Light probe spheres" after SSR
+(debug); see "Light probes". With a fluid (Phase 9d): "Fluid simulation" before the shadows (group "fluid sim"),
 and "Fluid depth", "Fluid thickness", "Fluid smoothing (x / y)", "Fluid scene copy" and "Fluid"
 after the ocean, before SSR (group "fluid"); see "Fluid".
 
@@ -537,6 +549,34 @@ is not ordered after counter writes.) Vulkan: a timestamp query pool per frame s
 frame fence, `timestampPeriod` for ns. The overlay shows the groups; the log prints
 per-second averages at debug level (`--log-level debug`).
 
+**Ray tracing (Phase 10a).** Inline ray queries in compute shaders (Slang `RayQuery`: Metal
+`intersection_query`, Vulkan `VK_KHR_ray_query`); no ray tracing pipelines or shader binding
+tables, so the RHI only adds acceleration structures. `Device::supports_ray_tracing()` (Metal
+`supportsRaytracing`: every Apple silicon GPU, hardware-accelerated from M3);
+`create_bottom_level(BottomLevelDesc)` sizes and allocates a structure (and its build scratch)
+for triangle geometries (positions as three floats at the start of each vertex, 32-bit indices,
+an opaque flag per geometry; buffers with `BufferUsage::AccelerationStructureInput`);
+`create_top_level(TopLevelDesc)` for up to `max_instances` instances of a fixed list of
+bottom-level structures, with its own instance memory (one region per frame in flight) and
+scratch, so `CommandList::build_top_level(tlas, span<RayTracingInstance>)` every frame allocates
+nothing; `build_bottom_level(blas)` records a build (outside passes; the scratch is released once
+recorded); `set_acceleration_structure(slot, tlas)` binds it in a compute pass at a storage-buffer
+slot (Slang `RaytracingAccelerationStructure` at `register(tN, space1)`: Metal
+`setAccelerationStructure:atBufferIndex:` plus `useResources:` of its bottom-level structures,
+Vulkan a push descriptor of type `ACCELERATION_STRUCTURE_KHR` at binding 64 + N).
+`RayTracingInstance` is a row-major 3x4 transform (Vulkan's `VkTransformMatrixKHR`; Metal's
+column-major packed matrix is converted by the backend), a 24-bit user id
+(`CommittedInstanceID`), an 8-bit mask and the bottom-level index. Metal uses
+`MTLAccelerationStructureUserIDInstanceDescriptor` and disables triangle culling per instance;
+alpha-tested geometry is non-opaque with `allowDuplicateIntersectionFunctionInvocation = NO`.
+Front faces are not used (the shaders compare the triangle's normal with the ray), so the
+winding conventions of the two APIs do not matter. Vulkan mapping: `VK_KHR_acceleration_structure`
+(`vkGetAccelerationStructureBuildSizesKHR`, a buffer per structure, device addresses for the
+build inputs) and a barrier `ACCELERATION_STRUCTURE_WRITE -> READ` after each build.
+`TextureType::TextureCubeArray` (reflection probes) maps to `MTLTextureTypeCubeArray` and
+`VK_IMAGE_VIEW_TYPE_CUBE_ARRAY`. `copy_buffer` also copies GPU to GPU (`BufferUsage::CopySrc`).
+`kMaxTimedPasses` is 32.
+
 **Coordinate conventions.** Right-handed world, +Y up. Clip space +Y up, depth 0..1
 (`GLM_FORCE_DEPTH_ZERO_TO_ONE`). The Vulkan backend must flip Y with a negative viewport height
 (core since 1.1) so the same matrices and the counter-clockwise front face work on both APIs.
@@ -591,7 +631,10 @@ BRDF LUT). Perceptual roughness is clamped to 0.045. Lights, all in one linear H
   extension's range window and cone falloff. Looped per pixel; clustered forward shading
   (plan §3.3) replaces the fixed list when scenes have many lights.
 - **IBL**: split-sum. Diffuse from the irradiance cube, specular from the prefiltered cube at
-  mip `roughness * (mips - 1)` times `(F0 * A + B)` from the LUT.
+  mip `roughness * (mips - 1)` times `(F0 * A + B)` from the LUT. With light probes (Phase 10a)
+  the diffuse irradiance comes from the probe volume where it covers the point and the specular
+  from the local reflection probes, then the sky (`indirectLight()` in `pbr_lighting.slang`; see
+  "Light probes").
 
 Units: the environment map's radiance defines the scale (Poly Haven HDRIs are relative). The
 sun extracted from it is in the same units, so sun and sky stay balanced. glTF punctual
@@ -845,6 +888,10 @@ Phase 6a: `ENGINE_SSR=0|1`, `ENGINE_SSR_MAX_ROUGHNESS=x`, `ENGINE_FOG=0|1`,
 Phase 9c: `ENGINE_VEGETATION=0|1` (model layers and impostors), `ENGINE_GRASS=0|1`,
 `ENGINE_IMPOSTORS=0|1` (off: meshes all the way out); also the overlay's "Vegetation", "Grass" and
 "Impostors" checkboxes. Phase 9d: `ENGINE_FLUID_SIM=0`, `ENGINE_FLUID_DRAW=0` (see "Fluid").
+Phase 10a: `ENGINE_LIGHT_PROBES=0|1` (the volume), `ENGINE_REFLECTION_PROBES=0|1`,
+`ENGINE_PROBE_SPHERES=0|1|2` (debug spheres by irradiance, distance or state),
+`ENGINE_PROBE_BUDGET=x` (update budget scale, 0..4), `ENGINE_PROBE_RECAPTURE=1` (capture the
+reflection probes continuously, for measurements); see "Light probes".
 
 ## Reference measurements (Phase 3a)
 
@@ -1739,6 +1786,171 @@ Machine noise is about +-0.15 ms (the no-fluid scene read 6.3-7.5 ms across runs
 
 The whole change costs +0.2 ms in the example (the larger depth splats cover more pixels; the
 column accumulation and copy are in the noise). The smoothing filter and its range are unchanged.
+
+## Light probes (Phase 10a)
+
+`ProbeLighting.h/.cpp`, `RayTracedScene.h/.cpp`, `ProbeGrid.h/.cpp`, `RendererProbes.cpp`,
+`shaders/probe_*.slang`, `include/probe_common.slang`, `include/probe_reflections.slang`. Scene
+components `light_probes` and `reflection_probe` (`docs/scene-format.md`), Lua `light_probes.*`
+and `reflection_probe.*` (`engine/scripting/README.md`). Before 10a only the sky's IBL lit
+indirectly: a gallery under a roof got the whole sky's light (minus SSAO), a corridor no bounce.
+
+**Why hardware ray tracing.** The M3 Pro traces in hardware and Slang emits Metal
+`intersection_query` code from `RayQuery`, so the RHI only needed acceleration structures and one
+binding call (see "Ray tracing" under "RHI design"; Vulkan maps 1:1 to `VK_KHR_ray_query`). A
+software path (SDF or voxels) would have needed a voxelizer, leaks through thin walls and a second
+representation of the scene to keep in sync; it remains an option for GPUs without ray tracing,
+where the probes are simply off (the lit passes keep the sky's light; logged).
+
+### Ray tracing scene
+
+- **Bottom level, per model**: the unskinned level-0 draw items as geometries (alpha-tested
+  materials non-opaque), from the model's own vertex and index buffers (stride 48), built on the
+  background queue during the upload, after the model's copies (`advance_scene_upload`); the
+  commit waits for the queue as for every upload. Sponza: 103 geometries, 262k triangles.
+- **Per committed scene** (`RayTracedScene::commit`): every model's vertices and indices copied
+  into two combined buffers (GPU to GPU, the first frame; rays read normals and texture
+  coordinates there), one record per geometry (first index, first vertex, material, flags) and per
+  material (emissive, alpha cutoff, metallic), a 128x128 RGBA16F albedo layer per material (its
+  base color texture x factor at the matching mip, alpha kept for the alpha test, then mips;
+  emissive and metallic are the mean of their textures x factors). 42 MB for Sponza (the
+  structures 21 MB).
+- **Top level, every frame**: the static instances of whole models (`RenderMeshInstance::
+  static_geometry`: no dynamic or kinematic body, character or animator on the entity or its
+  parents; `mesh_renderer.mesh` instances are not traced) with their transforms, and per instance
+  the rows of its normal matrix (Upload ring). Rebuilding it every frame (a few hundred
+  instances, tens of microseconds) means a scripted mover is seen at once.
+- **Hits**: closest hit with the candidates of alpha-tested geometry accepted by their albedo
+  layer's alpha (so leaves and chains let light through where their texture is transparent),
+  geometric normal from the triangle (no reliance on winding conventions), back faces of one-sided
+  surfaces reported as "inside geometry". Shading: albedo x (sun x N.L x shadow ray + punctual
+  lights x shadow rays + the volume's irradiance at the hit x `bounce`) + emissive; the sky (the
+  lighting environment's cube) where nothing is hit. Degenerate triangles and normals fall back so
+  no NaN reaches the probes (it would spread through the bounces).
+
+### Irradiance volume (DDGI)
+
+Majercik et al. 2019 ("Dynamic Diffuse Global Illumination with Ray-Traced Irradiance Fields") and
+2021 (relocation, classification):
+
+- **Grid**: `light_probes.size` around the entity (zero = the static instances' bounds, at the
+  first frame) at `spacing`, at most `max_probes` (the spacing grows to fit). Sponza example:
+  20 x 11 x 10 = 2200 probes at 1.15 m.
+- **Atlas**: one RGBA16F texture: per probe 6x6 irradiance texels (+1 border: 8x8) and 14x14
+  distance-moment texels (mean, mean squared; +1 border: 16x16), octahedral (`ProbeGrid.h`), and
+  one data texel (relocation offset, state). Sponza: 928 x 915, 6.5 MB.
+- **Update** (graph pass "Light probes", before the shadows): a round-robin range of probes every
+  frame (automatic budget: 32k rays, i.e. 256 probes at 128 rays: a sweep of Sponza every 9 frames;
+  `probes_per_frame`, Lua `set_update_rate` and the overlay scale it). `traceProbes`: one thread per
+  ray, spherical Fibonacci directions under a random rotation per frame; results (radiance,
+  distance, negative for back faces) in a storage buffer. `blendProbes`: one 256-thread group per
+  probe loads its rays into group memory; 196 threads update the distance moments (cos^50 lobe,
+  distances clamped to 1.5 x the spacing's length), 36 the irradiance (cosine-weighted mean
+  radiance = E / pi, the sky irradiance cube's units; back faces left out), each blended with the
+  previous value by `hysteresis` (0.95; at most 0.5 for the first four sweeps so a scene lights up
+  in a fraction of a second; lowered by 0.25 where a value changes by more than half; none on a
+  probe's first update or after `light_probes.update()`), and written with its octahedral border
+  copies (no separate border pass); one thread relocates the probe (out through the closest back
+  face when more than 25% of its rays hit back faces, away from a front face closer than a quarter
+  of the spacing; within 45% of the cell) and classifies it (inactive while more than 25% of rays
+  hit back faces). Multi-bounce: hits sample last update's probes.
+- **Sampling** (`sampleProbeIrradiance`): the 8 probes around the point, each weighted by
+  trilinear x a smooth backface term x Chebyshev visibility from its distance moments (crushed
+  below 0.2), a surface bias of (0.2 N + 0.8 V) x 0.75 x min spacing x `bias`; inactive and
+  never-updated probes skipped. The volume's weight is 1 inside the probes' extent and fades to 0
+  half a spacing outside it (surfaces on the outer walls and floor keep the probes' light).
+- **Gather** (graph pass "Light probe gather", after the SSAO linear depth): the probes'
+  irradiance at a quarter of the internal resolution (every other texel of the SSAO's half
+  resolution depth; normals from depth), premultiplied by the volume's weight; the lit passes
+  upsample it depth-aware like the SSAO (4 texels). Sampling 8 probes in the forward shader itself
+  cost 3.0 ms at 1440p (occupancy of an already large shader); at half resolution in compute
+  0.8 ms; at quarter resolution 0.25 ms. The irradiance is smooth (probes 1-2 m apart) and SSAO
+  adds the small-scale detail.
+- **Lit passes**: `indirectLight()` in `pbr_lighting.slang` (models, terrain, model vegetation):
+  diffuse irradiance = sky x (1 - w) + gathered (w = the volume's weight), times the existing
+  SSAO / material AO multi-bounce term. Grass, impostors, ocean and fluid keep the sky's light
+  (outdoor). Outdoor scenes without probes are unchanged (screenshots of the vegetation, terrain
+  and ocean examples before and after: mean difference 0.01-0.04 levels of 255, isolated pixels,
+  the run-to-run noise of those scenes).
+
+### Reflection probes
+
+Up to 8 per scene (`kMaxReflectionProbes`), in one RGBA16F cube array (128 x 128, 6 mips: 1 MB
+each), in blend order (higher `priority`, then the smaller box). **Capture** by ray tracing from
+the probe's position with the same hit shading (textured albedo at full resolution; the sky
+where nothing is hit) into a 128 x 128 capture cube, mips generated, then GGX-prefiltered into the
+probe's cube with the IBL's prefilter pipeline (filtered importance sampling, 64 samples; mip m =
+roughness m / 5, the same mapping as the sky). One probe at a time, spread over 5 frames (3 x 2
+faces, then mips 0-1, then 2-5). Captures run when the scene starts (after 3 volume sweeps, so
+they see the bounced light), when the sun moves by more than 2 degrees or changes by more than
+10%, and on `reflection_probe.update()`. **Use** (`blendReflectionProbes`): for each probe in blend
+order, its box influence (fading over `fade` metres inside the faces) times what earlier probes
+left; box projection of the reflection vector (faded toward the plain vector with roughness); the
+sky gets the rest. The SSR composite computes the same environment, so screen-space reflections
+replace exactly what the forward pass added (SSR first, then local probes, then the sky).
+
+### Debug
+
+Overlay "Rendering" window, "Light probes (Phase 10a)": the volume and the reflection probes on or
+off, "Show probes" (spheres at the probes' relocated positions colored by irradiance, mean
+distance or state: green active, red inactive, yellow not yet updated), the update budget, a
+continuous recapture. Debug views 12 "Probe irradiance" (the indirect diffuse irradiance), 13
+"Probe visibility", 14 "Specular environment" (local probes and sky), 15 "Probe coverage" (red
+local reflection probes, green the volume). `ENGINE_PROBE_SPHERES`, `ENGINE_DEBUG_VIEW` and the
+other overrides under "Development overrides".
+
+### Frame-loop guarantees and hitches
+
+Everything is created at the scene commit (an automatic volume at the first frame); per frame
+only uniform data, the instance records and command recording. Found while measuring: the first
+frame of a scene with probes took 92 ms (137 ms of GPU) on a cold shader cache: Metal finishes
+the ray query kernels at their first dispatch, and the renderer's warm-up frames ran the previous
+frame graph (without the probe passes). Fixed twice: `warm_up()` now rebuilds the graph for the
+committed scene first, and `ProbeLighting::init` runs every probe pass once on a one-triangle
+scene (16 ms at init with a warm cache), so an asynchronous switch to a probe scene does not pay
+it either. Measured afterwards at 60 Hz: worst frame interval 16.98 ms from the first frame.
+
+### Measurements (2026-12-03)
+
+examples/sponza (Sponza, 4 reflection probes, 2200 probes), Release, 2560x1440 native TAA,
+headless, 900 frames, medians of the per-second averages after the first 3 s; "cost" = GPU busy
+time per frame (`Device::last_gpu_frame_busy_ms`), the pass times are the exclusive pass timers
+(they overlap; the probe passes run concurrently with the culling and shadow passes). Runs
+interleaved, off / on x 3:
+
+| Configuration | Cost per frame | probe rays | probe blend | probe gather | forward | SSR group | shadows |
+|---|---|---|---|---|---|---|---|
+| Probes off (`ENGINE_LIGHT_PROBES=0 ENGINE_REFLECTION_PROBES=0`) | 9.75-9.81 | - | - | - | 1.98 | 2.51 | 3.42 |
+| Probes on (default) | 11.09-11.18 | 0.58 | 0.23 | 0.26 | 2.67 | 3.00 | 3.10 |
+| On, reflection probes recaptured every frame | 10.99 | 0.58 | 0.23 | 0.26 | 2.50 | 2.99 | 2.38 |
+
+- **Total**: +1.36 ms per frame (busy time; run-to-run spread +-0.1 ms, machine thermals +-0.3).
+  The probe update itself (TLAS build, 32k rays with shadow rays and multi-bounce sampling, blend)
+  is 0.81 ms of pass time, the gather 0.26 ms, sampling in the lit passes ~0.7 ms in the forward
+  pass and ~0.5 ms in the SSR composite (the reflection probes' box tests and cube reads; with the
+  volume alone the forward pass grew 0.17 ms, with the reflection probes alone 0.33 ms).
+- **Budget**: 48k rays a frame cost 0.72 + 0.36 ms (rays, blend); 32k (the default) 0.58 + 0.23 ms.
+- **Reflection capture**: 0.74-0.92 ms in a capture frame (each of the 5 steps of a probe; 20
+  frames for Sponza's 4 probes at load), +0.3 ms per frame of busy time while capturing
+  continuously. Captures happen at load, on request and when the sun moves.
+- **At 60 Hz** (`ENGINE_HEADLESS_HZ=60`, closer to a window: the GPU clocks down): frame interval
+  16.67 ms steady (worst 16.98 ms after the warm-up fix), GPU time per frame 12.9-14.1 ms with
+  probes against 13.3-14.1 ms without (inside the clock governor's noise: the probe passes overlap
+  the rest of the frame at the lower clock); probe rays 0.26, blend 0.14, gather 0.30-0.36,
+  forward 3.0-3.5 ms (2.7-2.8 without).
+- Not measured: on-screen pacing in a window (to confirm in a play session), the collector with
+  its moving bottles, scene switches to and from probe scenes in a window.
+
+### Not done (10a)
+
+Terrain and vegetation in the ray tracing scene (they receive the probes' light but do not shade
+or bounce it); `mesh_renderer.mesh` instances in it; several probe volumes per scene (one, the
+first); probe-lit grass, impostors, particles, ocean and fluid; probe scrolling around the camera
+for very large open worlds; probe update prioritisation near the camera (round robin); automatic
+exposure (scenes with probes are darker indoors, as they should be, and want +0.5-1 EV:
+`examples/sponza`, collector and animation went from 1.5 to 2.5); baked lightmaps (Phase 10b: a
+static object's lightmap would replace `indirectLight()`'s diffuse term where it has one; the
+probes keep lighting dynamic objects through the same gather).
 
 ## Reference measurements (Phase 6a)
 

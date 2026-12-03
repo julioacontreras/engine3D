@@ -131,6 +131,10 @@ void GameSession::start_scripts() {
     read_scene_wind();
     read_scene_weather();
     ctx.weather = has_weather_ ? &weather_ : nullptr;
+    read_scene_probes();
+    ctx.probe_control = &probe_control_;
+    ctx.light_probe_volume = has_light_probes_;
+    ctx.reflection_probes = reflection_probe_entities_;
     ctx.wind = &wind_;
     ctx.wind_phase = &wind_phase_;
     ctx.ocean = has_ocean_ ? &ocean_ : nullptr;
@@ -322,6 +326,54 @@ void GameSession::read_scene_weather() {
     }
     has_clouds_ = has_clouds_ || has_weather_;
     if (has_weather_) update_weather(0.0);  // the starting wind
+}
+
+namespace {
+
+// World matrix of an entity from its local transforms (also for a scene that has not updated
+// its world matrices yet: a pending scene).
+glm::mat4 world_matrix(const Scene& scene, entt::entity e) {
+    glm::mat4 world(1.0f);
+    for (entt::entity x = e; x != entt::null; x = scene.parent(x)) {
+        world = scene.registry().get<const Transform>(x).local_matrix() * world;
+    }
+    return world;
+}
+
+// Reflection probes in the order the renderer gets them (file order), at most the renderer's cap.
+std::vector<entt::entity> reflection_probes_of(const Scene& scene) {
+    std::vector<std::pair<std::uint64_t, entt::entity>> found;
+    for (auto [e, rp, id] : scene.registry().view<const ReflectionProbe, const EntityId>().each()) {
+        (void)rp;
+        found.emplace_back(id.order, e);
+    }
+    std::sort(found.begin(), found.end());
+    std::vector<entt::entity> out;
+    for (const auto& [order, e] : found) {
+        if (out.size() >= probes::kMaxReflectionProbes) break;
+        out.push_back(e);
+    }
+    return out;
+}
+
+// A mesh that does not move by itself: no dynamic or kinematic body, character or animator on
+// it or its parents (light probes trace rays against these).
+bool static_geometry(const Scene& scene, entt::entity e) {
+    const auto& reg = scene.registry();
+    if (reg.all_of<Animator>(e) || reg.all_of<BoneAttachment>(e)) return false;
+    for (entt::entity x = e; x != entt::null; x = scene.parent(x)) {
+        if (const RigidBody* rb = reg.try_get<RigidBody>(x); rb != nullptr && rb->type != RigidBodyType::Static) return false;
+        if (reg.all_of<CharacterController>(x)) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+void GameSession::read_scene_probes() {
+    probe_control_ = probes::ProbeControl{};
+    has_light_probes_ = !scene_->registry().view<const LightProbes>().empty();
+    reflection_probe_entities_ = reflection_probes_of(*scene_);
 }
 
 void GameSession::update_weather(double dt) {
@@ -965,6 +1017,7 @@ void GameSession::build_render_world(RenderWorld& out) const {
         r.previous_world = t.previous_world();
         r.entity = static_cast<std::uint32_t>(entt::to_integral(e));
         r.casts_shadows = m.casts_shadows;
+        r.static_geometry = static_geometry(*scene_, e);
     }
     for (auto [e, l, t] : reg.view<const Light, const Transform>().each()) {
         (void)e;
@@ -1074,6 +1127,7 @@ void GameSession::build_render_world(RenderWorld& out) const {
     out.wind = wind::wind_at(wind_, wind_phase_, out.has_camera ? glm::vec3(out.camera.world[3]) : glm::vec3(0.0f));
     out.wind_field.desc = wind_;
     out.wind_field.phase = wind_phase_;
+    out.probe_control = probe_control_;
     out.overlay_text = overlay_text_;
     out.physics_debug_view = physics_debug_view_;
     out.debug_lines = physics_debug_lines_.lines;
@@ -1196,6 +1250,22 @@ SceneRenderAssets GameSession::render_assets() const {
         (void)e;
         a.cloud_quality = c.desc.quality;
         break;
+    }
+    // Light probes (Phase 10a): the first volume in file order, the reflection probes.
+    {
+        std::uint64_t first_volume = ~0ull;
+        for (auto [e, lp, id] : scene.registry().view<const LightProbes, const EntityId>().each()) {
+            if (id.order >= first_volume) continue;
+            first_volume = id.order;
+            a.probes.volume = true;
+            a.probes.desc = lp.desc;
+            a.probes.center = glm::vec3(world_matrix(scene, e)[3]);
+        }
+        for (entt::entity e : reflection_probes_of(scene)) {
+            RenderReflectionProbe& r = a.probes.reflection_probes.emplace_back();
+            r.desc = scene.registry().get<const ReflectionProbe>(e).desc;
+            r.position = glm::vec3(world_matrix(scene, e)[3]);
+        }
     }
     // The first enabled directional light (file order): the procedural sky's first lighting.
     std::uint64_t first = ~0ull;

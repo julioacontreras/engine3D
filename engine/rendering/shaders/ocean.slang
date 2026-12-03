@@ -28,6 +28,7 @@
 
 #include "include/common.slang"
 #include "include/fog_apply.slang"
+#define NO_PROBE_LIGHTING  // t13 is the previous displacement here; the open sea keeps the sky's light
 #include "include/pbr_lighting.slang"
 #include "include/ocean_common.slang"
 
