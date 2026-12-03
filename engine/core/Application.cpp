@@ -95,7 +95,15 @@ bool Application::init(const ApplicationConfig& config) {
     }
     if (headless()) {
         frame_period_ns_ = 0;
-        ENGINE_LOG_INFO("Frame limiter off: headless frames run as fast as the GPU allows (3 frames in flight)");
+        // Development override: pace headless frames like a display would (the GPU idles
+        // between frames, as in a window at 60 Hz), to measure GPU time at that cadence.
+        if (const char* hz = std::getenv("ENGINE_HEADLESS_HZ"); hz != nullptr && std::atof(hz) > 0.0) {
+            frame_period_ns_ = static_cast<std::int64_t>(1e9 / std::atof(hz));
+            ENGINE_LOG_INFO("ENGINE_HEADLESS_HZ={} (development override): headless frames paced at {:.3f} ms", hz,
+                            ns_to_ms(frame_period_ns_));
+        } else {
+            ENGINE_LOG_INFO("Frame limiter off: headless frames run as fast as the GPU allows (3 frames in flight)");
+        }
     } else if (renderer_ && renderer_->paces_frames()) {
         frame_period_ns_ = 0;
         ENGINE_LOG_INFO("Frame limiter off: presentation is paced by the display (vsync)");
