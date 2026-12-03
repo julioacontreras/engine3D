@@ -248,6 +248,6 @@ TEST_CASE("FrameTimer: frames that run ahead of the display count as one cadence
         fast.tick(t);
         if (fast.delta_ns() == period) ++snapped;
     }
-    REQUIRE(snapped <= 6);  // 8.7 ms ahead each: 5 fit in 3 periods
+    REQUIRE(snapped <= 8);  // 8.7 ms ahead each: 7 fit in 4 periods
     REQUIRE(fast.delta_ns() == ms(8));
 }

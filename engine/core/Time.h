@@ -72,7 +72,7 @@ public:
     // kMaxAheadFrames cadences). The next long frame (the loop waiting for the queue to
     // drain) gives it back, but never reports less than one cadence; what is left is
     // forgiven, since it is latency (frames queued ahead), not displayed time.
-    static constexpr std::int64_t kMaxAheadFrames = 3;
+    static constexpr std::int64_t kMaxAheadFrames = 4;  // the drawables queued plus the one being recorded
     void set_cadence_ns(std::int64_t ns) { cadence_ns_ = ns > 0 ? ns : 0; }
     std::int64_t cadence_ns() const { return cadence_ns_; }
 
