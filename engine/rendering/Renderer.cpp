@@ -333,6 +333,13 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
         of.ssr_normal = ScreenSpaceReflections::kNormalFormat;
         of.ssr_reflection = ScreenSpaceReflections::kReflectionFormat;
         if (!ocean_.init(*device_, pipelines_, of)) return false;
+        FluidRenderer::Formats ff;
+        ff.hdr = hdr_format_;
+        ff.motion = motion_format_;
+        ff.depth = depth_format_;
+        ff.ssr_normal = ScreenSpaceReflections::kNormalFormat;
+        ff.ssr_reflection = ScreenSpaceReflections::kReflectionFormat;
+        if (!fluid_.init(*device_, pipelines_, ff)) return false;
     }
     {
         // Particles (README "Particles"): pool, pipelines and built-in textures, all at init.
@@ -424,6 +431,7 @@ void Renderer::shutdown() {
     terrain_.shutdown(*device_);
     vegetation_.shutdown(*device_);
     ocean_.shutdown(*device_);
+    fluid_.shutdown(*device_);
     particles_.shutdown(*device_);
     occlusion_entry_ring_.shutdown(*device_);
     ibl_.destroy(*device_);
@@ -1476,6 +1484,8 @@ void Renderer::commit_scene_upload() {
                             "\"atmosphere\" and are not drawn");
         }
     }
+    // The particle fluid (README "Fluid"): its pool for this scene (part of the graph from now on).
+    fluid_.commit(assets.fluid);
     hdri_sky_luminance_ = image_sky_luminance_;
     if (atmosphere_mode_) {
         apply_atmosphere_lighting(initial_sun_direction(assets.environment));
@@ -1827,6 +1837,7 @@ void Renderer::calibrate_scene(const RenderWorld& world) {
 
 void Renderer::apply_world(const RenderWorld& world, const Input& input, float dt) {
     ocean_.set(world.ocean);
+    fluid_.set(world.fluid);
     frame_dt_ = std::max(dt, 0.0f);
     world_clouds_ = world.clouds;
     weather_ = world.weather;
@@ -1928,13 +1939,15 @@ void Renderer::update_pass_timings() {
         ms[kTimingSsr],                 sum(ms[kTimingCull1], ms[kTimingCull2]), ms[kTimingContact],
         ms[kTimingParticleSim],         ms[kTimingParticleDraw], ms[kTimingSkinning], ms[kTimingTerrainCull],
         ms[kTimingOceanSim],            ms[kTimingOcean], ms[kTimingVegetationCull],
-        sum(sum(ms[kTimingClouds], ms[kTimingCloudShadow]), ms[kTimingCloudTemporal])};
+        sum(sum(ms[kTimingClouds], ms[kTimingCloudShadow]), ms[kTimingCloudTemporal]), ms[kTimingFluidSim],
+        ms[kTimingFluid]};
     const char* resolve = aa_mode_ == AaMode::Taa ? "TAA" : aa_mode_ == AaMode::Upscaler ? "upscale" : "resolve";
     const std::array<const char*, kPassGroups> names = {"shadows", "depth",       "SSAO", "forward",
                                                         resolve,   "bloom",       "output", "volumetrics",
                                                         "SSR",     "culling",     "contact",
                                                         "particle sim", "particles", "skinning", "terrain cull",
-                                                        "ocean sim", "ocean", "vegetation cull", "clouds"};
+                                                        "ocean sim", "ocean", "vegetation cull", "clouds",
+                                                        "fluid sim", "fluid"};
     // The overlay shows a moving average (single frames vary with the GPU's clock). A
     // negative value means the pass was not measured: Metal samples stage boundaries, so a
     // render pass without draws (an empty scene's depth prepass, empty shadow cascades)
@@ -1970,13 +1983,14 @@ GpuTimeSummary Renderer::take_gpu_summary() {
         ENGINE_LOG_DEBUG("GPU passes (avg of {} frames): shadows {:.2f}, depth {:.2f}, SSAO {:.2f}, forward {:.2f}, "
                          "{} {:.2f}, bloom {:.2f}, output {:.2f}, volumetrics {:.2f}, SSR {:.2f}, culling {:.2f}, "
                          "contact {:.2f}, particle sim {:.2f}, particles {:.2f}, skinning {:.3f}, terrain cull {:.3f}, "
-                         "ocean sim {:.3f}, ocean {:.2f}, vegetation cull {:.3f}, clouds {:.3f} ms",
+                         "ocean sim {:.3f}, ocean {:.2f}, vegetation cull {:.3f}, clouds {:.3f}, fluid sim {:.3f}, "
+                         "fluid {:.3f} ms",
                          pass_frames_, pass_sum_ms_[0] / n, pass_sum_ms_[1] / n, pass_sum_ms_[2] / n,
                          pass_sum_ms_[3] / n, overlay_info_.pass_names[4], pass_sum_ms_[4] / n, pass_sum_ms_[5] / n,
                          pass_sum_ms_[6] / n, pass_sum_ms_[7] / n, pass_sum_ms_[8] / n, pass_sum_ms_[9] / n,
                          pass_sum_ms_[10] / n, pass_sum_ms_[11] / n, pass_sum_ms_[12] / n, pass_sum_ms_[13] / n,
                          pass_sum_ms_[14] / n, pass_sum_ms_[15] / n, pass_sum_ms_[16] / n, pass_sum_ms_[17] / n,
-                         pass_sum_ms_[18] / n);
+                         pass_sum_ms_[18] / n, pass_sum_ms_[19] / n, pass_sum_ms_[20] / n);
         ENGINE_LOG_DEBUG("Draws (last frame, culling {}): main {} draws / {} instances / {} triangles, shadows {} draws "
                          "/ {} instances, {} cull objects",
                          overlay_info_.culling, overlay_info_.draws, overlay_info_.instances, overlay_info_.triangles,
@@ -1997,6 +2011,13 @@ GpuTimeSummary Renderer::take_gpu_summary() {
                          "{} blades drawn (before thinning); {:.1f} MB",
                          vegetation_.instance_count(), vs.meshes, vs.impostors, vs.shadow_casters, vs.grass_tiles,
                          vs.grass_blades, static_cast<double>(vegetation_.gpu_bytes()) / (1024.0 * 1024.0));
+    }
+    if (fluid_.active()) {
+        const FluidRenderer::Stats& st = fluid_.stats();
+        ENGINE_LOG_DEBUG("Fluid: {} particles ({} spray, {} dropped) of {}; {} collision shapes; {} simulation passes; "
+                         "{:.1f} MB",
+                         st.count, st.spray, st.dropped, fluid_.capacity(), st.shapes, st.passes,
+                         static_cast<double>(fluid_.gpu_bytes()) / (1024.0 * 1024.0));
     }
     if (ocean_.active()) {
         ENGINE_LOG_DEBUG("Ocean: {} LOD nodes selected, {} drawn ({} triangles); {:.1f} MB of ocean GPU memory",
@@ -2188,6 +2209,19 @@ void Renderer::update_frame_data(float aspect) {
         oi.refraction_width = std::max(render_width_ / 2, 1u);
         oi.refraction_height = std::max(render_height_ / 2, 1u);
         ocean_.prepare(uniforms_, oi);
+    }
+    {
+        // Fluid (README "Fluid"): statistics readback, this frame's input, screen rectangle.
+        FluidRenderer::FrameInputs fi;
+        fi.frame_index = warming_up_ ? 0u : device_->frame_index();
+        fi.view_proj = unjittered_view_proj;
+        fi.camera = view_.position;
+        fi.proj_y = unjittered_proj_[1][1];
+        fi.render_width = render_width_;
+        fi.render_height = render_height_;
+        fi.frame_dt = frame_dt_ > 0.0f ? frame_dt_ : 1.0f / 60.0f;
+        fi.simulate = !warming_up_;
+        fluid_.prepare(uniforms_, fi);
     }
     build_draw_lists();
     prepare_particles();

@@ -29,6 +29,7 @@
 #include "physics/DebugLines.h"  // plain data (no physics-library types)
 #include "rendering/ParticleEffect.h"  // plain data (effect descriptions)
 #include "simulation/CloudsDesc.h"      // plain data (cloud layer)
+#include "simulation/FluidController.h"  // plain data (fluid frame, feedback)
 #include "simulation/OceanDesc.h"       // plain data (ocean parameters)
 #include "simulation/TerrainDesc.h"     // plain data (terrain parameters)
 #include "simulation/VegetationDesc.h"  // plain data (vegetation layers)
@@ -153,12 +154,42 @@ struct RenderVegetation {
     float sea_level = 0.0f;
 };
 
+// The scene's particle fluid (Phase 9d; README "Fluid"): at most one per scene. The renderer
+// creates the particle pool and grid for it at the commit (sized by desc.max_particles and the
+// domain) and simulates and draws it every frame from RenderWorld::fluid.
+struct RenderFluidAsset {
+    bool enabled = false;
+    fluid::FluidDesc desc;
+    glm::vec3 origin{0.0f};  // world position of the fluid entity (the domain is desc.bounds_* from it)
+    // Ground under the domain (the terrain's heights), empty without a terrain.
+    std::shared_ptr<const fluid::GroundGrid> ground;
+};
+
+// The fluid this frame: the controller's queued work (FluidController::take_frame), the
+// physics bodies the water collides with, and where to write what the GPU counted.
+struct RenderFluid {
+    bool enabled = false;
+    std::uint64_t generation = 0;  // changes when another fluid starts: the pool restarts
+    // The running description (scripts change emitter rates and drains; the renderer reads
+    // drains, look and solver settings). Owned by the session; valid until the next frame.
+    const fluid::FluidDesc* desc = nullptr;
+    glm::vec3 origin{0.0f};
+    fluid::FluidFrame frame;
+    std::span<const fluid::CollisionShape> shapes;  // world space, <= fluid::kMaxShapes
+    // Where between the last two fixed steps this frame is drawn (0..1): particles are drawn
+    // between their previous and current positions, so 60 Hz steps look smooth at 120 Hz.
+    float alpha = 1.0f;
+    // The renderer writes its GPU counts here (read back a few frames late). Owned by the session.
+    fluid::FluidFeedback* feedback = nullptr;
+};
+
 struct SceneRenderAssets {
     std::vector<RenderModelAsset> models;  // each model once, however many entities use it
     RenderEnvironment environment;
     std::vector<RenderEffectAsset> effects;  // each effect once
     RenderTerrain terrain;
     RenderVegetation vegetation;
+    RenderFluidAsset fluid;
     // The scene has a cloud layer (a `clouds` or `weather` component; README "Volumetric
     // clouds"): the cloud passes are part of its frame graph from the commit, so turning the
     // clouds on and off during play (RenderWorld::clouds) never rebuilds the graph.
@@ -285,6 +316,8 @@ struct RenderWorld {
     // Clouds and weather (Phase 9c).
     RenderClouds clouds;
     RenderWeather weather;
+    // The particle fluid (Phase 9d); disabled when the scene has none.
+    RenderFluid fluid;
 
     void clear() {  // keeps capacity
         meshes.clear();
@@ -304,6 +337,7 @@ struct RenderWorld {
         ocean.camera_underwater = false;
         clouds.enabled = false;
         weather = {};
+        fluid = {};
     }
 };
 

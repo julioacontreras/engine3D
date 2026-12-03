@@ -10,7 +10,8 @@ reflections), Phase 6b (GPU-driven instanced draws with two-phase occlusion cull
 cascade cache, contact shadows), Phase 6c (GPU particles and visual effects, see "Particles"),
 Phase 8 GPU skinning (see "Skinning"), Phase 9a terrain (see "Terrain"), Phase 9b ocean (see
 "Ocean"), Phase 9c-1 vegetation, impostors and wind (see "Vegetation" and "Impostors"), Phase 9c-2
-volumetric clouds and weather (see "Volumetric clouds" and "Weather"). Build wiring is in
+volumetric clouds and weather (see "Volumetric clouds" and "Weather"), Phase 9d GPU particle fluid
+with a screen-space surface (see "Fluid"). Build wiring is in
 `engine/CMakeLists.txt`.
 
 ## Layout
@@ -28,6 +29,7 @@ volumetric clouds and weather (see "Volumetric clouds" and "Weather"). Build wir
 | `TerrainRenderer.h/.cpp` | Terrain (Phase 9a): GPU heights and normal map at scene upload (banded), CDLOD node selection, GPU node culling, the terrain's draws in the depth prepass, forward pass and shadow cascades, the generated material layers. See "Terrain". |
 | `VegetationRenderer.h/.cpp` | Vegetation (Phase 9c): the scattered model layers (instance buffer, GPU culling into per-level lists, LODs, the cross-fade to impostors, shadows), grass generated on visible tiles around the camera, and the impostor bake. See "Vegetation" and "Impostors". |
 | `CloudRenderer.h/.cpp` | Volumetric clouds (Phase 9c): noise textures generated at init, the cloud shadow map, the reduced-resolution march and its temporal accumulation, the data for the sky's IBL capture. See "Volumetric clouds". |
+| `FluidRenderer.h/.cpp` | Particle fluid (Phase 9d): the pool and grid buffers made at the scene commit, the position-based fluid solver's compute passes, the statistics readback (counts, the momentum given to bodies), and the screen-space surface (particle depth, thickness, smoothing, scene copy, the surface and spray). See "Fluid". |
 | `Impostor.h/.cpp` | Octahedral impostor view mapping (pure math, unit tested; mirrored in `shaders/include/impostor_common.slang`). |
 | `OceanRenderer.h/.cpp` | Ocean (Phase 9b): GPU wave simulation (FFT or Gerstner, foam, mips), camera-centred CDLOD selection and culling, the refraction source copy, the surface draw and the underwater tint. See "Ocean". |
 | `Skinning.h` | GPU skinning helpers: a model's skinned vertex range and palette size, the per-frame "may this instance be skinned" check, buffer sizes (header-only, unit tested). The pass itself is in `RendererDraws.cpp`. |
@@ -54,6 +56,7 @@ volumetric clouds and weather (see "Volumetric clouds" and "Weather"). Build wir
 | `shaders/ocean*.slang`, `shaders/include/ocean_*.slang` | Ocean: simulation (`ocean_simulate`: FFT rows, FFT columns + assembly + foam, Gerstner), surface and underwater draws (`ocean`), refraction source (`ocean_copy`), foam texture (`ocean_textures`); the GPU mirror of the CPU spectrum (`ocean_spectrum`) and the shared CDLOD vertex code (`ocean_common`). |
 | `shaders/vegetation*.slang`, `grass*.slang`, `impostor*.slang`, `include/vegetation_common.slang`, `include/impostor_*.slang`, `include/wind.slang`, `include/terrain_weights.slang` | Vegetation (Phase 9c): model layers (`vegetation`, `vegetation_shadow`), culling (`vegetation_cull`, `grass_cull`), grass (`grass`), impostors (`impostor`, `impostor_bake`); the wind field (mirror of `simulation/Wind.cpp`) and the terrain's layer weights shared by the terrain and the grass. |
 | `shaders/clouds_*.slang`, `include/clouds_common.slang`, `include/cloud_shadow.slang` | Clouds (Phase 9c): noise generation (`clouds_noise`), shadow map, march, temporal pass; the layer's data, geometry, density and lighting shared with the IBL capture; the cloud shadow lookup of the lit shaders. |
+| `shaders/fluid_*.slang`, `include/fluid_common.slang`, `include/fluid_draw.slang` | Fluid (Phase 9d): solver (`fluid_simulate`), sphere/capsule splats (`fluid_splat`), depth smoothing (`fluid_smooth`), scene copies (`fluid_copy`), surface and spray (`fluid_composite`); the shared layout, kernels and collision shapes. |
 | `shaders/include/ssao_common.slang` | SSAO parameter block and view-space reconstruction. |
 
 ## The frame
@@ -117,7 +120,9 @@ shadow map" after the shadows, "Clouds (march)" and "Clouds (temporal)" after th
 "clouds"); see "Volumetric clouds". With vegetation (Phase 9c):
 "Vegetation culling" before the shadows (group "vegetation cull"); its draws are in the shadow
 cascades, the depth prepass (phase 1) and the forward pass, charged to those groups; see
-"Vegetation".
+"Vegetation". With a fluid (Phase 9d): "Fluid simulation" before the shadows (group "fluid sim"),
+and "Fluid depth", "Fluid thickness", "Fluid smoothing (x / y)", "Fluid scene copy" and "Fluid"
+after the ocean, before SSR (group "fluid"); see "Fluid".
 
 ## Physics debug lines (U)
 
@@ -839,7 +844,7 @@ Phase 6a: `ENGINE_SSR=0|1`, `ENGINE_SSR_MAX_ROUGHNESS=x`, `ENGINE_FOG=0|1`,
 2026-12-01: `ENGINE_PRESENT_RATE=auto|display|<Hz>`, `ENGINE_TAA_SCALE=0.5..1` (TAA upsampling).
 Phase 9c: `ENGINE_VEGETATION=0|1` (model layers and impostors), `ENGINE_GRASS=0|1`,
 `ENGINE_IMPOSTORS=0|1` (off: meshes all the way out); also the overlay's "Vegetation", "Grass" and
-"Impostors" checkboxes.
+"Impostors" checkboxes. Phase 9d: `ENGINE_FLUID_SIM=0`, `ENGINE_FLUID_DRAW=0` (see "Fluid").
 
 ## Reference measurements (Phase 3a)
 
@@ -1576,6 +1581,116 @@ present in both); nothing is created or allocated by a change of weather: no gra
 preloaded, the IBL rebuilt in budgeted bands. Memory: noise 9.4 MB, cloud histories 3.5 MB at
 1440p, transients 2.9 MB (aliased). On-screen frame pacing during weather changes is still to be
 confirmed in a windowed play session.
+
+## Fluid (Phase 9d)
+
+Files: `FluidRenderer.h/.cpp`; `shaders/fluid_simulate.slang`, `fluid_splat.slang`,
+`fluid_smooth.slang`, `fluid_copy.slang`, `fluid_composite.slang`, `include/fluid_common.slang`,
+`include/fluid_draw.slang`. The CPU side is `engine/simulation/Fluid*.h` (description, the
+controller that schedules emitters and Lua commands, and the reference solver the GPU mirrors),
+`engine/runtime/SceneFluid.h` (component, collision shapes from physics, coupling) and Lua
+`fluid.*` (`engine/scripting/README.md`, "Fluid"); the scene component is in
+`docs/scene-format.md` ("fluid").
+
+**Data flow.** At the scene commit (`SceneRenderAssets::fluid`) the renderer creates the pool:
+`work` (float4: two particle arrays of position + foam, velocity + density, position at the start
+of the last step; two predicted-position arrays; vorticity; lambda + density: 160 B per
+particle), `grid` (uint: the state block with counts and indirect arguments, per-cell counts and
+starts, the scan's block sums, per-particle cell + rank, the neighbour lists: 48 per particle),
+a statistics Readback buffer per frame slot, and the ground heights under the domain (from the
+terrain's CPU heights, R32F). Example: 64k particles, 4.6 x 2.6 x 4 m domain at 0.1 m cells:
+23.1 MB (12 MB of it the neighbour lists). Every frame `RenderWorld::fluid` brings the
+controller's spawn batches (block lattices and emitter layers, tagged with their fixed step),
+impulses, the drains, up to 64 collision shapes (boxes, spheres and capsules of static,
+kinematic and dynamic bodies and characters near the domain, exported by the session from the
+ECS and Jolt's velocities) and the fixed-step alpha. Nothing is allocated per frame: spawns,
+shapes and uniforms go through two Upload rings.
+
+**Simulation** (position-based fluids, Macklin and Mueller 2013; graph pass "Fluid simulation",
+before the shadows; timing group "fluid sim"). One run per fixed step (1/60 s; the session counts
+the steps, so 120 Hz frames simulate every other frame and draw the particles between their last
+two positions), `substeps` per step (default 1), `iterations` density solves per substep (default
+4). Every kernel is its own compute pass; per-particle kernels are dispatched indirectly with the
+live count, so the CPU never reads it:
+- spawn: the step's batches appended past the live particles (refused and counted when the pool
+  is full);
+- predict: gravity, impulses, prediction, collisions (domain box or open domain, terrain heights,
+  shape SDFs with friction and the surface velocity of moving bodies), drains; then a counting
+  sort over a dense grid of cells at least the kernel radius on a side (atomic counts, a
+  three-dispatch exclusive scan, reorder of particles and predictions into cell order; removed
+  particles go to an extra last cell, so the sort also compacts);
+- neighbours: each particle's neighbours within h, once per substep (48 at most), then
+  `iterations` x (lambda, position correction with s_corr and collisions), Jacobi;
+- vorticity (curl of the velocity), then XSPH viscosity, vorticity confinement (linear in the
+  vorticity, faded out where the water is sparse, at most a quarter of the speed per step), foam
+  (trapped-air potential, decays over ~2 s), commit.
+Density is normalized by the poly6 sum of the rest lattice (h = 2 spacings, ~33 neighbours); the
+constraint is one-sided at the surface (no tensile clumping), `cohesion` lets it pull a little.
+The CPU reference (`simulation/FluidSolver.cpp`) runs the same steps: `tests/simulation/
+FluidGpuTests.cpp` checks that three GPU steps match it (positions within 2e-4 m, velocities
+within 2e-2 m/s, densities within 1e-3) and that a GPU dam break conserves every particle, stays
+in its tank and settles at rest density with both solver settings.
+
+**One-way coupling.** At the prediction, a particle pushed out of a dynamic body gives it the
+opposite momentum (fixed-point atomics per shape); the statistics readback carries it to the CPU
+2-3 frames later, where the session applies it as an impulse (at most 0.5 m/s of the body's
+velocity per readback). Light bodies are carried and pushed by currents and splashes; it is not a
+buoyancy model (a ball of a tenth of water's density settles low in the water instead of floating
+high).
+
+**Screen-space surface** (after the opaque scene and the ocean, before SSR; timing group "fluid"):
+1. "Fluid depth": every non-spray particle as a camera-facing impostor (own D32F depth buffer,
+   reverse Z): nearest linear view depth (R32F) and that particle's motion vector (RG16F); fast
+   particles are capsules stretched along their motion in the view plane, so jets and sheets are
+   continuous instead of beads; fragments behind the opaque scene are dropped.
+2. "Fluid thickness" (half resolution, additive RG16F): soft spheres of twice the radius give the
+   thickness along the view (normalized to the water each particle holds) and the foam.
+3. "Fluid smoothing (x / y)": separable narrow-range filter (Truong and Yuksel 2018) over
+   `smoothing` x 4 particle radii in world space (at most 48 px), comparing samples with the plane
+   through the centre's local slope (a plain range test pulls slanted surfaces toward the camera
+   and leaves streaks).
+4. "Fluid scene copy": the opaque scene's color (RG11B10F) and depth, inside the fluid's region.
+5. "Fluid": a full-screen pass scissored to the domain's screen rectangle: normals from the
+   smoothed depth (the smaller one-sided difference per axis), refraction of the copy offset by
+   the normal and the thickness (not where the offset lands in front of the water), Beer-Lambert
+   absorption by the thickness (`color`, `clarity`) plus scattered sun and sky light (`scatter`),
+   Fresnel reflection of the prefiltered sky and the sun's highlight (cascaded and cloud shadows),
+   foam, fog; writes depth, motion vectors and the SSR inputs (SSR then reflects the scene in the
+   water). Then the spray (density below 0.25 of rest): soft droplets, lit, depth-tested.
+Debug views: 2 normals, 8 motion vectors, 9 SSR only, 10 depth contours of the smoothed surface
+(5 cm). `ENGINE_FLUID_SIM=0` / `ENGINE_FLUID_DRAW=0` turn the simulation or the drawing off (to
+measure them apart).
+
+### Measurements (2026-12-03)
+
+M3 Pro, Release, headless 2560x1440 native TAA, one frame in flight, GPU busy per frame (median
+of per-second values over 25 s). Courtyard scene of `examples/fluid` from its camera; the same
+2.9 m^3 of water as a dam break in half of the pool (box domain 3 x 1.6 x 2.4 m), the particle
+radius chosen for the count; the scene without a fluid costs 6.22 ms. Default solver (1 substep x
+4 iterations):
+
+| Particles (radius) | Simulation | Surface and spray | Total |
+|---|---|---|---|
+| 15k (2.8 cm) | 0.17 ms | 0.97 ms | 1.14 ms |
+| 30k (2.2 cm) | 0.66 ms | 1.19 ms | 1.85 ms |
+| 63k (1.8 cm) | 1.79 ms | 1.71 ms | 3.50 ms |
+| 126k (1.4 cm) | 6.4 ms | 6.0 ms | 12.4 ms |
+
+With 2 substeps x 3 iterations the simulation of 63k costs 3.3 ms (the GPU test checks both). The
+example itself (about 24k particles, fountain and spout running, 55% of the screen's width):
+8.31 ms per frame against 6.20 ms without the fluid. Before the neighbour lists the simulation of
+25k particles cost about 1.5 ms (every pass scanned the 27 cells: ~200 candidates for ~33
+neighbours). 126k does not scale linearly (the 20 MB working set no longer fits the GPU's cache;
+not investigated further): 64k is the practical maximum next to a full scene at 60 Hz. The
+surface costs ~0.9 ms even with few particles (full-resolution targets: the transient memory of
+the example's frame graph is 149 MB, 63 MB without the fluid).
+
+**Not done.** Anisotropic splats (Yu and Turk), real buoyancy for coupled bodies, two-way
+coupling with rigid bodies in the solver, surface tension beyond `cohesion`, cloud shadows on the
+spray, wet surfaces where the water touched, foam advected on the surface, caustics, MetalFX's
+reactive mask, the fluid in the shadow maps (it receives shadows but casts none), a half-resolution
+surface option for low-end GPUs, several fluids per scene. Vulkan: no new RHI calls; the passes
+record ShaderWrite -> ShaderWrite / IndirectArgument buffer barriers between dispatches.
 
 ## Reference measurements (Phase 6a)
 

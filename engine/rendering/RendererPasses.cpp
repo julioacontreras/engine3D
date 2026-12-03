@@ -43,8 +43,9 @@ Renderer::GraphKey Renderer::graph_key() const {
     // SSR reflects last frame's resolved image: needs TAA or the upscaler.
     k.terrain = terrain_.active();
     k.ocean = ocean_.active();
+    k.fluid = fluid_.active();
     k.vegetation = vegetation_.active() && (settings_.vegetation || settings_.grass);
-    k.ssr = settings_.ssr && aa_mode_ != AaMode::Off && (!models_.empty() || k.terrain || k.ocean);
+    k.ssr = settings_.ssr && aa_mode_ != AaMode::Off && (!models_.empty() || k.terrain || k.ocean || k.fluid);
     k.gpu_cull = settings_.gpu_culling && !models_.empty();
     k.occlusion = k.gpu_cull && settings_.occlusion_culling;
     k.contact = settings_.contact_shadows && settings_.shadows && (!models_.empty() || k.terrain || k.vegetation);
@@ -191,6 +192,28 @@ bool Renderer::build_frame_graph() {
         ocean_depth = g.create_texture("Ocean refraction depth", texture_2d(w, h, OceanRenderer::kRefractionDepthFormat,
                                                                             U::RenderTarget | U::Sampled));
     }
+    // Fluid (README "Fluid"): particle depth and motion with the splats' own depth buffer, the
+    // thickness at half resolution, the smoothed depth, copies of the scene color and depth.
+    Id fl_depth = RenderGraph::kInvalid, fl_motion = RenderGraph::kInvalid, fl_z = RenderGraph::kInvalid;
+    Id fl_thick = RenderGraph::kInvalid, fl_tmp = RenderGraph::kInvalid, fl_smooth = RenderGraph::kInvalid;
+    Id fl_copy = RenderGraph::kInvalid, fl_copy_depth = RenderGraph::kInvalid;
+    if (key.fluid) {
+        const std::uint32_t w = render_width_, h = render_height_;
+        fl_depth = g.create_texture("Fluid depth", texture_2d(w, h, FluidRenderer::kDepthFormat, U::RenderTarget | U::Sampled));
+        fl_motion = g.create_texture("Fluid motion", texture_2d(w, h, FluidRenderer::kMotionFormat,
+                                                                U::RenderTarget | U::Sampled));
+        fl_z = g.create_texture("Fluid splat depth", texture_2d(w, h, FluidRenderer::kZBufferFormat, U::DepthStencil));
+        fl_thick = g.create_texture("Fluid thickness", texture_2d(std::max(w / 2, 1u), std::max(h / 2, 1u),
+                                                                  FluidRenderer::kThicknessFormat,
+                                                                  U::RenderTarget | U::Sampled));
+        fl_tmp = g.create_texture("Fluid smoothing", texture_2d(w, h, FluidRenderer::kDepthFormat, U::Storage | U::Sampled));
+        fl_smooth = g.create_texture("Fluid smoothed depth", texture_2d(w, h, FluidRenderer::kDepthFormat,
+                                                                        U::Storage | U::Sampled));
+        fl_copy = g.create_texture("Fluid scene color copy", texture_2d(w, h, FluidRenderer::kCopyColorFormat,
+                                                                        U::RenderTarget | U::Sampled));
+        fl_copy_depth = g.create_texture("Fluid scene depth copy", texture_2d(w, h, FluidRenderer::kCopyDepthFormat,
+                                                                              U::RenderTarget | U::Sampled));
+    }
     // Clouds (README "Volumetric clouds"): the shadow map and this frame's march are transients;
     // the accumulated history persists (ping-pong, bound per frame).
     Id cloud_shadow = RenderGraph::kInvalid, cloud_march = RenderGraph::kInvalid, cloud_distance = RenderGraph::kInvalid;
@@ -236,6 +259,11 @@ bool Renderer::build_frame_graph() {
         // Waves of this frame: FFT (or Gerstner), foam, mips (writes the ocean's own textures,
         // which it transitions itself: side effect).
         g.add_pass("Ocean simulation", [this](rhi::CommandList& cmd) { ocean_.record_simulation(cmd, kTimingOceanSim); },
+                   true);
+    }
+    if (key.fluid) {
+        // Spawns, the substeps' solver passes, statistics (writes the fluid's own buffers: side effect).
+        g.add_pass("Fluid simulation", [this](rhi::CommandList& cmd) { fluid_.record_simulation(cmd, kTimingFluidSim); },
                    true);
     }
     for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
@@ -386,6 +414,55 @@ bool Renderer::build_frame_graph() {
             g.write(p, ssr_reflection, S::RenderTarget);
         }
     }
+    if (key.fluid) {
+        // After the opaque scene and the ocean, before SSR: the surface writes depth, motion and the
+        // SSR inputs, so reflections, TAA and particles see it.
+        P p = g.add_pass("Fluid depth", [this](rhi::CommandList& cmd) {
+            fluid_.record_depth(cmd, frame_alloc_, depth_, fluid_depth_, fluid_motion_, fluid_zbuffer_);
+        });
+        g.read(p, depth, S::DepthRead);
+        g.write(p, fl_depth, S::RenderTarget);
+        g.write(p, fl_motion, S::RenderTarget);
+        g.write(p, fl_z, S::DepthWrite);
+        p = g.add_pass("Fluid thickness", [this](rhi::CommandList& cmd) {
+            fluid_.record_thickness(cmd, frame_alloc_, depth_, fluid_thickness_);
+        });
+        g.read(p, depth, S::DepthRead);
+        g.write(p, fl_thick, S::RenderTarget);
+        p = g.add_pass("Fluid smoothing (x)", [this](rhi::CommandList& cmd) {
+            fluid_.record_smooth(cmd, 0, fluid_depth_, fluid_smooth_tmp_, rhi::kNoTiming);
+        });
+        g.read(p, fl_depth, S::ShaderRead);
+        g.write(p, fl_tmp, S::ShaderWrite);
+        p = g.add_pass("Fluid smoothing (y)", [this](rhi::CommandList& cmd) {
+            fluid_.record_smooth(cmd, 1, fluid_smooth_tmp_, fluid_smoothed_, rhi::kNoTiming);
+        });
+        g.read(p, fl_tmp, S::ShaderRead);
+        g.write(p, fl_smooth, S::ShaderWrite);
+        p = g.add_pass("Fluid scene copy", [this](rhi::CommandList& cmd) {
+            fluid_.record_copy(cmd, hdr_color_, depth_, fluid_copy_color_, fluid_copy_depth_);
+        });
+        g.read(p, hdr, S::ShaderRead);
+        g.read(p, depth, S::DepthRead);
+        g.write(p, fl_copy, S::RenderTarget);
+        g.write(p, fl_copy_depth, S::RenderTarget);
+        p = g.add_pass("Fluid", [this](rhi::CommandList& cmd) { record_fluid(cmd); });
+        g.write(p, hdr, S::RenderTarget);
+        g.write(p, motion, S::RenderTarget);
+        g.write(p, depth, S::DepthWrite);
+        g.read(p, fl_smooth, S::ShaderRead);
+        g.read(p, fl_thick, S::ShaderRead);
+        g.read(p, fl_motion, S::ShaderRead);
+        g.read(p, fl_copy, S::ShaderRead);
+        g.read(p, fl_copy_depth, S::ShaderRead);
+        g.read(p, shadow, S::ShaderRead);
+        if (key.fog) g.read(p, fog_integrated, S::ShaderRead);
+        if (key.clouds) g.read(p, cloud_shadow, S::ShaderRead);
+        if (key.ssr) {
+            g.write(p, ssr_normals, S::RenderTarget);
+            g.write(p, ssr_reflection, S::RenderTarget);
+        }
+    }
     if (key.ssr) {
         for (std::uint32_t m = 0; m < ssr_.hiz_mips(); ++m) {
             const P p = g.add_pass("SSR Hi-Z", [this, m](rhi::CommandList& cmd) {
@@ -522,6 +599,14 @@ bool Renderer::build_frame_graph() {
     particle_reactive_ = key.particles ? g.texture(particle_reactive) : rhi::TextureHandle{};
     ocean_refraction_color_ = key.ocean ? g.texture(ocean_color) : rhi::TextureHandle{};
     ocean_refraction_depth_ = key.ocean ? g.texture(ocean_depth) : rhi::TextureHandle{};
+    fluid_depth_ = key.fluid ? g.texture(fl_depth) : rhi::TextureHandle{};
+    fluid_motion_ = key.fluid ? g.texture(fl_motion) : rhi::TextureHandle{};
+    fluid_zbuffer_ = key.fluid ? g.texture(fl_z) : rhi::TextureHandle{};
+    fluid_thickness_ = key.fluid ? g.texture(fl_thick) : rhi::TextureHandle{};
+    fluid_smooth_tmp_ = key.fluid ? g.texture(fl_tmp) : rhi::TextureHandle{};
+    fluid_smoothed_ = key.fluid ? g.texture(fl_smooth) : rhi::TextureHandle{};
+    fluid_copy_color_ = key.fluid ? g.texture(fl_copy) : rhi::TextureHandle{};
+    fluid_copy_depth_ = key.fluid ? g.texture(fl_copy_depth) : rhi::TextureHandle{};
     if (key.particle_occlusion) g.bind(rg_particle_occlusion_, particles_.occlusion_map());
     ssao_depth_ = key.ssao ? g.texture(ssao_depth) : rhi::TextureHandle{};
     ssao_raw_ = key.ssao ? g.texture(ssao_raw) : rhi::TextureHandle{};
@@ -761,6 +846,24 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
         cmd.draw(3);
     }
     cmd.end_render_pass();
+}
+
+void Renderer::record_fluid(rhi::CommandList& cmd) {
+    if (!fluid_.visible()) return;
+    ENGINE_PROFILE_SCOPE("Record fluid");
+    const Environment& env = lighting_environment();
+    FluidRenderer::LightingBindings lb;
+    lb.irradiance = env.irradiance_cube();
+    lb.prefiltered = env.prefiltered_cube();
+    lb.shadow_map = shadow_map_;
+    lb.fog = fog_volume_texture();
+    lb.cloud_shadow = cloud_shadow_texture();
+    lb.linear_clamp = linear_clamp_;
+    lb.shadow = shadow_sampler_;
+    const bool ssr = graph_built_.ssr;
+    fluid_.record_composite(cmd, frame_alloc_, lb, hdr_color_, motion_, depth_, ssr ? ssr_normals_ : rhi::TextureHandle{},
+                            ssr ? ssr_reflection_ : rhi::TextureHandle{}, fluid_smoothed_, fluid_thickness_,
+                            fluid_motion_, fluid_copy_color_, fluid_copy_depth_, kTimingFluid);
 }
 
 void Renderer::record_ocean(rhi::CommandList& cmd) {

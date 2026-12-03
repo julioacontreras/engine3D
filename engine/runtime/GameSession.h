@@ -62,6 +62,7 @@
 #include "physics/DebugLines.h"
 #include "platform/FileWatcher.h"
 #include "rendering/RenderWorld.h"
+#include "runtime/SceneFluid.h"
 #include "runtime/SceneTerrain.h"
 #include "runtime/SceneVegetation.h"
 #include "scene/Scene.h"
@@ -168,6 +169,8 @@ public:
     // How far the cloud field has drifted downwind (x, z metres, wrapped); clouds on/off.
     glm::dvec2 cloud_drift() const { return cloud_drift_; }
     bool has_clouds() const { return has_clouds_; }
+    // The running scene's particle fluid (Phase 9d); null when it has none.
+    fluid::FluidController* fluid() { return fluid_.controller(); }
     // The running scene's scattered vegetation; null when it has none.
     const SceneVegetation::Build* vegetation() const { return vegetation_.active(); }
 
@@ -275,6 +278,8 @@ private:
     CollisionMeshCache collision_meshes_;  // shared across scenes
     SceneTerrain terrain_;                 // the terrain's heights and physics height field (Phase 9a)
     SceneVegetation vegetation_;           // the scattered vegetation layers (Phase 9c)
+    SceneFluid fluid_;                     // the particle fluid (Phase 9d)
+    float alpha_ = 1.0f;                   // the last update's fixed-step alpha (fluid drawing)
     std::unique_ptr<ScenePhysics> physics_;
     // The ocean (Phase 9b): its CPU waves, configured from the scene's `ocean` component when
     // the scene starts; scripts may change the wind (ocean.set_wind). Evaluated lazily at the

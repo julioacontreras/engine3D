@@ -53,6 +53,9 @@ struct TerrainHeightfield;
 namespace ocean {
 class OceanWaves;
 }
+namespace fluid {
+class FluidController;
+}
 
 // Clock values the `time` API returns; the owner updates them each frame.
 struct ScriptTime {
@@ -105,6 +108,9 @@ struct ScriptContext {
     // weather.* (Phase 9c): the scene's weather, owned by the session (it applies the values to
     // the wind, the renderer and the rain and snow). Null = the scene has no weather component.
     weather::WeatherSystem* weather = nullptr;
+    // fluid.* (Phase 9d): the scene's particle fluid, owned by the session (the renderer
+    // simulates it). Null = the scene has no fluid component.
+    fluid::FluidController* fluid = nullptr;
     std::function<bool(const std::string& reference, std::string& error)> effect_available;
     // Instruction budget per callback (endless-loop protection); 0 = unlimited.
     std::uint64_t instruction_budget = 200'000'000;

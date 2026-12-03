@@ -1,0 +1,65 @@
+#pragma once
+
+// The running scene's particle fluid (Phase 9d): the bridge between the scene (the `fluid`
+// component, physics bodies, the terrain) and the fluid's controller and renderer. GameSession
+// owns one.
+//
+//   start()           the scene's `fluid` component (the first in file order) starts the
+//                     controller at the entity's world position
+//   fixed_step()      once per fixed step, before the physics step: the momentum the water gave
+//                     dynamic bodies (the renderer's feedback, a few frames old) goes to them as
+//                     impulses; then the controller's emitters
+//   fill()            once per frame: the controller's queued work, the collision shapes of the
+//                     physics bodies (and characters) that reach into the domain
+//   asset()           what the renderer needs at the scene commit (description, origin, the
+//                     ground under the domain from the terrain's heights)
+//
+// No allocation per frame: the shape list keeps its capacity (kMaxShapes).
+
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include <glm/glm.hpp>
+
+#include "rendering/RenderWorld.h"
+#include "simulation/FluidController.h"
+
+namespace engine {
+
+class Scene;
+class ScenePhysics;
+namespace terrain {
+struct TerrainHeightfield;
+}
+
+class SceneFluid {
+public:
+    void start(const Scene& scene);
+    void stop() { controller_.stop(); }
+    bool active() const { return controller_.active(); }
+    fluid::FluidController* controller() { return controller_.active() ? &controller_ : nullptr; }
+    const fluid::FluidController& controller_ref() const { return controller_; }
+
+    void fixed_step(float dt, ScenePhysics* physics);
+    // `alpha`: where the frame is between the last two fixed steps (drawn positions).
+    void fill(RenderFluid& out, const Scene& scene, const ScenePhysics* physics, float alpha) const;
+
+    // The scene's fluid for the renderer's commit (disabled without one). `heights` /
+    // `terrain_origin`: the scene's terrain (null without one).
+    static RenderFluidAsset asset(const Scene& scene, const terrain::TerrainHeightfield* heights,
+                                  const glm::vec3& terrain_origin);
+    // Heights of the terrain under the domain, a grid of about 4 particle spacings (at most
+    // 256 x 256 samples), in world height.
+    static std::shared_ptr<fluid::GroundGrid> ground_grid(const terrain::TerrainHeightfield& heights,
+                                                          const glm::vec3& terrain_origin, const glm::vec3& domain_min,
+                                                          const glm::vec3& domain_max, float spacing);
+
+private:
+    mutable fluid::FluidController controller_;
+    mutable std::vector<fluid::CollisionShape> shapes_;
+    std::uint64_t generation_ = 0;
+    std::uint64_t applied_feedback_ = 0;  // FluidFeedback::frame last turned into impulses
+};
+
+}  // namespace engine

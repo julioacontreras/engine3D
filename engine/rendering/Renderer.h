@@ -44,6 +44,7 @@
 #include "rendering/DrawCulling.h"
 #include "assets/TextureLoader.h"
 #include "rendering/Environment.h"
+#include "rendering/FluidRenderer.h"
 #include "rendering/OceanRenderer.h"
 #include "rendering/ParticleSystem.h"
 #include "rendering/PresentPacer.h"
@@ -420,6 +421,7 @@ private:
         bool ocean = false;                // ocean simulation, refraction source and surface (README "Ocean")
         bool vegetation = false;           // vegetation culling pass and draws (README "Vegetation")
         bool clouds = false;               // cloud shadow map, march and temporal passes (README "Volumetric clouds")
+        bool fluid = false;                // fluid simulation, splats, smoothing, copy and surface (README "Fluid")
         std::uint8_t cloud_quality = 0;    // sizes of the cloud targets
         friend bool operator==(const GraphKey&, const GraphKey&) = default;
     };
@@ -766,6 +768,14 @@ private:
     rhi::TextureHandle ocean_refraction_color_, ocean_refraction_depth_;  // graph transients (half res)
     void record_ocean(rhi::CommandList& cmd);
 
+    // ---- Fluid (Phase 9d; README "Fluid", FluidRenderer.h) -------------------------------------------
+    FluidRenderer fluid_;
+    // Graph transients: particle depth and motion, the splat pass's depth buffer, thickness (half
+    // res), the smoothing's intermediate and result, the scene color and depth copies.
+    rhi::TextureHandle fluid_depth_, fluid_motion_, fluid_zbuffer_, fluid_thickness_, fluid_smooth_tmp_,
+        fluid_smoothed_, fluid_copy_color_, fluid_copy_depth_;
+    void record_fluid(rhi::CommandList& cmd);
+
     // ---- Particles (Phase 6c; README "Particles", RendererParticles.cpp) -----------------------
     ParticleSystem particles_;
     float particle_time_ = 0.0f;
@@ -808,10 +818,12 @@ private:
     static constexpr std::uint32_t kTimingClouds = kShadowCascades + 19;
     static constexpr std::uint32_t kTimingCloudShadow = kShadowCascades + 20;
     static constexpr std::uint32_t kTimingCloudTemporal = kShadowCascades + 21;
+    static constexpr std::uint32_t kTimingFluidSim = kShadowCascades + 22;  // fluid simulation (all its passes)
+    static constexpr std::uint32_t kTimingFluid = kShadowCascades + 23;     // splats, smoothing, copy, surface
     // shadows, depth, SSAO, forward, resolve, bloom, output, volumetrics (sky-view LUT + fog), SSR,
     // culling (GPU culling + Hi-Z), contact shadows, particle simulation, particle draws, skinning,
     // terrain culling, ocean simulation, ocean, vegetation culling, clouds
-    static constexpr std::size_t kPassGroups = 19;
+    static constexpr std::size_t kPassGroups = 21;
     std::array<double, kPassGroups> pass_sum_ms_{};
     std::uint32_t pass_frames_ = 0;
     std::array<float, kPassGroups> pass_smoothed_ms_{};  // overlay: moving average (~0.5 s)

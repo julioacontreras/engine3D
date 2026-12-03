@@ -95,6 +95,7 @@ pitch about X (positive looks up). Time is in seconds.
 | `effects` | `spawn`; entity methods `play`, `stop`, `emit`, `set_effect_rate`, `set_effect_tint`, `set_effect_intensity`, `effect_playing`; `scene.set_wind` |
 | `terrain` | `exists`, `height`, `normal`, `contains`, `size`, `center` |
 | `ocean` | `exists`, `height`, `normal`, `velocity`, `sea_level`, `wind`, `set_wind`, `set_waves` |
+| `fluid` | `exists`, `count`, `capacity`, `dropped`, `volume`, `fill_level`, `bounds`, `spawn_block`, `impulse`, `clear`, `emitter_count`, `emitter_rate`, `full_rate`, `set_emitter_rate`, `emitter_enabled`, `set_emitter_enabled`, `set_drain_enabled` |
 | `wind` | `speed`, `set_speed`, `direction`, `set_direction`, `gusts`, `set_gusts`, `turbulence`, `set_turbulence`, `set`, `velocity`, `at`, `gust` |
 | animation | entity methods `play_animation`, `cross_fade`, `stop_animation`, `set_animation_speed`, `set_anim_param`, `anim_trigger`, `set_anim_state`, `anim_state`, `anim_clip`, `anim_time`, ...; callback `on_animation_event` |
 | `require` | modules from `scripts/` |
@@ -152,7 +153,7 @@ Which components an entity has (an entity always has a transform):
 | Method | Returns |
 |---|---|
 | `e:has_mesh_renderer()`, `e:has_camera()`, `e:has_light()`, `e:has_script()`, `e:has_environment()`, `e:has_particles()`, `e:has_animator()` | boolean |
-| `e:has_component(name)` | boolean. `name`: `"mesh_renderer"`, `"camera"`, `"light"`, `"script"`, `"environment"`, `"particles"`, `"animator"`, or a physics component (`"rigid_body"`, `"collider"`, `"character"`), or `"terrain"`, `"ocean"`, `"buoyancy"`. Error for another name. |
+| `e:has_component(name)` | boolean. `name`: `"mesh_renderer"`, `"camera"`, `"light"`, `"script"`, `"environment"`, `"particles"`, `"animator"`, or a physics component (`"rigid_body"`, `"collider"`, `"character"`), or `"terrain"`, `"ocean"`, `"buoyancy"`, `"fluid"`. Error for another name. |
 
 Mesh renderer (error if the entity has none; check with `has_mesh_renderer()`):
 
@@ -768,6 +769,45 @@ function on_update(self, dt)
   -- Thunder for a sound system: a flash just started.
   if weather.lightning() > 0.5 and not self.flashing then scene.broadcast("thunder") end
   self.flashing = weather.lightning() > 0.5
+end
+```
+
+### Fluid: `fluid.*`
+
+The scene's particle fluid (`docs/scene-format.md`, "fluid"). World coordinates in metres. What
+scripts queue (blocks, impulses, emitter changes) applies at the next physics step. Counts come
+back from the GPU a few frames late (2-3 frames at 60 Hz; before the first read-back, `count()`
+is what was queued). Without a `fluid` component the queries return 0, nil or false and the
+functions that change something raise an error.
+
+| Function | Returns | Notes |
+|---|---|---|
+| `fluid.exists()` | boolean | The scene has a fluid. |
+| `fluid.count()` | integer | Live particles. |
+| `fluid.capacity()` | integer | The pool's size (`max_particles`). |
+| `fluid.dropped()` | integer | Spawns refused because the pool was full, since the scene started. |
+| `fluid.volume()` | number | m^3 of water (count x spacing^3). |
+| `fluid.fill_level()` | number or nil | World height the water would reach spread flat over the domain's floor (a tank's water level). |
+| `fluid.bounds()` | vec3, vec3 | The domain's world corners; nil, nil without a fluid. |
+| `fluid.spawn_block(min, max[, velocity])` | integer | A box of water at rest spacing, clipped to the domain; returns the particles queued. Error when nothing fits, or after 64 spawns in one frame. |
+| `fluid.impulse(center, radius, velocity)` | | Particles within `radius` of `center` gain `velocity` (m/s), fading to nothing at the edge (a splash, a paddle). At most 16 per frame. |
+| `fluid.clear()` | | Removes every particle. |
+| `fluid.emitter_count()` | integer | |
+| `fluid.emitter_rate(id)` | number | Particles per second the emitter runs at now (0 when disabled). `id`: a 1-based index or the emitter's name. |
+| `fluid.full_rate(id)` | number | The full stream's rate (a layer every spacing / speed seconds). |
+| `fluid.set_emitter_rate(id, rate)` | | Particles per second, >= 0, or `"full"`. |
+| `fluid.emitter_enabled(id)` / `fluid.set_emitter_enabled(id, on)` | boolean | Open or close the tap. |
+| `fluid.set_drain_enabled(index, on)` | | Open or close a drain (1-based index). |
+
+```lua
+-- Fill the basin to 60 cm, then close the tap.
+function on_update(self, dt)
+  if fluid.fill_level() > 0.6 then fluid.set_emitter_enabled("tap", false) end
+end
+
+-- A ball hitting the water throws it up.
+function on_collision(self, other, info)
+  if info.speed > 2 then fluid.impulse(info.point, 0.4, vec3(0, info.speed * 0.5, 0)) end
 end
 ```
 

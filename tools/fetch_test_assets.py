@@ -47,6 +47,10 @@ Getting `ktx`: https://github.com/KhronosGroup/KTX-Software/releases, or
   conan install --requires=ktx/4.4.2 -o "ktx/*:tools=True" -s compiler.cppstd=17 \
       -s build_type=Release --build=missing --deployer=direct_deploy
 (the KTX tools need C++17, so the engine's own Conan graph builds the library only).
+
+examples/fluid/assets/ (Phase 9d, if that game folder exists) gets a courtyard with a sunken
+pool, a fountain column, a wooden bucket and a ball, all generated here (meshes and painted
+PNG textures, nothing downloaded; CC0 like the rest of the generated props).
 """
 import argparse
 import base64
@@ -818,6 +822,130 @@ def place_vegetation_assets():
     print("placed examples/vegetation/assets/ (Fox, generated pine and broadleaf trees, Poly Haven boulder and fern)")
 
 
+# ---- Phase 9d: the fluid courtyard (generated meshes and textures) ----------------------------
+
+def textured_box(name, half, center, material, tile):
+    """A box whose texture coordinates are in metres / `tile` on every face (tiles do not stretch)."""
+    _, pos, nrm, uvs, idx, _ = box_part(name, half, center, material)
+    out = []
+    for p, n in zip(pos, nrm):
+        axis = max(range(3), key=lambda a: abs(n[a]))
+        u_axis, v_axis = [a for a in range(3) if a != axis]
+        out.append([p[u_axis] / tile, p[v_axis] / tile])
+    return (name, pos, nrm, out, idx, material)
+
+
+def sphere_part(name, radius, rings, segments, material):
+    pos, nrm, uvs, idx = [], [], [], []
+    for r in range(rings + 1):
+        th = math.pi * r / rings
+        for s in range(segments + 1):
+            ph = 2.0 * math.pi * s / segments
+            n = [math.sin(th) * math.cos(ph), math.cos(th), math.sin(th) * math.sin(ph)]
+            pos.append([radius * c for c in n])
+            nrm.append(n)
+            uvs.append([s / segments, r / rings])
+    for r in range(rings):
+        for s in range(segments):
+            a = r * (segments + 1) + s
+            b, c, d = a + 1, a + segments + 1, a + segments + 2
+            idx += [a, b, c, b, d, c]
+    return (name, pos, nrm, uvs, idx, material)
+
+
+def paint_tiles(path, size, tiles, base, variation, grout, grout_px, seed):
+    """Square tiles with a per-tile tint, speckle and darker grout lines."""
+    rnd = random.Random(seed)
+    tint = [[rnd.uniform(-variation, variation) for _ in range(tiles)] for _ in range(tiles)]
+    cell = size // tiles
+    px = bytearray(size * size * 4)
+    for y in range(size):
+        for x in range(size):
+            tx, ty = x // cell, y // cell
+            gx, gy = x % cell, y % cell
+            edge = min(gx, gy, cell - 1 - gx, cell - 1 - gy)
+            speck = rnd.uniform(-0.035, 0.035)
+            if edge < grout_px:
+                col = grout
+            else:
+                k = 1.0 + tint[ty][tx] + speck
+                col = [min(255, max(0, int(c * k))) for c in base]
+            i = (y * size + x) * 4
+            px[i:i + 4] = bytes([col[0], col[1], col[2], 255])
+    write_png(path, size, size, px)
+
+
+def place_fluid_assets():
+    """examples/fluid/assets/ gets the generated courtyard, fountain, bucket and ball (gitignored there)."""
+    game = ROOT / "examples/fluid"
+    if not (game / "game.json").is_file():
+        return
+    dest = game / "assets"
+    dest.mkdir(parents=True, exist_ok=True)
+    paint_tiles(dest / "flagstones.png", 512, 4, [168, 158, 140], 0.12, [92, 86, 78], 5, 7)
+    paint_tiles(dest / "mosaic.png", 512, 16, [96, 182, 196], 0.18, [228, 232, 226], 3, 11)
+    paint_tiles(dest / "rim.png", 256, 2, [196, 188, 172], 0.06, [150, 142, 130], 3, 13)
+    mats = [
+        {"name": "flagstones", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicFactor": 0.0,
+                                                        "roughnessFactor": 0.85}},
+        {"name": "mosaic", "pbrMetallicRoughness": {"baseColorTexture": {"index": 1}, "metallicFactor": 0.0,
+                                                    "roughnessFactor": 0.35}},
+        {"name": "rim", "pbrMetallicRoughness": {"baseColorTexture": {"index": 2}, "metallicFactor": 0.0,
+                                                 "roughnessFactor": 0.7}},
+    ]
+    images = ["flagstones.png", "mosaic.png", "rim.png"]
+    # Pool interior: x -1.5..1.5, z -1.2..1.2, floor at y -0.6; walls 0.25 thick up to y 0.3; the
+    # courtyard floor (top at y 0) around it, 16 m across.
+    ix, iz, floor, top, wall = 1.5, 1.2, -0.6, 0.3, 0.25
+    parts = [
+        textured_box("pool_floor", [ix, 0.1, iz], [0, floor - 0.1, 0], 1, 0.6),
+        textured_box("wall_x+", [wall / 2, (top - floor) / 2, iz + wall], [ix + wall / 2, (top + floor) / 2, 0], 1, 0.6),
+        textured_box("wall_x-", [wall / 2, (top - floor) / 2, iz + wall], [-ix - wall / 2, (top + floor) / 2, 0], 1, 0.6),
+        textured_box("wall_z+", [ix, (top - floor) / 2, wall / 2], [0, (top + floor) / 2, iz + wall / 2], 1, 0.6),
+        textured_box("wall_z-", [ix, (top - floor) / 2, wall / 2], [0, (top + floor) / 2, -iz - wall / 2], 1, 0.6),
+    ]
+    # Rim stones on top of the walls.
+    ox, oz = ix + wall, iz + wall
+    parts += [
+        textured_box("rim_x+", [wall / 2 + 0.03, 0.04, oz + 0.03], [ix + wall / 2, top + 0.04, 0], 2, 0.5),
+        textured_box("rim_x-", [wall / 2 + 0.03, 0.04, oz + 0.03], [-ix - wall / 2, top + 0.04, 0], 2, 0.5),
+        textured_box("rim_z+", [ix, 0.04, wall / 2 + 0.03], [0, top + 0.04, iz + wall / 2], 2, 0.5),
+        textured_box("rim_z-", [ix, 0.04, wall / 2 + 0.03], [0, top + 0.04, -iz - wall / 2], 2, 0.5),
+    ]
+    # Courtyard floor around the pool (four slabs leave the pool's hole).
+    s = 20.0
+    parts += [
+        textured_box("court_n", [s, 0.1, (s - oz) / 2], [0, -0.1, oz + (s - oz) / 2], 0, 1.0),
+        textured_box("court_s", [s, 0.1, (s - oz) / 2], [0, -0.1, -oz - (s - oz) / 2], 0, 1.0),
+        textured_box("court_e", [(s - ox) / 2, 0.1, oz], [ox + (s - ox) / 2, -0.1, 0], 0, 1.0),
+        textured_box("court_w", [(s - ox) / 2, 0.1, oz], [-ox - (s - ox) / 2, -0.1, 0], 0, 1.0),
+    ]
+    # Four columns at the courtyard's corners.
+    for cx, cz in ((-4.5, -3.5), (4.5, -3.5), (-4.5, 3.5), (4.5, 3.5)):
+        col = cylinder_part("column", 0.22, 0.0, 3.2, 24, 2, caps=True)
+        col = (col[0], [[p[0] + cx, p[1], p[2] + cz] for p in col[1]], col[2], col[3], col[4], col[5])
+        parts.append(col)
+    write_textured_gltf(dest / "courtyard.gltf", parts, mats, images)
+    # The fountain: a column in the pool's middle with a bowl-like cap (its own top at y 0.25).
+    fountain = [cylinder_part("shaft", 0.1, -0.6, 0.15, 24, 0, caps=True),
+                cylinder_part("cap", 0.17, 0.15, 0.25, 24, 0, caps=True)]
+    rim_only = {"name": "rim", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicFactor": 0.0,
+                                                        "roughnessFactor": 0.7}}
+    write_textured_gltf(dest / "fountain.gltf", fountain, [rim_only], ["rim.png"])
+    # A wooden bucket, 0.6 x 0.5 x 0.6 m outside, open at the top, origin at its floor's centre.
+    wood, band = pbr([0.42, 0.26, 0.12], 0.75), pbr([0.2, 0.2, 0.21], 0.45, 1.0)
+    t = 0.04
+    bucket = [box_part("floor", [0.3, t / 2, 0.3], [0, t / 2, 0], wood),
+              box_part("side_x+", [t / 2, 0.25, 0.3], [0.3 - t / 2, 0.25, 0], wood),
+              box_part("side_x-", [t / 2, 0.25, 0.3], [-0.3 + t / 2, 0.25, 0], wood),
+              box_part("side_z+", [0.3 - t, 0.25, t / 2], [0, 0.25, 0.3 - t / 2], wood),
+              box_part("side_z-", [0.3 - t, 0.25, t / 2], [0, 0.25, -0.3 + t / 2], wood),
+              box_part("band", [0.305, 0.02, 0.305], [0, 0.42, 0], band)]
+    write_prop_gltf(dest / "bucket.gltf", bucket)
+    write_prop_gltf(dest / "ball.gltf", [sphere_part("ball", 0.15, 16, 32, pbr([0.75, 0.12, 0.08], 0.45))])
+    print("placed examples/fluid/assets/ (generated courtyard, pool, fountain, bucket, ball)")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ktx", help="path to the KTX-Software `ktx` CLI; builds the KTX2 Sponza variant")
@@ -833,6 +961,7 @@ def main():
     place_terrain_assets()
     place_ocean_assets()
     place_vegetation_assets()
+    place_fluid_assets()
     return 0
 
 

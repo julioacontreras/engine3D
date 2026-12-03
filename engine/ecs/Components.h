@@ -21,6 +21,7 @@
 #include "animation/AnimationInstance.h"
 #include "assets/AssetHandle.h"
 #include "ecs/PropertyValue.h"
+#include "simulation/FluidDesc.h"
 #include "simulation/OceanDesc.h"
 #include "simulation/TerrainDesc.h"
 #include "simulation/VegetationDesc.h"
@@ -406,6 +407,17 @@ struct Clouds {
 // snow effects.
 struct Weather {
     weather::WeatherDesc desc;
+};
+
+// ---- Fluid (Phase 9d; docs/scene-format.md "fluid") --------------------------------------
+
+// Small-scale water as GPU particles (position-based fluids) in a box domain placed at the
+// entity's position (its rotation and scale are ignored): emitters (taps, fountains), blocks of
+// water that exist from the start, drains, collisions with the domain's walls, the terrain and
+// physics bodies (which light dynamic bodies feel back). One per scene. Read when the scene
+// starts; scripts drive it at run time (fluid.*).
+struct Fluid {
+    fluid::FluidDesc desc;
 };
 
 // Tag: destroyed at the end of the frame (Scene::destroy is deferred).

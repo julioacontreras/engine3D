@@ -36,11 +36,13 @@ add_executable(engine_tests
     rendering/TemporalJitterTests.cpp
     runtime/AnimationSessionTests.cpp
     runtime/EffectsSessionTests.cpp
+    runtime/FluidSessionTests.cpp
     runtime/GameSessionTests.cpp
     runtime/OceanSessionTests.cpp
     runtime/TerrainSessionTests.cpp
     runtime/VegetationSessionTests.cpp
     runtime/WeatherSessionTests.cpp
+    scene/FluidComponentTests.cpp
     scene/OceanComponentTests.cpp
     scene/ParticlesComponentTests.cpp
     scene/PhysicsComponentTests.cpp
@@ -49,11 +51,14 @@ add_executable(engine_tests
     scene/VegetationComponentTests.cpp
     scene/WeatherComponentTests.cpp
     scripting/EffectsScriptTests.cpp
+    scripting/FluidScriptTests.cpp
     scripting/PhysicsScriptTests.cpp
     scripting/ScriptApiTests.cpp
     scripting/ScriptHostTests.cpp
     scripting/WeatherScriptTests.cpp
     scripting/WindScriptTests.cpp
+    simulation/FluidGpuTests.cpp
+    simulation/FluidTests.cpp
     simulation/OceanGpuTests.cpp
     simulation/OceanTests.cpp
     simulation/TerrainGpuTests.cpp

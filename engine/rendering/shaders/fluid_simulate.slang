@@ -1,0 +1,573 @@
+// Particle fluid simulation (Phase 9d; README "Fluid"): position-based fluids on the GPU, the
+// same steps as the CPU reference (simulation/FluidSolver.cpp). Every kernel is its own compute
+// pass (dependent dispatches); the per-particle kernels are dispatched indirectly with the live
+// count, so the CPU never reads it.
+//
+// Per frame: fluidBegin. Per fixed step: fluidSpawnArgs, fluidSpawn. Per substep:
+//   fluidPredict      gravity, impulses, predicted position, collisions, drains; the counting
+//                     sort's per-cell counts (removed particles go to the extra last cell)
+//   fluidScanBlocks / fluidScanSums / fluidScanAdd   exclusive prefix sum of the counts: starts
+//   fluidReorder      particles and predictions into cell order (the other array)
+//   fluidCount        live count = start of the removed cell; dispatch and draw arguments
+//   fluidLambda, fluidDelta (x iterations)   density constraint (Jacobi), collisions
+//   fluidVorticity    velocity from the positions, its curl
+//   fluidFinish       vorticity confinement, XSPH viscosity, foam, positions committed
+// After the last step: fluidStats (counts and body impulses into the frame's readback slot).
+//
+// Bindings: b0 FluidSimParams; t0 ground heights (R32F); storage 8 work (float4, RW),
+// 9 grid (uint, RW), 10 input (float4), 11 statistics (uint, RW, CPU-readable).
+
+#include "include/fluid_common.slang"
+
+[[vk::binding(0)]] ConstantBuffer<FluidSimParams> sim : register(b0);
+[[vk::binding(16)]] Texture2D<float> groundHeights : register(t0);
+[[vk::binding(72)]] RWStructuredBuffer<float4> work : register(u8, space1);
+[[vk::binding(73)]] RWStructuredBuffer<uint> grid : register(u9, space1);
+[[vk::binding(74)]] StructuredBuffer<float4> input : register(t10, space1);
+[[vk::binding(75)]] RWStructuredBuffer<uint> stats : register(u11, space1);
+
+uint alive() { return grid[kStateAlive]; }
+float radius() { return sim.domainMin.w; }
+
+float4 particleX(uint array, uint i) { return work[array + 3u * i]; }
+float4 particleV(uint array, uint i) { return work[array + 3u * i + 1u]; }
+float4 particleP(uint array, uint i) { return work[array + 3u * i + 2u]; }
+
+int3 cellCoord(float3 p)
+{
+    int3 c = int3(floor((p - sim.gridOrigin.xyz) / sim.gridOrigin.w));
+    return clamp(c, int3(0, 0, 0), int3(sim.gridDims.xyz) - 1);
+}
+
+uint cellIndex(int3 c) { return (uint(c.z) * sim.gridDims.y + uint(c.y)) * sim.gridDims.x + uint(c.x); }
+uint cellStart(uint c) { return grid[sim.grid.y + c]; }
+
+float groundHeight(float2 xz)
+{
+    float n = sim.ground.w;
+    float2 f = clamp((xz - sim.ground.xy) / sim.ground.z, 0.0, n - 1.0);
+    int2 i = min(int2(f), int2(int(n) - 2, int(n) - 2));
+    float2 t = f - float2(i);
+    float h00 = groundHeights.Load(int3(i, 0));
+    float h10 = groundHeights.Load(int3(i + int2(1, 0), 0));
+    float h01 = groundHeights.Load(int3(i + int2(0, 1), 0));
+    float h11 = groundHeights.Load(int3(i + int2(1, 1), 0));
+    return lerp(lerp(h00, h10, t.x), lerp(h01, h11, t.x), t.y);
+}
+
+void addBodyImpulse(uint shape, float3 push)
+{
+    // The particle gains push / dt of velocity; the body receives the opposite momentum.
+    float3 j = -push * (sim.step.z * sim.step.w / sim.step.x) * kImpulseScale;
+    int3 q = int3(clamp(j, -1e6, 1e6));
+    uint base = kStateBodies + shape * 4u;
+    InterlockedAdd(grid[base + 0u], asuint(q.x));
+    InterlockedAdd(grid[base + 1u], asuint(q.y));
+    InterlockedAdd(grid[base + 2u], asuint(q.z));
+}
+
+// Collisions of a predicted position (FluidSolver::collide). False: the particle is removed.
+bool collide(inout float3 x, float3 previous, bool coupling)
+{
+    float r = radius();
+    float mu = sim.step.y;
+    float dt = sim.step.x;
+    if (sim.domainMax.w != 0.0)
+    {
+        if (any(x < sim.domainMin.xyz) || any(x > sim.domainMax.xyz)) return false;
+    }
+    else
+    {
+        [unroll]
+        for (uint a = 0u; a < 3u; ++a)
+        {
+            float c = clamp(x[a], sim.domainMin[a] + r, sim.domainMax[a] - r);
+            if (c != x[a])
+            {
+                x[a] = c;
+                [unroll]
+                for (uint b = 0u; b < 3u; ++b)
+                {
+                    if (b != a) x[b] = previous[b] + (x[b] - previous[b]) * (1.0 - mu);
+                }
+            }
+        }
+    }
+    if (sim.ground.w > 0.0)
+    {
+        float g = groundHeight(x.xz) + r;
+        if (x.y < g)
+        {
+            x.y = g;
+            x.xz = previous.xz + (x.xz - previous.xz) * (1.0 - mu);
+        }
+    }
+    for (uint s = 0u; s < sim.counts.y; ++s)
+    {
+        uint o = sim.input.x + s * 5u;
+        float4 s0 = input[o], s1 = input[o + 1u], s2 = input[o + 2u];
+        float3 n;
+        float d = shapeDistance(s0, s1, s2, x, n) - r;
+        if (d >= 0.0) continue;
+        float3 push = -n * d;
+        x += push;
+        float4 s3 = input[o + 3u], s4 = input[o + 4u];
+        float3 surfaceV = s3.xyz + cross(s4.xyz, x - s0.xyz);
+        float3 rel = (x - previous) - surfaceV * dt;
+        float3 t = rel - n * dot(n, rel);
+        x -= t * mu;
+        if (coupling && asuint(s2.w) != 0u) addBodyImpulse(s, push);
+    }
+    for (uint k = 0u; k < sim.spawn.z; ++k)
+    {
+        float4 lo = input[sim.input.w + 2u * k], hi = input[sim.input.w + 2u * k + 1u];
+        if (lo.w != 0.0 && all(x >= lo.xyz) && all(x <= hi.xyz)) return false;
+    }
+    return true;
+}
+
+// ---- Frame and step -------------------------------------------------------------------------
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void fluidBegin(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i == 0u)
+    {
+        if (sim.spawn.w != 0u) grid[kStateAlive] = 0u;
+        grid[kStateSpray] = 0u;
+        grid[kStateTop] = 0u;
+    }
+    if (i < 64u)
+    {
+        uint base = kStateBodies + i * 4u;
+        grid[base] = 0u;
+        grid[base + 1u] = 0u;
+        grid[base + 2u] = 0u;
+        grid[base + 3u] = 0u;
+    }
+}
+
+void writeArguments(uint n)
+{
+    grid[kStateDispatch] = max((n + kFluidGroup - 1u) / kFluidGroup, 1u);
+    grid[kStateDispatch + 1u] = 1u;
+    grid[kStateDispatch + 2u] = 1u;
+    grid[kStateDraw] = 6u;
+    grid[kStateDraw + 1u] = n;
+    grid[kStateDraw + 2u] = 0u;
+    grid[kStateDraw + 3u] = 0u;
+    grid[kStateDraw + 4u] = 0u;
+}
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void fluidSpawnArgs(uint3 id : SV_DispatchThreadID)
+{
+    uint n = alive();
+    uint wanted = sim.spawn.y;
+    uint added = min(wanted, sim.counts.x - min(n, sim.counts.x));
+    grid[kStateSpawnBase] = n;
+    grid[kStateDropped] += wanted - added;
+    grid[kStateAlive] = n + added;
+    writeArguments(n + added);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void fluidSpawn(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= sim.spawn.y) return;
+    uint slot = grid[kStateSpawnBase] + i;
+    if (slot >= alive()) return;
+    // The batch holding particle i (this step's batches, in order of their first particle, which
+    // the renderer made relative to the step).
+    uint b = 0u;
+    for (uint k = 0u; k < sim.spawn.x; ++k)
+    {
+        uint4 c = asuint(input[sim.input.y + 4u * k + 2u]);
+        if (c.w <= i) b = k;
+    }
+    float4 a = input[sim.input.y + 4u * b];
+    float4 bv = input[sim.input.y + 4u * b + 1u];
+    uint4 c = asuint(input[sim.input.y + 4u * b + 2u]);
+    uint j = i - c.w;
+    float3 x;
+    uint h = fluidHash(slot * 9781u + j * 6271u + c.w);
+    float3 jitter = (float3(h & 1023u, (h >> 10) & 1023u, (h >> 20) & 1023u) / 1023.0 - 0.5) * (radius() * 0.02);
+    if (bv.w < 0.5)
+    {
+        uint3 l = uint3(j % c.x, (j / c.x) % c.y, j / (c.x * c.y));
+        x = a.xyz + float3(l) * a.w + jitter;
+    }
+    else
+    {
+        float3 dir = normalize(bv.xyz);
+        float3 up = abs(dir.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+        float3 u = normalize(cross(up, dir));
+        float3 v = cross(dir, u);
+        float2 q = discPoint(j, c.x) * a.w;
+        x = a.xyz + u * q.x + v * q.y + jitter;
+    }
+    uint o = sim.work.x + 3u * slot;
+    work[o] = float4(x, 0.0);
+    work[o + 1u] = float4(bv.xyz, 1.0);
+    work[o + 2u] = float4(x, 0.0);
+}
+
+// ---- Substep ----------------------------------------------------------------------------------
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void fluidPredict(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= alive()) return;
+    float4 xi = particleX(sim.work.x, i);
+    float4 vi = particleV(sim.work.x, i);
+    float dt = sim.step.x;
+    float3 v = vi.xyz + sim.gravity.xyz * dt;
+    for (uint k = 0u; k < sim.counts.z; ++k)
+    {
+        float4 cr = input[sim.input.z + 2u * k];
+        float4 dv = input[sim.input.z + 2u * k + 1u];
+        float d = length(xi.xyz - cr.xyz);
+        if (d < cr.w) v += dv.xyz * (1.0 - d / cr.w);
+    }
+    float speed = length(v);
+    if (speed > sim.gravity.w) v *= sim.gravity.w / speed;
+    if ((sim.counts.w & 1u) != 0u) work[sim.work.x + 3u * i + 2u] = float4(xi.xyz, 0.0);
+    work[sim.work.x + 3u * i + 1u] = float4(v, vi.w);
+    float3 x = xi.xyz + v * dt;
+    bool keep = all(isfinite(x)) && collide(x, xi.xyz, true);
+    work[sim.work.z + i] = float4(x, 0.0);
+    uint cell = keep ? cellIndex(cellCoord(x)) : sim.gridDims.w;
+    uint rank;
+    InterlockedAdd(grid[sim.grid.x + cell], 1u, rank);
+    grid[sim.grid.w + 2u * i] = cell;
+    grid[sim.grid.w + 2u * i + 1u] = rank;
+}
+
+// Exclusive prefix sum of the cell counts (cells + 1 entries: the last holds removed particles)
+// in blocks of 1024 (512 threads, two elements each), the block sums in one group, then the add.
+groupshared uint scanShared[1024];
+
+void scanGroup(uint t)
+{
+    // Blelloch scan of scanShared (1024 elements) by 512 threads.
+    uint offset = 1u;
+    for (uint d = 512u; d > 0u; d >>= 1)
+    {
+        GroupMemoryBarrierWithGroupSync();
+        if (t < d)
+        {
+            uint ai = offset * (2u * t + 1u) - 1u;
+            uint bi = offset * (2u * t + 2u) - 1u;
+            scanShared[bi] += scanShared[ai];
+        }
+        offset <<= 1;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (t == 0u) scanShared[1023] = 0u;
+    for (uint d = 1u; d < 1024u; d <<= 1)
+    {
+        offset >>= 1;
+        GroupMemoryBarrierWithGroupSync();
+        if (t < d)
+        {
+            uint ai = offset * (2u * t + 1u) - 1u;
+            uint bi = offset * (2u * t + 2u) - 1u;
+            uint tmp = scanShared[ai];
+            scanShared[ai] = scanShared[bi];
+            scanShared[bi] += tmp;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
+[shader("compute")]
+[numthreads(512, 1, 1)]
+void fluidScanBlocks(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
+{
+    uint t = tid.x;
+    uint base = gid.x * 1024u;
+    uint n = sim.scan.x;
+    uint i0 = base + 2u * t, i1 = i0 + 1u;
+    uint v0 = i0 < n ? grid[sim.grid.x + i0] : 0u;
+    uint v1 = i1 < n ? grid[sim.grid.x + i1] : 0u;
+    scanShared[2u * t] = v0;
+    scanShared[2u * t + 1u] = v1;
+    scanGroup(t);
+    if (i0 < n)
+    {
+        grid[sim.grid.y + i0] = scanShared[2u * t];
+        grid[sim.grid.x + i0] = 0u;  // ready for the next substep's counts
+    }
+    if (i1 < n)
+    {
+        grid[sim.grid.y + i1] = scanShared[2u * t + 1u];
+        grid[sim.grid.x + i1] = 0u;
+    }
+    if (t == 511u) grid[sim.grid.z + gid.x] = scanShared[1023] + v1;
+}
+
+[shader("compute")]
+[numthreads(512, 1, 1)]
+void fluidScanSums(uint3 tid : SV_GroupThreadID)
+{
+    uint t = tid.x;
+    uint n = sim.scan.y;
+    uint v0 = 2u * t < n ? grid[sim.grid.z + 2u * t] : 0u;
+    uint v1 = 2u * t + 1u < n ? grid[sim.grid.z + 2u * t + 1u] : 0u;
+    // Up to 2048 blocks: two passes of 1024 would be needed past 1024; kMaxCells keeps it below.
+    scanShared[2u * t] = v0;
+    scanShared[2u * t + 1u] = v1;
+    scanGroup(t);
+    if (2u * t < n) grid[sim.grid.z + 2u * t] = scanShared[2u * t];
+    if (2u * t + 1u < n) grid[sim.grid.z + 2u * t + 1u] = scanShared[2u * t + 1u];
+    // The total (cell_start[elements]): every particle, removed ones included.
+    if (t == 511u) grid[sim.grid.y + sim.scan.x] = scanShared[1023] + v1;
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void fluidScanAdd(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= sim.scan.x) return;
+    grid[sim.grid.y + i] += grid[sim.grid.z + i / 1024u];
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void fluidReorder(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= alive()) return;
+    uint cell = grid[sim.grid.w + 2u * i];
+    if (cell >= sim.gridDims.w) return;
+    uint dst = cellStart(cell) + grid[sim.grid.w + 2u * i + 1u];
+    uint s = sim.work.x + 3u * i, d = sim.work.y + 3u * dst;
+    work[d] = work[s];
+    work[d + 1u] = work[s + 1u];
+    work[d + 2u] = work[s + 2u];
+    work[sim.work.w + dst] = work[sim.work.z + i];
+}
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void fluidCount(uint3 id : SV_DispatchThreadID)
+{
+    uint n = cellStart(sim.gridDims.w);
+    grid[kStateAlive] = n;
+    writeArguments(n);
+}
+
+// Each particle's neighbours within h, once per substep after the sort (Macklin and Mueller keep
+// them for the substep): the density solve and the velocity passes read the list instead of
+// scanning the 27 cells' ~200 candidates again.
+#define NEIGHBOURS(I, J)                                                                            \
+    uint nn_ = grid[sim.scan.w + (I)];                                                             \
+    uint nb_ = sim.scan.z + (I) * kMaxNeighbours;                                                  \
+    for (uint k_ = 0u; k_ < nn_; ++k_)                                                             \
+    {                                                                                              \
+        uint J = grid[nb_ + k_];
+
+// Neighbour rows: the 3 x 3 rows of cells around p, each a contiguous range of sorted particles.
+#define FOR_NEIGHBOURS(P, J)                                                                       \
+    int3 nc_ = cellCoord(P);                                                                       \
+    int x0_ = max(nc_.x - 1, 0), x1_ = min(nc_.x + 1, int(sim.gridDims.x) - 1);                    \
+    for (int dz_ = -1; dz_ <= 1; ++dz_)                                                            \
+    for (int dy_ = -1; dy_ <= 1; ++dy_)                                                            \
+    {                                                                                              \
+        int y_ = nc_.y + dy_, z_ = nc_.z + dz_;                                                     \
+        if (y_ < 0 || z_ < 0 || y_ >= int(sim.gridDims.y) || z_ >= int(sim.gridDims.z)) continue;  \
+        uint row_ = (uint(z_) * sim.gridDims.y + uint(y_)) * sim.gridDims.x;                       \
+        uint end_ = cellStart(row_ + uint(x1_) + 1u);                                              \
+        for (uint J = cellStart(row_ + uint(x0_)); J < end_; ++J)
+
+#define END_NEIGHBOURS }
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void fluidNeighbours(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= alive()) return;
+    float h2 = sim.solver.x * sim.solver.x;
+    float3 xi = work[sim.work.z + i].xyz;
+    uint base = sim.scan.z + i * kMaxNeighbours;
+    uint c = 0u;
+    FOR_NEIGHBOURS(xi, j)
+    {
+        if (j == i || c == kMaxNeighbours) continue;
+        float3 r = xi - work[sim.work.z + j].xyz;
+        if (dot(r, r) < h2) grid[base + c++] = j;
+    }
+    END_NEIGHBOURS
+    grid[sim.scan.w + i] = c;
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void fluidLambda(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= alive()) return;
+    float h = sim.solver.x, h2 = h * h, invW0 = sim.solver.y;
+    float3 xi = work[sim.work.z + i].xyz;
+    float rho = poly6(0.0, h);
+    float3 gi = 0.0;
+    float g2 = 0.0;
+    NEIGHBOURS(i, j)
+        float3 r = xi - work[sim.work.z + j].xyz;
+        float r2 = dot(r, r);
+        if (r2 >= h2) continue;
+        rho += poly6(r2, h);
+        float3 g = spikyGradient(r, sqrt(r2), h) * invW0;
+        gi += g;
+        g2 += dot(g, g);
+    }
+    rho *= invW0;
+    float c = max(rho - 1.0, sim.solver2.y);
+    float lambda = -c / (dot(gi, gi) + g2 + sim.solver.z);
+    work[sim.work2.y + i] = float4(lambda, rho, 0.0, 0.0);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void fluidDelta(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= alive()) return;
+    float h = sim.solver.x, h2 = h * h;
+    float3 xi = work[sim.work.z + i].xyz;
+    float li = work[sim.work2.y + i].x;
+    float3 d = 0.0;
+    NEIGHBOURS(i, j)
+        float3 r = xi - work[sim.work.z + j].xyz;
+        float r2 = dot(r, r);
+        if (r2 >= h2) continue;
+        float w = poly6(r2, h) / sim.solver2.x;
+        float scorr = -sim.solver.w * (w * w) * (w * w);
+        d += (li + work[sim.work2.y + j].x + scorr) * spikyGradient(r, sqrt(r2), h);
+    }
+    float3 x = xi + d * sim.solver.y;
+    // No body impulses here: the density solve pushes the same particles back against a body
+    // every iteration; the momentum they give it is counted once, at the prediction.
+    collide(x, particleX(sim.work.x, i).xyz, false);
+    work[sim.work.w + i] = float4(x, 0.0);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void fluidVorticity(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= alive()) return;
+    float h = sim.solver.x;
+    float invDt = 1.0 / sim.step.x;
+    float3 xi = work[sim.work.z + i].xyz;
+    float3 vi = (xi - particleX(sim.work.x, i).xyz) * invDt;
+    float3 w = 0.0;
+    NEIGHBOURS(i, j)
+        float3 xj = work[sim.work.z + j].xyz;
+        float3 r = xi - xj;
+        float len = length(r);
+        if (len >= h) continue;
+        float3 vj = (xj - particleX(sim.work.x, j).xyz) * invDt;
+        w += cross(vj - vi, -spikyGradient(r, len, h));
+    }
+    work[sim.work2.x + i] = float4(w * sim.solver.y, 0.0);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void fluidFinish(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= alive()) return;
+    float h = sim.solver.x, h2 = h * h, invW0 = sim.solver.y;
+    float dt = sim.step.x, invDt = 1.0 / dt;
+    float3 xi = work[sim.work.z + i].xyz;
+    float4 x0 = particleX(sim.work.x, i);
+    float3 vi = (xi - x0.xyz) * invDt;
+    float3 eta = 0.0, visc = 0.0;
+    float trapped = 0.0;
+    NEIGHBOURS(i, j)
+        float3 xj = work[sim.work.z + j].xyz;
+        float3 r = xi - xj;
+        float r2 = dot(r, r);
+        if (r2 >= h2) continue;
+        float len = sqrt(r2);
+        eta += length(work[sim.work2.x + j].xyz) * spikyGradient(r, len, h);
+        float3 vij = (xj - particleX(sim.work.x, j).xyz) * invDt - vi;
+        visc += vij * poly6(r2, h);
+        float vlen = length(vij);
+        if (vlen > 1e-4 && len > 1e-6) trapped += vlen * (1.0 - dot(vij / vlen, -r / len)) * (1.0 - len / h);
+    }
+    float3 v = vi + visc * (sim.solver2.z * invW0);
+    float etaLen = length(eta);
+    float3 omega = work[sim.work2.x + i].xyz;
+    float density = work[sim.work2.y + i].y;
+    if (sim.solver2.w > 0.0 && etaLen > 1e-6)
+    {
+        float fade = saturate(density);
+        float3 dv = cross(eta / etaLen, omega) * (sim.solver2.w * kVorticityScale * h * fade * fade * dt);
+        float cap = 0.25 * length(v) + 1e-3;
+        float dl = length(dv);
+        if (dl > cap) dv *= cap / dl;
+        v += dv;
+    }
+    float speed = length(v);
+    if (speed > sim.gravity.w) v *= sim.gravity.w / speed;
+    float gen = saturate((trapped - 2.0) / 6.0) * saturate((speed - 0.8) / 2.0);
+    float foam = min(1.0, x0.w * sim.foam.x + gen * dt * sim.foam.y);
+    uint o = sim.work.x + 3u * i;
+    work[o] = float4(xi, foam);
+    work[o + 1u] = float4(v, density);
+    if (density < sim.foam.z) InterlockedAdd(grid[kStateSpray], 1u);
+    InterlockedMax(grid[kStateTop], asuint(max(xi.y - sim.domainMin.y, 0.0)));
+}
+
+// Counts and body impulses of this frame into the readback slot (fluid_render reads the
+// particles; the CPU reads this 2-3 frames later).
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void fluidStats(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i < 8u) stats[i] = grid[i];
+    if (i < 64u)
+    {
+        uint b = kStateBodies + i * 4u;
+        stats[b] = grid[b];
+        stats[b + 1u] = grid[b + 1u];
+        stats[b + 2u] = grid[b + 2u];
+    }
+}
+
+// Tests and debugging (FluidRenderer::record_export): the live count, then per particle its
+// position, foam, velocity and density, into the statistics binding (a Readback buffer).
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void fluidExport(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    uint n = alive();
+    if (i == 0u) stats[0] = n;
+    if (i >= n || i >= sim.counts.x) return;
+    float4 x = particleX(sim.work.x, i);
+    float4 v = particleV(sim.work.x, i);
+    uint o = 4u + 8u * i;
+    stats[o] = asuint(x.x);
+    stats[o + 1u] = asuint(x.y);
+    stats[o + 2u] = asuint(x.z);
+    stats[o + 3u] = asuint(x.w);
+    stats[o + 4u] = asuint(v.x);
+    stats[o + 5u] = asuint(v.y);
+    stats[o + 6u] = asuint(v.z);
+    stats[o + 7u] = asuint(v.w);
+}

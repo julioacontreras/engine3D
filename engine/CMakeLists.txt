@@ -41,6 +41,7 @@ add_library(engine STATIC
     rendering/ParticleSystem.cpp
     rendering/ParticleSystemFrame.cpp
     rendering/RenderGraph.cpp
+    rendering/FluidRenderer.cpp
     rendering/OceanRenderer.cpp
     rendering/Renderer.cpp
     rendering/RendererAtmosphere.cpp
@@ -59,11 +60,15 @@ add_library(engine STATIC
     rendering/rhi/Device.cpp
     rendering/rhi/Types.cpp
     runtime/GameSession.cpp
+    runtime/SceneFluid.cpp
     runtime/SceneTerrain.cpp
     runtime/SceneVegetation.cpp
     scene/Scene.cpp
     scene/SceneJson.cpp
     scene/SceneSerializer.cpp
+    simulation/FluidController.cpp
+    simulation/FluidDesc.cpp
+    simulation/FluidSolver.cpp
     simulation/OceanSpectrum.cpp
     simulation/OceanWaves.cpp
     simulation/TerrainHeightfield.cpp
@@ -76,6 +81,7 @@ add_library(engine STATIC
     scripting/bindings/Components.cpp
     scripting/bindings/Effects.cpp
     scripting/bindings/Entity.cpp
+    scripting/bindings/Fluid.cpp
     scripting/bindings/Hud.cpp
     scripting/bindings/Input.cpp
     scripting/bindings/Log.cpp
@@ -243,6 +249,11 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/debug_lines.slang
     rendering/shaders/ibl_brdf_lut.slang
     rendering/shaders/ibl_convolve.slang
+    rendering/shaders/fluid_composite.slang
+    rendering/shaders/fluid_copy.slang
+    rendering/shaders/fluid_simulate.slang
+    rendering/shaders/fluid_smooth.slang
+    rendering/shaders/fluid_splat.slang
     rendering/shaders/fog_inject.slang
     rendering/shaders/gpu_cull.slang
     rendering/shaders/grass.slang
@@ -296,6 +307,8 @@ set(ENGINE_SHADER_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/impostor_common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/impostor_draw.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/instancing.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/fluid_common.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/fluid_draw.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ocean_common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ocean_spectrum.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/particle_common.slang
