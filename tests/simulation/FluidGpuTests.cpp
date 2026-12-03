@@ -3,6 +3,7 @@
 // Runs the real compute shaders on the GPU (no window); skipped when no GPU device can be
 // created.
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
@@ -13,11 +14,15 @@
 #include <utility>
 #include <vector>
 
+#include "TempGameFolder.h"
+#include "ecs/Components.h"
+#include "physics/ScenePhysics.h"
 #include "rendering/FluidRenderer.h"
 #include "rendering/ShaderHotReload.h"
 #include "rendering/UniformRing.h"
 #include "rendering/rhi/Device.h"
 #include "simulation/FluidController.h"
+#include "runtime/GameSession.h"
 #include "simulation/FluidSolver.h"
 
 using namespace engine;
@@ -198,4 +203,89 @@ TEST_CASE("fluid: the GPU dam break conserves its particles and settles", "[flui
     CHECK(top < 0.33f);
     CHECK(speed < 0.6f);
     CHECK(std::abs(density - 1.0f) < 0.08f);
+}
+
+// The whole path headless, on the GPU: a session with a tank of water and two bodies, its render
+// frame into the renderer's compute passes, the statistics readback (the water columns) back into
+// the session, and the physics floating the light body on the surface that came out of the
+// particles.
+TEST_CASE("fluid: a light body floats on the GPU water at its waterline and a heavy one sinks",
+          "[fluid][gpu][buoyancy][session]") {
+    rhi::DeviceDesc dd;
+    dd.shader_dir = ENGINE_SHADER_DIR;
+    dd.frames_in_flight = 1;
+    std::unique_ptr<rhi::Device> device = rhi::create_device(dd);
+    if (!device) SKIP("no GPU device");
+
+    test::TempGameFolder game;
+    // A closed tank 1.2 x 0.8 x 1.2 m; water 0.3 m deep (a block of particles), a 0.3 m cube of
+    // 400 kg/m^3 (floats 12 cm deep) and one of 2000 kg/m^3 (sinks) dropped from above.
+    game.write("scenes/main.json", R"({ "format_version": 1, "entities": [
+        { "id": "camera", "transform": { "position": [0, 3, 6] }, "camera": {} },
+        { "id": "water", "fluid": { "bounds": { "min": [-0.6, 0, -0.6], "max": [0.6, 0.8, 0.6] },
+            "particle_radius": 0.025, "max_particles": 8192,
+            "blocks": [ { "min": [-0.6, 0, -0.6], "max": [0.6, 0.3, 0.6] } ] } },
+        { "id": "wood", "transform": { "position": [-0.25, 0.55, 0] }, "rigid_body": { "mass": 10.8 },
+          "collider": { "shape": "box", "size": [0.3, 0.3, 0.3] } },
+        { "id": "stone", "transform": { "position": [0.25, 0.55, 0] }, "rigid_body": { "mass": 54 },
+          "collider": { "shape": "box", "size": [0.3, 0.3, 0.3] } },
+        { "id": "tank_floor", "transform": { "position": [0, -0.1, 0] }, "collider": { "shape": "box", "size": [3, 0.2, 3] } }
+    ] })");
+    GameSessionDesc sd;
+    sd.game_folder = game.path();
+    sd.start_scene = "scenes/main.json";
+    sd.hot_reload = false;
+    GameSession session;
+    REQUIRE(session.init(sd));
+    fluid::FluidController* controller = session.fluid();
+    REQUIRE(controller != nullptr);
+    ScenePhysics* physics = session.physics();
+    REQUIRE(physics != nullptr);
+
+    PipelineRegistry pipelines;
+    FluidRenderer renderer;
+    UniformRing ring;
+    REQUIRE(renderer.init(*device, pipelines, FluidRenderer::Formats{}));
+    REQUIRE(ring.init(*device, 256 * 1024));
+    renderer.commit(session.render_assets().fluid);
+    REQUIRE(renderer.active());
+
+    const entt::entity wood = session.scene().find("wood"), stone = session.scene().find("stone");
+    auto pos = [&](entt::entity e) { return session.scene().registry().get<Transform>(e).world_position(); };
+    RenderWorld world;
+    constexpr double kDt = 1.0 / 60.0;
+    for (int frame = 0; frame < 480; ++frame) {
+        session.fixed_update(kDt);
+        session.update(kDt, 1.0);
+        session.build_render_world(world);
+        renderer.set(world.fluid);
+        ring.begin_frame(0);
+        FluidRenderer::FrameInputs in;
+        renderer.prepare(ring, in);
+        rhi::CommandList& cmd = device->begin_immediate();
+        renderer.record_simulation(cmd, rhi::kNoTiming);
+        device->submit_immediate();
+    }
+    const fluid::FluidFeedback& fb = controller->feedback();
+    REQUIRE(fb.valid);
+    REQUIRE(fb.columns.size() == std::size_t{fb.columns_x} * fb.columns_z);
+    const SceneFluid& scene_fluid = session.scene_fluid();
+    const float level = scene_fluid.surface().mean_height();
+    INFO("surface " << level << " m, wood at " << pos(wood).y << ", stone at " << pos(stone).y << ", particles "
+                    << fb.count);
+    // 1.2 x 1.2 x 0.3 m of water settles near 0.3 m (the block's own height, give or take the
+    // cube's displacement: 0.011 m^3 / 1.44 m^2 under 1 cm).
+    CHECK(level == Catch::Approx(0.31f).margin(0.04f));
+    // The wood floats with 40% of it under: its centre 3 cm over the waterline; the stone sits
+    // on the tank's floor under the water.
+    CHECK(pos(wood).y == Catch::Approx(level + 0.03f).margin(0.04f));
+    CHECK(pos(stone).y < 0.2f);
+    const PhysicsBody* wb = physics->find(wood);
+    REQUIRE(wb != nullptr);
+    CHECK(glm::length(physics->world().linear_velocity(wb->body)) < 0.3f);
+    CHECK(fb.dropped == 0u);
+
+    renderer.shutdown(*device);
+    ring.shutdown(*device);
+    pipelines.destroy_all(*device);
 }

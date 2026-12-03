@@ -78,6 +78,8 @@ struct WaterSample {
     glm::vec3 velocity{0.0f};
 };
 using WaterQuery = std::function<WaterSample(float x, float z)>;
+// Density (kg/m^3) under which a body floats without a Buoyancy component (ScenePhysics::set_implicit_buoyancy).
+inline constexpr float kImplicitBuoyancyDensity = 900.0f;
 
 struct SceneRayHit {
     entt::entity entity{};  // entt::null if the body belongs to no entity
@@ -120,6 +122,12 @@ public:
     // (they swim instead of walking on the sea floor; they never stand on the water).
     void set_water(WaterQuery query) { water_ = std::move(query); }
     bool has_water() const { return static_cast<bool>(water_); }
+    // Dynamic bodies without a Buoyancy component whose density (mass / the shape's volume) is
+    // under kImplicitBuoyancyDensity float too, with the component's defaults in fresh water
+    // (the session turns it on with a fluid, whose water is not the ocean's).
+    void set_implicit_buoyancy(bool on) { implicit_buoyancy_ = on; }
+    // The body floats (has a Buoyancy component, or is light and implicit buoyancy is on).
+    bool floats(entt::entity e) const;
     void interpolate(float alpha);
     std::span<const SceneContactEvent> events() const { return events_; }
 
@@ -175,6 +183,7 @@ private:
     std::uint64_t debug_frame_ = 1;  // counts physics view frames; queries are stamped with it
     std::size_t errors_ = 0;
     WaterQuery water_;
+    bool implicit_buoyancy_ = false;
 };
 
 // Decomposes an affine matrix into position, rotation and scale (no shear).

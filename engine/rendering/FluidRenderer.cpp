@@ -20,8 +20,12 @@ constexpr std::uint32_t kStateBodies = 32;
 constexpr std::uint32_t kGroup = 128;
 constexpr std::uint32_t kScanBlock = 1024;
 constexpr float kImpulseScale = 1000.0f;
+constexpr std::uint32_t kColumnStride = 5;  // water columns (fluid_common.slang)
+constexpr float kColumnVelScale = 1000.0f;
 // Thickness splats are spheres of twice the particle radius; this keeps each one's integral at
 // the spacing^3 of water it stands for (8 r^3 / (0.8 pi (2r)^3)).
+// The depth splats' radius in particle radii (the surface's sphere; see fluid_splat.slang).
+constexpr float kSurfaceSplat = 1.7f;
 constexpr float kThicknessScale = 8.0f / (0.8f * 3.14159265f * 8.0f);
 
 struct DrawGpu {
@@ -43,9 +47,9 @@ struct FluidRenderer::SimParams {
     glm::vec4 domain_min, domain_max, grid_origin;
     glm::uvec4 grid_dims;
     glm::vec4 solver, solver2, step, gravity, ground, foam;
-    glm::uvec4 counts, work, work2, grid, input, spawn, scan;
+    glm::uvec4 counts, work, work2, grid, input, spawn, scan, columns;
 };
-static_assert(sizeof(glm::vec4) * 10 + sizeof(glm::uvec4) * 8 == 288);
+static_assert(sizeof(glm::vec4) * 10 + sizeof(glm::uvec4) * 9 == 304);
 
 bool FluidRenderer::init(rhi::Device& device, PipelineRegistry& r, const Formats& f) {
     ENGINE_PROFILE_FUNCTION();
@@ -84,6 +88,7 @@ bool FluidRenderer::init(rhi::Device& device, PipelineRegistry& r, const Formats
     compute("fluidVorticity", kGroup, vorticity_);
     compute("fluidFinish", kGroup, finish_);
     compute("fluidStats", 64, stats_pipeline_);
+    compute("fluidColumns", 64, columns_pipeline_);
     compute("fluidExport", kGroup, export_);
     {
         rhi::ComputePipelineDesc c;
@@ -221,7 +226,11 @@ void FluidRenderer::commit(const RenderFluidAsset& asset) {
     grid_rank_ = grid_sums_ + kScanBlock;
     grid_nbr_count_ = grid_rank_ + 2u * capacity_;
     grid_nbr_ = grid_nbr_count_ + capacity_;
-    const std::size_t grid_uints = std::size_t{grid_nbr_} + std::size_t{fluid::kMaxNeighbours} * capacity_;
+    grid_columns_ = grid_nbr_ + fluid::kMaxNeighbours * capacity_;
+    columns_ = grid_.dims.x * grid_.dims.z;
+    const std::size_t grid_uints = std::size_t{grid_columns_} + std::size_t{columns_} * kColumnStride;
+    // Per frame slot: the state block, then the water columns (256-byte aligned for buffer offsets).
+    stats_stride_ = (kStatsBytes + columns_ * kColumnStride * 4u + 255u) & ~255u;
 
     rhi::BufferDesc bd;
     bd.size = std::size_t{capacity_} * 10u * sizeof(glm::vec4);
@@ -234,7 +243,7 @@ void FluidRenderer::commit(const RenderFluidAsset& asset) {
     bd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect;
     bd.debug_name = "Fluid grid and state";
     grid_buffer_ = device_->create_buffer(bd, zeros.data());
-    bd.size = std::size_t{kStatsBytes} * frames_in_flight_;
+    bd.size = std::size_t{stats_stride_} * frames_in_flight_;
     bd.usage = rhi::BufferUsage::Storage;
     bd.memory = rhi::MemoryType::Readback;
     bd.debug_name = "Fluid statistics";
@@ -244,7 +253,7 @@ void FluidRenderer::commit(const RenderFluidAsset& asset) {
         release_pool();
         return;
     }
-    gpu_bytes_ = std::uint64_t{capacity_} * 160u + grid_uints * 4u + std::uint64_t{kStatsBytes} * frames_in_flight_;
+    gpu_bytes_ = std::uint64_t{capacity_} * 160u + grid_uints * 4u + std::uint64_t{stats_stride_} * frames_in_flight_;
 
     ground_samples_ = 0;
     if (asset.ground && asset.ground->valid() && desc_.collide_terrain) {
@@ -303,7 +312,7 @@ void FluidRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
     if (slot.valid && slot.generation == generation_ && have_frame_) {
         const auto* st = static_cast<const std::uint32_t*>(device_->mapped_data(stats_buffer_));
         if (st != nullptr) {
-            st += std::size_t{frame_index_} * (kStatsBytes / 4u);
+            st += std::size_t{frame_index_} * (stats_stride_ / 4u);
             stats_.count = st[0];
             stats_.dropped = st[1];
             stats_.spray = st[3];
@@ -318,6 +327,30 @@ void FluidRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
                 float top = 0.0f;
                 std::memcpy(&top, &st[4], sizeof(float));
                 fb.top = origin_.y + desc_.bounds_min.y + top;
+                // The water columns (the surface for floating bodies).
+                fb.columns_x = grid_.dims.x;
+                fb.columns_z = grid_.dims.z;
+                fb.column_cell = grid_.cell;
+                fb.column_origin = glm::vec2(origin_.x + grid_.origin.x, origin_.z + grid_.origin.z);
+                fb.column_floor = origin_.y + desc_.bounds_min.y;
+                if (fb.columns.size() != columns_) fb.columns.assign(columns_, fluid::WaterColumn{});  // once per scene
+                const std::uint32_t* col = st + kStateSize;
+                for (std::uint32_t c = 0; c < columns_; ++c, col += kColumnStride) {
+                    fluid::WaterColumn& w = fb.columns[c];
+                    w.count = col[1];
+                    if (w.count == 0) {
+                        w = {};
+                        continue;
+                    }
+                    float top = 0.0f;
+                    std::memcpy(&top, &col[0], sizeof(float));
+                    w.top = fb.column_floor + top;
+                    const float inv = 1.0f / (static_cast<float>(w.count) * kColumnVelScale);
+                    w.velocity = glm::vec3(static_cast<float>(static_cast<std::int32_t>(col[2])),
+                                           static_cast<float>(static_cast<std::int32_t>(col[3])),
+                                           static_cast<float>(static_cast<std::int32_t>(col[4]))) *
+                                 inv;
+                }
                 fb.body_count = slot.bodies;
                 for (std::uint32_t k = 0; k < slot.bodies; ++k) {
                     const std::uint32_t* b = st + kStateBodies + 4u * slot.slot[k];
@@ -441,7 +474,7 @@ void FluidRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
     dg.scatter = glm::vec4(glm::max(look.scatter, glm::vec3(0.0f)), std::clamp(look.foam, 0.0f, 1.0f));
     const float tw = static_cast<float>(std::max(render_width_ / 2, 1u)), th = static_cast<float>(std::max(render_height_ / 2, 1u));
     dg.thickness = glm::vec4(tw, th, 1.0f / tw, 1.0f / th);
-    dg.spray = glm::vec4(fluid::kSprayDensity, 0.8f, 0.0f, 0.0f);
+    dg.spray = glm::vec4(fluid::kSprayDensity, 0.8f, kSurfaceSplat, 0.0f);
     dg.offsets = glm::uvec4(array_offset(final_array), 0u, 0u, 0u);
     draw_alloc_ = uniforms.push(dg);
     if (!draw_alloc_) visible_ = false;
@@ -474,6 +507,7 @@ void FluidRenderer::fill_base(SimParams& p) const {
     p.spawn = glm::uvec4(0u, 0u, drains_, 0u);
     const std::uint32_t elements = grid_.cells + 1;
     p.scan = glm::uvec4(elements, groups_for(elements, kScanBlock), grid_nbr_, grid_nbr_count_);
+    p.columns = glm::uvec4(grid_columns_, kStateSize, columns_, 0u);
 }
 
 void FluidRenderer::compute_pass(rhi::CommandList& cmd, std::string_view label, rhi::ComputePipelineHandle pipeline,
@@ -490,7 +524,7 @@ void FluidRenderer::compute_pass(rhi::CommandList& cmd, std::string_view label, 
     cmd.set_storage_buffer(8, work_, 0);
     cmd.set_storage_buffer(9, grid_buffer_, 0);
     cmd.set_storage_buffer(10, input_alloc_.buffer, input_alloc_.offset);
-    cmd.set_storage_buffer(11, stats_buffer_, std::size_t{frame_index_} * kStatsBytes);
+    cmd.set_storage_buffer(11, stats_buffer_, std::size_t{frame_index_} * stats_stride_);
     if (indirect) {
         cmd.dispatch_indirect(grid_buffer_, kStateDispatch * sizeof(std::uint32_t));
     } else {
@@ -568,15 +602,17 @@ void FluidRenderer::record_simulation(rhi::CommandList& cmd, std::uint32_t timin
             }
             p = base;
             p.work = glm::uvec4(array_offset(cur), 0u, pin, pout);
-            if (!(a = push(p))) break;
-            compute_pass(cmd, "Fluid vorticity", vorticity_, a, 0, true);
             ++last_timed;
             const bool last = last_timed == total;
+            p.counts.w = last ? 2u : 0u;  // the last substep of the frame fills the water columns
+            if (!(a = push(p))) break;
+            compute_pass(cmd, "Fluid vorticity", vorticity_, a, 0, true);
             compute_pass(cmd, "Fluid velocity", finish_, a, 0, true, last ? timing_slot : rhi::kNoTiming);
         }
     }
     current_ = cur;
     compute_pass(cmd, "Fluid statistics", stats_pipeline_, a, 1, false);
+    compute_pass(cmd, "Fluid water columns", columns_pipeline_, a, groups_for(columns_ * kColumnStride, 64), false);
     SlotInfo& slot = slots_[frame_index_ % rhi::kMaxFramesInFlight];
     slot.valid = true;
     slot.generation = generation_;

@@ -25,6 +25,12 @@ static const uint kStateDispatch = 8u;     // 3 x uint: groups of the per-partic
 static const uint kStateDraw = 12u;        // DrawIndexedIndirectArgs (5 x uint)
 static const uint kStateBodies = 32u;      // kMaxShapes x 4 ints: impulses (fixed point)
 static const uint kStateSize = 320u;       // uints (1280 bytes)
+// Water columns (the buoyancy readback): one per grid cell of the domain's x / z footprint,
+// kColumnStride uints each: [0] highest settled particle above the domain floor (float bits),
+// [1] settled particles, [2..4] the sum of their velocities (fixed point, kColumnVelScale).
+static const uint kColumnStride = 5u;
+static const float kColumnVelScale = 1000.0;
+static const float kColumnDensity = 0.4;   // rho / rho_0 from which a particle counts as water (not spray)
 static const uint kFluidGroup = 128u;      // threads per group of the per-particle kernels
 static const float kImpulseScale = 1000.0; // fixed point of the body impulses (1 = 1 mN s)
 static const float kVorticityScale = 5.0;  // FluidSolver.h
@@ -50,6 +56,7 @@ struct FluidSimParams
     uint4 input;         // x shapes, y spawn batches, z impulses, w drains (float4 indices)
     uint4 spawn;         // x batches this step, y particles this step, z drains, w clear (fluidBegin)
     uint4 scan;          // x elements (cells + 1), y blocks, z neighbour lists, w neighbour counts (uint indices)
+    uint4 columns;       // x water columns in the grid buffer (uint index), y the same in the statistics, z columns
 };
 
 struct FluidSpawn

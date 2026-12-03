@@ -8,7 +8,7 @@ struct FluidDraw
     float4 absorption;  // rgb absorption per metre, w refraction strength
     float4 scatter;     // rgb light scattered back by the water, w foam amount
     float4 thickness;   // xy thickness target size, zw 1 / size
-    float4 spray;       // x density under which a particle is spray, y droplet size (x radius), zw unused
+    float4 spray;       // x density under which a particle is spray, y droplet size (x radius), z depth splat size (x radius), w unused
     uint4 offsets;      // x particle array (float4 index into work)
 };
 

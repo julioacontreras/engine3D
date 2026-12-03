@@ -36,6 +36,24 @@ entt::entity fluid_entity(const Scene& scene) {
     return found;
 }
 
+// World extent of a collision shape.
+fluid::BodyBounds bounds_of(const fluid::CollisionShape& s) {
+    const glm::mat3 r = glm::mat3_cast(s.rotation);
+    glm::vec3 half(0.0f);
+    switch (s.type) {
+        case fluid::ShapeType::Sphere:
+            half = glm::vec3(s.size.x);
+            break;
+        case fluid::ShapeType::Capsule:
+            half = glm::vec3(s.size.x) + glm::abs(r[1]) * s.size.y;
+            break;
+        default:
+            half = glm::abs(r[0]) * s.size.x + glm::abs(r[1]) * s.size.y + glm::abs(r[2]) * s.size.z;
+            break;
+    }
+    return {s.position - half, s.position + half};
+}
+
 bool overlaps(const glm::vec3& c, float r, const glm::vec3& lo, const glm::vec3& hi) {
     const glm::vec3 q = glm::clamp(c, lo, hi);
     return glm::dot(q - c, q - c) <= r * r;
@@ -47,6 +65,9 @@ void SceneFluid::start(const Scene& scene) {
     controller_.stop();
     shapes_.clear();
     shapes_.reserve(fluid::kMaxShapes);
+    bounds_.reserve(fluid::kMaxShapes);
+    surface_ = {};
+    applied_surface_ = 0;
     const entt::entity e = fluid_entity(scene);
     if (e == entt::null) return;
     const Fluid& f = scene.registry().get<const Fluid>(e);
@@ -58,6 +79,17 @@ void SceneFluid::start(const Scene& scene) {
                     f.desc.bounds_max.x - f.desc.bounds_min.x, f.desc.bounds_max.y - f.desc.bounds_min.y,
                     f.desc.bounds_max.z - f.desc.bounds_min.z, f.desc.particle_radius, f.desc.emitters.size(),
                     f.desc.blocks.size(), controller_.count(), f.desc.max_particles);
+}
+
+// The body (a collision shape of the last fill) reaches into the water's surface.
+bool SceneFluid::in_water(entt::entity e) const {
+    for (std::size_t i = 0; i < shapes_.size(); ++i) {
+        if (shapes_[i].id != static_cast<std::uint32_t>(entt::to_integral(e))) continue;
+        const fluid::BodyBounds b = bounds_of(shapes_[i]);
+        const fluid::WaterSurface::Sample w = surface_.sample(0.5f * (b.min.x + b.max.x), 0.5f * (b.min.z + b.max.z));
+        return w.wet && w.height > b.min.y;
+    }
+    return false;
 }
 
 void SceneFluid::fixed_step(float dt, ScenePhysics* physics) {
@@ -72,6 +104,10 @@ void SceneFluid::fixed_step(float dt, ScenePhysics* physics) {
             const PhysicsBody* pb = physics->find(e);
             if (pb == nullptr || pb->type != RigidBodyType::Dynamic || !physics->world().valid(pb->body)) continue;
             glm::vec3 j = fb.body_impulses[i];
+            // A body that floats gets its lift from the surface (buoyancy); the pressure of the
+            // water on its hull would count it twice, so only the sideways push (currents and
+            // splashes) and downward blows remain.
+            if (j.y > 0.0f && physics->floats(e) && in_water(e)) j.y = 0.0f;
             const float len = glm::length(j);
             if (!(len > 1e-5f)) continue;
             // The readback is a few frames old: at most half a metre per second of velocity change
@@ -82,6 +118,13 @@ void SceneFluid::fixed_step(float dt, ScenePhysics* physics) {
             if (len > cap) j *= cap / len;
             physics->world().add_impulse(pb->body, j);
         }
+    }
+    // The surface bodies float on, from the newest columns.
+    if (fb.valid && fb.generation == controller_.generation() && fb.frame != applied_surface_ && !fb.columns.empty()) {
+        applied_surface_ = fb.frame;
+        bounds_.clear();
+        for (const fluid::CollisionShape& s : shapes_) bounds_.push_back(bounds_of(s));
+        surface_.update(fb, fluid::spacing(controller_.desc()), bounds_);
     }
     controller_.fixed_step(dt);
 }

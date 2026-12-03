@@ -270,7 +270,10 @@ float4 fluidSprayFragment(SprayVSOutput input) : SV_Target0
 {
     float r2 = dot(input.corner, input.corner);
     if (r2 > 1.0) discard;
-    float a = (1.0 - r2) * (0.35 + 0.45 * input.fade);
+    // Soft, translucent mist rather than beads: a smooth bell that is clearer at the rim and
+    // fades with the droplet's isolation.
+    float bell = 1.0 - r2;
+    float a = bell * bell * (0.25 + 0.4 * input.fade);
     float3 L = -frame.sunDirection.xyz;
     float3 sky = irradianceMap.SampleLevel(linearClamp, float3(0.0, 1.0, 0.0), 0).rgb * frame.iblParams.x;
     float sh = L.y > 0.0 ? sunShadowTap(input.world, input.viewDepth) : 1.0;

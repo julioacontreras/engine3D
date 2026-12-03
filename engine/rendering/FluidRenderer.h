@@ -63,7 +63,7 @@ public:
     static constexpr rhi::Format kThicknessFormat = rhi::Format::RG16Float;  // thickness, foam (half res)
     static constexpr rhi::Format kCopyColorFormat = rhi::Format::RG11B10Float;
     static constexpr rhi::Format kCopyDepthFormat = rhi::Format::R32Float;
-    static constexpr std::uint32_t kStatsBytes = 1280;  // per frame slot (kStateSize uints)
+    static constexpr std::uint32_t kStatsBytes = 1280;  // per frame slot (kStateSize uints), then the water columns
 
     FluidRenderer() = default;
     FluidRenderer(const FluidRenderer&) = delete;
@@ -130,7 +130,7 @@ private:
     bool draw_enabled_ = true, sim_enabled_ = true;  // ENGINE_FLUID_DRAW / ENGINE_FLUID_SIM = 0
     // Pipelines (owned by the registry).
     rhi::ComputePipelineHandle begin_, spawn_args_, spawn_, predict_, scan_blocks_, scan_sums_, scan_add_, reorder_,
-        count_, neighbours_, lambda_, delta_, vorticity_, finish_, stats_pipeline_, export_, smooth_;
+        count_, neighbours_, lambda_, delta_, vorticity_, finish_, stats_pipeline_, columns_pipeline_, export_, smooth_;
     rhi::GraphicsPipelineHandle depth_pipeline_, thickness_pipeline_, copy_pipeline_;
     std::array<rhi::GraphicsPipelineHandle, 2> composite_pipeline_{}, spray_pipeline_{};  // [ssr]
     rhi::BufferHandle quad_indices_;
@@ -153,6 +153,7 @@ private:
     std::uint32_t current_ = 0;  // particle array holding the latest state (0 or 1)
     std::uint32_t grid_count_ = 0, grid_start_ = 0, grid_sums_ = 0, grid_rank_ = 0;  // uint offsets
     std::uint32_t grid_nbr_ = 0, grid_nbr_count_ = 0;
+    std::uint32_t grid_columns_ = 0, columns_ = 0, stats_stride_ = 0;  // water columns: uint offset, count; bytes per slot
 
     // This frame.
     RenderFluid fluid_;

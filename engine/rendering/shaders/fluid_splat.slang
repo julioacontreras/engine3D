@@ -81,7 +81,7 @@ float capsule(SplatVSOutput input, out float2 offset)
 [shader("vertex")]
 SplatVSOutput fluidDepthVertex(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
 {
-    return splatVertex(vertexId, instanceId, 1.0);
+    return splatVertex(vertexId, instanceId, draw.spray.z);
 }
 
 struct DepthOutput
@@ -97,7 +97,10 @@ DepthOutput fluidDepthFragment(SplatVSOutput input)
     float2 offset;
     float r2 = capsule(input, offset);
     if (r2 > 1.0) discard;
-    float3 view = input.center + float3(offset, sqrt(1.0 - r2) * input.radius);
+    // A sphere larger than the particle (spray.z x its radius) so neighbours overlap and the
+    // lattice's valleys fill in, moved back so its crown stays where the particle's own sphere
+    // would have it.
+    float3 view = input.center + float3(offset, sqrt(1.0 - r2) * input.radius - (input.radius - draw.particle.x));
     float4 clip = mul(frame.proj, float4(view, 1.0));
     float deviceDepth = clip.z / clip.w;
     float scene = sceneDepth.Load(int3(int2(input.position.xy), 0));

@@ -171,6 +171,7 @@ public:
     bool has_clouds() const { return has_clouds_; }
     // The running scene's particle fluid (Phase 9d); null when it has none.
     fluid::FluidController* fluid() { return fluid_.controller(); }
+    const SceneFluid& scene_fluid() const { return fluid_; }  // the water surface bodies float on
     // The running scene's scattered vegetation; null when it has none.
     const SceneVegetation::Build* vegetation() const { return vegetation_.active(); }
 
