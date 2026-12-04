@@ -54,12 +54,13 @@ void pack_rects(std::span<PackRect> rects, std::uint32_t max_size, std::uint32_t
         r.height = std::max(r.height, 1u);
         largest = std::max({largest, r.width, r.height});
     }
-    // Smallest power of two that holds the largest rect, then grown while that saves pages.
-    page_size = 64;
-    while (page_size < largest) page_size *= 2;
+    // The smallest multiple of 128 texels that holds the largest rect, grown in steps of 128 while
+    // the rects' area would fill more than 70% of a page (shelves waste some).
+    const auto round_up = [](std::uint32_t v) { return (v + 127u) / 128u * 128u; };
+    page_size = std::max(128u, round_up(largest));
     std::uint64_t area = 0;
     for (const PackRect& r : rects) area += std::uint64_t{r.width} * r.height;
-    while (page_size < max_size && area > std::uint64_t{page_size} * page_size * 7 / 10) page_size *= 2;
+    while (page_size + 128u <= max_size && area > std::uint64_t{page_size} * page_size * 7 / 10) page_size += 128u;
     page_size = std::min(page_size, std::max(max_size, largest));
 
     std::vector<std::uint32_t> order(rects.size());

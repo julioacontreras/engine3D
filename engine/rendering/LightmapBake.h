@@ -24,8 +24,8 @@ struct PackRect {
     std::uint32_t width = 0, height = 0;   // in: texels (with the instance's own chart padding)
     std::uint32_t layer = 0, x = 0, y = 0;  // out
 };
-// Shelf packing, tallest first (ties: input order), into square pages of the smallest power of two
-// (>= 64, <= max_size) that fits the largest rect; more pages when needed. Rects larger than
+// Shelf packing, tallest first (ties: input order), into square pages (a multiple of 128 texels,
+// <= max_size, sized for the rects); more pages when needed. Rects larger than
 // max_size are shrunk to it first (their charts' padding shrinks with them). Deterministic.
 void pack_rects(std::span<PackRect> rects, std::uint32_t max_size, std::uint32_t& page_size, std::uint32_t& layers);
 

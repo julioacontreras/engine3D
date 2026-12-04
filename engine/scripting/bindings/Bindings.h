@@ -43,7 +43,8 @@ void bind_wind(ScriptHost::Impl& host);        // wind.speed, wind.set_direction
 void bind_weather(ScriptHost::Impl& host);     // weather.set_state, weather.set, weather.get, ...
 void bind_fluid(ScriptHost::Impl& host);       // fluid.spawn_block, fluid.impulse, fluid.count, ...
 void bind_probes(ScriptHost::Impl& host);
-void bind_exposure(ScriptHost::Impl& host);      // light_probes.set_intensity, light_probes.update, reflection_probe.update
+void bind_exposure(ScriptHost::Impl& host);
+void bind_lightmaps(ScriptHost::Impl& host);      // light_probes.set_intensity, light_probes.update, reflection_probe.update
 
 // Frame hooks of the timer and message areas (called by ScriptHost).
 void run_timers(ScriptHost::Impl& host);

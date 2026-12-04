@@ -13,7 +13,9 @@ and common errors.
   in the repository.
 - `sponza/`: the rendering reference scene (Phase 3): Sponza with a sky HDRI, sun shadows
   and KTX2 textures; since Phase 10a lit with bounced light (a `light_probes` volume and four
-  `reflection_probe` boxes, also in `collector/` and `animation/`). `game.json` and `scenes/main.json` are in the repository; the assets are
+  `reflection_probe` boxes, also in `collector/` and `animation/`); since Phase 10b Sponza and the
+  collector use baked lightmaps: run `engine examples/sponza --bake-lighting` (and the same for
+  `examples/collector`) after fetching the assets (the bake is not stored: `baked/` is ignored). `game.json` and `scenes/main.json` are in the repository; the assets are
   downloaded (below).
 - `collector/`: a first-person collector game (Phase 4, physics in Phase 7): walk through Sponza
   (a solid level mesh; Space jumps) and collect 12 floating water bottles (triggers) against the

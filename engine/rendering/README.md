@@ -934,7 +934,8 @@ Phase 6a: `ENGINE_SSR=0|1`, `ENGINE_SSR_MAX_ROUGHNESS=x`, `ENGINE_FOG=0|1`,
 Phase 9c: `ENGINE_VEGETATION=0|1` (model layers and impostors), `ENGINE_GRASS=0|1`,
 `ENGINE_IMPOSTORS=0|1` (off: meshes all the way out); also the overlay's "Vegetation", "Grass" and
 "Impostors" checkboxes. Phase 9d: `ENGINE_FLUID_SIM=0`, `ENGINE_FLUID_DRAW=0` (see "Fluid").
-Phase 10b: `ENGINE_AUTO_EXPOSURE=0|1` (automatic exposure; see "Automatic exposure").
+Phase 10b: `ENGINE_AUTO_EXPOSURE=0|1` (automatic exposure; see "Automatic exposure"),
+`ENGINE_LIGHTMAP_PREVIEW=1` (a bake also writes each page as `preview_<n>.png`; see "Baked lightmaps").
 Phase 10a: `ENGINE_LIGHT_PROBES=0|1` (the volume), `ENGINE_REFLECTION_PROBES=0|1`,
 `ENGINE_PROBE_SPHERES=0|1|2` (debug spheres by irradiance, distance or state),
 `ENGINE_PROBE_BUDGET=x` (update budget scale, 0..4), `ENGINE_PROBE_RECAPTURE=1` (capture the
@@ -1994,9 +1995,123 @@ Terrain and vegetation in the ray tracing scene (they receive the probes' light 
 or bounce it); `mesh_renderer.mesh` instances in it; several probe volumes per scene (one, the
 first); probe-lit grass, impostors, particles, ocean and fluid; probe scrolling around the camera
 for very large open worlds; probe update prioritisation near the camera (round robin); automatic
-exposure (done in 10b: "Automatic exposure"; the +1 EV of 10a was reverted); baked lightmaps (Phase 10b: a
-static object's lightmap would replace `indirectLight()`'s diffuse term where it has one; the
-probes keep lighting dynamic objects through the same gather).
+exposure (done in 10b: "Automatic exposure"; the +1 EV of 10a was reverted); baked lightmaps (done in
+10b: "Baked lightmaps").
+
+## Baked lightmaps (Phase 10b)
+
+`LightmapDesc.h` (plain data), `LightmapBake.h/.cpp` (CPU half of a bake), `RendererLightmaps.cpp`,
+`RendererProbes.cpp` (`bake_lightmap_texels`), `ProbeLighting` (`record_bake`, `read_volume`,
+frozen volumes), `shaders/probe_trace.slang` (`bakeLightmap`), `shaders/pbr.slang`;
+`assets/LightmapUv.*` (UV2), `assets/LightmapFile.*` (files), `runtime/LightBake.*` (the CLI),
+`runtime/SceneLightmaps.*` (loading). Scene component `lightmaps` (`docs/scene-format.md`), Lua
+`lightmaps.*`, `engine <game> --bake-lighting [--scene S] [--quality low|medium|high]`
+(`docs/making-a-game.md` "Baked lighting"). The same lighting path as 10a: lightmaps light the static
+geometry, the probes (dynamic or baked) what moves.
+
+### Bake (`--bake-lighting`)
+
+The scene runs headless for 240 frames (the probe volume converges at four times its budget, the
+reflection probes are captured, the ray tracing scene is committed even without probes), then:
+
+- **UV2** (`assets/LightmapUv.h`): the model's own TEXCOORD_1 when every unskinned primitive has it,
+  it stays in [0, 1] and overlaps less than 5% of its texels (the loader keeps TEXCOORD_1 through
+  tangent welding); otherwise xatlas (MIT, vendored in `third_party/xatlas`, single-threaded so
+  charts are identical on every run) at the quality's texels per metre (`maxCost` 4: Sponza made
+  10000 charts at xatlas's defaults, whose padding alone overflowed the atlas; re-packed smaller,
+  padding 2, until it fits the page). Charts split vertices along seams: the result is a remap (per
+  primitive: source vertex, UV, triangles) saved to `<game>/baked/uv2/<model>.uv2` with the model's
+  `geometry_hash`. The asset pipeline applies it when it loads the model, before the LODs (which
+  then carry UV2 through the vertex reorder); a changed model is detected by the hash and loads
+  without (logged).
+- **Pages** (`pack_rects`): one rect per static whole-model instance (its model's atlas x the
+  instance's scale), shelf-packed into square pages (multiples of 128 texels, at most 2048 at
+  medium quality), more pages when needed. Deterministic.
+- **Texel G-buffer** (`rasterize_instance`, CPU): every texel whose centre is inside a triangle in
+  UV2 space gets its world position, shading and geometric normals and its world size; texels the
+  triangles only graze (within 0.75 texel) take the closest point, so bilinear filtering at chart
+  borders reads lit texels. Only covered texels go to the GPU (Sponza medium: 1.33 M of 3.2 M).
+- **Path tracer** (`bakeLightmap`, hardware ray queries over the 10a ray tracing scene, the same
+  textured and alpha-tested hit shading as the probes): per texel cosine-weighted paths (PCG hash
+  per texel and sample), at each hit the hit's direct light (sun and lamps with shadow rays) and
+  emission, albedo-weighted continuation, the probe volume's irradiance after the last bounce
+  (when the scene has one: it stands for the remaining bounces), the sky where nothing is hit. In
+  "full" mode also the texel's own direct light: sun jittered over its 0.53 degree disc and lamps
+  over 5 cm spheres (soft shadows). Sums per texel: radiance and sample count, luminance-weighted
+  direction, luminance squared and the paths that left through a back face (inside geometry).
+  Fixed batches (128k texels x 8 paths per immediate submission, tens of milliseconds each so the
+  machine stays responsive), so the sums do not depend on timing.
+- **Resolve** (`resolve_page`, CPU, threads over rows): means; texels with more than half of their
+  paths inside geometry are dropped; an edge-aware a-trous filter (steps 1, 2, 4, 8, B3 kernel;
+  weights: normal (cos^32), distance off the texel's plane and between texels relative to the
+  texel size (other charts are never mixed), luminance against the estimated noise of the mean);
+  4 dilation passes into the padding. Units: E / pi like the sky's irradiance cube and the probes.
+- **Encode**: irradiance RGB9E5 (shared exponent, 4 bytes, hardware-filtered), dominant direction
+  RGBA8 (direction x directionality, * 0.5 + 0.5); KTX2 texture arrays with Zstd
+  (`irradiance.ktx2`, `direction.ktx2`), `probes.ktx2` (the DDGI atlas, RGBA16F) and
+  `lightmap.json` (mode, page size, settings, per instance: entity, model, geometry hash, world
+  matrix, page, UV scale and offset; the probe grid) in `<game>/<lightmaps.path or baked/<scene>>`.
+
+Known answers (`tests/rendering/ProbeGpuTests.cpp`): a texel on an open grey floor under a sky of
+radiance 1 bakes E / pi = 1.00 (+-0.02, 512 paths); one bounce at the centre of a 6 m box's floor
+under a glowing ceiling of radiance 1 bakes its form factor, 0.239 (+-0.015, 8192 paths), and more
+bounces add the walls' light.
+
+### Run time
+
+The session reads the bake on a worker while the scene loads (the swap waits for it, like the
+terrain), matches records to entities by id and model and, every frame, by transform (an instance
+moved since the bake loses its lightmap); `RenderMeshInstance::lightmap`. The renderer uploads the
+pages with the scene (staging ring, background queue), the models' UV2 as storage buffers, and
+packs per instance the page, UV transform, flags (full mode, directional) and intensity into
+`InstanceData` (240 bytes, was 208). The forward pass (`pbr.slang`) reads UV2 by vertex index
+(storage slot 11), samples irradiance and direction (texture slots 16 and 17: `kMaxTextures` is now
+20; Vulkan slots 16+ map to bindings 80+), and uses `E x max(1 + N.v, 0) / (1 + Ng.v)` (v =
+direction x directionality: unchanged on the surface's own normal, normal maps read) as the diffuse
+indirect light instead of the probe gather and the sky (the gather is not sampled there); SSAO and
+material AO still apply. Full mode removes the lights' diffuse direct term on lightmapped surfaces
+(their specular stays, shadow-mapped). A baked probe volume whose grid is the scene's is uploaded at
+the commit and frozen: no probe rays or blends, the gather and the reflection probes as before.
+Debug views 16 "Lightmap only", 17 "Lightmap UV checker" (4-texel squares), 18 "Lightmap texel
+density" (red < 4, green ~8-11, blue > 16 texels per metre); overlay "Baked lightmaps": on / off,
+directional, intensity, the bake's pages and how many instances use it.
+
+### Measurements (2026-12-04)
+
+Sponza (`examples/sponza`, medium quality), M3 Pro: bake 23.6 s (xatlas charting 15.8 s
+single-threaded, 1.33 M texels x 256 paths x 3 bounces 5.9 s of GPU time, resolve 0.5 s), one
+1792 x 1792 page (24.5 MB on the GPU; files: 9 MB of pages, 2 MB of probes, 6 MB of UV2), probes stored after 64 sweeps. The collector:
+the same, 23.7 s. Low quality: about 16 s; the texel bake itself scales with paths and texels.
+
+GPU cost at 2560 x 1440 native TAA, headless, medians of the per-second busy time (600-frame runs,
+interleaved off / baked / dynamic x 3; the machine was warm and drifted +-0.5 ms between runs, so
+the totals are approximate):
+
+| Configuration | Busy per frame | vs off | probe rays | probe blend | gather | forward | SSR group |
+|---|---|---|---|---|---|---|---|
+| Probes off | 9.77-10.50 | - | - | - | - | 2.20-2.35 | 2.47-2.61 |
+| Lightmaps + baked (frozen) probes | 10.45-10.97 | +0.39 / +0.91 / +0.47 | - | - | 0.25 | 2.62-2.75 | 2.60-2.69 |
+| 10a dynamic probes (no bake) | 10.83-11.01 | +0.87 / +1.06 / +0.51 | 0.57 | 0.22 | 0.25 | 2.68-2.72 | 2.90-2.95 |
+
+The bake removes the probe update (0.79 ms of pass time, which overlapped the shadows) and makes the
+SSR composite cheaper; what remains over "off" is the reflection probes' sampling (forward and SSR
+composite) and the gather for dynamic objects. Under the 10a cost (+1.36 ms) in every run.
+
+Screens (start views, auto exposure on): Sponza and the collector change by 2.0-2.6 levels of mean
+absolute difference against the dynamic probes, slightly brighter (mean 33.8 -> 34.1, 36.0 ->
+36.6): crisper corners and contact bounce, no probe-grid blotches; the lightmap's irradiance is ~20%
+below the probes' (the probes leak some light through thin walls). Full mode on Sponza matches the
+indirect bake with the real-time sun (the baked sun's units agree).
+
+### Not done (10b)
+
+Lightmaps for terrain, vegetation and `mesh_renderer.mesh` parts; skinned models (never baked);
+BC6H compression (RGB9E5 is uncompressed: 4 bytes per texel); a GPU denoiser (the CPU a-trous
+takes 0.5 s per 1792 page); multi-threaded xatlas (deterministic only single-threaded here: most
+of a Sponza bake); per-instance texel density overrides; the gather is still computed for the
+pixels of lightmapped surfaces (0.25 ms); shadow masks for dynamic shadows on "full" mode surfaces.
+Vulkan: the RHI barrier of a texture array is per texture, so the per-layer uploads of the pages
+need per-layer barriers there.
 
 ## Reference measurements (Phase 6a)
 

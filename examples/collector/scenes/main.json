@@ -540,6 +540,11 @@
       }
     },
     {
+      "id": "lightmaps",
+      "name": "Baked lighting",
+      "lightmaps": {}
+    },
+    {
       "id": "light_probes",
       "name": "Light probes",
       "transform": { "position": [-0.5, 5.4, -0.3] },

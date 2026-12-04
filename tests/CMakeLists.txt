@@ -50,6 +50,7 @@ add_executable(engine_tests
     runtime/WeatherSessionTests.cpp
     scene/ExposureComponentTests.cpp
     scene/FluidComponentTests.cpp
+    scene/LightmapComponentTests.cpp
     scene/OceanComponentTests.cpp
     scene/ParticlesComponentTests.cpp
     scene/PhysicsComponentTests.cpp
@@ -61,6 +62,7 @@ add_executable(engine_tests
     scripting/EffectsScriptTests.cpp
     scripting/ExposureScriptTests.cpp
     scripting/FluidScriptTests.cpp
+    scripting/LightmapScriptTests.cpp
     scripting/PhysicsScriptTests.cpp
     scripting/ProbeScriptTests.cpp
     scripting/ScriptApiTests.cpp
