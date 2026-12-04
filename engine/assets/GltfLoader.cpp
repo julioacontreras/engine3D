@@ -1,4 +1,5 @@
 #include "assets/GltfLoader.h"
+#include "assets/LightmapUv.h"
 #include "assets/MeshLod.h"
 #include "animation/AnimationData.h"
 
@@ -91,13 +92,15 @@ void mikk_set(const SMikkTSpaceContext* ctx, const float tangent[], float sign, 
     mikk_vertex(ctx, face, vert).tangent = glm::vec4(tangent[0], tangent[1], tangent[2], -sign);
 }
 
-// A vertex and its skinning attributes (zero when the mesh has none), compared bytewise.
+// A vertex, its skinning attributes and its lightmap UV (zero when the mesh has none), compared
+// bytewise.
 struct VertexKey {
     MeshVertex v;
     SkinVertex s;
+    glm::vec2 uv2{0.0f};
     bool operator==(const VertexKey& o) const { return std::memcmp(this, &o, sizeof(VertexKey)) == 0; }
 };
-static_assert(sizeof(VertexKey) == sizeof(MeshVertex) + sizeof(SkinVertex));
+static_assert(sizeof(VertexKey) == sizeof(MeshVertex) + sizeof(SkinVertex) + sizeof(glm::vec2));
 struct VertexKeyHash {
     std::size_t operator()(const VertexKey& k) const {
         const auto* p = reinterpret_cast<const std::uint32_t*>(&k);
@@ -263,17 +266,21 @@ void load_clips(const fastgltf::Asset& asset, const std::filesystem::path& path,
 }  // namespace
 
 bool generate_tangents(std::vector<MeshVertex>& vertices, std::vector<std::uint32_t>& indices,
-                       std::uint32_t first_vertex, std::vector<SkinVertex>* skin) {
+                       std::uint32_t first_vertex, std::vector<SkinVertex>* skin, std::vector<glm::vec2>* uv2) {
     if (indices.size() % 3 != 0 || indices.empty()) return false;
     if (skin != nullptr && skin->size() != vertices.size()) return false;
+    if (uv2 != nullptr && uv2->size() != vertices.size()) return false;
     std::vector<MeshVertex> unwelded;
     std::vector<SkinVertex> unwelded_skin;
+    std::vector<glm::vec2> unwelded_uv2;
     unwelded.reserve(indices.size());
     if (skin != nullptr) unwelded_skin.reserve(indices.size());
+    if (uv2 != nullptr) unwelded_uv2.reserve(indices.size());
     for (std::uint32_t i : indices) {
         if (i < first_vertex || i >= vertices.size()) return false;
         unwelded.push_back(vertices[i]);
         if (skin != nullptr) unwelded_skin.push_back((*skin)[i]);
+        if (uv2 != nullptr) unwelded_uv2.push_back((*uv2)[i]);
     }
     MikkMesh mesh{&unwelded};
     SMikkTSpaceInterface iface{};
@@ -291,14 +298,17 @@ bool generate_tangents(std::vector<MeshVertex>& vertices, std::vector<std::uint3
     // Weld identical vertices again.
     vertices.resize(first_vertex);
     if (skin != nullptr) skin->resize(first_vertex);
+    if (uv2 != nullptr) uv2->resize(first_vertex);
     std::unordered_map<VertexKey, std::uint32_t, VertexKeyHash> welded;
     welded.reserve(unwelded.size());
     for (std::size_t i = 0; i < unwelded.size(); ++i) {
-        VertexKey key{unwelded[i], skin != nullptr ? unwelded_skin[i] : SkinVertex{}};
+        VertexKey key{unwelded[i], skin != nullptr ? unwelded_skin[i] : SkinVertex{},
+                      uv2 != nullptr ? unwelded_uv2[i] : glm::vec2(0.0f)};
         const auto [it, inserted] = welded.try_emplace(key, static_cast<std::uint32_t>(vertices.size()));
         if (inserted) {
             vertices.push_back(unwelded[i]);
             if (skin != nullptr) skin->push_back(key.s);
+            if (uv2 != nullptr) uv2->push_back(key.uv2);
         }
         indices[i] = it->second;
     }
@@ -468,6 +478,9 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
     std::vector<std::uint32_t> prim_indices;
     std::vector<MeshVertex> flat_vertices;
     std::vector<SkinVertex> flat_skin;
+    std::vector<glm::vec2> flat_uv2;
+    // TEXCOORD_1 (lightmap UVs): primitives that have it, unskinned primitives in all.
+    std::uint32_t uv2_primitives = 0, static_primitives = 0;
     out.meshes.resize(asset.meshes.size());
     for (std::size_t i = 0; i < asset.meshes.size(); ++i) out.meshes[i].name = std::string(asset.meshes[i].name);
     fastgltf::iterateSceneNodes(asset, scene, fastgltf::math::fmat4x4(), [&](fastgltf::Node& node,
@@ -517,6 +530,7 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
                                 MeshVertex{glm::vec3(0.0f), glm::vec3(0.0f, 1.0f, 0.0f),
                                            glm::vec4(1.0f, 0.0f, 0.0f, 1.0f), glm::vec2(0.0f)});
             if (has_skins) out.skin_vertices.resize(out.vertices.size());
+            if (!out.uv2.empty()) out.uv2.resize(out.vertices.size(), glm::vec2(0.0f));
             fastgltf::iterateAccessorWithIndex<glm::vec3>(asset, pos_acc, [&](glm::vec3 p, std::size_t i) {
                 out.vertices[base + i].position = glm::vec3(xf * glm::vec4(p, 1.0f));
             });
@@ -588,6 +602,15 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
                                                                   out.vertices[base + i].uv = uv;
                                                               });
             }
+            if (const auto t = prim.findAttribute("TEXCOORD_1"); t != prim.attributes.end()) {
+                if (out.uv2.empty()) out.uv2.assign(out.vertices.size(), glm::vec2(0.0f));
+                fastgltf::iterateAccessorWithIndex<glm::vec2>(asset, asset.accessors[t->accessorIndex],
+                                                              [&](glm::vec2 uv, std::size_t i) {
+                                                                  out.uv2[base + i] = uv;
+                                                              });
+                if (prim_skin < 0) ++uv2_primitives;
+            }
+            if (prim_skin < 0) ++static_primitives;
             bool has_tangents = false;
             if (const auto t = prim.findAttribute("TANGENT");
                 t != prim.attributes.end() && !options.force_generate_tangents) {
@@ -615,9 +638,11 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
             if (!has_normals && prim_indices.size() >= 3 && prim_indices.size() % 3 == 0) {
                 flat_vertices.clear();
                 flat_skin.clear();
+                flat_uv2.clear();
                 for (std::uint32_t i : prim_indices) {
                     flat_vertices.push_back(out.vertices[i]);
                     if (has_skins) flat_skin.push_back(out.skin_vertices[i]);
+                    if (!out.uv2.empty()) flat_uv2.push_back(out.uv2[i]);
                 }
                 for (std::size_t t = 0; t + 2 < flat_vertices.size(); t += 3) {
                     const glm::vec3 e1 = flat_vertices[t + 1].position - flat_vertices[t].position;
@@ -633,6 +658,10 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
                     out.skin_vertices.resize(base);
                     out.skin_vertices.insert(out.skin_vertices.end(), flat_skin.begin(), flat_skin.end());
                 }
+                if (!out.uv2.empty()) {
+                    out.uv2.resize(base);
+                    out.uv2.insert(out.uv2.end(), flat_uv2.begin(), flat_uv2.end());
+                }
                 for (std::size_t i = 0; i < prim_indices.size(); ++i) prim_indices[i] = base + static_cast<std::uint32_t>(i);
                 ++flat_normal_primitives;
             }
@@ -641,7 +670,8 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
                                       : default_material;
             // Tangents only matter with a normal map; generate them where they are missing.
             if (!has_tangents && out.materials[material].normal) {
-                if (generate_tangents(out.vertices, prim_indices, base, has_skins ? &out.skin_vertices : nullptr)) {
+                if (generate_tangents(out.vertices, prim_indices, base, has_skins ? &out.skin_vertices : nullptr,
+                                      out.uv2.empty() ? nullptr : &out.uv2)) {
                     ++out.generated_tangent_primitives;
                 } else {
                     ENGINE_LOG_WARN("glTF {}: tangent generation failed for mesh '{}'", path.string(), mesh.name);
@@ -698,6 +728,37 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
         }
         load_clips(asset, path, joint_of_node, *animation);
         out.animation = animation;
+    }
+    // Lightmap UVs (Phase 10b): the file's TEXCOORD_1 when every unskinned primitive has it; a
+    // bake's UV file (made for this geometry) replaces it and re-indexes the full-detail mesh.
+    if (!out.uv2.empty()) out.uv2.resize(out.vertices.size(), glm::vec2(0.0f));
+    if (!out.uv2.empty() && (uv2_primitives < static_primitives || static_primitives == 0)) {
+        ENGINE_LOG_INFO("glTF {}: TEXCOORD_1 on {} of {} unskinned primitives; not used as lightmap UVs",
+                        path.filename().string(), uv2_primitives, static_primitives);
+        out.uv2.clear();
+    }
+    out.uv2_source = out.uv2.empty() ? ModelData::Uv2Source::None : ModelData::Uv2Source::FileTexcoord1;
+    out.geometry_hash = lightmap::geometry_hash(out);
+    if (!options.uv2_file.empty()) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(options.uv2_file, ec)) {
+            lightmap::Uv2Remap remap;
+            std::string uv_error;
+            if (!lightmap::read_uv2_file(options.uv2_file, remap, uv_error)) {
+                ENGINE_LOG_WARN("glTF {}: lightmap UVs {} not used: {}", path.filename().string(),
+                                options.uv2_file.filename().string(), uv_error);
+            } else if (remap.geometry_hash != out.geometry_hash) {
+                ENGINE_LOG_WARN("glTF {}: lightmap UVs {} were made for other geometry (the model changed since the "
+                                "bake); not used: bake the lighting again",
+                                path.filename().string(), options.uv2_file.filename().string());
+            } else if (!lightmap::apply_uv2(out, remap, uv_error)) {
+                ENGINE_LOG_WARN("glTF {}: lightmap UVs {} not used: {}", path.filename().string(),
+                                options.uv2_file.filename().string(), uv_error);
+            } else {
+                ENGINE_LOG_INFO("glTF {}: lightmap UVs from {} ({} vertices after the UV seams)",
+                                path.filename().string(), options.uv2_file.filename().string(), out.vertices.size());
+            }
+        }
     }
     LodStats lod_stats;
     if (options.generate_lods) {

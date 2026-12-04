@@ -23,7 +23,11 @@
 //
 // Missing normals: flat normals, as glTF specifies (the primitive is unwelded).
 //
-// Not supported yet (logged): TEXCOORD_1, KHR_texture_transform, per-texture samplers
+// TEXCOORD_1 (Phase 10b): kept as ModelData::uv2, the model's own lightmap UVs (no material
+// samples it). Lightmap UVs that a bake generated (assets/LightmapUv.h, GltfLoadOptions::uv2_file)
+// replace them and re-index the full-detail mesh before the LODs are made.
+//
+// Not supported yet (logged): materials sampling TEXCOORD_1, KHR_texture_transform, per-texture samplers
 // (every texture uses trilinear + anisotropic repeat), the extensions beyond those above
 // (transmission, clearcoat, ...), which render as plain metallic-roughness, JOINTS_1 /
 // WEIGHTS_1 (more than four joints per vertex), morph targets, and animation of nodes that
@@ -153,6 +157,15 @@ struct ModelData {
     glm::vec3 bounds_min{0.0f};
     glm::vec3 bounds_max{0.0f};
     std::uint32_t generated_tangent_primitives = 0;
+    // Lightmap UVs (Phase 10b; assets/LightmapUv.h): one per vertex, or empty. From TEXCOORD_1
+    // (`uv2_source` FileTexcoord1, when every unskinned primitive has it) or from a bake's UV file
+    // (Baked: the vertices and level-0 indices were rebuilt for it before the LODs).
+    enum class Uv2Source : std::uint8_t { None, FileTexcoord1, Baked };
+    std::vector<glm::vec2> uv2;
+    Uv2Source uv2_source = Uv2Source::None;
+    // Hash of the full-detail geometry as parsed (positions, indices, primitive ranges), before
+    // lightmap UVs and LODs changed it: what a bake's UV file was made for.
+    std::uint64_t geometry_hash = 0;
     // Skeleton, palette and clips; null unless the file has a skin. Shared: the asset
     // manager keeps it after the decoded mesh data is released (AssetSlot::animation).
     std::shared_ptr<const anim::AnimationSet> animation;
@@ -166,6 +179,9 @@ struct GltfLoadOptions {
     // Simplified levels of detail and vertex cache/fetch order (assets/MeshLod.h), on
     // `parallel_for` like the textures.
     bool generate_lods = true;
+    // Lightmap UVs from a bake (assets/LightmapUv.h): applied when the file exists and was made
+    // for this geometry (else logged and skipped). Empty = none.
+    std::filesystem::path uv2_file;
     // Runs body(i) for i in [0, count), possibly in parallel, and returns when all are
     // done (the asset pipeline passes JobSystem::parallel_for). Null = serial.
     std::function<void(std::uint32_t count, const std::function<void(std::uint32_t)>& body)> parallel_for;
@@ -188,6 +204,7 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
 // starting at `first_vertex`. `skin` (optional): the parallel skinning attributes, kept in
 // step with `vertices`. Exposed for tests.
 bool generate_tangents(std::vector<MeshVertex>& vertices, std::vector<std::uint32_t>& indices,
-                       std::uint32_t first_vertex, std::vector<SkinVertex>* skin = nullptr);
+                       std::uint32_t first_vertex, std::vector<SkinVertex>* skin = nullptr,
+                       std::vector<glm::vec2>* uv2 = nullptr);
 
 }  // namespace engine

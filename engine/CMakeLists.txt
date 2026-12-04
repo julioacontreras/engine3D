@@ -9,6 +9,7 @@ add_library(engine STATIC
     assets/EffectFile.cpp
     assets/EnvironmentImage.cpp
     assets/GltfLoader.cpp
+    assets/LightmapUv.cpp
     assets/Image.cpp
     assets/MeshLod.cpp
     assets/TextureLoader.cpp
@@ -151,6 +152,15 @@ target_link_libraries(engine PRIVATE KTX::ktx mikktspace::mikktspace)
 # cache/fetch optimization at asset load (assets/MeshLod.cpp only). PRIVATE.
 find_package(meshoptimizer REQUIRED CONFIG)
 target_link_libraries(engine PRIVATE meshoptimizer::meshoptimizer)
+# Phase 10b: xatlas (MIT, vendored in third_party/xatlas: not on ConanCenter) for lightmap UV
+# generation (`#include <xatlas.h>`, engine/assets/LightmapUv.cpp only). Third-party code: built
+# without the engine's warning flags; single-threaded, so the charts and their packing are the
+# same on every run (bakes are deterministic).
+add_library(xatlas STATIC ${PROJECT_SOURCE_DIR}/third_party/xatlas/xatlas.cpp)
+target_include_directories(xatlas PUBLIC ${PROJECT_SOURCE_DIR}/third_party/xatlas)
+target_compile_definitions(xatlas PRIVATE XA_MULTITHREADED=0)
+target_compile_options(xatlas PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/w,-w>)
+target_link_libraries(engine PRIVATE xatlas)
 target_compile_definitions(engine PUBLIC GLM_FORCE_DEPTH_ZERO_TO_ONE GLM_FORCE_RADIANS)
 
 # Dear ImGui (docking branch) core comes from Conan; the platform/renderer backends ship

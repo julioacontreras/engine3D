@@ -10,6 +10,7 @@
 #include "rendering/ParticleLibrary.h"
 #include "assets/EnvironmentImage.h"
 #include "assets/GltfLoader.h"
+#include "assets/LightmapUv.h"
 #include "core/JobSystem.h"
 #include "core/Log.h"
 #include "core/Profiler.h"
@@ -20,7 +21,7 @@ namespace {
 
 std::size_t model_bytes(const ModelData& m) {
     std::size_t n = m.vertices.size() * sizeof(MeshVertex) + m.skin_vertices.size() * sizeof(SkinVertex) +
-                    m.indices.size() * sizeof(std::uint32_t);
+                    m.indices.size() * sizeof(std::uint32_t) + m.uv2.size() * sizeof(glm::vec2);
     for (const TextureData& t : m.textures) n += t.byte_size();
     return n;
 }
@@ -35,6 +36,8 @@ void run_load(AssetKind kind, AssetLoadTask& task) {
         options.steps_total = &task.steps_total;
         options.steps_done = &task.steps_done;
         options.cancel = &task.cancel;
+        // Lightmap UVs of a bake (Phase 10b; assets/LightmapUv.h), when the game has them.
+        if (!task.game_folder.empty()) options.uv2_file = lightmap::uv2_file_path(task.game_folder, task.key);
         if (JobSystem* js = task.jobs; js != nullptr && js->running()) {
             options.parallel_for = [js](std::uint32_t count, const std::function<void(std::uint32_t)>& body) {
                 js->parallel_for(count, body, JobPriority::Background);

@@ -11,6 +11,7 @@ add_executable(engine_tests
     assets/FormatTests.cpp
     assets/GltfSkinTests.cpp
     assets/ImageTests.cpp
+    assets/LightmapUvTests.cpp
     assets/MeshLodTests.cpp
     assets/Ktx2TranscodeTests.cpp
     assets/TangentTests.cpp

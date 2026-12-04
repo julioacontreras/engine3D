@@ -1,0 +1,393 @@
+#include "assets/LightmapUv.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <format>
+#include <fstream>
+#include <unordered_map>
+
+#include <xatlas.h>
+
+#include "assets/GltfLoader.h"
+#include "core/Log.h"
+#include "core/Profiler.h"
+
+namespace engine::lightmap {
+namespace {
+
+constexpr std::uint32_t kMagic = 0x4C325655u;  // "UV2L"
+constexpr std::uint32_t kVersion = 1;
+
+struct Fnv {
+    std::uint64_t h = 1469598103934665603ull;
+    void bytes(const void* data, std::size_t n) {
+        const auto* p = static_cast<const std::uint8_t*>(data);
+        for (std::size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
+    }
+    template <typename T>
+    void value(const T& v) {
+        bytes(&v, sizeof(T));
+    }
+};
+
+// The vertices a primitive's full-detail triangles use, in first-use order.
+std::vector<std::uint32_t> used_vertices(const ModelData& model, const ModelPrimitive& p,
+                                         std::unordered_map<std::uint32_t, std::uint32_t>& local) {
+    local.clear();
+    std::vector<std::uint32_t> xref;
+    for (std::uint32_t i = p.first_index; i < p.first_index + p.index_count; ++i) {
+        const std::uint32_t v = model.indices[i];
+        if (local.try_emplace(v, static_cast<std::uint32_t>(xref.size())).second) xref.push_back(v);
+    }
+    return xref;
+}
+
+// An identity primitive (skinned, or not charted): its vertices with UV 0.
+void identity_primitive(const ModelData& model, const ModelPrimitive& p, Uv2Primitive& out, bool with_model_uv2) {
+    std::unordered_map<std::uint32_t, std::uint32_t> local;
+    out.xref = used_vertices(model, p, local);
+    out.uv.resize(out.xref.size(), glm::vec2(0.0f));
+    if (with_model_uv2) {
+        for (std::size_t i = 0; i < out.xref.size(); ++i) out.uv[i] = model.uv2[out.xref[i]];
+    }
+    out.indices.resize(p.index_count);
+    for (std::uint32_t i = 0; i < p.index_count; ++i) out.indices[i] = local.at(model.indices[p.first_index + i]);
+}
+
+template <typename T>
+void put(std::ofstream& f, const T& v) {
+    f.write(reinterpret_cast<const char*>(&v), sizeof(T));
+}
+template <typename T>
+void put_array(std::ofstream& f, const std::vector<T>& v) {
+    if (!v.empty()) f.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(v.size() * sizeof(T)));
+}
+template <typename T>
+bool get(std::ifstream& f, T& v) {
+    return static_cast<bool>(f.read(reinterpret_cast<char*>(&v), sizeof(T)));
+}
+template <typename T>
+bool get_array(std::ifstream& f, std::vector<T>& v, std::size_t n) {
+    v.resize(n);
+    return n == 0 || static_cast<bool>(f.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(n * sizeof(T))));
+}
+
+}  // namespace
+
+std::uint64_t geometry_hash(const ModelData& model) {
+    Fnv f;
+    f.value(static_cast<std::uint64_t>(model.vertices.size()));
+    for (const MeshVertex& v : model.vertices) f.value(v.position);
+    f.value(static_cast<std::uint64_t>(model.indices.size()));
+    f.bytes(model.indices.data(), model.indices.size() * sizeof(std::uint32_t));
+    f.value(static_cast<std::uint64_t>(model.primitives.size()));
+    for (const ModelPrimitive& p : model.primitives) {
+        f.value(p.first_index);
+        f.value(p.index_count);
+        f.value(p.skin);
+    }
+    return f.h;
+}
+
+std::filesystem::path uv2_file_path(const std::filesystem::path& game_folder, std::string_view model_key) {
+    std::string name(model_key);
+    for (char& c : name) {
+        if (c == '/' || c == '\\' || c == ':') c = '_';
+    }
+    return game_folder / "baked" / "uv2" / (name + ".uv2");
+}
+
+double static_surface_area(const ModelData& model) {
+    double area = 0.0;
+    for (const ModelPrimitive& p : model.primitives) {
+        if (p.skinned()) continue;
+        for (std::uint32_t i = p.first_index; i + 2 < p.first_index + p.index_count; i += 3) {
+            const glm::vec3 a = model.vertices[model.indices[i]].position;
+            const glm::vec3 b = model.vertices[model.indices[i + 1]].position;
+            const glm::vec3 c = model.vertices[model.indices[i + 2]].position;
+            area += 0.5 * static_cast<double>(glm::length(glm::cross(b - a, c - a)));
+        }
+    }
+    return area;
+}
+
+bool generate_uv2(const ModelData& model, const Uv2Options& options, Uv2Remap& out, std::string& error) {
+    ENGINE_PROFILE_FUNCTION();
+    out = Uv2Remap{};
+    out.geometry_hash = geometry_hash(model);
+    xatlas::Atlas* atlas = xatlas::Create();
+    std::vector<std::uint32_t> charted;  // primitive index of each mesh added
+    std::vector<std::uint32_t> first_vertex;  // its vertex range's start (xatlas sees the range only)
+    for (std::uint32_t pi = 0; pi < model.primitives.size(); ++pi) {
+        const ModelPrimitive& p = model.primitives[pi];
+        if (p.skinned() || p.index_count < 3) continue;
+        std::uint32_t vmin = ~0u, vmax = 0;
+        for (std::uint32_t i = p.first_index; i < p.first_index + p.index_count; ++i) {
+            vmin = std::min(vmin, model.indices[i]);
+            vmax = std::max(vmax, model.indices[i]);
+        }
+        xatlas::MeshDecl d;
+        d.vertexPositionData = &model.vertices[vmin].position;
+        d.vertexPositionStride = sizeof(MeshVertex);
+        d.vertexNormalData = &model.vertices[vmin].normal;
+        d.vertexNormalStride = sizeof(MeshVertex);
+        d.vertexCount = vmax - vmin + 1;
+        d.indexData = model.indices.data() + p.first_index;
+        d.indexCount = p.index_count / 3 * 3;
+        d.indexOffset = -static_cast<std::int32_t>(vmin);
+        d.indexFormat = xatlas::IndexFormat::UInt32;
+        const xatlas::AddMeshError e = xatlas::AddMesh(atlas, d, static_cast<std::uint32_t>(model.primitives.size()));
+        if (e != xatlas::AddMeshError::Success) {
+            xatlas::Destroy(atlas);
+            error = std::format("xatlas could not add primitive {} (error {})", pi, static_cast<int>(e));
+            return false;
+        }
+        charted.push_back(pi);
+        first_vertex.push_back(vmin);
+    }
+    if (charted.empty()) {
+        xatlas::Destroy(atlas);
+        error = "the model has no unskinned triangles";
+        return false;
+    }
+    xatlas::ChartOptions chart;
+    chart.maxIterations = 1;
+    chart.fixWinding = true;
+    xatlas::ComputeCharts(atlas, chart);
+    // Texel density from the surface area; packed again smaller when the atlas comes out larger
+    // than the maximum.
+    const double area = static_surface_area(model);
+    float tpu = std::max(options.texels_per_unit, 1e-4f);
+    const double texels = area * static_cast<double>(tpu) * tpu / 0.6;  // ~60% of an atlas is charts
+    if (std::sqrt(texels) < options.min_resolution) tpu *= static_cast<float>(options.min_resolution / std::sqrt(texels));
+    xatlas::PackOptions pack;
+    pack.padding = options.padding;
+    pack.bilinear = true;
+    pack.blockAlign = true;
+    pack.rotateCharts = true;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        pack.texelsPerUnit = tpu;
+        pack.resolution = 0;
+        xatlas::PackCharts(atlas, pack);
+        const std::uint32_t size = std::max(atlas->width, atlas->height);
+        if (atlas->atlasCount <= 1 && size <= options.max_resolution) break;
+        tpu *= 0.97f * static_cast<float>(options.max_resolution) / static_cast<float>(std::max(size, 1u));
+    }
+    const std::uint32_t size = std::max(atlas->width, atlas->height);
+    if (atlas->atlasCount > 1 || size == 0 || size > options.max_resolution) {
+        xatlas::Destroy(atlas);
+        error = std::format("xatlas could not pack the charts into one {}-texel atlas", options.max_resolution);
+        return false;
+    }
+    out.resolution = size;
+    out.texels_per_unit = atlas->texelsPerUnit;
+    out.primitives.resize(model.primitives.size());
+    const float inv = 1.0f / static_cast<float>(size);
+    for (std::uint32_t m = 0; m < charted.size(); ++m) {
+        const xatlas::Mesh& mesh = atlas->meshes[m];
+        Uv2Primitive& p = out.primitives[charted[m]];
+        p.xref.resize(mesh.vertexCount);
+        p.uv.resize(mesh.vertexCount);
+        for (std::uint32_t v = 0; v < mesh.vertexCount; ++v) {
+            p.xref[v] = first_vertex[m] + mesh.vertexArray[v].xref;
+            p.uv[v] = glm::vec2(mesh.vertexArray[v].uv[0], mesh.vertexArray[v].uv[1]) * inv;
+        }
+        p.indices.assign(mesh.indexArray, mesh.indexArray + mesh.indexCount);
+    }
+    xatlas::Destroy(atlas);
+    // Skinned and degenerate primitives keep their vertices (UV 0: never lightmapped).
+    for (std::uint32_t pi = 0; pi < model.primitives.size(); ++pi) {
+        if (std::find(charted.begin(), charted.end(), pi) == charted.end()) {
+            identity_primitive(model, model.primitives[pi], out.primitives[pi], false);
+        }
+    }
+    return true;
+}
+
+bool uv2_from_model(const ModelData& model, std::uint32_t resolution, Uv2Remap& out, std::string& error) {
+    out = Uv2Remap{};
+    if (model.uv2.size() != model.vertices.size() || model.uv2_source != ModelData::Uv2Source::FileTexcoord1) {
+        error = "the model has no TEXCOORD_1";
+        return false;
+    }
+    resolution = std::clamp(resolution, 16u, 4096u);
+    // Every UV in [0, 1], and few texels covered by two triangles (overlapping UVs are an AO or
+    // detail set, not lightmap UVs).
+    std::vector<std::uint8_t> coverage(std::size_t{resolution} * resolution, 0);
+    std::size_t covered = 0, overlapped = 0;
+    const float r = static_cast<float>(resolution);
+    for (const ModelPrimitive& p : model.primitives) {
+        if (p.skinned()) continue;
+        for (std::uint32_t i = p.first_index; i + 2 < p.first_index + p.index_count; i += 3) {
+            glm::vec2 t[3];
+            for (int k = 0; k < 3; ++k) {
+                t[k] = model.uv2[model.indices[i + static_cast<std::uint32_t>(k)]];
+                if (!(t[k].x >= -1e-3f && t[k].x <= 1.001f && t[k].y >= -1e-3f && t[k].y <= 1.001f)) {
+                    error = "TEXCOORD_1 leaves [0, 1]";
+                    return false;
+                }
+                t[k] *= r;
+            }
+            const float area = (t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (t[1].y - t[0].y);
+            if (std::abs(area) < 1e-12f) continue;
+            const int x0 = std::max(0, static_cast<int>(std::floor(std::min({t[0].x, t[1].x, t[2].x}))));
+            const int x1 = std::min(static_cast<int>(resolution) - 1, static_cast<int>(std::ceil(std::max({t[0].x, t[1].x, t[2].x}))));
+            const int y0 = std::max(0, static_cast<int>(std::floor(std::min({t[0].y, t[1].y, t[2].y}))));
+            const int y1 = std::min(static_cast<int>(resolution) - 1, static_cast<int>(std::ceil(std::max({t[0].y, t[1].y, t[2].y}))));
+            for (int y = y0; y <= y1; ++y) {
+                for (int x = x0; x <= x1; ++x) {
+                    const glm::vec2 c(static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f);
+                    const float w0 = ((t[1].x - c.x) * (t[2].y - c.y) - (t[2].x - c.x) * (t[1].y - c.y)) / area;
+                    const float w1 = ((t[2].x - c.x) * (t[0].y - c.y) - (t[0].x - c.x) * (t[2].y - c.y)) / area;
+                    const float w2 = 1.0f - w0 - w1;
+                    if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
+                    std::uint8_t& cell = coverage[static_cast<std::size_t>(y) * resolution + static_cast<std::size_t>(x)];
+                    if (cell == 0) ++covered;
+                    if (cell == 1) ++overlapped;
+                    cell = static_cast<std::uint8_t>(std::min(cell + 1, 2));
+                }
+            }
+        }
+    }
+    if (covered == 0) {
+        error = "TEXCOORD_1 covers no texel";
+        return false;
+    }
+    if (static_cast<double>(overlapped) > 0.05 * static_cast<double>(covered)) {
+        error = std::format("TEXCOORD_1 overlaps itself ({:.0f}% of the texels)",
+                            100.0 * static_cast<double>(overlapped) / static_cast<double>(covered));
+        return false;
+    }
+    out.geometry_hash = geometry_hash(model);
+    out.resolution = resolution;
+    const double area = static_surface_area(model);
+    out.texels_per_unit = area > 0.0 ? static_cast<float>(std::sqrt(static_cast<double>(covered) / area)) : 0.0f;
+    out.from_file = true;
+    out.primitives.resize(model.primitives.size());
+    for (std::size_t pi = 0; pi < model.primitives.size(); ++pi) {
+        identity_primitive(model, model.primitives[pi], out.primitives[pi], !model.primitives[pi].skinned());
+    }
+    return true;
+}
+
+bool apply_uv2(ModelData& model, const Uv2Remap& remap, std::string& error) {
+    ENGINE_PROFILE_FUNCTION();
+    if (remap.primitives.size() != model.primitives.size()) {
+        error = std::format("the UVs have {} primitives, the model {}", remap.primitives.size(), model.primitives.size());
+        return false;
+    }
+    std::size_t vertex_total = 0, index_total = 0;
+    for (std::size_t pi = 0; pi < remap.primitives.size(); ++pi) {
+        const Uv2Primitive& r = remap.primitives[pi];
+        if (r.uv.size() != r.xref.size() || r.indices.size() != model.primitives[pi].index_count) {
+            error = std::format("primitive {} does not match the model", pi);
+            return false;
+        }
+        for (std::uint32_t x : r.xref) {
+            if (x >= model.vertices.size()) {
+                error = std::format("primitive {} refers to vertex {} of {}", pi, x, model.vertices.size());
+                return false;
+            }
+        }
+        for (std::uint32_t i : r.indices) {
+            if (i >= r.xref.size()) {
+                error = std::format("primitive {} has an index out of range", pi);
+                return false;
+            }
+        }
+        vertex_total += r.xref.size();
+        index_total += r.indices.size();
+    }
+    std::vector<MeshVertex> vertices;
+    std::vector<SkinVertex> skin;
+    std::vector<glm::vec2> uv2;
+    std::vector<std::uint32_t> indices;
+    vertices.reserve(vertex_total);
+    uv2.reserve(vertex_total);
+    indices.reserve(index_total);
+    const bool has_skin = !model.skin_vertices.empty();
+    if (has_skin) skin.reserve(vertex_total);
+    for (std::size_t pi = 0; pi < remap.primitives.size(); ++pi) {
+        const Uv2Primitive& r = remap.primitives[pi];
+        ModelPrimitive& p = model.primitives[pi];
+        const auto base = static_cast<std::uint32_t>(vertices.size());
+        for (std::size_t v = 0; v < r.xref.size(); ++v) {
+            vertices.push_back(model.vertices[r.xref[v]]);
+            if (has_skin) skin.push_back(model.skin_vertices[r.xref[v]]);
+            uv2.push_back(r.uv[v]);
+        }
+        p.first_index = static_cast<std::uint32_t>(indices.size());
+        for (std::uint32_t i : r.indices) indices.push_back(base + i);
+        p.lods = {};
+        p.lods[0] = ModelLod{p.first_index, p.index_count, 0.0f};
+        p.lod_count = 1;
+    }
+    model.vertices = std::move(vertices);
+    model.skin_vertices = std::move(skin);
+    model.indices = std::move(indices);
+    model.uv2 = std::move(uv2);
+    model.uv2_source = ModelData::Uv2Source::Baked;
+    return true;
+}
+
+bool write_uv2_file(const std::filesystem::path& path, const Uv2Remap& remap, std::string& error) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) {
+        error = std::format("cannot write {}", path.string());
+        return false;
+    }
+    put(f, kMagic);
+    put(f, kVersion);
+    put(f, remap.geometry_hash);
+    put(f, remap.resolution);
+    put(f, remap.texels_per_unit);
+    put(f, static_cast<std::uint32_t>(remap.from_file ? 1u : 0u));
+    put(f, static_cast<std::uint32_t>(remap.primitives.size()));
+    for (const Uv2Primitive& p : remap.primitives) {
+        put(f, static_cast<std::uint32_t>(p.xref.size()));
+        put(f, static_cast<std::uint32_t>(p.indices.size()));
+        put_array(f, p.xref);
+        put_array(f, p.uv);
+        put_array(f, p.indices);
+    }
+    if (!f) {
+        error = std::format("writing {} failed", path.string());
+        return false;
+    }
+    return true;
+}
+
+bool read_uv2_file(const std::filesystem::path& path, Uv2Remap& out, std::string& error) {
+    out = Uv2Remap{};
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        error = std::format("cannot open {}", path.string());
+        return false;
+    }
+    std::uint32_t magic = 0, version = 0, from_file = 0, count = 0;
+    if (!get(f, magic) || magic != kMagic || !get(f, version) || version != kVersion) {
+        error = "not a lightmap UV file of this version";
+        return false;
+    }
+    if (!get(f, out.geometry_hash) || !get(f, out.resolution) || !get(f, out.texels_per_unit) || !get(f, from_file) ||
+        !get(f, count) || count > (1u << 20)) {
+        error = "truncated header";
+        return false;
+    }
+    out.from_file = from_file != 0;
+    out.primitives.resize(count);
+    for (Uv2Primitive& p : out.primitives) {
+        std::uint32_t vertices = 0, indices = 0;
+        if (!get(f, vertices) || !get(f, indices) || vertices > (1u << 26) || indices > (1u << 28) ||
+            !get_array(f, p.xref, vertices) || !get_array(f, p.uv, vertices) || !get_array(f, p.indices, indices)) {
+            error = "truncated primitive data";
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace engine::lightmap
