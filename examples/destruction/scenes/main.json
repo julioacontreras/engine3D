@@ -1,0 +1,498 @@
+{
+  "format_version": 1,
+  "name": "Destruction courtyard",
+  "entities": [
+    {
+      "id": "sky",
+      "environment": {
+        "sky": "atmosphere",
+        "exposure": 0.6
+      }
+    },
+    {
+      "id": "sun",
+      "transform": {
+        "rotation": [
+          -38,
+          140,
+          0
+        ]
+      },
+      "light": {
+        "type": "directional",
+        "color": [
+          1,
+          0.96,
+          0.9
+        ],
+        "intensity": 100000,
+        "casts_shadows": true
+      }
+    },
+    {
+      "id": "ground",
+      "mesh_renderer": {
+        "model": "assets/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "wall_west",
+      "tags": [
+        "wall",
+        "destructible"
+      ],
+      "transform": {
+        "position": [
+          -4,
+          1.25,
+          -2
+        ],
+        "rotation": [
+          0,
+          20,
+          0
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/wall.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          4,
+          2.5,
+          0.4
+        ]
+      },
+      "destructible": {
+        "chunks": 40,
+        "seed": 3,
+        "strength": 120,
+        "debris_lifetime": 12,
+        "interior_material": "bricks"
+      }
+    },
+    {
+      "id": "wall_east",
+      "tags": [
+        "wall",
+        "destructible"
+      ],
+      "transform": {
+        "position": [
+          4,
+          1.25,
+          -2
+        ],
+        "rotation": [
+          0,
+          -20,
+          0
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/wall.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          4,
+          2.5,
+          0.4
+        ]
+      },
+      "destructible": {
+        "chunks": 40,
+        "seed": 5,
+        "strength": 120,
+        "debris_lifetime": 12,
+        "interior_material": "bricks"
+      }
+    },
+    {
+      "id": "wall_back",
+      "tags": [
+        "wall",
+        "destructible"
+      ],
+      "transform": {
+        "position": [
+          0,
+          1.25,
+          -8
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/wall.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          4,
+          2.5,
+          0.4
+        ]
+      },
+      "destructible": {
+        "chunks": 64,
+        "seed": 9,
+        "strength": 0,
+        "debris_lifetime": 12,
+        "interior_material": "bricks"
+      }
+    },
+    {
+      "id": "pillar_1",
+      "tags": [
+        "pillar",
+        "destructible"
+      ],
+      "transform": {
+        "position": [
+          -1.5,
+          1.5,
+          -4
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/pillar.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          0.6,
+          3,
+          0.6
+        ]
+      },
+      "destructible": {
+        "chunks": 24,
+        "seed": 11,
+        "strength": 80,
+        "debris_lifetime": 12,
+        "interior_material": "stone"
+      }
+    },
+    {
+      "id": "pillar_2",
+      "tags": [
+        "pillar",
+        "destructible"
+      ],
+      "transform": {
+        "position": [
+          1.5,
+          1.5,
+          -4
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/pillar.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          0.6,
+          3,
+          0.6
+        ]
+      },
+      "destructible": {
+        "chunks": 24,
+        "seed": 13,
+        "strength": 80,
+        "debris_lifetime": 12,
+        "interior_material": "stone"
+      }
+    },
+    {
+      "id": "pillar_3",
+      "tags": [
+        "pillar",
+        "destructible"
+      ],
+      "transform": {
+        "position": [
+          -1.5,
+          1.5,
+          -6
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/pillar.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          0.6,
+          3,
+          0.6
+        ]
+      },
+      "destructible": {
+        "chunks": 24,
+        "seed": 17,
+        "strength": 80,
+        "debris_lifetime": 12,
+        "interior_material": "stone"
+      }
+    },
+    {
+      "id": "pillar_4",
+      "tags": [
+        "pillar",
+        "destructible"
+      ],
+      "transform": {
+        "position": [
+          1.5,
+          1.5,
+          -6
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/pillar.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          0.6,
+          3,
+          0.6
+        ]
+      },
+      "destructible": {
+        "chunks": 24,
+        "seed": 19,
+        "strength": 80,
+        "debris_lifetime": 12,
+        "interior_material": "stone"
+      }
+    },
+    {
+      "id": "ball_1",
+      "tags": [
+        "ball"
+      ],
+      "transform": {
+        "position": [
+          -2.5,
+          0.2,
+          14
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/cannonball.gltf"
+      },
+      "rigid_body": {
+        "type": "dynamic",
+        "mass": 8,
+        "linear_damping": 0.02,
+        "angular_damping": 0.2,
+        "continuous": true
+      },
+      "collider": {
+        "shape": "sphere",
+        "radius": 0.2,
+        "layer": "projectile"
+      }
+    },
+    {
+      "id": "ball_2",
+      "tags": [
+        "ball"
+      ],
+      "transform": {
+        "position": [
+          -1.5,
+          0.2,
+          14
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/cannonball.gltf"
+      },
+      "rigid_body": {
+        "type": "dynamic",
+        "mass": 8,
+        "linear_damping": 0.02,
+        "angular_damping": 0.2,
+        "continuous": true
+      },
+      "collider": {
+        "shape": "sphere",
+        "radius": 0.2,
+        "layer": "projectile"
+      }
+    },
+    {
+      "id": "ball_3",
+      "tags": [
+        "ball"
+      ],
+      "transform": {
+        "position": [
+          -0.5,
+          0.2,
+          14
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/cannonball.gltf"
+      },
+      "rigid_body": {
+        "type": "dynamic",
+        "mass": 8,
+        "linear_damping": 0.02,
+        "angular_damping": 0.2,
+        "continuous": true
+      },
+      "collider": {
+        "shape": "sphere",
+        "radius": 0.2,
+        "layer": "projectile"
+      }
+    },
+    {
+      "id": "ball_4",
+      "tags": [
+        "ball"
+      ],
+      "transform": {
+        "position": [
+          0.5,
+          0.2,
+          14
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/cannonball.gltf"
+      },
+      "rigid_body": {
+        "type": "dynamic",
+        "mass": 8,
+        "linear_damping": 0.02,
+        "angular_damping": 0.2,
+        "continuous": true
+      },
+      "collider": {
+        "shape": "sphere",
+        "radius": 0.2,
+        "layer": "projectile"
+      }
+    },
+    {
+      "id": "ball_5",
+      "tags": [
+        "ball"
+      ],
+      "transform": {
+        "position": [
+          1.5,
+          0.2,
+          14
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/cannonball.gltf"
+      },
+      "rigid_body": {
+        "type": "dynamic",
+        "mass": 8,
+        "linear_damping": 0.02,
+        "angular_damping": 0.2,
+        "continuous": true
+      },
+      "collider": {
+        "shape": "sphere",
+        "radius": 0.2,
+        "layer": "projectile"
+      }
+    },
+    {
+      "id": "ball_6",
+      "tags": [
+        "ball"
+      ],
+      "transform": {
+        "position": [
+          2.5,
+          0.2,
+          14
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/cannonball.gltf"
+      },
+      "rigid_body": {
+        "type": "dynamic",
+        "mass": 8,
+        "linear_damping": 0.02,
+        "angular_damping": 0.2,
+        "continuous": true
+      },
+      "collider": {
+        "shape": "sphere",
+        "radius": 0.2,
+        "layer": "projectile"
+      }
+    },
+    {
+      "id": "camera",
+      "transform": {
+        "position": [
+          0,
+          1.7,
+          9
+        ]
+      },
+      "camera": {
+        "fov": 60,
+        "near": 0.05
+      },
+      "script": {
+        "path": "scripts/main.lua",
+        "properties": {
+          "demo": false
+        }
+      }
+    }
+  ]
+}

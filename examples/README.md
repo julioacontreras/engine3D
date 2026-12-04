@@ -56,6 +56,15 @@ and common errors.
   (generates the courtyard, fountain, bucket and ball with their textures into the gitignored
   `fluid/assets/`).
 
+- `destruction/`: the destruction showcase (Phase 11): a courtyard with brick walls and stone
+  pillars that break into Voronoi pieces. A first-person view: WASD and the mouse move, a click
+  (or Space) fires a cannonball (a wall breaks when the ball delivers its `strength`), E detonates
+  everything that is still whole by script (the back wall has `strength: 0`: only scripts break
+  it) and R restores the courtyard. The script property `demo` runs it on a timeline. Without the
+  destruction system (a build before Phase 11 is merged) the scene still loads and the script
+  logs a warning. **Needs `python3 -I tools/fetch_test_assets.py` first** (generates the ground,
+  wall, pillar and cannonball with their textures into the gitignored `destruction/assets/`).
+
 ## Test assets (not in the repository)
 
 Test assets are for local testing only. They are not stored in the repository and not
