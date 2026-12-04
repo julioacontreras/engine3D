@@ -57,6 +57,15 @@ struct ProbeControl {
     // reflection_probe.update(entity): recapture one probe (the serial of each probe, by the
     // order the probes were handed to the renderer).
     std::uint32_t probe_capture_serial[kMaxReflectionProbes] = {};
+    // Static geometry changed during play (Phase 11: a static destructible broke and its pieces
+    // are dynamic bodies now). Bump `changed_serial` with the changed region (world box): the
+    // renderer recaptures the reflection probes whose box overlaps it and lets the irradiance
+    // volume relearn (one sweep without hysteresis) when the region is inside it. A baked
+    // (frozen) volume keeps its bake. Optional: without it probes keep the old lighting until
+    // something else refreshes them.
+    std::uint32_t changed_serial = 0;
+    glm::vec3 changed_min{0.0f};
+    glm::vec3 changed_max{0.0f};
 };
 
 }  // namespace engine::probes

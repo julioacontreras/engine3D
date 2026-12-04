@@ -2137,6 +2137,47 @@ source and its chunks can be released in any order and no texture is uploaded tw
 lookup happens in `resolve_materials()` (source active or uploaded in the same request); a
 source the renderer does not hold leaves the chunks with plain material factors (logged).
 
+### Chunks in the frame
+
+Nothing new in the draw path: a chunk entity is a `RenderMeshInstance` with `mesh_index` = its
+chunk, so it is an ordinary cull object of the instanced, GPU-culled draws, with per-cascade
+shadow LODs and screen-space LOD selection (chunks under 64 triangles have one level). Each
+chunk part is its own batch (different index range), so 256 chunks with an outside and an
+inside part are ~513 indirect draws in the forward pass and ~1450 in the shadow cascades, all
+recorded only while the chunks are visible (before the fracture they are not in the
+RenderWorld and cost nothing).
+
+**Static geometry, ray tracing, lightmaps.** The ray tracing scene's top level is rebuilt every
+frame from that frame's static whole-model instances (`prepare_probes`), so hiding the intact
+model (its MeshRenderer invisible after the fracture) drops it on the next frame; chunks never
+enter it (they select a mesh and are dynamic). A lightmap applies only to whole-model instances
+with a lightmap record, so chunks are lit by the probe volume. Checked in
+`tests/rendering/ChunkRenderGpuTests.cpp` (`traced_instance_count()`: 2 with the wall, 1 after).
+Probes still hold the intact model's light: the optional `ProbeControl::changed_serial` (+ world
+box `changed_min/max`) recaptures the reflection probes whose box overlaps the region and makes
+the irradiance volume relearn for one sweep (a baked, frozen volume keeps its bake). The session
+bumps it when a static destructible breaks.
+
+### Measurements (2026-12-04)
+
+`ENGINE_CHUNK_BENCH=600 engine_tests "[fracture][gpu]"`: headless 2560x1440, TAA, sun shadows,
+SSAO, SSR, contact shadows; a floor, then 256 tumbling chunks (12 triangles each, outside part +
+interior part) all moving every frame; M3 Pro, Release; two runs. "CPU" = `render()` without
+its waits for a frame slot and the drawable (`last_cpu_record_ms()`).
+
+| Scene | GPU avg | CPU avg |
+| --- | --- | --- |
+| floor only | 6.70-6.76 ms | 0.16-0.55 ms |
+| intact wall (static) | 7.01-7.02 ms | 0.15-0.26 ms |
+| 256 instances of one chunk (3 batches) | 7.06-7.08 ms | 0.19-0.48 ms |
+| 256 different chunks (513 batches) | 7.07-7.12 ms | 0.62-1.27 ms |
+
+256 different chunks cost the GPU about +0.05-0.1 ms over the intact wall (the extra indirect
+draws are nearly free on the GPU) and the CPU about +0.5-1 ms of recording. Worst GPU frames
+(8.4 ms) are the benchmark's own restart, where all 256 chunks jump back into the wall at once.
+Uploading the 256-chunk model (one model, one vertex buffer, one BLAS) is part of the scene
+upload; its textures are the source's.
+
 ## Reference measurements (Phase 6a)
 
 MacBook Pro M3 Pro **on battery, Low Power Mode on (display at 60 Hz)**, Release, 2560x1440
