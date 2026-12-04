@@ -61,6 +61,9 @@ struct PhysicsBody {
     glm::mat4 synced_world{1.0f};
     bool kinematic_moving = false;
     bool fixed = false;  // never follows its entity's transform (terrain)
+    // False: the body is out of the world (set_body_enabled): the entity's transform and the
+    // body are left alone by the steps and interpolation.
+    bool enabled = true;
 };
 
 struct SceneContactEvent {
@@ -70,6 +73,7 @@ struct SceneContactEvent {
     glm::vec3 point{0.0f};
     glm::vec3 normal{0.0f};  // from a to b
     float speed = 0.0f;
+    float impulse = 0.0f;    // N*s (PhysicsEvent::impulse)
 };
 
 // The water surface at a point (Phase 9b): world height and the water's velocity there.
@@ -112,6 +116,15 @@ public:
     // live until the world shuts down. Call optimize() after adding many.
     bool add_static_shape(entt::entity e, const CookedShapeRef& shape, const glm::vec3& origin, float friction);
     void optimize() { world_.optimize_broad_phase(); }
+    // Destruction (Phase 11): a dynamic body for entity `e` (which must have no body yet) with a
+    // cooked convex `shape` scaled by `scale`, created out of the world (disabled) at the entity's
+    // transform. The entity gets a PhysicsBody. Call at load, not in the frame loop.
+    bool add_pooled_body(entt::entity e, const CookedShapeRef& shape, const glm::vec3& scale, float mass,
+                         const PhysicsMaterial& material, std::uint8_t layer);
+    // Puts the body of `e` into the world (teleported to the entity's transform, at rest; dynamic
+    // bodies wake) or takes it out (no collisions, queries or events; the PhysicsBody stays).
+    // Does not allocate. False if `e` has no body.
+    bool set_body_enabled(entt::entity e, bool enabled);
     void remove_entity(entt::entity e);
 
     void fixed_step(float dt);
