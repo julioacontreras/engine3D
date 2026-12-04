@@ -8,6 +8,7 @@ add_library(engine STATIC
     assets/AssetManager.cpp
     assets/EffectFile.cpp
     assets/EnvironmentImage.cpp
+    assets/GeneratedModel.cpp
     assets/GltfLoader.cpp
     assets/LightmapFile.cpp
     assets/LightmapUv.cpp

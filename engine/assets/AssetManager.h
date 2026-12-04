@@ -76,6 +76,7 @@ struct AssetLoadTask {
     std::string error;
     std::string warning;
     std::shared_ptr<const ModelData> model;
+    std::shared_ptr<ModelData> generated;  // generated models: the data to finish (moved to `model`)
     std::shared_ptr<const EnvironmentData> environment;
     std::shared_ptr<const fx::EffectDesc> effect;
     std::shared_ptr<const anim::AnimationGraph> animation_graph;
@@ -106,6 +107,10 @@ struct AssetSlot {
     std::shared_ptr<const anim::AnimationGraph> animation_graph;  // animation graphs: kept while the slot lives
     std::shared_ptr<AssetLoadTask> task;                 // load in flight
     bool reload_after_task = false;   // a file change arrived during the load
+    // Generated model (add_generated_model): no file (path "generated:<name>", never reloaded).
+    // `texture_model` is the model whose textures it shares; the slot holds a reference to it.
+    bool generated = false;
+    ModelHandle texture_model;
     double last_load_ms = 0.0;
 
     bool loading() const { return task != nullptr; }
@@ -137,6 +142,26 @@ public:
     // Handle of an already registered model, or invalid; adds no reference.
     ModelHandle find_model(std::string_view relative) const;
     const AssetSlot* model(ModelHandle h) const;
+
+    // ---- Generated models (Phase 11; assets/GeneratedModel.h) ----------------------------
+    // Registers a model built from CPU mesh data (fracture chunks: build_fracture_model) under
+    // the key "generated:<name>" (generated_model_key) and adds a reference. Main thread, at
+    // load time. Like a glTF load, the data is finished on the job system (Background priority;
+    // inline without a job system): checked, bounds, geometry hash, LODs and vertex order
+    // (finish_generated_model), so the handle is not settled() at once; the renderer then uploads
+    // it with the scene (SceneRenderAssets, background queue). Released with release_model() and
+    // forgotten by collect_unused() like any model; never hot-reloaded.
+    // When data.texture_model is set, the materials' texture indices refer to that model's
+    // textures, which the renderer shares (it must be a loaded model; it gets a reference while
+    // the generated model lives). Invalid handle + `error` if `name` is empty or already
+    // registered (share one with find_generated_model + add_reference instead), or if the texture
+    // model is not loaded. Each registration gets a version no other model had, so the renderer
+    // never mistakes it for an earlier generated model of the same name.
+    ModelHandle add_generated_model(std::string_view name, ModelData&& data, std::string& error);
+    // Handle of a registered generated model, or invalid; adds no reference.
+    ModelHandle find_generated_model(std::string_view name) const;
+    static std::string generated_model_key(std::string_view name);
+    std::size_t generated_model_count() const;  // live generated models (overlay, tests)
 
     // ---- Environments (equirectangular HDR + rotation; empty path = built-in sky) ---
     EnvironmentHandle acquire_environment(std::string_view relative, float rotation_degrees, std::string& error);
@@ -214,6 +239,8 @@ private:
     // a worker (freeing large decoded textures is slow); otherwise here.
     void retire_cpu_data(AssetSlot& s);
     void retire(std::shared_ptr<const ModelData> model, std::shared_ptr<const EnvironmentData> environment);
+    // Empties a slot (no references left); a generated model releases its texture model.
+    void free_slot(AssetSlot& s);
 
     std::filesystem::path game_folder_;
     JobSystem* jobs_ = nullptr;

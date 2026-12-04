@@ -9,6 +9,7 @@ add_executable(engine_tests
     assets/EffectFileTests.cpp
     assets/EnvironmentTests.cpp
     assets/FormatTests.cpp
+    assets/GeneratedModelTests.cpp
     assets/GltfSkinTests.cpp
     assets/ImageTests.cpp
     assets/LightmapUvTests.cpp
