@@ -13,7 +13,8 @@ Phase 8 GPU skinning (see "Skinning"), Phase 9a terrain (see "Terrain"), Phase 9
 volumetric clouds and weather (see "Volumetric clouds" and "Weather"), Phase 9d GPU particle fluid
 with a screen-space surface (see "Fluid"), Phase 10a light probes: a DDGI irradiance volume and
 local reflection probes updated with hardware ray tracing (see "Light probes", "Ray tracing
-scene" and "Ray tracing" under "RHI design"). Build wiring is in
+scene" and "Ray tracing" under "RHI design"), Phase 10b baked lightmaps (see "Baked lightmaps").
+Build wiring is in
 `engine/CMakeLists.txt`.
 
 ## Layout
