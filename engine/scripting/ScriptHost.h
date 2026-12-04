@@ -40,6 +40,7 @@
 
 #include "ecs/PropertyValue.h"
 #include "rendering/ExposureDesc.h"  // plain data (exposure control)
+#include "rendering/LightmapDesc.h"  // plain data (lightmap control)
 #include "rendering/ProbeDesc.h"  // plain data (light probe control)
 #include "simulation/Weather.h"
 #include "simulation/Wind.h"
@@ -125,6 +126,10 @@ struct ScriptContext {
     exposure::ExposureControl* exposure_control = nullptr;
     const exposure::ExposureFeedback* exposure_feedback = nullptr;
     bool scene_auto_exposure = true;
+    // lightmaps.* (Phase 10b): the bake's run-time control, owned by the session; whether the scene
+    // runs with a bake. Null control = unavailable.
+    lightmap::LightmapControl* lightmap_control = nullptr;
+    bool lightmaps_baked = false;
     std::function<bool(const std::string& reference, std::string& error)> effect_available;
     // Instruction budget per callback (endless-loop protection); 0 = unlimited.
     std::uint64_t instruction_budget = 200'000'000;

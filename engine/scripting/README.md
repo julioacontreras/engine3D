@@ -100,6 +100,7 @@ pitch about X (positive looks up). Time is in seconds.
 | `light_probes` | `exists`, `enabled`, `set_enabled`, `intensity`, `set_intensity`, `update_rate`, `set_update_rate`, `update` |
 | `reflection_probe` | `count`, `update` |
 | `exposure` | `auto`, `set_auto`, `offset`, `set_offset`, `adaptation` |
+| `lightmaps` | `exists`, `enabled`, `set_enabled`, `intensity`, `set_intensity` |
 | animation | entity methods `play_animation`, `cross_fade`, `stop_animation`, `set_animation_speed`, `set_anim_param`, `anim_trigger`, `set_anim_state`, `anim_state`, `anim_clip`, `anim_time`, ...; callback `on_animation_event` |
 | `require` | modules from `scripts/` |
 
@@ -840,6 +841,16 @@ end
 -- The cellar door opened: retake the cellar's reflections.
 reflection_probe.update(scene.find("cellar_reflections"))
 ```
+
+### Baked lightmaps: `lightmaps.*`
+
+The scene's bake (`docs/scene-format.md`, "lightmaps"). Changes apply on the next frame.
+
+| Function | Returns | Notes |
+|---|---|---|
+| `lightmaps.exists()` | bool | The scene runs with a bake (its `lightmaps` component found the files). |
+| `lightmaps.enabled()` / `lightmaps.set_enabled(on)` | bool | Off: static surfaces are lit by the probes and the sky, as without a bake. |
+| `lightmaps.intensity()` / `lightmaps.set_intensity(x)` | number | Multiplies the baked light, 0 to 16 (on top of the component's `intensity`). |
 
 ### Exposure: `exposure.*`
 

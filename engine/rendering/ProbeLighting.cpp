@@ -287,7 +287,9 @@ void ProbeLighting::commit(const RenderLightProbes& probes, std::span<const RayT
         return;
     }
     if (!scene_.commit(*device_, models)) {
-        ENGINE_LOG_WARN("Light probes: no static geometry to trace; probes are off");
+        if (probes.volume || !probes.reflection_probes.empty()) {
+            ENGINE_LOG_WARN("Light probes: no static geometry to trace; probes are off");
+        }
         volume_requested_ = false;
         return;
     }

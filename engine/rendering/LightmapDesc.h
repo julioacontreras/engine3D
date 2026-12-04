@@ -29,16 +29,16 @@ enum class Quality : std::uint8_t { Low, Medium, High };
 
 // Settings a quality level gives (bake time vs noise and detail); scene keys override them.
 struct BakeSettings {
-    float texels_per_unit = 8.0f;  // lightmap texels per metre on a scale-1 model
+    float texels_per_unit = 12.0f; // lightmap texels per metre on a scale-1 model
     std::uint32_t samples = 256;   // paths per texel
     std::uint32_t bounces = 3;
     std::uint32_t max_size = 2048; // atlas page size (texels)
 };
 inline BakeSettings bake_settings(Quality q) {
     switch (q) {
-        case Quality::Low: return {5.0f, 64, 2, 1024};
-        case Quality::Medium: return {8.0f, 256, 3, 2048};
-        case Quality::High: return {14.0f, 1024, 4, 4096};
+        case Quality::Low: return {6.0f, 64, 2, 2048};
+        case Quality::Medium: return {12.0f, 256, 3, 2048};
+        case Quality::High: return {20.0f, 1024, 4, 4096};
     }
     return {};
 }

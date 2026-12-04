@@ -138,6 +138,8 @@ void GameSession::start_scripts() {
     ctx.exposure_control = &exposure_control_;
     ctx.exposure_feedback = &exposure_feedback_;
     ctx.scene_auto_exposure = scene_auto_exposure_;
+    ctx.lightmap_control = &lightmap_control_;
+    ctx.lightmaps_baked = lightmaps_.bundle() != nullptr && lightmaps_.settings().enabled;
     ctx.light_probe_volume = has_light_probes_;
     ctx.reflection_probes = reflection_probe_entities_;
     ctx.wind = &wind_;
