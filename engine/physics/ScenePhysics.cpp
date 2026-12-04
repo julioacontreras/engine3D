@@ -236,6 +236,77 @@ bool ScenePhysics::add_static_shape(entt::entity e, const CookedShapeRef& shape,
     return true;
 }
 
+bool ScenePhysics::add_pooled_body(entt::entity e, const CookedShapeRef& shape, const glm::vec3& scale, float mass,
+                                   const PhysicsMaterial& material, std::uint8_t layer) {
+    if (scene_ == nullptr || !scene_->valid(e) || !shape) return false;
+    auto& reg = scene_->registry();
+    if (reg.all_of<PhysicsBody>(e)) return false;
+    const glm::mat4 world = world_matrix(e);
+    glm::vec3 position, s;
+    glm::quat rotation;
+    decompose_transform(world, position, rotation, s);
+    BodyDesc d;
+    d.type = RigidBodyType::Dynamic;
+    d.position = position;
+    d.rotation = rotation;
+    d.mass = mass;
+    d.material = material;
+    d.layer = layer;
+    d.user_data = static_cast<std::uint64_t>(entt::to_integral(e));
+    d.shape.type = ShapeType::Cooked;
+    d.shape.cooked = shape;
+    d.shape.scale = scale;
+    d.add_to_world = false;
+    std::string error;
+    PhysicsBody pb;
+    pb.body = world_.create_body(d, error);
+    if (!pb.body.valid()) {
+        ++errors_;
+        ENGINE_LOG_ERROR("Physics: entity \"{}\": pooled body: {}", scene_->id_of(e), error);
+        return false;
+    }
+    pb.type = RigidBodyType::Dynamic;
+    pb.enabled = false;
+    const Transform& t = reg.get<Transform>(e);
+    pb.previous_position = pb.current_position = position;
+    pb.previous_rotation = pb.current_rotation = rotation;
+    pb.written_position = t.position();
+    pb.written_rotation = t.rotation();
+    pb.synced_world = world;
+    reg.emplace<PhysicsBody>(e, pb);
+    return true;
+}
+
+bool ScenePhysics::set_body_enabled(entt::entity e, bool enabled) {
+    if (scene_ == nullptr || !scene_->valid(e)) return false;
+    PhysicsBody* pb = scene_->registry().try_get<PhysicsBody>(e);
+    if (pb == nullptr || !pb->body.valid()) return false;
+    if (pb->enabled == enabled) return true;
+    if (enabled) {
+        const glm::mat4 world = world_matrix(e);
+        glm::vec3 p, s;
+        glm::quat q;
+        decompose_transform(world, p, q, s);
+        world_.set_transform(pb->body, p, q);  // out of the world: no activation yet
+        if (pb->type != RigidBodyType::Static) {
+            world_.set_linear_velocity(pb->body, glm::vec3(0.0f));
+            world_.set_angular_velocity(pb->body, glm::vec3(0.0f));
+        }
+        world_.set_body_in_world(pb->body, true);
+        const Transform& t = scene_->registry().get<Transform>(e);
+        pb->previous_position = pb->current_position = p;
+        pb->previous_rotation = pb->current_rotation = q;
+        pb->written_position = t.position();
+        pb->written_rotation = t.rotation();
+        pb->synced_world = world;
+        pb->kinematic_moving = false;
+    } else {
+        world_.set_body_in_world(pb->body, false);
+    }
+    pb->enabled = enabled;
+    return true;
+}
+
 void ScenePhysics::add_entity(entt::entity e) {
     if (scene_ != nullptr && scene_->valid(e)) create(e);
 }
@@ -263,7 +334,7 @@ void ScenePhysics::fixed_step(float dt) {
 
     // 1. Scripts' transform changes -> physics.
     for (auto [e, pb, t] : reg.view<PhysicsBody, Transform>().each()) {
-        if (scene_->registry().all_of<PendingDestroy>(e)) continue;
+        if (scene_->registry().all_of<PendingDestroy>(e) || !pb.enabled) continue;
         if (pb.character.valid()) {
             if (t.position() != pb.written_position) {
                 const glm::vec3 p(world_matrix(e)[3]);
@@ -316,6 +387,7 @@ void ScenePhysics::fixed_step(float dt) {
     // 3. Poses for interpolation.
     for (auto [e, pb] : reg.view<PhysicsBody>().each()) {
         (void)e;
+        if (!pb.enabled) continue;
         if (pb.character.valid()) {
             pb.previous_position = pb.current_position;
             pb.current_position = world_.character_position(pb.character);
@@ -331,7 +403,7 @@ void ScenePhysics::fixed_step(float dt) {
         const entt::entity a = entity_of(ev.user_a), b = entity_of(ev.user_b);
         if (a == entt::null || b == entt::null) continue;
         if (events_.size() >= events_.capacity()) break;
-        events_.push_back({ev.type, a, b, ev.point, ev.normal, ev.speed});
+        events_.push_back({ev.type, a, b, ev.point, ev.normal, ev.speed, ev.impulse});
     }
 }
 
@@ -341,7 +413,10 @@ bool ScenePhysics::floats(entt::entity e) const {
     if (reg.all_of<Buoyancy>(e)) return true;
     if (!implicit_buoyancy_) return false;
     const PhysicsBody* pb = reg.try_get<PhysicsBody>(e);
-    if (pb == nullptr || pb->type != RigidBodyType::Dynamic || !pb->body.valid() || reg.all_of<PendingDestroy>(e)) return false;
+    if (pb == nullptr || pb->type != RigidBodyType::Dynamic || !pb->body.valid() || !pb->enabled ||
+        reg.all_of<PendingDestroy>(e)) {
+        return false;
+    }
     PhysicsWorld::ShapeInfo si;
     return world_.shape_info(pb->body, si) && si.volume > 0.0f && si.mass > 0.0f &&
            si.mass / si.volume < kImplicitBuoyancyDensity;
@@ -354,7 +429,7 @@ void ScenePhysics::apply_water(float dt) {
     const float gravity = glm::length(world_.gravity());
     // One floating body: its Buoyancy component, or the defaults for a light body (implicit).
     auto buoyancy = [&](entt::entity e, const Buoyancy& b, const PhysicsBody& pb) {
-        if (pb.type != RigidBodyType::Dynamic || !pb.body.valid() || reg.all_of<PendingDestroy>(e)) return;
+        if (pb.type != RigidBodyType::Dynamic || !pb.body.valid() || !pb.enabled || reg.all_of<PendingDestroy>(e)) return;
         PhysicsWorld::ShapeInfo si;
         if (!world_.shape_info(pb.body, si) || si.mass <= 0.0f) return;
         const float volume = b.volume > 0.0f ? b.volume : si.volume;
@@ -453,7 +528,7 @@ void ScenePhysics::interpolate(float alpha) {
         // A script moved this entity since the last write and no fixed step has applied it
         // yet (at 120 Hz most frames run no step): keep the script's transform, or the
         // move is lost. The next fixed_step teleports the body there.
-        if (t.position() != pb.written_position) continue;
+        if (!pb.enabled || t.position() != pb.written_position) continue;
         if (pb.character.valid()) {
             write_pose(e, pb, glm::mix(pb.previous_position, pb.current_position, alpha), nullptr);
         } else if (pb.type == RigidBodyType::Dynamic) {
