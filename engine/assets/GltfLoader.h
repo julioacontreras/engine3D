@@ -45,6 +45,7 @@
 
 #include <glm/glm.hpp>
 
+#include "assets/AssetHandle.h"
 #include "assets/TextureLoader.h"
 
 namespace engine {
@@ -169,6 +170,14 @@ struct ModelData {
     // Skeleton, palette and clips; null unless the file has a skin. Shared: the asset
     // manager keeps it after the decoded mesh data is released (AssetSlot::animation).
     std::shared_ptr<const anim::AnimationSet> animation;
+    // Generated models (assets/GeneratedModel.h; Phase 11 fracture chunks): the materials'
+    // texture indices refer to the textures of this other model, which the renderer shares
+    // instead of uploading copies (`textures` is then empty). Invalid for glTF files.
+    // AssetManager::add_generated_model fills the path and version (the renderer's identity of
+    // that model's upload).
+    ModelHandle texture_model;
+    std::filesystem::path texture_model_path;
+    std::uint64_t texture_model_version = 0;
 };
 
 struct GltfLoadOptions {

@@ -2113,6 +2113,30 @@ pixels of lightmapped surfaces (0.25 ms); shadow masks for dynamic shadows on "f
 Vulkan: the RHI barrier of a texture array is per texture, so the per-layer uploads of the pages
 need per-layer barriers there.
 
+## Destruction (Phase 11)
+
+### Generated models
+
+A fractured model is a **generated model** (`assets/GeneratedModel.h`): ModelData built from CPU
+mesh data rather than a glTF file, one mesh per chunk (`chunk_<i>`, drawn centred on the chunk's
+pivot, so a chunk entity's transform is its rigid body's), registered with
+`AssetManager::add_generated_model(name, ModelData&&, error)` under the key `generated:<name>`.
+The asset pipeline finishes it on the job system like a glTF load (bounds, geometry hash, LODs,
+vertex order) and the renderer uploads it with the scene (`SceneRenderAssets`, background queue),
+so nothing about it happens in the frame loop. Each registration gets a process-unique version:
+the renderer's `(path, version)` identity never mistakes a new fracture for an older model of the
+same name.
+
+**Shared textures.** `build_fracture_model()` copies the source model's materials (the chunks'
+outside keeps the original look) and appends one interior material (a named material of the
+source, or a plain rough colour: the first material's average colour, darkened). The generated
+model has no textures of its own; `ModelData::texture_model` names the source and the renderer
+copies the source `GpuModel`'s texture handles together with its `texture_lease` (a
+`shared_ptr`): `unload_model()` destroys textures only when it holds the last lease, so the
+source and its chunks can be released in any order and no texture is uploaded twice. The
+lookup happens in `resolve_materials()` (source active or uploaded in the same request); a
+source the renderer does not hold leaves the chunks with plain material factors (logged).
+
 ## Reference measurements (Phase 6a)
 
 MacBook Pro M3 Pro **on battery, Low Power Mode on (display at 60 Hz)**, Release, 2560x1440
