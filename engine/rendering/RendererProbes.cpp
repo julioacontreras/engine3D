@@ -13,7 +13,7 @@
 
 namespace engine {
 
-void Renderer::commit_probes(const RenderLightProbes& probes) {
+void Renderer::commit_probes(const RenderLightProbes& probes, const lightmap::BakedProbes* baked) {
     ENGINE_PROFILE_FUNCTION();
     std::vector<RayTracedScene::ModelView> views;
     const bool wanted = probes.volume || !probes.reflection_probes.empty() || bake_mode_;
@@ -45,7 +45,7 @@ void Renderer::commit_probes(const RenderLightProbes& probes) {
             v.materials = m.rt_materials;
         }
     }
-    probes_.commit(probes, views);
+    probes_.commit(probes, views, baked, bake_mode_);
 }
 
 void Renderer::prepare_probes(const glm::vec3& sun_direction) {

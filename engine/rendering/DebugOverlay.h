@@ -129,7 +129,8 @@ struct RenderSettings {
                          // 6 SSAO, 7 combined AO, 8 motion vectors, 9 screen-space reflections,
                          // 10 level of detail, 11 contact shadows, 12 probe irradiance (indirect
                          // diffuse), 13 probe visibility, 14 specular environment (local probes + sky),
-                         // 15 probe coverage (red: local reflection probes, green: the volume)
+                         // 15 probe coverage (red: local reflection probes, green: the volume),
+                         // 16 lightmap only, 17 lightmap UV checker, 18 lightmap texel density
     bool nan_check = false;         // tone mapper paints NaN/Inf pixels magenta
     bool frustum_culling = true;
     // Phase 6b: GPU-driven culling and instanced draws (README "GPU-driven rendering").
@@ -176,6 +177,13 @@ struct RenderSettings {
     int probe_sphere_mode = 0;      // 0 irradiance, 1 distance, 2 state
     float probe_budget_scale = 1.0f;  // multiplies the probes updated per frame
     bool probe_recapture = false;     // capture the reflection probes continuously (measurements)
+    // Baked lightmaps (Phase 10b; README "Baked lightmaps").
+    bool lightmaps = true;            // static surfaces use the bake (off: probes / sky as without one)
+    bool lightmap_directional = true;
+    float lightmap_intensity = 1.0f;
+    // Shown, not edited: the committed bake.
+    std::uint32_t lightmap_pages = 0, lightmap_size = 0, lightmap_records = 0, lightmap_instances = 0;
+    bool lightmap_full = false, lightmap_probes_baked = false;
 };
 
 class DebugOverlay {

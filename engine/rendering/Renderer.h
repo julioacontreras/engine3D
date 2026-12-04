@@ -278,6 +278,10 @@ private:
         // is then also a storage buffer (the pass reads it).
         rhi::BufferHandle skin_buffer;
         SkinnedVertexRange skin_range;
+        // Baked lightmaps (Phase 10b): lightmap UVs per vertex (ModelData::uv2; invalid = none) and
+        // the geometry the bake's records name (ModelData::geometry_hash).
+        rhi::BufferHandle uv2_buffer;
+        std::uint64_t geometry_hash = 0;
         StaticBounds static_bounds;  // unskinned items of the whole model
         // Ray tracing (Phase 10a; README "Ray tracing scene"): the bottom-level structure of the
         // unskinned level-0 items (built on the background queue during the upload).
@@ -306,6 +310,7 @@ private:
         bool skinned = false;
         glm::uvec4 skin{0u};
         glm::vec3 skin_min{0.0f}, skin_max{0.0f};
+        std::int32_t lightmap = -1;  // RenderMeshInstance::lightmap (Phase 10b)
     };
 
     // A batch: one instanced draw of (model, draw item, LOD). See DrawBatching.h.
@@ -821,12 +826,35 @@ private:
     // ---- Light probes (Phase 10a; README "Light probes", ProbeLighting.h) ---------------------------
     ProbeLighting probes_;
     bool bake_mode_ = false;  // RendererDesc::bake_lighting
+
+    // ---- Baked lightmaps (Phase 10b; README "Baked lightmaps", RendererLightmaps.cpp) --------------
+    struct LightmapPages {
+        rhi::TextureHandle irradiance, direction;  // 2D arrays (RGB9E5, RGBA8)
+        std::uint32_t size = 0, layers = 0;
+        std::uint64_t version = 0;
+        std::shared_ptr<const lightmap::LightmapBundle> bundle;  // the records
+        bool valid() const { return irradiance.valid() && direction.valid(); }
+    };
+    LightmapPages lightmap_pages_;         // committed
+    LightmapPages staged_lightmap_pages_;  // uploading with the scene
+    lightmap::LightmapSettings lightmap_settings_;
+    lightmap::LightmapControl lightmap_control_;  // this frame's (RenderWorld::lightmaps)
+    rhi::TextureHandle dummy_lightmap_;    // 1x1 array bound when there is no bake
+    rhi::BufferHandle dummy_uv2_;          // bound for models without lightmap UVs
+    std::uint32_t lightmapped_instances_ = 0;  // this frame
+    bool warned_lightmap_hash_ = false;
+    bool create_lightmap_defaults();
+    void begin_lightmap_upload(const RenderLightmaps& lightmaps);
+    void commit_lightmaps(const RenderLightmaps& lightmaps);
+    void destroy_lightmap_pages(LightmapPages& pages);
+    // InstanceData::lightmap / lightmap_info of an instance (zero when not lightmapped this frame).
+    void pack_lightmap(const FrameInstance& fi, gpu::InstanceData& out);
     std::vector<RayTracedScene::Instance> probe_instances_;  // this frame's static instances (reserved)
     // This frame's probe inputs (update_frame_data); in warm-up every model at its origin.
     void prepare_probes(const glm::vec3& sun_direction);
     // The probe uniforms every lit pass binds (always valid once a frame was prepared).
     const UniformRing::Allocation& probe_lighting() const { return probes_.lighting(); }
-    void commit_probes(const RenderLightProbes& probes);
+    void commit_probes(const RenderLightProbes& probes, const lightmap::BakedProbes* baked);
     probes::ProbeControl probe_control_;  // this frame's (RenderWorld::probe_control)
     rhi::TextureHandle probe_gather_;     // graph transient: half-resolution probe irradiance
     // What the lit passes bind at t15: the half-resolution gather, or the atlas (per-pixel sampling).

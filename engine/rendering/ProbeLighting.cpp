@@ -225,6 +225,7 @@ void ProbeLighting::destroy_volume() {
     rays_ = {};
     volume_ready_ = false;
     atlas_cleared_ = false;
+    frozen_ = false;
     grid_ = {};
     atlas_layout_ = {};
     schedule_.reset(0);
@@ -249,10 +250,12 @@ void ProbeLighting::destroy_reflections() {
 }
 
 void ProbeLighting::restart() {
-    atlas_cleared_ = false;
-    updates_done_ = 0;
-    relearn_until_ = 0;
-    schedule_.reset(grid_.count());
+    if (!frozen_) {  // a baked volume keeps its state (the warm-up never updated it)
+        atlas_cleared_ = false;
+        updates_done_ = 0;
+        relearn_until_ = 0;
+        schedule_.reset(grid_.count());
+    }
     for (ReflectionState& r : reflection_) {
         r.captured = false;
         r.pending = true;
@@ -261,7 +264,8 @@ void ProbeLighting::restart() {
     capture_step_ = 0;
 }
 
-void ProbeLighting::commit(const RenderLightProbes& probes, std::span<const RayTracedScene::ModelView> models) {
+void ProbeLighting::commit(const RenderLightProbes& probes, std::span<const RayTracedScene::ModelView> models,
+                           const lightmap::BakedProbes* baked, bool trace_always) {
     ENGINE_PROFILE_FUNCTION();
     if (device_ == nullptr) return;
     destroy_volume();
@@ -270,7 +274,8 @@ void ProbeLighting::commit(const RenderLightProbes& probes, std::span<const RayT
     volume_auto_ = false;
     desc_ = probes.desc;
     volume_center_ = probes.center;
-    const bool any = probes.volume || !probes.reflection_probes.empty();
+    baked_ = baked != nullptr && baked->valid ? baked : nullptr;
+    const bool any = probes.volume || !probes.reflection_probes.empty() || trace_always;
     if (!any) {
         scene_.clear(*device_);
         volume_requested_ = false;
@@ -395,6 +400,27 @@ bool ProbeLighting::configure_volume(const glm::vec3& min, const glm::vec3& max)
     atlas_cleared_ = false;
     updates_done_ = 0;
     relearn_until_ = 0;
+    frozen_ = false;
+    // A bake's state for this very grid (Phase 10b): start from it and never update.
+    if (baked_ != nullptr && baked_->counts == grid_.counts && glm::all(glm::lessThan(glm::abs(baked_->origin - grid_.origin), glm::vec3(1e-3f))) &&
+        glm::all(glm::lessThan(glm::abs(baked_->spacing - grid_.spacing), glm::vec3(1e-3f))) &&
+        baked_->width == atlas_layout_.width && baked_->height == atlas_layout_.height &&
+        baked_->texels.size() == std::size_t{baked_->width} * baked_->height * 4) {
+        device_->destroy(atlas_);
+        const rhi::TextureMipData mip{baked_->texels.data(), 0};
+        atlas_ = device_->create_texture(td, std::span(&mip, 1));
+        if (atlas_.valid()) {
+            atlas_cleared_ = true;
+            frozen_ = true;
+            updates_done_ = std::uint64_t{count} * 64;  // converged: captures need not wait
+            ENGINE_LOG_INFO("Light probes: the volume's baked state is used (frozen: no probe rays at run time)");
+        } else {
+            atlas_ = device_->create_texture(td);
+        }
+    } else if (baked_ != nullptr) {
+        ENGINE_LOG_WARN("Light probes: the bake's probe volume was made for another grid (bake the lighting again); "
+                        "the volume updates as usual");
+    }
     ENGINE_LOG_INFO("Light probes: {} x {} x {} = {} probes from [{:.2f} {:.2f} {:.2f}], spacing {:.2f} x {:.2f} x "
                     "{:.2f} m, {} rays, {} probes per frame (a sweep every {} frames), atlas {}x{} ({:.1f} MB)",
                     grid_.counts.x, grid_.counts.y, grid_.counts.z, count, grid_.origin.x, grid_.origin.y,
@@ -448,7 +474,7 @@ void ProbeLighting::prepare(const FrameInputs& in) {
         stats_.spacing = min_spacing;
     }
 
-    if (volume_on && scene_.active()) {
+    if (volume_on && scene_.active() && !frozen_) {
         if (control.relight_serial != relight_serial_) {
             relight_serial_ = control.relight_serial;
             relearn_until_ = updates_done_ + count;

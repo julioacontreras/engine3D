@@ -63,8 +63,9 @@ bool GameSession::init(const GameSessionDesc& desc) {
         const bool meshes = collision_meshes_.prepare(*pending_->scene, assets_, desc_.jobs);
         const bool terrain = terrain_.prepare(*pending_->scene, desc_.game_folder, desc_.jobs);
         const bool plants = terrain && prepare_vegetation();
+        const bool baked = lightmaps_.prepare(*pending_->scene, pending_->path, desc_.game_folder, desc_.jobs);
         if (assets_.settled(pending_models(), std::span(&pending_->environment, 1), effects, pending_graphs()) &&
-            meshes && terrain && plants) {
+            meshes && terrain && plants && baked) {
             activate_pending();
         }
     }
@@ -779,6 +780,7 @@ void GameSession::drop_pending() {
     assets_.release_environment(pending_->environment);
     terrain_.clear();
     vegetation_.clear();
+    lightmaps_.clear();
     pending_.reset();
     assets_.collect_unused();  // cancels loads nobody needs any more
 }
@@ -801,6 +803,8 @@ void GameSession::activate_pending() {
     environment_ = p->environment;
     scene_path_ = p->path;
     scene_data_ = std::move(p->data);
+    lightmaps_.activate(*scene_);
+    lightmap_control_ = lightmap::LightmapControl{};
     time_.elapsed = 0.0;
     time_.frame = 0;
     start_physics();
@@ -823,6 +827,7 @@ bool GameSession::load_scene(const std::string& path, PropertyValue data) {
     while (!collision_meshes_.prepare(*pending_->scene, assets_, desc_.jobs)) collision_meshes_.wait();
     while (!terrain_.prepare(*pending_->scene, desc_.game_folder, desc_.jobs)) terrain_.wait();
     while (!prepare_vegetation()) vegetation_.wait();
+    while (!lightmaps_.prepare(*pending_->scene, pending_->path, desc_.game_folder, desc_.jobs)) lightmaps_.wait();
     activate_pending();
     return true;
 }
@@ -944,9 +949,10 @@ bool GameSession::apply_pending() {
         const bool meshes = collision_meshes_.prepare(*pending_->scene, assets_, desc_.jobs);
         const bool terrain = terrain_.prepare(*pending_->scene, desc_.game_folder, desc_.jobs);
         const bool plants = terrain && prepare_vegetation();
+        const bool baked = lightmaps_.prepare(*pending_->scene, pending_->path, desc_.game_folder, desc_.jobs);
         if (assets_.settled(pending_models(), std::span(&pending_->environment, 1),
                             effects_of(*pending_->scene, pending_->preload_effects), pending_graphs()) &&
-            meshes && terrain && plants) {
+            meshes && terrain && plants && baked) {
             ++serial_;
             if (!desc_.swap_after_upload) {
                 activate_pending();
@@ -1062,6 +1068,7 @@ void GameSession::build_render_world(RenderWorld& out) const {
         r.entity = static_cast<std::uint32_t>(entt::to_integral(e));
         r.casts_shadows = m.casts_shadows;
         r.static_geometry = static_geometry(*scene_, e);
+        r.lightmap = r.static_geometry ? lightmaps_.record_of(e, r.world) : -1;
     }
     for (auto [e, l, t] : reg.view<const Light, const Transform>().each()) {
         (void)e;
@@ -1173,6 +1180,7 @@ void GameSession::build_render_world(RenderWorld& out) const {
     out.wind_field.phase = wind_phase_;
     out.probe_control = probe_control_;
     out.exposure = exposure_control_;
+    out.lightmaps = lightmap_control_;
     out.exposure.feedback = &exposure_feedback_;
     out.overlay_text = overlay_text_;
     out.physics_debug_view = physics_debug_view_;
@@ -1246,6 +1254,11 @@ SceneRenderAssets GameSession::render_assets() const {
         a.environment.fog = {e.fog_density, e.fog_anisotropy, e.fog_height, e.fog_height_falloff,
                              e.fog_albedo,  e.fog_ambient,    e.fog_range};
     }
+    // Baked lightmaps (Phase 10b): the bake the scene's `lightmaps` component names.
+    a.lightmaps.settings = pending ? lightmaps_.prepared_settings() : lightmaps_.settings();
+    a.lightmaps.bundle = pending ? lightmaps_.prepared_bundle() : lightmaps_.bundle();
+    a.lightmaps.version = pending ? lightmaps_.prepared_version() : lightmaps_.version();
+    a.lightmaps.enabled = a.lightmaps.bundle != nullptr && a.lightmaps.settings.enabled;
     // The terrain (Phase 9a): its CPU heights; the renderer builds the GPU heights itself.
     if (const SceneTerrain::Build* t = pending ? terrain_.prepared() : terrain_.active()) {
         std::uint64_t first_terrain = ~0ull;

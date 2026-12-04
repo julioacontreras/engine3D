@@ -54,6 +54,7 @@ add_library(engine STATIC
     rendering/RendererAtmosphere.cpp
     rendering/RendererDraws.cpp
     rendering/RendererParticles.cpp
+    rendering/RendererLightmaps.cpp
     rendering/RendererProbes.cpp
     rendering/RendererPasses.cpp
     rendering/ScreenSpaceReflections.cpp
@@ -69,6 +70,7 @@ add_library(engine STATIC
     rendering/rhi/Types.cpp
     runtime/GameSession.cpp
     runtime/LightBake.cpp
+    runtime/SceneLightmaps.cpp
     runtime/SceneFluid.cpp
     runtime/SceneTerrain.cpp
     runtime/SceneVegetation.cpp

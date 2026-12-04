@@ -225,7 +225,9 @@ struct Surface
     float3 energyCompensation;
 };
 
-float3 directLight(Surface s, float3 N, float3 V, float3 L, float3 radiance)
+// `diffuseWeight` 0: specular only (lightmapped surfaces in "full" mode take the light's diffuse
+// part from the lightmap; README "Baked lightmaps").
+float3 directLight(Surface s, float3 N, float3 V, float3 L, float3 radiance, float diffuseWeight = 1.0)
 {
     float NoL = saturate(dot(N, L));
     if (NoL <= 0.0) return 0.0;
@@ -237,11 +239,11 @@ float3 directLight(Surface s, float3 N, float3 V, float3 L, float3 radiance)
     float Vis = V_SmithGGXCorrelated(NoV, NoL, s.alpha);
     float3 F = F_Schlick(s.f0, VoH);
     float3 specular = (D * Vis) * F * s.energyCompensation;
-    float3 diffuse = s.diffuseColor / PI;
+    float3 diffuse = s.diffuseColor * (diffuseWeight / PI);
     return (diffuse + specular) * radiance * NoL;
 }
 
-float3 punctualLights(Surface s, float3 N, float3 V, float3 worldPosition)
+float3 punctualLights(Surface s, float3 N, float3 V, float3 worldPosition, float diffuseWeight = 1.0)
 {
     float3 sum = 0.0;
     uint count = min(frame.debug.z, kMaxLights);
@@ -265,7 +267,7 @@ float3 punctualLights(Surface s, float3 N, float3 V, float3 worldPosition)
             float a = saturate(cd * light.spot.x + light.spot.y);
             attenuation *= a * a;
         }
-        sum += directLight(s, N, V, L, light.color.rgb * attenuation);
+        sum += directLight(s, N, V, L, light.color.rgb * attenuation, diffuseWeight);
     }
     return sum;
 }
@@ -340,8 +342,9 @@ float4 sampleProbeGather(float2 pixel, float viewDepth)
 #endif
 
 // `pixel` / `viewDepth`: the fragment's position (the half-resolution probe irradiance).
+// `useVolume` false: the diffuse part comes from elsewhere (a lightmap): the volume is not sampled.
 IndirectLight indirectLight(float3 position, float3 N, float3 V, float3 R, float roughness, float3 skyIrradiance,
-                            float3 skySpecular, float2 pixel, float viewDepth)
+                            float3 skySpecular, float2 pixel, float viewDepth, bool useVolume = true)
 {
     IndirectLight o;
     o.irradiance = skyIrradiance;
@@ -352,7 +355,7 @@ IndirectLight indirectLight(float3 position, float3 N, float3 V, float3 R, float
 #ifndef NO_PROBE_LIGHTING
     // The volume's irradiance comes from the quarter-resolution gather (probe_gather.slang): sampling
     // 8 probes here would cost ~3 ms at 1440p in the forward shaders.
-    if (probeLighting.reflection.z == 1u)
+    if (probeLighting.reflection.z == 1u && useVolume)
     {
         float4 g = sampleProbeGather(pixel, viewDepth);
         o.probeWeight = saturate(g.a);

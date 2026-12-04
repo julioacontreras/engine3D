@@ -58,6 +58,12 @@ struct LightmapSettings {
     friend bool operator==(const LightmapSettings&, const LightmapSettings&) = default;
 };
 
+// Run-time control (Lua lightmaps.*; the renderer reads it every frame).
+struct LightmapControl {
+    bool enabled = true;
+    float intensity = 1.0f;  // multiplies the scene's intensity
+};
+
 inline const char* mode_name(Mode m) { return m == Mode::Full ? "full" : "indirect"; }
 
 // One lightmapped instance of a bake: a scene entity's whole model at the transform it was baked at.
