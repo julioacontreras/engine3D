@@ -105,6 +105,8 @@ struct RendererDesc {
     std::uint32_t offscreen_width = 2560;
     std::uint32_t offscreen_height = 1440;
     float offscreen_scale = 2.0f;
+    // Compiled shaders; empty = "shaders" next to the executable (tests pass the build's folder).
+    std::filesystem::path shader_dir;
 };
 
 // Per-second GPU timing summary for the application's frame log.
@@ -179,6 +181,12 @@ public:
 
     // GPU time since the previous call (for the once-per-second log line).
     GpuTimeSummary take_gpu_summary();
+    // Main-thread time of the last render() without its waits (a free frame slot, the
+    // drawable): what the frame costs the CPU (tests, benchmarks).
+    double last_cpu_record_ms() const { return last_cpu_record_ms_; }
+    // Instances in the last frame's ray tracing scene (static geometry: RenderMeshInstance::
+    // static_geometry, whole models, unskinned); 0 without ray tracing. Tests.
+    std::size_t traced_instance_count() const { return probe_instances_.size(); }
 
     // ---- Lightmap bake (Phase 10b; README "Baked lightmaps", runtime/LightBake.h) -------------
     // Path traces `texels` (world positions and normals of lightmap texels) against the committed
@@ -698,6 +706,7 @@ private:
         bool bakes_started = false;  // vegetation impostors (Phase 9c) queued for this request
     };
     SceneUpload upload_;
+    double last_cpu_record_ms_ = 0.0;
     std::uint32_t next_owner_ = 1;
     double smoothed_interval_ms_ = 16.7;  // frame interval and GPU frame time (EMA, ~10 frames)
     double smoothed_gpu_ms_ = 16.7;       // pessimistic until measured
