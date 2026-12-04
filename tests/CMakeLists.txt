@@ -42,6 +42,7 @@ add_executable(engine_tests
     rendering/StagingRingTests.cpp
     rendering/TemporalJitterTests.cpp
     runtime/AnimationSessionTests.cpp
+    runtime/DestructionSessionTests.cpp
     runtime/EffectsSessionTests.cpp
     runtime/FluidSessionTests.cpp
     runtime/GameSessionTests.cpp
@@ -73,6 +74,7 @@ add_executable(engine_tests
     scripting/WindScriptTests.cpp
     simulation/FluidGpuTests.cpp
     simulation/FluidTests.cpp
+    simulation/FractureTests.cpp
     simulation/OceanGpuTests.cpp
     simulation/OceanTests.cpp
     simulation/TerrainGpuTests.cpp

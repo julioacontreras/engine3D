@@ -92,6 +92,7 @@ void GameSession::shutdown() {
     asset_watcher_.stop();
     drop_pending();
     scripts_.shutdown();
+    destruction_.shutdown(assets_);
     physics_.reset();
     if (scene_) {
         release_assets(*scene_);
@@ -146,6 +147,7 @@ void GameSession::start_scripts() {
     ctx.wind_phase = &wind_phase_;
     ctx.ocean = has_ocean_ ? &ocean_ : nullptr;
     ctx.fluid = fluid_.controller();
+    ctx.destruction = &destruction_;
     ctx.effect_available = [this](const std::string& reference, std::string& error) {
         if (assets_.find_effect(reference).valid()) return true;
         error = std::format("the effect \"{}\" is not loaded by this scene; effects load with the scene, so list it in "
@@ -232,6 +234,9 @@ void GameSession::start_physics() {
             }
         }
     }
+    // Destruction (Phase 11): the pooled pieces' bodies, out of the world until a fracture.
+    destruction_.start(*scene_, *physics_);
+    destruction_.set_probe_control(&probe_control_);
     collision_meshes_.collect_unused();  // shapes only the previous scene used
 }
 
@@ -783,6 +788,7 @@ void GameSession::drop_pending() {
     terrain_.clear();
     vegetation_.clear();
     lightmaps_.clear();
+    destruction_.clear_prepared(assets_);
     pending_.reset();
     assets_.collect_unused();  // cancels loads nobody needs any more
 }
@@ -795,6 +801,7 @@ void GameSession::activate_pending() {
     physics_.reset();
     terrain_.activate();  // the pending scene's terrain (nothing uses the old one any more)
     vegetation_.activate();
+    destruction_.activate(assets_);
     release_assets(*scene_);
     release_effects(*scene_, preload_effects_);
     assets_.release_environment(environment_);
@@ -830,6 +837,8 @@ bool GameSession::load_scene(const std::string& path, PropertyValue data) {
     while (!terrain_.prepare(*pending_->scene, desc_.game_folder, desc_.jobs)) terrain_.wait();
     while (!prepare_vegetation()) vegetation_.wait();
     while (!lightmaps_.prepare(*pending_->scene, pending_->path, desc_.game_folder, desc_.jobs)) lightmaps_.wait();
+    while (!destruction_.prepare(*pending_->scene, assets_, desc_.jobs)) destruction_.wait();
+    assets_.wait_all();  // effects the destructible entities use
     activate_pending();
     return true;
 }
@@ -952,8 +961,10 @@ bool GameSession::apply_pending() {
         const bool terrain = terrain_.prepare(*pending_->scene, desc_.game_folder, desc_.jobs);
         const bool plants = terrain && prepare_vegetation();
         const bool baked = lightmaps_.prepare(*pending_->scene, pending_->path, desc_.game_folder, desc_.jobs);
-        if (assets_.settled(pending_models(), std::span(&pending_->environment, 1),
-                            effects_of(*pending_->scene, pending_->preload_effects), pending_graphs()) &&
+        // Fracture pieces (workers), then their generated models and pools in the pending scene.
+        const bool broken = destruction_.prepare(*pending_->scene, assets_, desc_.jobs);
+        if (broken && assets_.settled(pending_models(), std::span(&pending_->environment, 1),
+                                      effects_of(*pending_->scene, pending_->preload_effects), pending_graphs()) &&
             meshes && terrain && plants && baked) {
             ++serial_;
             if (!desc_.swap_after_upload) {
@@ -988,6 +999,7 @@ void GameSession::fixed_update(double step_seconds) {
     if (physics_) {
         physics_->fixed_step(static_cast<float>(step_seconds));
         dispatch_physics_events();
+        destruction_.fixed_step(static_cast<float>(step_seconds));  // contacts that break things, debris lifetime
     }
     physics_time_ += step_seconds;
 }
@@ -1027,6 +1039,7 @@ void GameSession::update(double dt, double alpha) {
             }
         });
     }
+    destruction_.update(static_cast<float>(dt));  // shrinking debris, pooled pieces follow their entity
     animation_.update(*scene_, assets_, static_cast<float>(dt), desc_.jobs);
     dispatch_animation_events();
     scene_->update_transforms();
