@@ -22,6 +22,7 @@
 #include "assets/AssetHandle.h"
 #include "ecs/PropertyValue.h"
 #include "rendering/ExposureDesc.h"  // plain data (automatic exposure)
+#include "rendering/LightmapDesc.h"  // plain data (baked lightmaps)
 #include "rendering/ProbeDesc.h"  // plain data (light probes)
 #include "simulation/FluidDesc.h"
 #include "simulation/OceanDesc.h"
@@ -432,6 +433,13 @@ struct Fluid {
 // it at run time (light_probes.*).
 struct LightProbes {
     probes::LightProbeVolumeDesc desc;
+};
+
+// Baked lightmaps (Phase 10b; docs/scene-format.md "lightmaps"): the scene's static geometry is lit
+// by a bake (`engine <game> --bake-lighting`) stored in the game folder; probes light what moves.
+// One per scene (the first in file order).
+struct Lightmaps {
+    lightmap::LightmapSettings settings;
 };
 
 // A local reflection probe: a cubemap captured at the entity's position, used by the surfaces

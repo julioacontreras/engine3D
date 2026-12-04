@@ -7,13 +7,19 @@
 //     and hit distance (negative for back faces) for probe_blend.slang.
 //   captureReflection: one thread per texel of a reflection probe's cube faces: the same
 //     shading seen from the probe (textured albedo, the sky where nothing is hit).
+//   bakeLightmap (Phase 10b; README "Baked lightmaps"): one thread per lightmap texel of a bake
+//     batch: cosine-weighted paths from the texel (several bounces, the same hit shading for the
+//     direct light at each hit, the probes' irradiance after the last bounce when the volume is
+//     on), plus the direct light of the sun and the lamps at the texel itself in "full" mode
+//     (jittered for soft shadows); sums added to the texel's accumulators.
 // Hit data: the ray tracing scene's combined vertices and indices (RayTracedScene.cpp), one
 // record per geometry (draw item) and per instance, and each material's albedo layer.
 //
 // Bindings: b0 FrameData, b1 ProbeTraceParams, b2 ProbeLightingData; t0 material albedo
 // layers, t1 probe atlas, t2 sky cube; s0 linear clamp, s1 linear repeat; storage (space1)
 // t8 vertices, t9 indices, t10 geometry records, t11 scene (top-level structure), t12
-// instance records, u13 ray results (RW), t14 material records; u3 capture faces (RW 2D array).
+// instance records, u13 ray results (RW; a bake's accumulators), t14 material records, t15 a bake's
+// texels (3 float4 each: LightmapBake.h Texel); u3 capture faces (RW 2D array).
 
 #include "include/common.slang"
 #include "include/probe_common.slang"
@@ -44,6 +50,7 @@ struct ProbeTraceParams
 [[vk::binding(76)]] StructuredBuffer<float4> rtInstances : register(t12, space1);
 [[vk::binding(77)]] RWStructuredBuffer<float4> rayResults : register(u13, space1);
 [[vk::binding(78)]] StructuredBuffer<float4> rtMaterials : register(t14, space1);
+[[vk::binding(79)]] StructuredBuffer<float4> bakeTexels : register(t15, space1);
 [[vk::binding(51)]] RWTexture2DArray<float4> captureOut : register(u3);
 
 static const uint kVertexFloats = 12;  // MeshVertex: position, normal, tangent, uv
@@ -177,12 +184,18 @@ float3 skyRadiance(float3 direction, float mip)
 // Outgoing (diffuse) radiance at a hit toward the ray's origin: albedo x (sun + punctual lights
 // + the probes' irradiance) + emissive. Units as the forward pass: the sun's illuminance x NoL /
 // pi, the probes and the sky irradiance store E / pi.
-float3 shadeHit(Hit h, float3 rayDirection, float albedoMip)
+float3 hitDiffuse(Hit h, float albedoMip)
 {
     float4 albedo = materialAlbedo.SampleLevel(linearRepeat, float3(h.uv, float(h.material)), albedoMip);
+    return min(albedo.rgb, 0.95) * (1.0 - rtMaterials[h.material * 2 + 1].x);
+}
+
+// `bounceWeight`: how much of the probes' (or the sky's) irradiance at the hit stands for the
+// light that bounces further.
+float3 shadeHitBounce(Hit h, float3 rayDirection, float albedoMip, float bounceWeight)
+{
     float4 m0 = rtMaterials[h.material * 2];      // rgb emissive, w alpha cutoff
-    float4 m1 = rtMaterials[h.material * 2 + 1];  // x metallic
-    float3 diffuse = min(albedo.rgb, 0.95) * (1.0 - m1.x);
+    float3 diffuse = hitDiffuse(h, albedoMip);
     float3 origin = h.position + h.geometricNormal * (0.01 + 1e-4 * h.t);
     float3 irradiance = 0.0;  // E / pi
     float3 L = -frame.sunDirection.xyz;
@@ -216,7 +229,7 @@ float3 shadeHit(Hit h, float3 rayDirection, float albedoMip)
         irradiance += light.color.rgb * attenuation * (nl / PI) * traceShadow(origin, Ll, dist - 0.02);
     }
     // More bounces: the probes' irradiance at the hit (last update's), else the sky's.
-    if (trace.params.w > 0.0)
+    if (bounceWeight > 0.0)
     {
         float weight;
         float visibility;
@@ -225,9 +238,14 @@ float3 shadeHit(Hit h, float3 rayDirection, float albedoMip)
         float volume = probeVolumeWeight(lighting.volume, h.position);
         float3 sky = skyRadiance(h.normal, 6.0);
         float3 indirect = weight > 0.0 ? lerp(sky, probes * lighting.volume.atlasSize.z, volume) : sky * (1.0 - volume);
-        irradiance += indirect * trace.params.w;
+        irradiance += indirect * bounceWeight;
     }
     return diffuse * irradiance + m0.rgb;
+}
+
+float3 shadeHit(Hit h, float3 rayDirection, float albedoMip)
+{
+    return shadeHitBounce(h, rayDirection, albedoMip, trace.params.w);
 }
 
 // ---- Probe rays ---------------------------------------------------------------------------------
@@ -301,4 +319,160 @@ void captureReflection(uint3 id : SV_DispatchThreadID)
     radiance = min(radiance, 60000.0);
     if (any(isnan(radiance))) radiance = 0.0;
     captureOut[uint3(id.xy, face)] = float4(radiance, 1.0);
+}
+
+// ---- Lightmap bake (Phase 10b) ------------------------------------------------------------------
+// trace.range: x first texel of the batch, y texels in the batch; flags: x punctual lights, y first
+// sample index (the bake's progress: every texel gets a different sequence per pass); rotation0:
+// x paths per texel in this dispatch, y bounces, z 1 = full mode (direct light at the texel too),
+// w the probes' share after the last bounce (0 without a volume); params.y sky scale.
+uint pcgHash(uint v)
+{
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float nextRandom(inout uint s)
+{
+    s = pcgHash(s);
+    return float(s >> 8) * (1.0 / 16777216.0);
+}
+
+float3 cosineDirection(float3 n, float u1, float u2)
+{
+    float3 t = abs(n.y) < 0.999 ? normalize(cross(float3(0.0, 1.0, 0.0), n)) : float3(1.0, 0.0, 0.0);
+    float3 b = cross(n, t);
+    float r = sqrt(u1);
+    float phi = 2.0 * PI * u2;
+    return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u1)));
+}
+
+// A direction within `radius` radians of `d` (soft shadows of the sun's disc).
+float3 jitterDirection(float3 d, float radius, float u1, float u2)
+{
+    float3 t = abs(d.y) < 0.999 ? normalize(cross(float3(0.0, 1.0, 0.0), d)) : float3(1.0, 0.0, 0.0);
+    float3 b = cross(d, t);
+    float r = radius * sqrt(u1);
+    float phi = 2.0 * PI * u2;
+    return normalize(d + t * (r * cos(phi)) + b * (r * sin(phi)));
+}
+
+// Direct light at a lightmap texel (full mode): the sun and the punctual lights with jittered
+// shadow rays. E / pi, like the paths.
+float3 texelDirect(float3 p, float3 n, float3 origin, inout uint seed, out float3 dominant)
+{
+    float3 e = 0.0;
+    dominant = 0.0;
+    float3 L = -frame.sunDirection.xyz;
+    if (dot(frame.sunColor.rgb, 1.0) > 0.0)
+    {
+        float3 Ls = jitterDirection(L, 0.0093, nextRandom(seed), nextRandom(seed));  // the sun's disc, 0.53 deg
+        float nl = dot(n, Ls);
+        if (nl > 0.0)
+        {
+            float3 s = frame.sunColor.rgb * (nl / PI) * traceShadow(origin, Ls, 1.0e4);
+            e += s;
+            dominant += Ls * luminance(s);
+        }
+    }
+    uint lights = min(trace.flags.x, kMaxLights);
+    for (uint i = 0; i < lights; ++i)
+    {
+        Light light = frame.lights[i];
+        // A small sphere (5 cm) for soft lamp shadows.
+        float3 target = light.positionRange.xyz + (float3(nextRandom(seed), nextRandom(seed), nextRandom(seed)) - 0.5) * 0.1;
+        float3 toLight = target - p;
+        float d2 = max(dot(toLight, toLight), 1e-4);
+        float dist = sqrt(d2);
+        float3 Ll = toLight / dist;
+        float nl = dot(n, Ll);
+        if (nl <= 0.0) continue;
+        float attenuation = 1.0 / d2;
+        float range = light.positionRange.w;
+        if (range > 0.0)
+        {
+            float r = d2 / (range * range);
+            float w = saturate(1.0 - r * r);
+            attenuation *= w * w;
+        }
+        if (light.directionType.w > 0.5)
+        {
+            float a = saturate(dot(light.directionType.xyz, -Ll) * light.spot.x + light.spot.y);
+            attenuation *= a * a;
+        }
+        if (attenuation * dot(light.color.rgb, 1.0) <= 1e-7) continue;
+        float3 s = light.color.rgb * attenuation * (nl / PI) * traceShadow(origin, Ll, dist - 0.02);
+        e += s;
+        dominant += Ll * luminance(s);
+    }
+    return e;
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void bakeLightmap(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= trace.range.y) return;
+    uint texel = trace.range.x + id.x;
+    float4 P = bakeTexels[texel * 3];
+    if (P.w == 0.0) return;
+    float4 N = bakeTexels[texel * 3 + 1];
+    float3 n = normalize(N.xyz);
+    float3 ng = normalize(bakeTexels[texel * 3 + 2].xyz);
+    float3 origin = P.xyz + ng * (0.004 + 0.05 * N.w);
+    uint samples = uint(trace.rotation0.x);
+    uint bounces = max(uint(trace.rotation0.y), 1u);
+    bool full = trace.rotation0.z != 0.0;
+    float tail = trace.rotation0.w;
+
+    float3 sum = 0.0;
+    float4 directionSum = 0.0;
+    float lumSquares = 0.0;
+    float inside = 0.0;
+    for (uint s = 0; s < samples; ++s)
+    {
+        uint seed = pcgHash(texel * 0x9E3779B9u ^ pcgHash(trace.flags.y + s));
+        float3 d = cosineDirection(n, nextRandom(seed), nextRandom(seed));
+        if (dot(d, ng) <= 0.0) d = reflect(d, ng);
+        float3 L = 0.0;
+        float3 throughput = 1.0;
+        float3 dir = d;
+        float3 o = origin;
+        for (uint b = 0; b < bounces; ++b)
+        {
+            Hit h;
+            if (!traceClosest(o, dir, trace.params.x, h))
+            {
+                L += throughput * skyRadiance(dir, 0.0);
+                break;
+            }
+            if (h.backface)
+            {
+                if (b == 0) inside += 1.0;
+                break;
+            }
+            L += throughput * shadeHitBounce(h, dir, 0.0, b + 1 == bounces ? tail : 0.0);
+            throughput *= hitDiffuse(h, 0.0);
+            if (max(throughput.r, max(throughput.g, throughput.b)) < 1e-3) break;
+            dir = cosineDirection(h.normal, nextRandom(seed), nextRandom(seed));
+            o = h.position + h.geometricNormal * (0.01 + 1e-4 * h.t);
+        }
+        float3 dominant = d * luminance(L);
+        if (full)
+        {
+            float3 directDominant;
+            L += texelDirect(P.xyz, n, origin, seed, directDominant);
+            dominant += directDominant;
+        }
+        L = min(L, 60000.0);
+        if (any(isnan(L)) || any(isinf(L))) continue;
+        float lum = luminance(L);
+        sum += L;
+        directionSum += float4(dominant, lum);
+        lumSquares += lum * lum;
+    }
+    rayResults[texel * 3] += float4(sum, float(samples));
+    rayResults[texel * 3 + 1] += directionSum;
+    rayResults[texel * 3 + 2] += float4(lumSquares, inside, 0.0, 0.0);
 }

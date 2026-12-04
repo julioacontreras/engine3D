@@ -145,6 +145,22 @@ CommandLineResult parse_command_line(int argc, const char* const* argv) {
                     return result;
                 }
                 opt.fixed_dt = *dt;
+            } else if (flag.name == "--scene") {
+                const auto value = take_value();
+                if (!value || value->empty()) {
+                    result.error = "--scene needs a scene file in the game, e.g. scenes/main.json";
+                    return result;
+                }
+                opt.scene = std::string(*value);
+            } else if (flag.name == "--bake-lighting") {
+                opt.bake_lighting = true;
+            } else if (flag.name == "--quality") {
+                const auto value = take_value();
+                if (!value || (*value != "low" && *value != "medium" && *value != "high")) {
+                    result.error = "--quality expects low, medium or high";
+                    return result;
+                }
+                opt.quality = std::string(*value);
             } else if (flag.name == "--log-level") {
                 const auto value = take_value();
                 const auto level = value ? parse_level(*value) : std::nullopt;
@@ -166,6 +182,19 @@ CommandLineResult parse_command_line(int argc, const char* const* argv) {
         opt.game_folder = std::string(arg);
     }
     if (opt.show_help) return result;
+    if (opt.bake_lighting) {
+        // A bake is a headless run that ends when the bake is written.
+        if (opt.background || opt.foreground) {
+            result.error = "--bake-lighting runs headless: --background and --foreground do not apply";
+            return result;
+        }
+        if (opt.game_folder.empty()) {
+            result.error = "--bake-lighting needs a game folder";
+            return result;
+        }
+        opt.headless = true;
+        if (opt.max_frames == 0) opt.max_frames = 1;
+    }
     if (!opt.screenshot_path.empty() && opt.max_frames == 0) {
         result.error = "--screenshot needs --frames N (the last of the N frames is saved)";
     } else if (opt.headless && opt.max_frames == 0) {
@@ -193,6 +222,10 @@ std::string_view command_line_usage() {
            "  --foreground         with --frames: a normal window that takes focus (frame-pacing measurements)\n"
            "  --log-level LEVEL    trace, debug, info, warn, error, critical or off\n"
            "  --no-frame-limit     for measurements: turn off the frame limiter and vsync (frames run as fast as possible)\n"
+           "  --scene PATH         start with this scene (game-relative) instead of game.json's start_scene\n"
+           "  --bake-lighting      bake the scene's lightmaps and light probes into the game folder, headless,\n"
+           "                       then exit (docs/making-a-game.md, \"Baked lighting\")\n"
+           "  --quality Q          with --bake-lighting: low, medium (default) or high\n"
            "  -h, --help           show this help\n";
 }
 

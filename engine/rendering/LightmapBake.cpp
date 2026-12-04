@@ -1,0 +1,278 @@
+#include "rendering/LightmapBake.h"
+
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <thread>
+
+#include "assets/GltfLoader.h"
+#include "assets/LightmapFile.h"
+
+namespace engine::lightmap {
+namespace {
+
+float luminance(glm::vec3 c) { return glm::dot(c, glm::vec3(0.2126f, 0.7152f, 0.0722f)); }
+
+// Runs body(y0, y1) over `rows` split across threads.
+template <typename Fn>
+void parallel_rows(std::uint32_t rows, std::uint32_t threads, Fn&& body) {
+    if (threads == 0) threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    threads = std::min(threads, std::max(rows, 1u));
+    if (threads <= 1) {
+        body(0u, rows);
+        return;
+    }
+    std::vector<std::thread> pool;
+    pool.reserve(threads);
+    for (std::uint32_t t = 0; t < threads; ++t) {
+        const std::uint32_t y0 = rows * t / threads, y1 = rows * (t + 1) / threads;
+        pool.emplace_back([&body, y0, y1] { body(y0, y1); });
+    }
+    for (std::thread& t : pool) t.join();
+}
+
+// Closest point of segment ab to p: distance and the parameter along it.
+float segment_distance(glm::vec2 p, glm::vec2 a, glm::vec2 b, float& t) {
+    const glm::vec2 ab = b - a;
+    const float len2 = glm::dot(ab, ab);
+    t = len2 > 0.0f ? std::clamp(glm::dot(p - a, ab) / len2, 0.0f, 1.0f) : 0.0f;
+    return glm::length(p - (a + ab * t));
+}
+
+}  // namespace
+
+void pack_rects(std::span<PackRect> rects, std::uint32_t max_size, std::uint32_t& page_size, std::uint32_t& layers) {
+    max_size = std::max(max_size, 64u);
+    std::uint32_t largest = 1;
+    for (PackRect& r : rects) {
+        if (r.width > max_size || r.height > max_size) {
+            const float s = static_cast<float>(max_size) / static_cast<float>(std::max(r.width, r.height));
+            r.width = std::max(1u, static_cast<std::uint32_t>(static_cast<float>(r.width) * s));
+            r.height = std::max(1u, static_cast<std::uint32_t>(static_cast<float>(r.height) * s));
+        }
+        r.width = std::max(r.width, 1u);
+        r.height = std::max(r.height, 1u);
+        largest = std::max({largest, r.width, r.height});
+    }
+    // Smallest power of two that holds the largest rect, then grown while that saves pages.
+    page_size = 64;
+    while (page_size < largest) page_size *= 2;
+    std::uint64_t area = 0;
+    for (const PackRect& r : rects) area += std::uint64_t{r.width} * r.height;
+    while (page_size < max_size && area > std::uint64_t{page_size} * page_size * 7 / 10) page_size *= 2;
+    page_size = std::min(page_size, std::max(max_size, largest));
+
+    std::vector<std::uint32_t> order(rects.size());
+    std::iota(order.begin(), order.end(), 0u);
+    std::stable_sort(order.begin(), order.end(),
+                     [&](std::uint32_t a, std::uint32_t b) { return rects[a].height > rects[b].height; });
+    layers = rects.empty() ? 0 : 1;
+    std::uint32_t x = 0, y = 0, shelf = 0, layer = 0;
+    for (std::uint32_t i : order) {
+        PackRect& r = rects[i];
+        if (x + r.width > page_size) {  // next shelf
+            x = 0;
+            y += shelf;
+            shelf = 0;
+        }
+        if (y + r.height > page_size) {  // next page
+            ++layer;
+            x = y = shelf = 0;
+            layers = layer + 1;
+        }
+        r.layer = layer;
+        r.x = x;
+        r.y = y;
+        x += r.width;
+        shelf = std::max(shelf, r.height);
+    }
+}
+
+void rasterize_instance(const ModelData& model, const glm::mat4& world, glm::vec4 so, std::uint32_t size,
+                        float texel_size, std::uint32_t instance, std::span<Texel> page) {
+    if (model.uv2.size() != model.vertices.size() || page.size() < std::size_t{size} * size) return;
+    const glm::mat3 linear(world);
+    const glm::mat3 normal_matrix = glm::transpose(glm::inverse(linear));
+    const float fs = static_cast<float>(size);
+    const int isize = static_cast<int>(size);
+    for (const ModelPrimitive& p : model.primitives) {
+        if (p.skinned()) continue;
+        for (std::uint32_t i = p.first_index; i + 2 < p.first_index + p.index_count; i += 3) {
+            const std::uint32_t v[3] = {model.indices[i], model.indices[i + 1], model.indices[i + 2]};
+            glm::vec2 t[3];
+            glm::vec3 wp[3];
+            for (int k = 0; k < 3; ++k) {
+                t[k] = (model.uv2[v[k]] * glm::vec2(so.x, so.y) + glm::vec2(so.z, so.w)) * fs;
+                wp[k] = glm::vec3(world * glm::vec4(model.vertices[v[k]].position, 1.0f));
+            }
+            const float area = (t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (t[1].y - t[0].y);
+            if (std::abs(area) < 1e-10f) continue;
+            glm::vec3 ng = glm::cross(wp[1] - wp[0], wp[2] - wp[0]);
+            if (glm::length(ng) < 1e-20f) continue;
+            ng = glm::normalize(ng);
+            const glm::vec3 n_avg = normal_matrix * (model.vertices[v[0]].normal + model.vertices[v[1]].normal +
+                                                     model.vertices[v[2]].normal);
+            if (glm::dot(ng, n_avg) < 0.0f) ng = -ng;
+            const int x0 = std::max(0, static_cast<int>(std::floor(std::min({t[0].x, t[1].x, t[2].x}) - 1.0f)));
+            const int x1 = std::min(isize - 1, static_cast<int>(std::ceil(std::max({t[0].x, t[1].x, t[2].x}) + 1.0f)));
+            const int y0 = std::max(0, static_cast<int>(std::floor(std::min({t[0].y, t[1].y, t[2].y}) - 1.0f)));
+            const int y1 = std::min(isize - 1, static_cast<int>(std::ceil(std::max({t[0].y, t[1].y, t[2].y}) + 1.0f)));
+            for (int y = y0; y <= y1; ++y) {
+                for (int x = x0; x <= x1; ++x) {
+                    const glm::vec2 c(static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f);
+                    float w0 = ((t[1].x - c.x) * (t[2].y - c.y) - (t[2].x - c.x) * (t[1].y - c.y)) / area;
+                    float w1 = ((t[2].x - c.x) * (t[0].y - c.y) - (t[0].x - c.x) * (t[2].y - c.y)) / area;
+                    float w2 = 1.0f - w0 - w1;
+                    float quality = 1.0f;  // 1 inside; 2 + distance near an edge
+                    if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) {
+                        float best = 1e30f;
+                        for (int e = 0; e < 3; ++e) {
+                            float s = 0.0f;
+                            const float d = segment_distance(c, t[e], t[(e + 1) % 3], s);
+                            if (d < best) {
+                                best = d;
+                                glm::vec3 w(0.0f);
+                                w[e] = 1.0f - s;
+                                w[(e + 1) % 3] = s;
+                                w0 = w.x;
+                                w1 = w.y;
+                                w2 = w.z;
+                            }
+                        }
+                        if (best > 0.75f) continue;
+                        quality = 2.0f + best;
+                    }
+                    Texel& tx = page[static_cast<std::size_t>(y) * size + static_cast<std::size_t>(x)];
+                    if (tx.position.w != 0.0f && tx.position.w <= quality) continue;
+                    const glm::vec3 pos = wp[0] * w0 + wp[1] * w1 + wp[2] * w2;
+                    glm::vec3 n = normal_matrix * (model.vertices[v[0]].normal * w0 + model.vertices[v[1]].normal * w1 +
+                                                   model.vertices[v[2]].normal * w2);
+                    n = glm::length(n) > 1e-12f ? glm::normalize(n) : ng;
+                    if (glm::dot(n, ng) < 0.0f) n = -n;
+                    tx.position = glm::vec4(pos, quality);
+                    tx.normal = glm::vec4(n, texel_size);
+                    tx.geometric = glm::vec4(ng, static_cast<float>(instance));
+                }
+            }
+        }
+    }
+}
+
+void resolve_page(std::span<const Texel> gbuffer, std::span<const Accumulated> sums, std::uint32_t size,
+                  std::span<Resolved> out, std::uint32_t dilate, std::uint32_t threads) {
+    const std::size_t n = std::size_t{size} * size;
+    if (gbuffer.size() < n || sums.size() < n || out.size() < n) return;
+    // Means and the noise of each mean (standard deviation of the luminance mean).
+    std::vector<glm::vec3> color(n, glm::vec3(0.0f)), dir(n, glm::vec3(0.0f));
+    std::vector<float> sigma(n, 0.0f);
+    std::vector<std::uint8_t> valid(n, 0);
+    for (std::size_t i = 0; i < n; ++i) {
+        const Accumulated& a = sums[i];
+        const float count = a.radiance.w;
+        if (gbuffer[i].position.w == 0.0f || count <= 0.0f || a.moments.y > 0.5f * count) continue;
+        valid[i] = 1;
+        color[i] = glm::vec3(a.radiance) / count;
+        dir[i] = a.direction.w > 0.0f ? glm::vec3(a.direction) / a.direction.w : glm::vec3(0.0f);
+        const float mean = luminance(color[i]);
+        const float var = std::max(a.moments.x / count - mean * mean, 0.0f);
+        sigma[i] = std::sqrt(var / count);
+    }
+    // A-trous passes.
+    static constexpr float kKernel[5] = {1.0f / 16.0f, 1.0f / 4.0f, 3.0f / 8.0f, 1.0f / 4.0f, 1.0f / 16.0f};
+    std::vector<glm::vec3> next_color(n), next_dir(n);
+    const int isize = static_cast<int>(size);
+    for (int step : {1, 2, 4, 8}) {
+        parallel_rows(size, threads, [&](std::uint32_t r0, std::uint32_t r1) {
+            for (std::uint32_t y = r0; y < r1; ++y) {
+                for (std::uint32_t x = 0; x < size; ++x) {
+                    const std::size_t i = std::size_t{y} * size + x;
+                    next_color[i] = color[i];
+                    next_dir[i] = dir[i];
+                    if (!valid[i]) continue;
+                    const glm::vec3 p = glm::vec3(gbuffer[i].position);
+                    const glm::vec3 nrm = glm::vec3(gbuffer[i].normal);
+                    const float texel = std::max(gbuffer[i].normal.w, 1e-4f);
+                    const float lum = luminance(color[i]);
+                    const float sl = 4.0f * sigma[i] + 0.02f * lum + 1e-5f;
+                    glm::vec3 cs(0.0f), ds(0.0f);
+                    float ws = 0.0f;
+                    for (int dy = -2; dy <= 2; ++dy) {
+                        const int qy = static_cast<int>(y) + dy * step;
+                        if (qy < 0 || qy >= isize) continue;
+                        for (int dx = -2; dx <= 2; ++dx) {
+                            const int qx = static_cast<int>(x) + dx * step;
+                            if (qx < 0 || qx >= isize) continue;
+                            const std::size_t q = static_cast<std::size_t>(qy) * size + static_cast<std::size_t>(qx);
+                            if (!valid[q]) continue;
+                            const glm::vec3 pq = glm::vec3(gbuffer[q].position) - p;
+                            const float dist = glm::length(pq);
+                            if (dist > 3.0f * texel * static_cast<float>(step) + 1e-4f) continue;  // another chart
+                            const float plane = std::abs(glm::dot(nrm, pq)) / texel;
+                            const float wn = std::pow(std::max(glm::dot(nrm, glm::vec3(gbuffer[q].normal)), 0.0f), 32.0f);
+                            const float wl = std::exp(-std::abs(luminance(color[q]) - lum) / sl);
+                            const float w = kKernel[dx + 2] * kKernel[dy + 2] * wn * wl * std::exp(-plane);
+                            cs += color[q] * w;
+                            ds += dir[q] * w;
+                            ws += w;
+                        }
+                    }
+                    if (ws > 0.0f) {
+                        next_color[i] = cs / ws;
+                        next_dir[i] = ds / ws;
+                    }
+                }
+            }
+        });
+        color.swap(next_color);
+        dir.swap(next_dir);
+        for (float& s : sigma) s *= 0.5f;  // the noise left after each pass
+    }
+    // Dilation into the padding (and texels inside geometry).
+    std::vector<std::uint8_t> next_valid(valid);
+    for (std::uint32_t pass = 0; pass < dilate; ++pass) {
+        next_valid = valid;
+        for (int y = 0; y < isize; ++y) {
+            for (int x = 0; x < isize; ++x) {
+                const std::size_t i = static_cast<std::size_t>(y) * size + static_cast<std::size_t>(x);
+                if (valid[i]) continue;
+                glm::vec3 c(0.0f), d(0.0f);
+                float w = 0.0f;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const int qx = x + dx, qy = y + dy;
+                        if (qx < 0 || qy < 0 || qx >= isize || qy >= isize) continue;
+                        const std::size_t q = static_cast<std::size_t>(qy) * size + static_cast<std::size_t>(qx);
+                        if (!valid[q]) continue;
+                        c += color[q];
+                        d += dir[q];
+                        w += 1.0f;
+                    }
+                }
+                if (w > 0.0f) {
+                    color[i] = c / w;
+                    dir[i] = d / w;
+                    next_valid[i] = 1;
+                }
+            }
+        }
+        valid.swap(next_valid);
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        out[i].valid = valid[i] != 0;
+        out[i].irradiance = valid[i] ? glm::max(color[i], glm::vec3(0.0f)) : glm::vec3(0.0f);
+        const float len = glm::length(dir[i]);
+        out[i].direction = len > 1.0f ? dir[i] / len : dir[i];
+    }
+}
+
+void encode_page(std::span<const Resolved> page, std::span<std::uint32_t> irradiance, std::span<std::uint32_t> direction) {
+    const std::size_t n = std::min({page.size(), irradiance.size(), direction.size()});
+    for (std::size_t i = 0; i < n; ++i) {
+        irradiance[i] = pack_rgb9e5(page[i].irradiance);
+        const glm::vec3 d = glm::clamp(page[i].direction * 0.5f + 0.5f, 0.0f, 1.0f);
+        const auto b = [](float v) { return static_cast<std::uint32_t>(std::lround(v * 255.0f)); };
+        direction[i] = b(d.x) | (b(d.y) << 8) | (b(d.z) << 16) | (255u << 24);
+    }
+}
+
+}  // namespace engine::lightmap

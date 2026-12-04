@@ -9,6 +9,7 @@ add_library(engine STATIC
     assets/EffectFile.cpp
     assets/EnvironmentImage.cpp
     assets/GltfLoader.cpp
+    assets/LightmapFile.cpp
     assets/LightmapUv.cpp
     assets/Image.cpp
     assets/MeshLod.cpp
@@ -39,6 +40,7 @@ add_library(engine STATIC
     rendering/DebugOverlay.cpp
     rendering/Environment.cpp
     rendering/Impostor.cpp
+    rendering/LightmapBake.cpp
     rendering/ParticleLibrary.cpp
     rendering/ParticleSystem.cpp
     rendering/ParticleSystemFrame.cpp
@@ -66,6 +68,7 @@ add_library(engine STATIC
     rendering/rhi/Device.cpp
     rendering/rhi/Types.cpp
     runtime/GameSession.cpp
+    runtime/LightBake.cpp
     runtime/SceneFluid.cpp
     runtime/SceneTerrain.cpp
     runtime/SceneVegetation.cpp

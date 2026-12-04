@@ -175,6 +175,18 @@ public:
     // Light probes at run time (Phase 10a): what scripts set with light_probes.* and
     // reflection_probe.*, handed to the renderer every frame.
     const probes::ProbeControl& probe_control() const { return probe_control_; }
+
+    // Baked lightmaps (Phase 10b): the running scene's static whole-model instances (what a bake
+    // lightmaps), its `lightmaps` settings (null without the component) and the bake's folder
+    // (game-relative: lightmaps.path, or baked/<scene file name>).
+    struct LightmapInstance {
+        std::string entity;
+        std::string model;
+        glm::mat4 world{1.0f};
+    };
+    std::vector<LightmapInstance> lightmap_instances() const;
+    const lightmap::LightmapSettings* lightmap_settings() const;
+    std::string lightmap_folder() const;
     // The running scene's scattered vegetation; null when it has none.
     const SceneVegetation::Build* vegetation() const { return vegetation_.active(); }
 

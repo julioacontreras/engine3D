@@ -37,6 +37,9 @@ int main(int argc, char** argv) {
         config.run_mode = engine::RunMode::Background;
     }
     config.fixed_dt = cl.options.effective_fixed_dt();
+    config.start_scene = cl.options.scene;
+    config.bake_lighting = cl.options.bake_lighting;
+    config.bake_quality = cl.options.quality;
 
     int exit_code = 1;
     {

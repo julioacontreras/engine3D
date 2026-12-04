@@ -154,6 +154,10 @@ bool generate_uv2(const ModelData& model, const Uv2Options& options, Uv2Remap& o
     xatlas::ChartOptions chart;
     chart.maxIterations = 1;
     chart.fixWinding = true;
+    // Larger charts than xatlas's defaults: a game scene has thousands of small parts, and every
+    // chart costs its padding (Sponza: 10000 charts at the defaults).
+    chart.maxCost = 4.0f;
+    chart.normalDeviationWeight = 1.0f;
     xatlas::ComputeCharts(atlas, chart);
     // Texel density from the surface area; packed again smaller when the atlas comes out larger
     // than the maximum.
@@ -164,15 +168,18 @@ bool generate_uv2(const ModelData& model, const Uv2Options& options, Uv2Remap& o
     xatlas::PackOptions pack;
     pack.padding = options.padding;
     pack.bilinear = true;
-    pack.blockAlign = true;
+    pack.blockAlign = false;
     pack.rotateCharts = true;
-    for (int attempt = 0; attempt < 6; ++attempt) {
+    for (int attempt = 0; attempt < 12; ++attempt) {
         pack.texelsPerUnit = tpu;
         pack.resolution = 0;
         xatlas::PackCharts(atlas, pack);
         const std::uint32_t size = std::max(atlas->width, atlas->height);
+        ENGINE_LOG_DEBUG("xatlas: {:.3f} texels per unit -> {} x {} ({} atlases, {} charts)", tpu, atlas->width,
+                         atlas->height, atlas->atlasCount, atlas->chartCount);
         if (atlas->atlasCount <= 1 && size <= options.max_resolution) break;
-        tpu *= 0.97f * static_cast<float>(options.max_resolution) / static_cast<float>(std::max(size, 1u));
+        // The charts' padding does not shrink with them: shrink faster than the size ratio.
+        tpu *= 0.95f * std::pow(static_cast<float>(options.max_resolution) / static_cast<float>(std::max(size, 1u)), 1.5f);
     }
     const std::uint32_t size = std::max(atlas->width, atlas->height);
     if (atlas->atlasCount > 1 || size == 0 || size > options.max_resolution) {

@@ -36,6 +36,11 @@ struct ApplicationConfig {
     std::uint32_t headless_height = 1440;
     // Game time per frame in seconds; 0 = measured wall-clock time. Headless runs use 1/60.
     double fixed_dt = 0.0;
+    std::string start_scene;       // non-empty: replaces game.json's start_scene (--scene)
+    // --bake-lighting (Phase 10b): after the start scene runs a few hundred frames (the light
+    // probes converge), bake its lightmaps into the game folder and exit (runtime/LightBake.h).
+    bool bake_lighting = false;
+    std::string bake_quality = "medium";
 };
 
 // Engine lifecycle: init() brings up the platform and the window, run() executes
@@ -105,6 +110,7 @@ public:
     const std::filesystem::path& game_folder() const { return game_folder_; }  // empty if none
 
 private:
+    static constexpr std::uint64_t kBakeWarmupFrames = 240;  // --bake-lighting: frames before the bake
     bool load_game_config();
     bool headless() const { return config_.run_mode == RunMode::Headless; }
     void subscribe_core_events();

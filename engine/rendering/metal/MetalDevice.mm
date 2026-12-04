@@ -81,6 +81,7 @@ MTLPixelFormat to_mtl_pixel(Format f) {
         case Format::RG16Float: return MTLPixelFormatRG16Float;
         case Format::RGBA16Float: return MTLPixelFormatRGBA16Float;
         case Format::RG11B10Float: return MTLPixelFormatRG11B10Float;
+        case Format::RGB9E5Float: return MTLPixelFormatRGB9E5Float;
         case Format::BC7Unorm: return MTLPixelFormatBC7_RGBAUnorm;
         case Format::BC7Srgb: return MTLPixelFormatBC7_RGBAUnorm_sRGB;
         case Format::ASTC4x4Unorm: return MTLPixelFormatASTC_4x4_LDR;
