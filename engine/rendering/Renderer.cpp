@@ -279,7 +279,7 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
     show_debug_overlay_ = startup.show_debug_overlay;
 
     rhi::DeviceDesc dd;
-    dd.shader_dir = fs::executable_directory() / "shaders";
+    dd.shader_dir = desc.shader_dir.empty() ? fs::executable_directory() / "shaders" : desc.shader_dir;
     dd.frames_in_flight = 3;
     // Development overrides for pacing experiments (README "Pacing").
     if (const char* f = std::getenv("ENGINE_FRAMES_IN_FLIGHT"); f != nullptr && f[0] >= '1' && f[0] <= '3') {
@@ -2495,6 +2495,7 @@ void Renderer::bind_material(rhi::CommandList& cmd, const GpuModel& model, const
 void Renderer::render(const RenderWorld& world, const Input& input, float dt, float cpu_frame_ms) {
     ENGINE_PROFILE_SCOPE("Renderer::render");
     if (!device_) return;
+    const std::int64_t render_start_ns = Clock::now_ns();
     hot_reload_.apply();  // debug builds: swap in recompiled shaders (never waits)
     if (window_ != nullptr && !screenshot_pending_ && !device_->swapchain_visible()) {
         idle_hidden_frame();
@@ -2536,7 +2537,9 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
     ensure_instance_capacity(instances_.size());
     ensure_skinning_capacity();
 
+    const std::int64_t frame_wait_ns = Clock::now_ns();
     rhi::CommandList& cmd = device_->begin_frame();
+    std::int64_t waited_ns = Clock::now_ns() - frame_wait_ns;
     const double gpu_ms = device_->last_gpu_frame_ms();
     history_.push(cpu_frame_ms, static_cast<float>(gpu_ms));
     // Smoothed frame interval and GPU time: the GPU headroom that sizes background work.
@@ -2590,7 +2593,9 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
     ++frames_rendered_;
 
     // Acquire as late as possible: this is where the loop waits for the display.
+    const std::int64_t acquire_ns = Clock::now_ns();
     const rhi::TextureHandle backbuffer = device_->acquire_swapchain_texture();
+    waited_ns += Clock::now_ns() - acquire_ns;
     if (!backbuffer.valid()) {
         device_->end_frame();
         return;
@@ -2602,6 +2607,8 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
         return;
     }
     cmd.barrier(backbuffer, rhi::ResourceState::RenderTarget, rhi::ResourceState::Present);
+    // Main-thread cost of the frame without the waits for a free frame slot and the drawable.
+    last_cpu_record_ms_ = ns_to_ms(Clock::now_ns() - render_start_ns - waited_ns);
     device_->end_frame();
 }
 
