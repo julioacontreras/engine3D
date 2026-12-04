@@ -17,6 +17,7 @@ using S = rhi::ResourceState;
 constexpr std::uint32_t kProbeRelocate = 1u, kProbeClassify = 2u, kProbeRelearn = 4u;
 constexpr std::uint32_t kFastSweeps = 4;          // first sweeps of a volume blend with at most 0.5
 constexpr std::uint32_t kCaptureAfterSweeps = 3;  // reflection captures wait for the volume to converge
+constexpr std::uint32_t kFrozenCaptureDelay = 30;  // frames a baked volume's scene waits before capturing
 constexpr std::uint32_t kPrefilterSamples = 64;
 constexpr float kSunRecaptureDegrees = 2.0f;
 constexpr float kSunRecaptureChange = 0.1f;
@@ -250,6 +251,7 @@ void ProbeLighting::destroy_reflections() {
 }
 
 void ProbeLighting::restart() {
+    frozen_capture_delay_ = kFrozenCaptureDelay;
     if (!frozen_) {  // a baked volume keeps its state (the warm-up never updated it)
         atlas_cleared_ = false;
         updates_done_ = 0;
@@ -414,6 +416,7 @@ bool ProbeLighting::configure_volume(const glm::vec3& min, const glm::vec3& max)
         if (atlas_.valid()) {
             atlas_cleared_ = true;
             frozen_ = true;
+            frozen_capture_delay_ = kFrozenCaptureDelay;
             updates_done_ = std::uint64_t{count} * 64;  // converged: captures need not wait
             ENGINE_LOG_INFO("Light probes: the volume's baked state is used (frozen: no probe rays at run time)");
         } else {
@@ -535,7 +538,11 @@ void ProbeLighting::prepare(const FrameInputs& in) {
             }
         }
         const std::uint64_t sweeps = count > 0 ? updates_done_ / count : 0;
-        const bool volume_converged = !volume_requested_ || !volume_on || sweeps >= kCaptureAfterSweeps;
+        // A frozen (baked) volume is converged from the start; its captures still wait a few frames so
+        // they do not land on the scene's first frames (first use of its textures and pipelines).
+        if (frozen_ && frozen_capture_delay_ > 0) --frozen_capture_delay_;
+        const bool volume_converged =
+            !volume_requested_ || !volume_on || (frozen_ ? frozen_capture_delay_ == 0 : sweeps >= kCaptureAfterSweeps);
         if (capture_probe_ == ~0u && volume_converged && in.settings.reflections) {
             for (std::uint32_t i = 0; i < reflection_.size(); ++i) {
                 if (!reflection_[i].pending) continue;

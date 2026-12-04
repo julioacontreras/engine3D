@@ -183,6 +183,7 @@ private:
     bool atlas_cleared_ = false;
     const lightmap::BakedProbes* baked_ = nullptr;  // commit()'s
     bool frozen_ = false;                            // the atlas is a bake's: no updates
+    std::uint32_t frozen_capture_delay_ = 0;         // frames before a frozen volume's captures
     probes::LightProbeVolumeDesc desc_;
     glm::vec3 volume_center_{0.0f};
     probes::GridLayout grid_;
