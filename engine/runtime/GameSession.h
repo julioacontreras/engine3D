@@ -62,6 +62,7 @@
 #include "physics/DebugLines.h"
 #include "platform/FileWatcher.h"
 #include "rendering/RenderWorld.h"
+#include "runtime/SceneDestruction.h"
 #include "runtime/SceneFluid.h"
 #include "runtime/SceneLightmaps.h"
 #include "runtime/SceneTerrain.h"
@@ -190,6 +191,9 @@ public:
     lightmap::LightmapControl& lightmap_control() { return lightmap_control_; }
     const lightmap::LightmapSettings* lightmap_settings() const;
     std::string lightmap_folder() const;
+    // Destruction (Phase 11): the destructible entities' pieces, pools and fractures.
+    SceneDestruction& destruction() { return destruction_; }
+    const SceneDestruction& destruction() const { return destruction_; }
     // The running scene's scattered vegetation; null when it has none.
     const SceneVegetation::Build* vegetation() const { return vegetation_.active(); }
 
@@ -314,6 +318,7 @@ private:
     SceneTerrain terrain_;                 // the terrain's heights and physics height field (Phase 9a)
     SceneVegetation vegetation_;           // the scattered vegetation layers (Phase 9c)
     SceneFluid fluid_;                     // the particle fluid (Phase 9d)
+    SceneDestruction destruction_;         // destructible entities (Phase 11)
     float alpha_ = 1.0f;                   // the last update's fixed-step alpha (fluid drawing)
     std::unique_ptr<ScenePhysics> physics_;
     // The ocean (Phase 9b): its CPU waves, configured from the scene's `ocean` component when
