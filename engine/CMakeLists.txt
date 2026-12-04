@@ -102,6 +102,7 @@ add_library(engine STATIC
     scripting/bindings/Physics.cpp
     scripting/bindings/Probes.cpp
     scripting/bindings/Exposure.cpp
+    scripting/bindings/Destruction.cpp
     scripting/bindings/Lightmaps.cpp
     scripting/bindings/Random.cpp
     scripting/bindings/Scene.cpp
