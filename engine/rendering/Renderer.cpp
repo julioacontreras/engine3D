@@ -986,13 +986,18 @@ bool Renderer::prepare_model_tables(const RenderModelAsset& asset, StagedModel& 
     out.version = asset.version;
     out.label = asset.path.filename().string();
     out.textures.assign(model.textures.size(), {});  // created by create_next_model_resource
+    out.texture_model_version = model.texture_model_version;
+    out.texture_model_path = model.texture_model_path;
+    if (out.texture_model_version == 0) out.texture_lease = std::make_shared<const int>(0);
 
     std::uint32_t compressed = 0;
     for (const TextureData& t : model.textures) {
         if (rhi::format_is_compressed(t.format)) ++compressed;
     }
     const auto total = static_cast<std::uint32_t>(model.textures.size());
-    if (compressed == total && total > 0) {
+    if (out.texture_model_version != 0) {
+        out.texture_label = "shared with " + out.texture_model_path.filename().string();
+    } else if (compressed == total && total > 0) {
         out.texture_label = transcode_name(transcode_target);
     } else if (compressed == 0) {
         out.texture_label = "PNG/JPEG -> RGBA8";
@@ -1224,6 +1229,32 @@ void Renderer::resolve_materials(GpuModel& out) {
         if (&s.model == &out) model = s.data.get();
     }
     if (model == nullptr) return;
+    if (out.texture_model_version != 0 && !out.texture_lease) {
+        // A generated model (README "Generated models"): the textures of the model it was made
+        // from, active or uploaded in the same request, shared rather than uploaded again.
+        const GpuModel* source = nullptr;
+        for (const GpuModel& m : models_) {
+            if (m.vertex_buffer.valid() && m.texture_lease && m.path == out.texture_model_path &&
+                m.version == out.texture_model_version) {
+                source = &m;
+            }
+        }
+        for (const StagedModel& s : upload_.staged) {
+            if (source == nullptr && s.prepared && !s.failed && s.model.texture_lease &&
+                s.model.path == out.texture_model_path && s.model.version == out.texture_model_version) {
+                source = &s.model;
+            }
+        }
+        if (source != nullptr) {
+            out.textures = source->textures;
+            out.texture_lease = source->texture_lease;
+        } else {
+            ENGINE_LOG_WARN("Model {}: the model whose textures it shares ({}, version {}) is not held by the renderer; "
+                            "drawn with plain material factors",
+                            out.label, out.texture_model_path.string(), out.texture_model_version);
+            out.texture_lease = std::make_shared<const int>(0);  // resolved: owns its (empty) texture list
+        }
+    }
     for (std::size_t i = 0; i < out.materials.size(); ++i) {
         const ModelMaterial& m = model->materials[i];
         auto pick = [&](const std::optional<std::uint32_t>& slot, rhi::TextureHandle fallback) {
@@ -1258,7 +1289,10 @@ void Renderer::unload_model(GpuModel& model) {
         if (h.valid()) device_->destroy(h);
         h = {};
     };
-    for (rhi::TextureHandle& t : model.textures) destroy(t);
+    // Textures shared with generated models: only the last holder of the lease destroys them.
+    if (!model.texture_lease || model.texture_lease.use_count() == 1) {
+        for (rhi::TextureHandle& t : model.textures) destroy(t);
+    }
     destroy(model.rt_blas);
     destroy(model.vertex_buffer);
     destroy(model.skin_buffer);
@@ -1590,6 +1624,11 @@ void Renderer::commit_scene_upload() {
         env_sky_luminance_ = image_sky_luminance_;
     }
 
+    // Materials of the new models first, while every model whose textures a generated model
+    // shares is still where resolve_materials() looks for it.
+    for (StagedModel& m : u.staged) {
+        if (!m.failed && m.prepared) resolve_materials(m.model);
+    }
     // Models, in the request's order: active ones kept, staged ones moved in, the rest
     // released.
     std::vector<GpuModel> next;
@@ -1614,7 +1653,6 @@ void Renderer::commit_scene_upload() {
             drop_staged(*staged);
             continue;
         }
-        resolve_materials(staged->model);
         staged->model.id = a.id;
         next.push_back(std::move(staged->model));
         staged->model = GpuModel{};
