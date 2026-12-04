@@ -33,6 +33,7 @@
 #include <glm/glm.hpp>
 
 #include "rendering/Environment.h"
+#include "rendering/LightmapDesc.h"
 #include "rendering/ProbeDesc.h"
 #include "rendering/ProbeGrid.h"
 #include "rendering/RayTracedScene.h"
@@ -120,6 +121,28 @@ public:
     rhi::TextureHandle atlas() const { return atlas_.valid() ? atlas_ : dummy_atlas_; }
     rhi::TextureHandle reflection_cubes() const { return cubes_.valid() ? cubes_ : dummy_cubes_; }
     bool has_work() const { return volume_ready_ || !reflection_.empty(); }
+
+    // ---- Lightmap bake (Phase 10b; README "Baked lightmaps") ------------------------------------
+    // One batch of a bake: paths from `texel_count` texels (3 float4 each, LightmapBake.h Texel)
+    // starting at `first_texel`, `samples` per texel, added to `sums` (3 float4 per texel). Records
+    // the top-level structure of the last prepared frame's static instances, then bakeLightmap.
+    // Bake time only (immediate command lists; the caller waited for the GPU).
+    struct BakeBatch {
+        rhi::BufferHandle texels, sums;
+        std::uint32_t first_texel = 0, texel_count = 0;
+        std::uint32_t first_sample = 0, samples = 1, bounces = 3;
+        bool full = false;
+        bool probe_tail = true;  // the volume's irradiance after the last bounce (when it is on)
+        rhi::TextureHandle sky_cube;
+        float sky_scale = 1.0f;
+        std::uint32_t light_count = 0;
+    };
+    bool record_bake(rhi::CommandList& cmd, UniformRing& uniforms, const UniformRing::Allocation& frame,
+                     const BakeBatch& batch);
+    // The volume's current state (its atlas, read back; blocks) for a bake.
+    bool read_volume(lightmap::BakedProbes& out);
+    bool volume_ready() const { return volume_ready_; }
+    std::uint64_t volume_sweeps() const { return grid_.count() > 0 ? updates_done_ / grid_.count() : 0; }
     const Statistics& statistics() const { return stats_; }
 
 private:
@@ -142,7 +165,8 @@ private:
     const IblShared* ibl_ = nullptr;
     bool supported_ = false;
     RayTracedScene scene_;
-    rhi::ComputePipelineHandle trace_pipeline_, capture_pipeline_, blend_pipeline_, clear_pipeline_, gather_pipeline_;
+    rhi::ComputePipelineHandle trace_pipeline_, capture_pipeline_, blend_pipeline_, clear_pipeline_, gather_pipeline_,
+        bake_pipeline_;
     rhi::GraphicsPipelineHandle debug_pipeline_;
     rhi::SamplerHandle linear_clamp_;
     rhi::TextureHandle dummy_atlas_, dummy_cubes_;

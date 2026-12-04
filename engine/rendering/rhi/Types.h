@@ -57,7 +57,10 @@ using AccelerationStructureHandle = Handle<struct AccelerationStructureTag>;
 // textures use u(k), u(k+1), ... in declaration order. The RHI's storage slot N is then
 // [[texture(N)]] on Metal and binding 48 + N on Vulkan.
 inline constexpr std::uint32_t kMaxUniformBuffers = 8;
-inline constexpr std::uint32_t kMaxTextures = 16;
+// Slots 16..19 (Phase 10b: baked lightmaps) are past the Vulkan sampler bindings: Vulkan binding
+// 80 + (N - 16), after the storage buffers. Metal: [[texture(N)]] as for the others.
+inline constexpr std::uint32_t kMaxTextures = 20;
+inline constexpr std::uint32_t kVulkanHighTextureBindingOffset = 80;
 inline constexpr std::uint32_t kMaxSamplers = 8;
 inline constexpr std::uint32_t kVulkanTextureBindingOffset = 16;
 inline constexpr std::uint32_t kVulkanSamplerBindingOffset = 32;
@@ -104,6 +107,9 @@ enum class Format : std::uint8_t {
     BC7Srgb,
     ASTC4x4Unorm,  // Apple GPUs and most mobile GPUs (Vulkan textureCompressionASTC_LDR)
     ASTC4x4Srgb,
+    // Shared-exponent HDR color (sampled only; baked lightmaps). Metal: RGB9E5Float. Vulkan:
+    // E5B9G9R9_UFLOAT_PACK32.
+    RGB9E5Float,
 };
 
 // Size of one texel block: 1x1 for uncompressed formats, 4x4 for BC7 and ASTC 4x4.

@@ -701,6 +701,50 @@ void read_light_probes(const Value& v, std::string_view path, Diagnostics& diag,
     scene.registry().emplace<LightProbes>(e, c);
 }
 
+void read_lightmaps(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
+    if (!expect_object(v, path, diag)) return;
+    Lightmaps c;
+    lightmap::LightmapSettings& s = c.settings;
+    each_field(v, path,
+               {"enabled", "path", "mode", "intensity", "directional", "bake_probes", "texels_per_unit", "samples",
+                "bounces"},
+               diag, [&](const std::string& key, const Value& f, const std::string& p) {
+                   if (key == "enabled") read_bool(f, p, diag, s.enabled);
+                   if (key == "path") {
+                       std::string folder;
+                       if (read_string(f, p, diag, folder, "baked/main")) {
+                           if (folder.empty() || folder.front() == '/' || folder.find("..") != std::string::npos) {
+                               diag.error(p, "must be a folder inside the game, e.g. \"baked/main\"; using the default");
+                           } else {
+                               s.path = folder;
+                           }
+                       }
+                   }
+                   if (key == "mode") {
+                       if (f.is_string() && (f.get<std::string>() == "indirect" || f.get<std::string>() == "full")) {
+                           s.mode = f.get<std::string>() == "full" ? lightmap::Mode::Full : lightmap::Mode::Indirect;
+                       } else {
+                           diag.error(p, "must be \"indirect\" or \"full\"; using \"indirect\"");
+                       }
+                   }
+                   if (key == "intensity") read_number(f, p, diag, s.intensity, 0.0f, 16.0f, "");
+                   if (key == "directional") read_bool(f, p, diag, s.directional);
+                   if (key == "bake_probes") read_bool(f, p, diag, s.bake_probes);
+                   if (key == "texels_per_unit") read_number(f, p, diag, s.texels_per_unit, 0.0f, 256.0f, " per metre");
+                   if (key == "samples") read_uint(f, p, diag, s.samples, 0u, 65536u);
+                   if (key == "bounces") read_uint(f, p, diag, s.bounces, 0u, 16u);
+               });
+    for (auto [other, existing, id] : scene.registry().view<const Lightmaps, const EntityId>().each()) {
+        (void)other;
+        (void)existing;
+        diag.warn(path, std::format("a scene has one lightmaps component and entity \"{}\" already has it; this one "
+                                    "is ignored",
+                                    id.value));
+        return;
+    }
+    scene.registry().emplace<Lightmaps>(e, c);
+}
+
 void read_reflection_probe(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
     if (!expect_object(v, path, diag)) return;
     ReflectionProbe c;
@@ -1582,7 +1626,8 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
     each_field(v, path,
                {"id", "name", "parent", "parent_bone", "transform", "mesh_renderer", "camera", "light", "environment",
                 "script", "tags", "rigid_body", "collider", "character", "particles", "animator", "terrain", "ocean",
-                "buoyancy", "wind", "vegetation", "clouds", "weather", "fluid", "light_probes", "reflection_probe"},
+                "buoyancy", "wind", "vegetation", "clouds", "weather", "fluid", "light_probes", "reflection_probe",
+                "lightmaps"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "tags") {
                        read_tags(f, p, diag, scene, e);
@@ -1632,6 +1677,8 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
                        read_light_probes(f, p, diag, scene, e);
                    } else if (key == "reflection_probe") {
                        read_reflection_probe(f, p, diag, scene, e);
+                   } else if (key == "lightmaps") {
+                       read_lightmaps(f, p, diag, scene, e);
                    } else if (key == "parent_bone") {
                        std::string bone;
                        if (!read_string(f, p, diag, bone, "b_Head_05")) return;
@@ -2224,6 +2271,21 @@ Value write_entity(const Scene& scene, entt::entity e) {
         if (d.relocate != def.relocate) j["relocate"] = d.relocate;
         if (d.classify != def.classify) j["classify"] = d.classify;
         out["light_probes"] = std::move(j);
+    }
+    if (const Lightmaps* lm = reg.try_get<Lightmaps>(e)) {
+        const lightmap::LightmapSettings& s = lm->settings;
+        const lightmap::LightmapSettings def;
+        Value j = Value::object();
+        if (s.enabled != def.enabled) j["enabled"] = s.enabled;
+        if (!s.path.empty()) j["path"] = s.path;
+        if (s.mode != def.mode) j["mode"] = lightmap::mode_name(s.mode);
+        if (s.intensity != def.intensity) j["intensity"] = json::tidy(s.intensity);
+        if (s.directional != def.directional) j["directional"] = s.directional;
+        if (s.bake_probes != def.bake_probes) j["bake_probes"] = s.bake_probes;
+        if (s.texels_per_unit != def.texels_per_unit) j["texels_per_unit"] = json::tidy(s.texels_per_unit);
+        if (s.samples != def.samples) j["samples"] = s.samples;
+        if (s.bounces != def.bounces) j["bounces"] = s.bounces;
+        out["lightmaps"] = std::move(j);
     }
     if (const ReflectionProbe* rp = reg.try_get<ReflectionProbe>(e)) {
         const probes::ReflectionProbeDesc& d = rp->desc;

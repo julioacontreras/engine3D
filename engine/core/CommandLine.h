@@ -13,7 +13,11 @@ namespace engine {
 // Parsed command line of the `engine` executable:
 //
 //   engine [game-folder] [--frames N] [--screenshot PATH.png] [--headless [--size WxH]]
-//          [--background | --foreground] [--fixed-dt DT] [--log-level LEVEL] [--no-frame-limit] [--help]
+//          [--background | --foreground] [--fixed-dt DT] [--log-level LEVEL] [--no-frame-limit]
+//          [--scene PATH] [--bake-lighting [--quality low|medium|high]] [--help]
+//
+// --bake-lighting (Phase 10b): bake the start scene's (or --scene's) lightmaps and light probes
+// headless, write them into the game folder and exit (engine/rendering/README.md "Baked lightmaps").
 //
 // Window modes (see Application.h):
 // - interactive: no --frames. A normal window that takes focus.
@@ -39,6 +43,9 @@ struct CommandLineOptions {
     std::uint32_t width = 0;            // --size (headless only); 0 = default
     std::uint32_t height = 0;
     double fixed_dt = 0.0;              // --fixed-dt in seconds; 0 = not given
+    std::string scene;                  // --scene: start with this scene instead of game.json's
+    bool bake_lighting = false;         // --bake-lighting: bake and exit (implies --headless)
+    std::string quality = "medium";     // --quality for the bake: low, medium, high
     bool show_help = false;
 
     // The resolved run mode (after the defaults above are applied).

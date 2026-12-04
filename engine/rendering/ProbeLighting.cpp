@@ -81,6 +81,9 @@ bool ProbeLighting::init(rhi::Device& device, PipelineRegistry& pipelines, const
     ok = pipelines.add(device, compute(blend, "blendProbes", "Light probes (blend)", 256, 1), blend_pipeline_) && ok;
     ok = pipelines.add(device, compute(blend, "clearAtlas", "Light probes (clear)", 8, 8), clear_pipeline_) && ok;
     ok = pipelines.add(device, compute(gather, "gatherProbes", "Light probes (gather)", 8, 8), gather_pipeline_) && ok;
+    // Lightmap bakes (Phase 10b): compiled at init like the rest (a bake is not the frame loop,
+    // but the runtime never creates pipelines on first use).
+    ok = pipelines.add(device, compute(trace, "bakeLightmap", "Lightmap bake", 64, 1), bake_pipeline_) && ok;
     rhi::GraphicsPipelineDesc gd;
     gd.debug_name = "Light probe spheres";
     gd.vertex = {debug, "vertexMain"};
@@ -693,4 +696,75 @@ void ProbeLighting::record_debug(rhi::CommandList& cmd, const UniformRing::Alloc
     cmd.draw(6, grid_.count(), 0, 0);
 }
 
+// ---- Lightmap bake (Phase 10b) ------------------------------------------------------------------
+
+bool ProbeLighting::record_bake(rhi::CommandList& cmd, UniformRing& uniforms, const UniformRing::Allocation& frame,
+                                const BakeBatch& batch) {
+    if (!supported_ || !scene_.active() || !frame || !batch.texels.valid() || !batch.sums.valid()) return false;
+    // The top-level structure of the last prepared frame's static instances (frame slot 0: the
+    // caller waited for the GPU).
+    if (!scene_.record(cmd, 0, instances_, uniforms)) return false;
+    gpu::ProbeTraceParams p{};
+    p.range = glm::uvec4(batch.first_texel, batch.texel_count, 0u, 0u);
+    p.params = glm::vec4(1.0e4f, batch.sky_scale, 0.0f, 0.0f);
+    p.flags = glm::uvec4(batch.light_count, batch.first_sample, 0u, 0u);
+    const bool tail = batch.probe_tail && volume_ready_ && lighting_data_.volume.origin.w != 0.0f;
+    p.rotation0 = glm::vec4(static_cast<float>(batch.samples), static_cast<float>(batch.bounces),
+                            batch.full ? 1.0f : 0.0f, tail ? 1.0f : 0.0f);
+    const UniformRing::Allocation params = uniforms.push(p);
+    gpu::ProbeLightingData lighting = lighting_data_;
+    lighting.reflection = glm::uvec4(0u, kReflectionMips, 0u, 0u);
+    const UniformRing::Allocation lighting_alloc = uniforms.push(lighting);
+    if (!params || !lighting_alloc) return false;
+    cmd.begin_compute_pass("Lightmap bake");
+    cmd.set_compute_pipeline(bake_pipeline_);
+    cmd.set_uniform_buffer(0, frame.buffer, frame.offset);
+    cmd.set_uniform_buffer(1, params.buffer, params.offset);
+    cmd.set_uniform_buffer(2, lighting_alloc.buffer, lighting_alloc.offset);
+    scene_.bind(cmd);
+    cmd.set_texture(1, atlas());
+    cmd.set_texture(2, batch.sky_cube);
+    cmd.set_sampler(0, linear_clamp_);
+    cmd.set_storage_buffer(13, batch.sums, 0);
+    cmd.set_storage_buffer(15, batch.texels, 0);
+    cmd.dispatch(groups(batch.texel_count, 64), 1, 1);
+    cmd.end_compute_pass();
+    return true;
+}
+
+bool ProbeLighting::read_volume(lightmap::BakedProbes& out) {
+    out = lightmap::BakedProbes{};
+    if (!volume_ready_ || !atlas_.valid()) return false;
+    rhi::Device& device = *device_;
+    const std::uint32_t w = atlas_layout_.width, h = atlas_layout_.height;
+    const std::size_t pitch = (std::size_t{w} * 8 + 255) / 256 * 256;
+    rhi::BufferDesc bd;
+    bd.size = pitch * h;
+    bd.usage = rhi::BufferUsage::CopyDst;
+    bd.memory = rhi::MemoryType::Readback;
+    bd.debug_name = "Light probe atlas readback";
+    const rhi::BufferHandle buffer = device.create_buffer(bd);
+    if (!buffer.valid()) return false;
+    device.wait_idle();
+    rhi::CommandList& cmd = device.begin_immediate();
+    cmd.barrier(atlas_, S::ShaderRead, S::CopySrc);
+    cmd.copy_texture_to_buffer(atlas_, buffer, 0, pitch);
+    cmd.barrier(atlas_, S::CopySrc, S::ShaderRead);
+    const bool ok = device.submit_immediate();
+    const auto* src = static_cast<const std::uint8_t*>(device.mapped_data(buffer));
+    if (ok && src != nullptr) {
+        out.texels.resize(std::size_t{w} * h * 4);
+        for (std::uint32_t y = 0; y < h; ++y) std::memcpy(&out.texels[std::size_t{y} * w * 4], src + pitch * y, std::size_t{w} * 8);
+        out.valid = true;
+        out.width = w;
+        out.height = h;
+        out.counts = grid_.counts;
+        out.origin = grid_.origin;
+        out.spacing = grid_.spacing;
+    }
+    device.destroy(buffer);
+    return out.valid;
+}
+
 }  // namespace engine
+

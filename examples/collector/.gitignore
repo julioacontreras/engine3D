@@ -1,2 +1,5 @@
 # Test assets copied by tools/fetch_test_assets.py; not stored in the repository.
 assets/
+
+# Lighting baked by `engine examples/collector --bake-lighting` (Phase 10b): made from the fetched assets, not stored.
+baked/

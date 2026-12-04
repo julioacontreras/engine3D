@@ -30,6 +30,7 @@ add_executable(engine_tests
     rendering/CameraTests.cpp
     rendering/DrawBatchingTests.cpp
     rendering/ImpostorTests.cpp
+    rendering/LightmapBakeTests.cpp
     rendering/ParticleTests.cpp
     rendering/PresentPacerTests.cpp
     rendering/ProbeGpuTests.cpp

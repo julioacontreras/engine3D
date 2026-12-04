@@ -10,6 +10,7 @@
 #include "platform/FileSystem.h"
 #include "rendering/Renderer.h"
 #include "runtime/GameSession.h"
+#include "runtime/LightBake.h"
 
 namespace engine {
 namespace {
@@ -70,7 +71,7 @@ bool Application::init(const ApplicationConfig& config) {
     {
         GameSessionDesc sd;
         sd.game_folder = game_folder_;
-        sd.start_scene = game_config_.start_scene;
+        sd.start_scene = config_.start_scene.empty() ? game_config_.start_scene : config_.start_scene;
         sd.input = &input_;
         if (config_.run_mode == RunMode::Interactive) {
             sd.set_mouse_captured = [this](bool on) { return window_.set_relative_mouse_mode(on); };
@@ -121,7 +122,14 @@ bool Application::init(const ApplicationConfig& config) {
 
     subscribe_core_events();
     initialized_ = true;
-    if (config_.max_frames > 0) ENGINE_LOG_INFO("Running {} frames, then exiting", config_.max_frames);
+    if (config_.bake_lighting) {
+        // The scene runs this long before the bake: the light probe volume converges (at four
+        // times its budget) and the reflection probes are captured.
+        config_.max_frames = std::max<std::uint64_t>(config_.max_frames, kBakeWarmupFrames);
+        ENGINE_LOG_INFO("Baking lighting ({} quality) after {} frames", config_.bake_quality, config_.max_frames);
+    } else if (config_.max_frames > 0) {
+        ENGINE_LOG_INFO("Running {} frames, then exiting", config_.max_frames);
+    }
     return true;
 }
 
@@ -149,6 +157,7 @@ bool Application::init_renderer() {
     desc.vsync = game_config_.vsync && config_.frame_rate_limit >= 0.0;  // --no-frame-limit turns vsync off too
     desc.show_debug_overlay = game_config_.show_debug_overlay;  // ENGINE_DEBUG_OVERLAY still overrides (Renderer::init)
     desc.allow_screenshots = !config_.screenshot_path.empty();
+    desc.bake_lighting = config_.bake_lighting;
     desc.offscreen_width = config_.headless_width;
     desc.offscreen_height = config_.headless_height;
     // Headless pixels per point: lay out the overlay and HUD as in the default 1280-point-wide
@@ -453,6 +462,10 @@ int Application::run() {
     if (!config_.screenshot_path.empty() && (!renderer_ || !renderer_->screenshot_saved())) {
         ENGINE_LOG_ERROR("The requested screenshot was not saved");
         return 1;
+    }
+    if (config_.bake_lighting) {
+        if (!renderer_ || !session_) return 1;
+        return bake_lighting(*session_, *renderer_, game_folder_, config_.bake_quality) ? 0 : 1;
     }
     return 0;
 }

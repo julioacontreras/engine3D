@@ -9,11 +9,13 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <vector>
 
 #include "assets/GltfLoader.h"
 #include "rendering/Environment.h"
+#include "rendering/LightmapBake.h"
 #include "rendering/ProbeGrid.h"
 #include "rendering/ProbeLighting.h"
 #include "rendering/ShaderHotReload.h"
@@ -94,8 +96,11 @@ struct ProbeResult {
 };
 
 // Runs `frames` probe updates of the scene under a uniform sky of radiance `sky`, no sun.
+// `after` (optional) runs once the frames are done, with the probes, the uniform ring and the sky cube
+// (lightmap bake tests).
+using AfterProbes = std::function<void(ProbeLighting&, UniformRing&, rhi::TextureHandle)>;
 bool run_probes(rhi::Device& device, const TestScene& scene, const RenderLightProbes& setup, float sky, int frames,
-                ProbeResult& out) {
+                ProbeResult& out, const AfterProbes& after = {}) {
     PipelineRegistry pipelines;
     IblShared ibl;
     REQUIRE(ibl.create(device));
@@ -190,7 +195,11 @@ bool run_probes(rhi::Device& device, const TestScene& scene, const RenderLightPr
         REQUIRE(device.submit_immediate());
     }
 
+    if (after) after(probes, uniforms, cube);
+
     // Read the atlas back.
+    rhi::BufferHandle readback;
+    if (setup.volume) {
     out.grid = probes::make_grid(setup.center - setup.desc.size * 0.5f, setup.center + setup.desc.size * 0.5f,
                                  setup.desc.spacing, setup.desc.max_probes);
     out.atlas = probes::make_atlas(out.grid.count());
@@ -199,7 +208,7 @@ bool run_probes(rhi::Device& device, const TestScene& scene, const RenderLightPr
     rd.size = out.pitch * out.atlas.height;
     rd.usage = rhi::BufferUsage::CopyDst;
     rd.memory = rhi::MemoryType::Readback;
-    const rhi::BufferHandle readback = device.create_buffer(rd);
+    readback = device.create_buffer(rd);
     {
         rhi::CommandList& cmd = device.begin_immediate();
         cmd.barrier(probes.atlas(), rhi::ResourceState::ShaderRead, rhi::ResourceState::CopySrc);
@@ -209,8 +218,9 @@ bool run_probes(rhi::Device& device, const TestScene& scene, const RenderLightPr
     out.texels.resize(rd.size / 2);
     std::memcpy(out.texels.data(), device.mapped_data(readback), rd.size);
 
+    }
     device.wait_idle();
-    device.destroy(readback);
+    if (readback.valid()) device.destroy(readback);
     uniforms.shutdown(device);
     probes.shutdown();
     ibl.destroy(device);
@@ -341,6 +351,126 @@ TEST_CASE("light probes: a probe in a closed box lit by a glowing ceiling sees b
     CHECK(down.g < up.g);
     CHECK(side.g > down.g);
     CHECK(std::isfinite(down.r + down.g + down.b));
+    device->destroy(white);
+    device->destroy(white_linear);
+}
+
+namespace {
+
+// Bakes single lightmap texels (position, normal) in the probes' scene; returns E / pi per texel.
+std::vector<lightmap::Accumulated> bake_texels(rhi::Device& device, ProbeLighting& probes, UniformRing& uniforms,
+                                               rhi::TextureHandle cube, std::span<const lightmap::Texel> texels,
+                                               std::uint32_t samples, std::uint32_t bounces) {
+    rhi::BufferDesc bd;
+    bd.size = texels.size_bytes();
+    bd.usage = rhi::BufferUsage::Storage;
+    const rhi::BufferHandle tb = device.create_buffer(bd, texels.data());
+    bd.size = texels.size() * sizeof(lightmap::Accumulated);
+    bd.memory = rhi::MemoryType::Readback;
+    const rhi::BufferHandle sb = device.create_buffer(bd);
+    REQUIRE(tb.valid());
+    REQUIRE(sb.valid());
+    std::memset(device.mapped_data(sb), 0, bd.size);
+    for (std::uint32_t first = 0; first < samples; first += 64) {
+        uniforms.begin_frame(0);
+        gpu::FrameData frame{};
+        frame.sun_direction = glm::vec4(0.0f, -1.0f, 0.0f, 0.0f);
+        const UniformRing::Allocation fa = uniforms.push(frame);
+        ProbeLighting::BakeBatch b;
+        b.texels = tb;
+        b.sums = sb;
+        b.texel_count = static_cast<std::uint32_t>(texels.size());
+        b.first_sample = first;
+        b.samples = 64;
+        b.bounces = bounces;
+        b.probe_tail = false;
+        b.sky_cube = cube;
+        rhi::CommandList& cmd = device.begin_immediate();
+        REQUIRE(probes.record_bake(cmd, uniforms, fa, b));
+        REQUIRE(device.submit_immediate());
+    }
+    std::vector<lightmap::Accumulated> out(texels.size());
+    std::memcpy(out.data(), device.mapped_data(sb), bd.size);
+    device.destroy(tb);
+    device.destroy(sb);
+    return out;
+}
+
+lightmap::Texel texel_at(glm::vec3 p, glm::vec3 n) {
+    lightmap::Texel t;
+    t.position = glm::vec4(p, 1.0f);
+    t.normal = glm::vec4(n, 0.05f);
+    t.geometric = glm::vec4(n, 0.0f);
+    return t;
+}
+
+}  // namespace
+
+TEST_CASE("lightmap bake: known answers on an open floor and in a box under a glowing ceiling", "[lightmap][gpu]") {
+    std::unique_ptr<rhi::Device> device = make_device();
+    if (!device) SKIP("no GPU device");
+    if (!device->supports_ray_tracing()) SKIP("no ray tracing on this GPU");
+    const std::array<std::uint8_t, 4> white_px = {255, 255, 255, 255};
+    rhi::TextureDesc td;
+    td.format = rhi::Format::RGBA8Srgb;
+    const rhi::TextureMipData mip{white_px.data(), 0};
+    const rhi::TextureHandle white = device->create_texture(td, std::span(&mip, 1));
+    td.format = rhi::Format::RGBA8Unorm;
+    const rhi::TextureHandle white_linear = device->create_texture(td, std::span(&mip, 1));
+    RenderLightProbes setup;  // reflection probe only: the ray tracing scene without a volume
+    setup.reflection_probes.push_back({});
+
+    SECTION("open floor under a sky of radiance 1") {
+        TestScene scene;
+        add_quad(scene.vertices, scene.indices, glm::vec3(0.0f), glm::vec3(0.0f, 0.0f, 50.0f), glm::vec3(50.0f, 0.0f, 0.0f));
+        scene.geometries.push_back({0, 6, 0, false, false});
+        scene.materials.push_back(grey_material(*device, white, white_linear));
+        ProbeResult r;
+        REQUIRE(run_probes(*device, scene, setup, 1.0f, 2, r, [&](ProbeLighting& p, UniformRing& u, rhi::TextureHandle cube) {
+            const std::array<lightmap::Texel, 2> texels = {texel_at(glm::vec3(0.0f), glm::vec3(0.0f, 1.0f, 0.0f)),
+                                                           // under the floor, facing it: inside geometry
+                                                           texel_at(glm::vec3(0.0f, -0.5f, 0.0f), glm::vec3(0.0f, 1.0f, 0.0f))};
+            const auto sums = bake_texels(*device, p, u, cube, texels, 512, 3);
+            const glm::vec3 e = glm::vec3(sums[0].radiance) / sums[0].radiance.w;
+            INFO("floor " << e.g);
+            CHECK(sums[0].radiance.w == 512.0f);
+            CHECK(std::abs(e.g - 1.0f) < 0.02f);  // E / pi of a uniform sky over a hemisphere
+            CHECK(sums[0].moments.y == 0.0f);
+            CHECK(sums[1].moments.y > 0.5f * sums[1].radiance.w);  // every path hits the floor's back
+            // Directionality: the sky is above, the dominant direction points up.
+            const glm::vec3 d = glm::vec3(sums[0].direction) / sums[0].direction.w;
+            CHECK(d.y > 0.5f);
+        }));
+    }
+    SECTION("closed box, glowing ceiling of radiance 1, no sky") {
+        TestScene scene;
+        const float h = 3.0f;
+        add_quad(scene.vertices, scene.indices, glm::vec3(0, -h, 0), glm::vec3(0, 0, h), glm::vec3(h, 0, 0));
+        add_quad(scene.vertices, scene.indices, glm::vec3(-h, 0, 0), glm::vec3(0, h, 0), glm::vec3(0, 0, h));
+        add_quad(scene.vertices, scene.indices, glm::vec3(h, 0, 0), glm::vec3(0, 0, h), glm::vec3(0, h, 0));
+        add_quad(scene.vertices, scene.indices, glm::vec3(0, 0, -h), glm::vec3(h, 0, 0), glm::vec3(0, h, 0));
+        add_quad(scene.vertices, scene.indices, glm::vec3(0, 0, h), glm::vec3(0, h, 0), glm::vec3(h, 0, 0));
+        scene.geometries.push_back({0, 30, 0, false, false});
+        add_quad(scene.vertices, scene.indices, glm::vec3(0, h, 0), glm::vec3(h, 0, 0), glm::vec3(0, 0, h));
+        scene.geometries.push_back({30, 6, 1, false, false});
+        scene.materials.push_back(grey_material(*device, white, white_linear));
+        scene.materials.push_back(grey_material(*device, white, white_linear, glm::vec3(1.0f)));
+        ProbeResult r;
+        REQUIRE(run_probes(*device, scene, setup, 0.0f, 2, r, [&](ProbeLighting& p, UniformRing& u, rhi::TextureHandle cube) {
+            const std::array<lightmap::Texel, 1> texels = {texel_at(glm::vec3(0.0f, -h, 0.0f), glm::vec3(0.0f, 1.0f, 0.0f))};
+            // One bounce: E / pi at the floor's centre = the ceiling's form factor (a 6 m square 6 m
+            // above the point: 4 x (1 / 2pi) x 2 x 0.4472 atan(0.4472) = 0.2394).
+            const auto one = bake_texels(*device, p, u, cube, texels, 8192, 1);
+            const float e1 = one[0].radiance.g / one[0].radiance.w;
+            // More bounces add the walls' light (albedo 0.5).
+            const auto three = bake_texels(*device, p, u, cube, texels, 8192, 3);
+            const float e3 = three[0].radiance.g / three[0].radiance.w;
+            INFO("one bounce " << e1 << ", three " << e3);
+            CHECK(std::abs(e1 - 0.2394f) < 0.015f);
+            CHECK(e3 > e1 + 0.03f);
+            CHECK(e3 < 0.6f);
+        }));
+    }
     device->destroy(white);
     device->destroy(white_linear);
 }

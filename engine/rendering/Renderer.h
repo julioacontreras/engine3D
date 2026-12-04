@@ -43,6 +43,7 @@
 #include "rendering/DebugOverlay.h"
 #include "rendering/DrawBatching.h"
 #include "rendering/DrawCulling.h"
+#include "rendering/LightmapBake.h"
 #include "assets/TextureLoader.h"
 #include "rendering/Environment.h"
 #include "rendering/FluidRenderer.h"
@@ -95,6 +96,9 @@ struct RendererDesc {
     // Debug overlay (stats and "Rendering" windows) visible at start; F1 toggles it. The
     // game HUD (hud.text) is drawn either way. ENGINE_DEBUG_OVERLAY=0|1 overrides it.
     bool show_debug_overlay = true;
+    // --bake-lighting (Phase 10b): the scene is traced whether or not it has probes, and the
+    // probe volume updates at four times its budget (bake_lightmap_texels).
+    bool bake_lighting = false;
     // Headless (init_headless): output size in pixels and pixels per point. Scale 2 with
     // 2560x1440 matches a 1280x720-point window on a Retina display, so the overlay and HUD
     // are laid out as in a windowed run (the application picks width / 1280).
@@ -175,6 +179,18 @@ public:
 
     // GPU time since the previous call (for the once-per-second log line).
     GpuTimeSummary take_gpu_summary();
+
+    // ---- Lightmap bake (Phase 10b; README "Baked lightmaps", runtime/LightBake.h) -------------
+    // Path traces `texels` (world positions and normals of lightmap texels) against the committed
+    // scene's static geometry as the last rendered frame saw it (sun, lights, sky, probe volume):
+    // `settings.samples` paths per texel, written as sums into `sums` (one per texel). Blocks
+    // (immediate GPU submissions of fixed-size batches, so the result does not depend on timing);
+    // logs progress. Needs RendererDesc::bake_lighting and a GPU with ray tracing.
+    bool bake_lightmap_texels(std::span<const lightmap::Texel> texels, const lightmap::BakeSettings& settings,
+                              bool full, std::vector<lightmap::Accumulated>& sums);
+    // The probe volume's current state (bake); false without a volume.
+    bool read_probe_volume(lightmap::BakedProbes& out) { return probes_.read_volume(out); }
+    std::uint64_t probe_volume_sweeps() const { return probes_.volume_sweeps(); }
 
 private:
     bool init_impl(Window* window, const RendererDesc& desc);  // window == nullptr: headless
@@ -804,6 +820,7 @@ private:
 
     // ---- Light probes (Phase 10a; README "Light probes", ProbeLighting.h) ---------------------------
     ProbeLighting probes_;
+    bool bake_mode_ = false;  // RendererDesc::bake_lighting
     std::vector<RayTracedScene::Instance> probe_instances_;  // this frame's static instances (reserved)
     // This frame's probe inputs (update_frame_data); in warm-up every model at its origin.
     void prepare_probes(const glm::vec3& sun_direction);

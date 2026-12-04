@@ -4,9 +4,11 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstring>
 
 #include "core/Log.h"
 #include "core/Profiler.h"
+#include "core/Time.h"
 #include "rendering/Renderer.h"
 
 namespace engine {
@@ -14,7 +16,7 @@ namespace engine {
 void Renderer::commit_probes(const RenderLightProbes& probes) {
     ENGINE_PROFILE_FUNCTION();
     std::vector<RayTracedScene::ModelView> views;
-    const bool wanted = probes.volume || !probes.reflection_probes.empty();
+    const bool wanted = probes.volume || !probes.reflection_probes.empty() || bake_mode_;
     if (wanted && device_->supports_ray_tracing()) {
         views.resize(models_.size());
         for (std::size_t i = 0; i < models_.size(); ++i) {
@@ -90,4 +92,91 @@ void Renderer::prepare_probes(const glm::vec3& sun_direction) {
     probes_.prepare(in);
 }
 
+bool Renderer::bake_lightmap_texels(std::span<const lightmap::Texel> texels, const lightmap::BakeSettings& settings,
+                                    bool full, std::vector<lightmap::Accumulated>& sums) {
+    ENGINE_PROFILE_FUNCTION();
+    sums.assign(texels.size(), lightmap::Accumulated{});
+    if (texels.empty()) return true;
+    if (!probes_.supported()) {
+        ENGINE_LOG_ERROR("Lightmap bake: this GPU has no ray tracing");
+        return false;
+    }
+    device_->wait_idle();
+    rhi::BufferDesc bd;
+    bd.size = texels.size_bytes();
+    bd.usage = rhi::BufferUsage::Storage;
+    bd.debug_name = "Lightmap bake texels";
+    const rhi::BufferHandle texel_buffer = device_->create_buffer(bd, texels.data());
+    bd.size = sums.size() * sizeof(lightmap::Accumulated);
+    bd.memory = rhi::MemoryType::Readback;
+    bd.debug_name = "Lightmap bake sums";
+    const rhi::BufferHandle sum_buffer = device_->create_buffer(bd);
+    auto* mapped = sum_buffer.valid() ? static_cast<lightmap::Accumulated*>(device_->mapped_data(sum_buffer)) : nullptr;
+    if (!texel_buffer.valid() || mapped == nullptr) {
+        ENGINE_LOG_ERROR("Lightmap bake: {:.0f} MB of bake buffers could not be created",
+                         2.0 * static_cast<double>(texels.size_bytes()) / (1024.0 * 1024.0));
+        if (texel_buffer.valid()) device_->destroy(texel_buffer);
+        if (sum_buffer.valid()) device_->destroy(sum_buffer);
+        return false;
+    }
+    std::memset(mapped, 0, sums.size() * sizeof(lightmap::Accumulated));
+    // Fixed batches (a few tens of milliseconds of GPU work each, so the machine stays responsive)
+    // and a fixed number of paths per dispatch: the same sums whatever the GPU's speed.
+    constexpr std::uint32_t kBatchTexels = 1u << 17;
+    constexpr std::uint32_t kPathsPerDispatch = 8;
+    const auto count = static_cast<std::uint32_t>(texels.size());
+    const std::uint32_t samples = std::max(settings.samples, 1u);
+    const std::uint64_t total = std::uint64_t{(samples + kPathsPerDispatch - 1) / kPathsPerDispatch} *
+                                ((count + kBatchTexels - 1) / kBatchTexels);
+    const Environment& env = lighting_environment();
+    lightmap::BakeSettings s = settings;
+    s.bounces = std::max(s.bounces, 1u);
+    std::uint64_t done = 0;
+    int last_percent = -10;
+    double gpu_total = 0.0;
+    const std::int64_t start = Clock::now_ns();
+    bool ok = true;
+    for (std::uint32_t first_sample = 0; first_sample < samples && ok; first_sample += kPathsPerDispatch) {
+        for (std::uint32_t first = 0; first < count && ok; first += kBatchTexels) {
+            uniforms_.begin_frame(0);  // the GPU is idle (each batch waits)
+            const UniformRing::Allocation frame = uniforms_.push(frame_);
+            ProbeLighting::BakeBatch b;
+            b.texels = texel_buffer;
+            b.sums = sum_buffer;
+            b.first_texel = first;
+            b.texel_count = std::min(kBatchTexels, count - first);
+            b.first_sample = first_sample;
+            b.samples = std::min(kPathsPerDispatch, samples - first_sample);
+            b.bounces = s.bounces;
+            b.full = full;
+            b.sky_cube = env.environment_cube().valid() ? env.environment_cube() : white_linear_;
+            b.sky_scale = frame_.ibl_params.x;
+            b.light_count = light_count_;
+            rhi::CommandList& cmd = device_->begin_immediate();
+            const bool recorded = probes_.record_bake(cmd, uniforms_, frame, b);
+            double ms = 0.0;
+            ok = device_->submit_immediate(&ms) && recorded;
+            gpu_total += ms;
+            ++done;
+            const int percent = static_cast<int>(100 * done / total);
+            if (percent >= last_percent + 10 || done == total) {
+                last_percent = percent;
+                const double elapsed = ns_to_seconds(Clock::now_ns() - start);
+                ENGINE_LOG_INFO("Lightmap bake: {}% ({} texels, {} paths each; {:.1f} s, about {:.0f} s left)", percent,
+                                count, samples, elapsed,
+                                done > 0 ? elapsed * static_cast<double>(total - done) / static_cast<double>(done) : 0.0);
+            }
+        }
+    }
+    if (ok) std::memcpy(sums.data(), mapped, sums.size() * sizeof(lightmap::Accumulated));
+    else ENGINE_LOG_ERROR("Lightmap bake: the GPU work failed");
+    ENGINE_LOG_INFO("Lightmap bake: {} texels x {} paths ({} bounces{}) in {:.1f} s ({:.1f} s of GPU time)", count,
+                    samples, s.bounces, full ? ", direct light too" : "", ns_to_seconds(Clock::now_ns() - start),
+                    gpu_total / 1000.0);
+    device_->destroy(texel_buffer);
+    device_->destroy(sum_buffer);
+    return ok;
+}
+
 }  // namespace engine
+

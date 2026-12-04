@@ -374,6 +374,37 @@ bool static_geometry(const Scene& scene, entt::entity e) {
 
 }  // namespace
 
+std::vector<GameSession::LightmapInstance> GameSession::lightmap_instances() const {
+    std::vector<LightmapInstance> out;
+    const auto& reg = scene_->registry();
+    for (auto [e, m, t, id] : reg.view<const MeshRenderer, const Transform, const EntityId>().each()) {
+        if (!m.visible || m.mesh_index != MeshRenderer::kWholeModel || !m.mesh_name.empty()) continue;
+        if (!static_geometry(*scene_, e)) continue;
+        out.push_back({id.value, normalize_game_path(m.model), t.world()});
+    }
+    // File order, so a bake packs the same way every time.
+    std::sort(out.begin(), out.end(), [&](const LightmapInstance& a, const LightmapInstance& b) {
+        const entt::entity ea = scene_->find(a.entity), eb = scene_->find(b.entity);
+        return reg.get<const EntityId>(ea).order < reg.get<const EntityId>(eb).order;
+    });
+    return out;
+}
+
+const lightmap::LightmapSettings* GameSession::lightmap_settings() const {
+    for (auto [e, l, id] : scene_->registry().view<const Lightmaps, const EntityId>().each()) {
+        (void)e;
+        (void)id;
+        return &l.settings;
+    }
+    return nullptr;
+}
+
+std::string GameSession::lightmap_folder() const {
+    const lightmap::LightmapSettings* s = lightmap_settings();
+    if (s != nullptr && !s->path.empty()) return normalize_game_path(s->path);
+    return "baked/" + std::filesystem::path(scene_path_).stem().string();
+}
+
 void GameSession::read_scene_exposure() {
     exposure_control_ = exposure::ExposureControl{};
     exposure_feedback_ = exposure::ExposureFeedback{};

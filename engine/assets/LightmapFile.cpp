@@ -1,0 +1,256 @@
+#include "assets/LightmapFile.h"
+
+#include <algorithm>
+#include <cstring>
+#include <cmath>
+#include <format>
+#include <fstream>
+#include <sstream>
+
+#include <ktx.h>
+
+#include "core/JsonUtil.h"
+#include "core/Log.h"
+
+namespace engine::lightmap {
+namespace {
+
+constexpr std::uint32_t kVkRgb9e5 = 123;     // VK_FORMAT_E5B9G9R9_UFLOAT_PACK32
+constexpr std::uint32_t kVkRgba8 = 37;       // VK_FORMAT_R8G8B8A8_UNORM
+constexpr std::uint32_t kVkRgba16f = 97;     // VK_FORMAT_R16G16B16A16_SFLOAT
+
+bool write_ktx2(const std::filesystem::path& file, std::uint32_t vk_format, std::uint32_t width, std::uint32_t height,
+                std::uint32_t layers, const void* data, std::size_t texel_bytes, std::string& error) {
+    ktxTextureCreateInfo ci{};
+    ci.vkFormat = vk_format;
+    ci.baseWidth = width;
+    ci.baseHeight = height;
+    ci.baseDepth = 1;
+    ci.numDimensions = 2;
+    ci.numLevels = 1;
+    ci.numLayers = layers;
+    ci.numFaces = 1;
+    ci.isArray = layers > 1 ? KTX_TRUE : KTX_FALSE;
+    ci.generateMipmaps = KTX_FALSE;
+    ktxTexture2* tex = nullptr;
+    KTX_error_code rc = ktxTexture2_Create(&ci, KTX_TEXTURE_CREATE_ALLOC_STORAGE, &tex);
+    if (rc != KTX_SUCCESS) {
+        error = std::format("{}: {}", file.filename().string(), ktxErrorString(rc));
+        return false;
+    }
+    const std::size_t layer_bytes = std::size_t{width} * height * texel_bytes;
+    for (std::uint32_t l = 0; l < layers && rc == KTX_SUCCESS; ++l) {
+        rc = ktxTexture_SetImageFromMemory(ktxTexture(tex), 0, l, 0,
+                                           static_cast<const ktx_uint8_t*>(data) + layer_bytes * l, layer_bytes);
+    }
+    if (rc == KTX_SUCCESS) rc = ktxTexture2_DeflateZstd(tex, 10);
+    if (rc == KTX_SUCCESS) rc = ktxTexture_WriteToNamedFile(ktxTexture(tex), file.string().c_str());
+    ktxTexture_Destroy(ktxTexture(tex));
+    if (rc != KTX_SUCCESS) {
+        error = std::format("{}: {}", file.filename().string(), ktxErrorString(rc));
+        return false;
+    }
+    return true;
+}
+
+// Reads a 2D (array) texture of one level into `out` (layers x width x height texels).
+template <typename T>
+bool read_ktx2(const std::filesystem::path& file, std::uint32_t vk_format, std::uint32_t& width, std::uint32_t& height,
+               std::uint32_t& layers, std::vector<T>& out, std::string& error, std::size_t per_texel = 1) {
+    ktxTexture2* tex = nullptr;
+    KTX_error_code rc = ktxTexture2_CreateFromNamedFile(file.string().c_str(), KTX_TEXTURE_CREATE_LOAD_IMAGE_DATA_BIT,
+                                                        &tex);
+    if (rc != KTX_SUCCESS) {
+        error = std::format("{}: {}", file.filename().string(), ktxErrorString(rc));
+        return false;
+    }
+    bool ok = tex->vkFormat == vk_format && tex->numFaces == 1 && tex->baseDepth == 1;
+    if (ok) {
+        width = tex->baseWidth;
+        height = tex->baseHeight;
+        layers = std::max(tex->numLayers, 1u);
+        const std::size_t layer_texels = std::size_t{width} * height * per_texel;
+        out.resize(layer_texels * layers);
+        for (std::uint32_t l = 0; l < layers && ok; ++l) {
+            ktx_size_t offset = 0;
+            ok = ktxTexture_GetImageOffset(ktxTexture(tex), 0, l, 0, &offset) == KTX_SUCCESS &&
+                 offset + layer_texels * sizeof(T) <= ktxTexture_GetDataSize(ktxTexture(tex));
+            if (ok) std::memcpy(out.data() + layer_texels * l, ktxTexture_GetData(ktxTexture(tex)) + offset, layer_texels * sizeof(T));
+        }
+    }
+    ktxTexture_Destroy(ktxTexture(tex));
+    if (!ok) error = std::format("{}: not the expected format or size", file.filename().string());
+    return ok;
+}
+
+json::Value vec_json(const float* v, int n) {
+    json::Value a = json::Value::array();
+    for (int i = 0; i < n; ++i) a.push_back(v[i]);
+    return a;
+}
+
+bool read_floats(const json::Value& v, float* out, std::size_t n) {
+    if (!v.is_array() || v.size() != n) return false;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!v[i].is_number()) return false;
+        out[i] = v[i].get<float>();
+    }
+    return true;
+}
+
+}  // namespace
+
+std::uint32_t pack_rgb9e5(glm::vec3 rgb) {
+    constexpr int kN = 9, kB = 15;
+    constexpr float kMax = 65408.0f;  // (2^9 - 1) / 2^9 x 2^(31 - 15)
+    auto clampc = [&](float c) { return c > 0.0f ? std::min(c, kMax) : 0.0f; };  // NaN -> 0
+    const float r = clampc(rgb.r), g = clampc(rgb.g), b = clampc(rgb.b);
+    const float maxc = std::max({r, g, b});
+    if (maxc <= 0.0f) return 0u;
+    int exp_shared = std::max(-kB - 1, static_cast<int>(std::floor(std::log2(maxc)))) + 1 + kB;
+    float denom = std::exp2(static_cast<float>(exp_shared - kB - kN));
+    if (static_cast<int>(std::floor(maxc / denom + 0.5f)) == (1 << kN)) {
+        denom *= 2.0f;
+        ++exp_shared;
+    }
+    const auto m = [&](float c) { return std::min(static_cast<std::uint32_t>(std::floor(c / denom + 0.5f)), 511u); };
+    return m(r) | (m(g) << 9) | (m(b) << 18) | (static_cast<std::uint32_t>(exp_shared) << 27);
+}
+
+glm::vec3 unpack_rgb9e5(std::uint32_t v) {
+    const float scale = std::exp2(static_cast<float>(static_cast<int>(v >> 27) - 15 - 9));
+    return glm::vec3(static_cast<float>(v & 511u), static_cast<float>((v >> 9) & 511u),
+                     static_cast<float>((v >> 18) & 511u)) * scale;
+}
+
+bool write_bundle(const std::filesystem::path& folder, const LightmapBundle& b, const BakeInfo& info,
+                  std::string& error) {
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    const std::size_t texels = std::size_t{b.size} * b.size * b.layers;
+    if (b.size == 0 || b.layers == 0 || b.irradiance.size() != texels || b.direction.size() != texels) {
+        error = "the bake has no pages";
+        return false;
+    }
+    if (!write_ktx2(folder / "irradiance.ktx2", kVkRgb9e5, b.size, b.size, b.layers, b.irradiance.data(), 4, error) ||
+        !write_ktx2(folder / "direction.ktx2", kVkRgba8, b.size, b.size, b.layers, b.direction.data(), 4, error)) {
+        return false;
+    }
+    json::Value m = json::Value::object();
+    m["format_version"] = kBundleFormatVersion;
+    m["mode"] = mode_name(b.mode);
+    m["size"] = b.size;
+    m["layers"] = b.layers;
+    m["irradiance"] = "irradiance.ktx2";
+    m["direction"] = "direction.ktx2";
+    json::Value bake = json::Value::object();
+    bake["quality"] = info.quality;
+    bake["texels_per_unit"] = info.settings.texels_per_unit;
+    bake["samples"] = info.settings.samples;
+    bake["bounces"] = info.settings.bounces;
+    bake["max_size"] = info.settings.max_size;
+    m["bake"] = std::move(bake);
+    json::Value list = json::Value::array();
+    for (const InstanceRecord& r : b.instances) {
+        json::Value j = json::Value::object();
+        j["entity"] = r.entity;
+        j["model"] = r.model;
+        j["geometry_hash"] = std::format("{:016x}", r.geometry_hash);
+        j["layer"] = r.layer;
+        j["scale_offset"] = vec_json(&r.scale_offset.x, 4);
+        j["world"] = vec_json(&r.world[0][0], 16);
+        list.push_back(std::move(j));
+    }
+    m["instances"] = std::move(list);
+    if (b.probes.valid) {
+        if (!write_ktx2(folder / "probes.ktx2", kVkRgba16f, b.probes.width, b.probes.height, 1, b.probes.texels.data(), 8,
+                        error)) {
+            return false;
+        }
+        json::Value p = json::Value::object();
+        p["file"] = "probes.ktx2";
+        const glm::vec3 counts(b.probes.counts);
+        p["counts"] = vec_json(&counts.x, 3);
+        p["origin"] = vec_json(&b.probes.origin.x, 3);
+        p["spacing"] = vec_json(&b.probes.spacing.x, 3);
+        m["probes"] = std::move(p);
+    } else {
+        std::filesystem::remove(folder / "probes.ktx2", ec);
+    }
+    std::ofstream f(folder / "lightmap.json", std::ios::trunc);
+    f << m.dump(2) << "\n";
+    if (!f) {
+        error = std::format("cannot write {}", (folder / "lightmap.json").string());
+        return false;
+    }
+    return true;
+}
+
+bool read_bundle(const std::filesystem::path& folder, LightmapBundle& out, std::string& error) {
+    out = LightmapBundle{};
+    std::ifstream f(folder / "lightmap.json");
+    if (!f) {
+        error = "no lightmap.json (bake the lighting: engine <game> --bake-lighting)";
+        return false;
+    }
+    std::stringstream ss;
+    ss << f.rdbuf();
+    json::Value m = json::Value::parse(ss.str(), nullptr, false);
+    if (m.is_discarded() || !m.is_object()) {
+        error = "lightmap.json is not valid JSON";
+        return false;
+    }
+    if (m.value("format_version", 0u) != kBundleFormatVersion) {
+        error = "lightmap.json is from another engine version: bake the lighting again";
+        return false;
+    }
+    out.mode = m.value("mode", std::string("indirect")) == "full" ? Mode::Full : Mode::Indirect;
+    std::uint32_t w = 0, h = 0, layers = 0, w2 = 0, h2 = 0, layers2 = 0;
+    if (!read_ktx2(folder / m.value("irradiance", std::string("irradiance.ktx2")), kVkRgb9e5, w, h, layers,
+                   out.irradiance, error) ||
+        !read_ktx2(folder / m.value("direction", std::string("direction.ktx2")), kVkRgba8, w2, h2, layers2,
+                   out.direction, error)) {
+        return false;
+    }
+    if (w != h || w != w2 || h != h2 || layers != layers2) {
+        error = "the lightmap textures do not match";
+        return false;
+    }
+    out.size = w;
+    out.layers = layers;
+    if (const auto it = m.find("instances"); it != m.end() && it->is_array()) {
+        for (const json::Value& j : *it) {
+            InstanceRecord r;
+            r.entity = j.value("entity", std::string());
+            r.model = j.value("model", std::string());
+            r.geometry_hash = std::strtoull(j.value("geometry_hash", std::string("0")).c_str(), nullptr, 16);
+            r.layer = j.value("layer", 0u);
+            if (!j.contains("scale_offset") || !read_floats(j["scale_offset"], &r.scale_offset.x, 4) ||
+                !j.contains("world") || !read_floats(j["world"], &r.world[0][0], 16) || r.layer >= layers) {
+                error = std::format("instance '{}' in lightmap.json is incomplete", r.entity);
+                return false;
+            }
+            out.instances.push_back(std::move(r));
+        }
+    }
+    if (const auto it = m.find("probes"); it != m.end() && it->is_object()) {
+        BakedProbes& p = out.probes;
+        glm::vec3 counts(0.0f);
+        std::uint32_t layers_p = 0;
+        if (read_floats((*it)["counts"], &counts.x, 3) && read_floats((*it)["origin"], &p.origin.x, 3) &&
+            read_floats((*it)["spacing"], &p.spacing.x, 3) &&
+            read_ktx2(folder / it->value("file", std::string("probes.ktx2")), kVkRgba16f, p.width, p.height, layers_p,
+                      p.texels, error, 4)) {
+            p.counts = glm::uvec3(counts);
+            p.valid = layers_p == 1;
+        } else {
+            ENGINE_LOG_WARN("Lightmaps {}: the baked probes are not usable ({}); the volume updates as usual",
+                            folder.string(), error);
+            p = BakedProbes{};
+            error.clear();
+        }
+    }
+    return true;
+}
+
+}  // namespace engine::lightmap

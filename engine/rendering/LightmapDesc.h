@@ -1,0 +1,96 @@
+#pragma once
+
+// Baked lightmaps (Phase 10b; engine/rendering/README.md "Baked lightmaps"): what a scene asks for
+// (the `lightmaps` component) and what a bake produced (LightmapBundle, read from the game folder by
+// assets/LightmapFile.h). Plain data shared by the scene format, the session, the bake and the
+// renderer; no GPU types.
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include <glm/glm.hpp>
+
+namespace engine::lightmap {
+
+// What the lightmap holds (docs/scene-format.md "lightmaps").
+enum class Mode : std::uint8_t {
+    // Sky light and every light's bounces. The sun and the lamps stay real time (shadow maps,
+    // specular): the sun may move (its bounce stays as baked). The default.
+    Indirect,
+    // Also the direct light of the sun and the lamps on static surfaces, with soft ray-traced
+    // shadows (lamps get shadows they have no other way to cast). Static surfaces then take only
+    // the lights' specular from the real-time path; dynamic objects still get everything, but
+    // their shadows on static surfaces show only in the specular. For scenes whose lights never move.
+    Full,
+};
+
+enum class Quality : std::uint8_t { Low, Medium, High };
+
+// Settings a quality level gives (bake time vs noise and detail); scene keys override them.
+struct BakeSettings {
+    float texels_per_unit = 8.0f;  // lightmap texels per metre on a scale-1 model
+    std::uint32_t samples = 256;   // paths per texel
+    std::uint32_t bounces = 3;
+    std::uint32_t max_size = 2048; // atlas page size (texels)
+};
+inline BakeSettings bake_settings(Quality q) {
+    switch (q) {
+        case Quality::Low: return {5.0f, 64, 2, 1024};
+        case Quality::Medium: return {8.0f, 256, 3, 2048};
+        case Quality::High: return {14.0f, 1024, 4, 4096};
+    }
+    return {};
+}
+
+// The `lightmaps` scene component.
+struct LightmapSettings {
+    bool enabled = true;           // use the bake when the files exist
+    std::string path;              // folder in the game for the bake; empty = "baked/<scene file name>"
+    Mode mode = Mode::Indirect;
+    float intensity = 1.0f;        // multiplies the lightmap
+    bool directional = true;       // dominant light direction per texel (normal maps read)
+    bool bake_probes = true;       // the bake also stores the light probe volume: frozen at run time
+    // 0 = the bake quality's value (BakeSettings).
+    float texels_per_unit = 0.0f;
+    std::uint32_t samples = 0;
+    std::uint32_t bounces = 0;
+    friend bool operator==(const LightmapSettings&, const LightmapSettings&) = default;
+};
+
+inline const char* mode_name(Mode m) { return m == Mode::Full ? "full" : "indirect"; }
+
+// One lightmapped instance of a bake: a scene entity's whole model at the transform it was baked at.
+struct InstanceRecord {
+    std::string entity;              // scene entity id
+    std::string model;               // game-relative model path
+    std::uint64_t geometry_hash = 0; // the model it was baked for (ModelData::geometry_hash)
+    glm::mat4 world{1.0f};
+    std::uint32_t layer = 0;         // page (texture array layer)
+    glm::vec4 scale_offset{1.0f, 1.0f, 0.0f, 0.0f};  // lightmap UV = uv2 * xy + zw
+};
+
+// The probe volume's state after a bake (the DDGI atlas, RGBA16F), for the grid it was baked on.
+struct BakedProbes {
+    bool valid = false;
+    glm::uvec3 counts{0u};
+    glm::vec3 origin{0.0f};
+    glm::vec3 spacing{0.0f};
+    std::uint32_t width = 0, height = 0;
+    std::vector<std::uint16_t> texels;  // RGBA16F, width x height
+};
+
+// A loaded bake: pages of irradiance (RGB9E5, E / pi) and dominant direction (RGBA8: direction x
+// directionality, * 0.5 + 0.5), the instances and the probes.
+struct LightmapBundle {
+    Mode mode = Mode::Indirect;
+    std::uint32_t size = 0;    // page width and height (texels)
+    std::uint32_t layers = 0;  // pages
+    std::vector<std::uint32_t> irradiance;  // size * size * layers RGB9E5 texels
+    std::vector<std::uint32_t> direction;   // size * size * layers RGBA8 texels
+    std::vector<InstanceRecord> instances;
+    BakedProbes probes;
+    std::string folder;        // game-relative, for messages
+};
+
+}  // namespace engine::lightmap

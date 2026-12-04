@@ -270,6 +270,12 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
     StartupSettings startup;
     startup.show_debug_overlay = desc.show_debug_overlay;
     apply_environment_overrides(settings_, startup);
+    if (desc.bake_lighting) {
+        // A bake (--bake-lighting): every scene gets a ray tracing scene, and the probe volume
+        // converges four times faster in the frames before the bake.
+        bake_mode_ = true;
+        settings_.probe_budget_scale = 4.0f;
+    }
     show_debug_overlay_ = startup.show_debug_overlay;
 
     rhi::DeviceDesc dd;
