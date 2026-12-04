@@ -25,6 +25,7 @@
 #include "rendering/LightmapDesc.h"  // plain data (baked lightmaps)
 #include "rendering/ProbeDesc.h"  // plain data (light probes)
 #include "simulation/FluidDesc.h"
+#include "simulation/FractureDesc.h"
 #include "simulation/OceanDesc.h"
 #include "simulation/TerrainDesc.h"
 #include "simulation/VegetationDesc.h"
@@ -447,6 +448,14 @@ struct Lightmaps {
 // box. Captured when the scene starts and when a script asks (reflection_probe.update).
 struct ReflectionProbe {
     probes::ReflectionProbeDesc desc;
+};
+
+// Destructible (Phase 11; docs/scene-format.md "destructible"): the entity's mesh_renderer model
+// breaks into Voronoi pieces on a hard enough contact or a script call (e:fracture). `fractured`
+// is written by the session.
+struct Destructible {
+    fracture::DestructibleDesc desc;
+    bool fractured = false;
 };
 
 // Tag: destroyed at the end of the frame (Scene::destroy is deferred).
