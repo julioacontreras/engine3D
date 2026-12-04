@@ -2158,6 +2158,11 @@ box `changed_min/max`) recaptures the reflection probes whose box overlaps the r
 the irradiance volume relearn for one sweep (a baked, frozen volume keeps its bake). The session
 bumps it when a static destructible breaks.
 
+**Overlay.** The stats window shows `Destruction: N chunks drawn | M generated models (X MB)`
+while the renderer holds a generated model: chunk instances (mesh instances of generated
+models) this frame, and the generated models' vertex and index memory. Counted by the renderer
+itself; the session's chunk pool (alive but hidden pieces) is not visible from here.
+
 ### Measurements (2026-12-04)
 
 `ENGINE_CHUNK_BENCH=600 engine_tests "[fracture][gpu]"`: headless 2560x1440, TAA, sun shadows,

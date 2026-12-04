@@ -272,3 +272,37 @@ TEST_CASE("A broken generated model fails like a broken file", "[assets][fractur
     REQUIRE(am.model(h)->settled());
     REQUIRE(am.model(h)->version == 0);
 }
+
+TEST_CASE("Large generated chunks get levels of detail", "[assets][fracture]") {
+    // A bumpy 32 x 32 grid (2048 triangles): simplifiable, so finish_generated_model adds LODs.
+    GeneratedMesh m;
+    constexpr int n = 33;
+    for (int z = 0; z < n; ++z) {
+        for (int x = 0; x < n; ++x) {
+            MeshVertex v{};
+            const float fx = static_cast<float>(x) / (n - 1), fz = static_cast<float>(z) / (n - 1);
+            v.position = glm::vec3(fx, 0.02f * std::sin(fx * 6.0f) * std::cos(fz * 5.0f), fz);
+            v.normal = glm::vec3(0, 1, 0);
+            v.tangent = glm::vec4(1, 0, 0, 1);
+            v.uv = glm::vec2(fx, fz);
+            m.vertices.push_back(v);
+        }
+    }
+    GeneratedMeshPart part{0, {}};
+    for (int z = 0; z + 1 < n; ++z) {
+        for (int x = 0; x + 1 < n; ++x) {
+            const auto i = static_cast<std::uint32_t>(z * n + x);
+            for (std::uint32_t k : {i, i + n, i + 1, i + 1, i + n, i + n + 1}) part.indices.push_back(k);
+        }
+    }
+    m.parts.push_back(part);
+    std::vector<GeneratedMesh> meshes;
+    meshes.push_back(std::move(m));
+    ModelData out;
+    std::string error;
+    REQUIRE(build_generated_model(std::move(meshes), {ModelMaterial{}}, ModelHandle{}, out, error));
+    REQUIRE(finish_generated_model(out, true, nullptr, error));
+    REQUIRE(out.primitives[0].lod_count > 1);
+    REQUIRE(out.primitives[0].lods[1].index_count < out.primitives[0].lods[0].index_count);
+    REQUIRE(out.primitives[0].lods[1].error > 0.0f);
+}
