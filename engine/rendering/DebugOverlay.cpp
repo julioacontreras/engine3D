@@ -450,6 +450,18 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::Combo("Sphere color", &s.probe_sphere_mode, kSphereModes, IM_ARRAYSIZE(kSphereModes));
         ImGui::SliderFloat("Probe update budget", &s.probe_budget_scale, 0.0f, 4.0f, "x%.2f");
         ImGui::Checkbox("Recapture reflection probes continuously", &s.probe_recapture);
+        ImGui::SeparatorText("Baked lightmaps (Phase 10b)");
+        if (s.lightmap_pages > 0) {
+            ImGui::TextDisabled("%u page(s) of %u, %u of %u instances lightmapped, %s mode%s", s.lightmap_pages,
+                                s.lightmap_size, s.lightmap_instances, s.lightmap_records,
+                                s.lightmap_full ? "full" : "indirect", s.lightmap_probes_baked ? ", probes baked" : "");
+            ImGui::Checkbox("Lightmaps", &s.lightmaps);
+            ImGui::SameLine();
+            ImGui::Checkbox("Directional", &s.lightmap_directional);
+            ImGui::SliderFloat("Lightmap intensity", &s.lightmap_intensity, 0.0f, 4.0f, "%.2f");
+        } else {
+            ImGui::TextDisabled("no bake for this scene (engine <game> --bake-lighting)");
+        }
         ImGui::SeparatorText("Shadows");
         ImGui::Checkbox("Shadows", &s.shadows);
         ImGui::SameLine();
@@ -478,7 +490,8 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
                                        "Material AO", "Sun shadow", "SSAO",       "Combined AO",
                                        "Motion vectors", "Screen-space reflections", "Level of detail",
                                        "Contact shadows", "Probe irradiance", "Probe visibility",
-                                       "Specular environment", "Probe coverage"};
+                                       "Specular environment", "Probe coverage", "Lightmap only",
+                                       "Lightmap UV checker", "Lightmap texel density"};
         ImGui::Combo("View", &s.debug_view, kViews, IM_ARRAYSIZE(kViews));
         ImGui::Checkbox("Frustum culling", &s.frustum_culling);
         ImGui::SameLine();

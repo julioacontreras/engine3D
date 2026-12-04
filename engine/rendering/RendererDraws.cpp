@@ -206,10 +206,12 @@ void Renderer::build_draw_lists() {
     const float threshold = lod_threshold_pixels(settings_.lod_bias);
     const float hysteresis = std::clamp(settings_.lod_hysteresis, 0.0f, 0.9f);
 
+    lightmapped_instances_ = 0;
     for (std::uint32_t i = 0; i < instances_.size(); ++i) {
         const FrameInstance& fi = instances_[i];
         instance_data[i] = pack_instance(fi.world, fi.previous_world);
         instance_data[i].skin = fi.skin;
+        pack_lightmap(fi, instance_data[i]);
         const GpuModel& model = models_[fi.model];
         const bool whole = fi.mesh < 0;
         const MeshInfo* mesh = whole ? nullptr : &model.meshes[static_cast<std::size_t>(fi.mesh)];
@@ -423,6 +425,9 @@ void Renderer::record_batches(rhi::CommandList& cmd, std::uint32_t set, BatchPas
                 // Light probes (README "Light probes"): b5, t13 reflection cubes, t15 atlas.
                 cmd.set_texture(13, probes_.reflection_cubes());
                 cmd.set_texture(15, probe_irradiance_texture());
+                // Baked lightmaps (Phase 10b): t16 irradiance, t17 direction.
+                cmd.set_texture(16, lightmap_pages_.valid() ? lightmap_pages_.irradiance : dummy_lightmap_);
+                cmd.set_texture(17, lightmap_pages_.valid() ? lightmap_pages_.direction : dummy_lightmap_);
                 if (const UniformRing::Allocation& pl = probe_lighting(); pl) cmd.set_uniform_buffer(5, pl.buffer, pl.offset);
                 cmd.set_sampler(1, linear_clamp_);
                 cmd.set_sampler(2, shadow_sampler_);
@@ -431,6 +436,8 @@ void Renderer::record_batches(rhi::CommandList& cmd, std::uint32_t set, BatchPas
         }
         if (bi.model != bound_model) {
             cmd.set_vertex_buffer(0, model.vertex_buffer);
+            // Lightmap UVs (Phase 10b): read by vertex index in the forward pass.
+            if (pass == BatchPass::Forward) cmd.set_storage_buffer(11, model.uv2_buffer.valid() ? model.uv2_buffer : dummy_uv2_, 0);
             cmd.set_index_buffer(model.index_buffer, rhi::IndexType::Uint32);
             bound_model = bi.model;
             last_material = ~0u;

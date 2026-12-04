@@ -91,7 +91,12 @@ public:
 
     // Scene commit: the volume and reflection probes of the new scene, and the ray tracing
     // scene for its models (their bottom-level structures built during the upload).
-    void commit(const RenderLightProbes& probes, std::span<const RayTracedScene::ModelView> models);
+    // `baked` (Phase 10b, optional, alive while committed): a bake's volume state; when its grid is
+    // the volume's, the atlas starts from it and the volume is frozen (no probe rays: no cost).
+    // `trace_always`: commit the ray tracing scene even without probes (lightmap bakes).
+    void commit(const RenderLightProbes& probes, std::span<const RayTracedScene::ModelView> models,
+                const lightmap::BakedProbes* baked = nullptr, bool trace_always = false);
+    bool volume_frozen() const { return frozen_; }
     bool scene_has_probes() const { return volume_requested_ || !reflection_.empty(); }
     bool volume_requested() const { return volume_requested_; }
     bool supported() const { return supported_; }
@@ -176,6 +181,8 @@ private:
     bool volume_auto_ = false;
     bool volume_ready_ = false;      // atlas and ray buffer exist
     bool atlas_cleared_ = false;
+    const lightmap::BakedProbes* baked_ = nullptr;  // commit()'s
+    bool frozen_ = false;                            // the atlas is a bake's: no updates
     probes::LightProbeVolumeDesc desc_;
     glm::vec3 volume_center_{0.0f};
     probes::GridLayout grid_;

@@ -63,6 +63,7 @@
 #include "platform/FileWatcher.h"
 #include "rendering/RenderWorld.h"
 #include "runtime/SceneFluid.h"
+#include "runtime/SceneLightmaps.h"
 #include "runtime/SceneTerrain.h"
 #include "runtime/SceneVegetation.h"
 #include "scene/Scene.h"
@@ -185,6 +186,8 @@ public:
         glm::mat4 world{1.0f};
     };
     std::vector<LightmapInstance> lightmap_instances() const;
+    const SceneLightmaps& scene_lightmaps() const { return lightmaps_; }
+    lightmap::LightmapControl& lightmap_control() { return lightmap_control_; }
     const lightmap::LightmapSettings* lightmap_settings() const;
     std::string lightmap_folder() const;
     // The running scene's scattered vegetation; null when it has none.
@@ -274,6 +277,9 @@ private:
     // Light probes (Phase 10a): run-time control and the reflection probes in renderer order.
     probes::ProbeControl probe_control_;
     bool has_light_probes_ = false;
+    // Baked lightmaps (Phase 10b): the scene's bake and its run-time control (Lua lightmaps.*).
+    SceneLightmaps lightmaps_;
+    lightmap::LightmapControl lightmap_control_;
     // Exposure (Lua exposure.*): run-time control, the scene's automatic exposure setting, and
     // what the renderer measured (written through RenderWorld::exposure.feedback).
     exposure::ExposureControl exposure_control_;

@@ -397,6 +397,7 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
         return false;
     }
     probe_instances_.reserve(RayTracedScene::kMaxInstances);
+    if (!create_lightmap_defaults()) return false;
     if (!auto_exposure_.init(*device_, pipelines_)) {
         ENGINE_LOG_ERROR("Automatic exposure: initialization failed");
         return false;
@@ -475,6 +476,10 @@ void Renderer::shutdown() {
     fluid_.shutdown(*device_);
     probes_.shutdown();
     auto_exposure_.shutdown(*device_);
+    destroy_lightmap_pages(lightmap_pages_);
+    destroy_lightmap_pages(staged_lightmap_pages_);
+    if (dummy_lightmap_.valid()) device_->destroy(dummy_lightmap_);
+    if (dummy_uv2_.valid()) device_->destroy(dummy_uv2_);
     particles_.shutdown(*device_);
     occlusion_entry_ring_.shutdown(*device_);
     ibl_.destroy(*device_);
@@ -1172,6 +1177,16 @@ bool Renderer::create_next_model_resource(StagedModel& staged) {
             staged.failed = true;
             return false;
         }
+        // Lightmap UVs (Phase 10b): a storage buffer the forward pass reads by vertex index.
+        if (model.uv2.size() == model.vertices.size() && !model.uv2.empty()) {
+            rhi::BufferDesc ub;
+            ub.size = model.uv2.size() * sizeof(glm::vec2);
+            ub.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::CopyDst;
+            ub.debug_name = "Model lightmap UVs";
+            out.uv2_buffer = device_->create_buffer(ub);
+            if (out.uv2_buffer.valid()) uploads_.enqueue_buffer(staged.owner, out.uv2_buffer, model.uv2.data(), ub.size);
+        }
+        out.geometry_hash = model.geometry_hash;
         if (skinned) uploads_.enqueue_buffer(staged.owner, out.skin_buffer, model.skin_vertices.data(), sb.size);
         uploads_.enqueue_buffer(staged.owner, out.vertex_buffer, model.vertices.data(), vb.size);
         uploads_.enqueue_buffer(staged.owner, out.index_buffer, model.indices.data(), ib.size);
@@ -1247,6 +1262,7 @@ void Renderer::unload_model(GpuModel& model) {
     destroy(model.rt_blas);
     destroy(model.vertex_buffer);
     destroy(model.skin_buffer);
+    destroy(model.uv2_buffer);
     destroy(model.index_buffer);
     destroy(model.material_buffer);
     model = GpuModel{};
@@ -1321,6 +1337,8 @@ void Renderer::begin_scene_upload(const SceneRenderAssets& assets) {
         u.has_env = false;
     }
 
+    // Baked lightmaps (Phase 10b): the pages upload with the models.
+    begin_lightmap_upload(assets.lightmaps);
     // Terrain: new heights are generated (or copied) on the background queue in bands.
     terrain_.begin_upload(*device_, uploads_, assets.terrain, next_owner_++);
     // Vegetation (Phase 9c): the scattered instances; impostors are baked once the models exist.
@@ -1640,7 +1658,10 @@ void Renderer::commit_scene_upload() {
         warned_stale_skin_ = false;
     }
     terrain_.commit(*device_, assets.terrain);
-    commit_probes(assets.probes);
+    commit_lightmaps(assets.lightmaps);
+    commit_probes(assets.probes, lightmap_pages_.bundle && lightmap_settings_.bake_probes && lightmap_pages_.bundle->probes.valid
+                                     ? &lightmap_pages_.bundle->probes
+                                     : nullptr);
     {
         // Vegetation (Phase 9c): the layers' models are the committed models.
         std::vector<VegetationRenderer::ModelView> views(models_.size());
@@ -1747,6 +1768,7 @@ void Renderer::resolve_instances(const RenderWorld& world) {
         fi.model = slot;
         fi.casts_shadows = m.casts_shadows;
         fi.entity = m.entity;
+        fi.lightmap = m.lightmap;
         std::int32_t mesh = m.mesh_index;
         if (mesh < 0 && !m.mesh_name.empty()) {
             for (std::size_t k = 0; k < model.meshes.size(); ++k) {
@@ -1930,6 +1952,8 @@ void Renderer::calibrate_scene(const RenderWorld& world) {
 void Renderer::apply_world(const RenderWorld& world, const Input& input, float dt) {
     probe_control_ = world.probe_control;
     exposure_control_ = world.exposure;
+    lightmap_control_ = world.lightmaps;
+    settings_.lightmap_instances = lightmapped_instances_;  // last frame's (overlay)
     ocean_.set(world.ocean);
     fluid_.set(world.fluid);
     frame_dt_ = std::max(dt, 0.0f);

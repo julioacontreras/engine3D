@@ -24,6 +24,8 @@
 //   cube, t7 BRDF LUT, t8 cascaded shadow map (2D array, reverse-Z depth), t9 SSAO (half
 //   resolution, blurred), t10 SSAO linear view depth (same size, for the bilateral upsample),
 //   t12 contact shadows (screen-space sun visibility, contact_shadows.slang; white when off)
+//   t16 baked lightmap irradiance (2D array, RGB9E5, E / pi), t17 its dominant direction (RGBA8),
+//   storage slot 11 the model's lightmap UVs (float2 per vertex; README "Baked lightmaps"),
 //   s0 detail sampler (trilinear, 8x anisotropic, repeat: base color, normal),
 //   s1 linear clamp, s2 shadow comparison sampler (GreaterEqual),
 //   s3 data sampler (trilinear, repeat: metallic-roughness, occlusion, emissive; anisotropic
@@ -48,6 +50,10 @@ struct MaterialData
 [[vk::binding(19)]] Texture2D occlusionTexture : register(t3);
 [[vk::binding(20)]] Texture2D emissiveTexture : register(t4);
 [[vk::binding(32)]] SamplerState materialSampler : register(s0);
+// Baked lightmaps (Phase 10b): slots 16+ use Vulkan bindings 80+ (rhi/Types.h).
+[[vk::binding(80)]] Texture2DArray<float4> lightmapIrradiance : register(t16);
+[[vk::binding(81)]] Texture2DArray<float4> lightmapDirection : register(t17);
+[[vk::binding(75)]] StructuredBuffer<float2> lightmapUvs : register(t11, space1);
 
 struct VSInput
 {
@@ -71,6 +77,8 @@ struct VSOutput
     float4 currentClip   : TEXCOORD2;  // unjittered, for motion vectors
     float4 previousClip  : TEXCOORD3;
     nointerpolation uint lod : TEXCOORD4;  // level of detail (LOD debug view)
+    float2 lightmapUv    : TEXCOORD5;
+    nointerpolation uint4 lightmapInfo : TEXCOORD6;  // InstanceData::lightmapInfo (x 0 = none)
 };
 
 struct ForwardOutput
@@ -108,6 +116,10 @@ VSOutput vertexMain(VSInput input)
     output.normal = normalize(mul(instance.normalModel, float4(normal, 0.0)).xyz);
     output.tangent = float4(normalize(mul(instance.model, float4(tangent, 0.0)).xyz), input.tangent.w);
     output.uv = input.uv;
+    output.lightmapInfo = instance.lightmapInfo;
+    output.lightmapUv = 0.0;
+    if (instance.lightmapInfo.x != 0u)
+        output.lightmapUv = lightmapUvs[input.vertexId] * instance.lightmap.xy + instance.lightmap.zw;
     output.viewDepth = -mul(frame.view, world).z;
     // Motion vectors: this frame's position against the previous frame's transform (and
     // pose) seen by the previous camera.
@@ -165,9 +177,27 @@ float4 shade(VSOutput input, bool frontFacing, out ReflectionInputs refl)
     // Contact shadows: small occluders the shadow map is too coarse for (screen space).
     float contact = frame.ssrParams.y != 0.0 ? contactShadows.Load(int3(int2(input.position.xy), 0)) : 1.0;
     shadow *= contact;
-    float3 color = directLight(s, N, V, L, frame.sunColor.rgb * shadow);
+    // Baked lightmap (README "Baked lightmaps"): the static surface's diffuse indirect light (and in
+    // "full" mode the lights' diffuse direct light too, with ray-traced soft shadows).
+    bool lightmapped = input.lightmapInfo.x != 0u;
+    bool bakedDirect = lightmapped && (input.lightmapInfo.y & 1u) != 0u;
+    float3 baked = 0.0;
+    if (lightmapped)
+    {
+        float3 uvw = float3(input.lightmapUv, float(input.lightmapInfo.x - 1u));
+        baked = lightmapIrradiance.SampleLevel(linearClamp, uvw, 0).rgb * asfloat(input.lightmapInfo.z);
+        if ((input.lightmapInfo.y & 2u) != 0u)
+        {
+            // Dominant direction x directionality: brighter where the normal map faces the light,
+            // unchanged on the surface's own normal.
+            float3 v = lightmapDirection.SampleLevel(linearClamp, uvw, 0).xyz * 2.0 - 1.0;
+            baked *= max(1.0 + dot(N, v), 0.0) / max(1.0 + dot(geometricNormal, v), 0.05);
+        }
+    }
+    float directDiffuse = bakedDirect ? 0.0 : 1.0;
+    float3 color = directLight(s, N, V, L, frame.sunColor.rgb * shadow, directDiffuse);
 
-    color += punctualLights(s, N, V, input.worldPosition);
+    color += punctualLights(s, N, V, input.worldPosition, directDiffuse);
 
     // Image-based lighting (split sum). Occlusion applies to indirect light only. The
     // material's baked AO and SSAO mostly see the same small-scale occluders, so the
@@ -183,8 +213,11 @@ float4 shade(VSOutput input, bool frontFacing, out ReflectionInputs refl)
     // Light probes (README "Light probes"): the volume's irradiance and the local reflection
     // probes replace the sky's where they cover the point.
     IndirectLight env = indirectLight(input.worldPosition, N, V, R, roughness, irradiance, prefiltered,
-                                      input.position.xy, input.viewDepth);
+                                      input.position.xy, input.viewDepth, !lightmapped);
+    if (lightmapped) env.irradiance = baked;
     float specularAO = saturate(pow(NoV + ao, exp2(-16.0 * s.alpha - 1.0)) - 1.0 + ao);  // Lagarde 2014
+    // A bake's direct light is not ambient: SSAO and material AO darken only its indirect part
+    // (in "full" mode the lightmap holds both: AO applies to all of it, slightly too dark in the sun).
     float3 indirect = s.diffuseColor * env.irradiance * (1.0 - E) * diffuseAO +
                       env.specular * E * s.energyCompensation * specularAO;
     refl.normal = N;
@@ -209,6 +242,25 @@ float4 shade(VSOutput input, bool frontFacing, out ReflectionInputs refl)
     case 13: color = lerp(float3(0.05, 0.05, 0.2), env.visibility.xxx, env.probeWeight); break;  // probe visibility
     case 14: color = env.specular; break;  // specular environment (local reflection probes, then the sky)
     case 15: color = float3(env.localReflection, env.probeWeight, 0.0); break;  // coverage: red local probes, green volume
+    case 16: color = lightmapped ? baked : float3(0.4, 0.0, 0.4); break;  // lightmap only (magenta: not lightmapped)
+    case 17:  // lightmap UV checker: 4 x 4-texel squares
+    {
+        if (!lightmapped) { color = float3(0.4, 0.0, 0.4); break; }
+        float2 t = floor(input.lightmapUv * float(input.lightmapInfo.w) / 4.0);
+        color = (uint(t.x + t.y) & 1u) != 0u ? float3(0.8, 0.8, 0.8) : float3(0.15, 0.15, 0.15);
+        break;
+    }
+    case 18:  // lightmap texel density: red < 4, yellow ~ 6, green ~ 8-11, blue > 16 texels per metre
+    {
+        if (!lightmapped) { color = float3(0.4, 0.0, 0.4); break; }
+        float texels = length(ddx(input.lightmapUv)) * float(input.lightmapInfo.w);
+        float metres = max(length(ddx(input.worldPosition)), 1e-6);
+        float d = log2(max(texels / metres, 1e-3));
+        color = d < 2.0 ? float3(1.0, 0.1, 0.1)
+                        : d < 3.5 ? lerp(float3(1.0, 0.8, 0.1), float3(0.1, 0.9, 0.1), saturate(d - 2.5))
+                                  : lerp(float3(0.1, 0.9, 0.1), float3(0.1, 0.3, 1.0), saturate(d - 3.5));
+        break;
+    }
     default: break;
     }
     if (frame.debug.y != 0 && cascade < kCascadeCount) color *= kCascadeColors[cascade];

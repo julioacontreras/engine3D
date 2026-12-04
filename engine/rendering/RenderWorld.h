@@ -28,6 +28,7 @@
 
 #include "physics/DebugLines.h"  // plain data (no physics-library types)
 #include "rendering/ExposureDesc.h"    // plain data (automatic exposure)
+#include "rendering/LightmapDesc.h"    // plain data (baked lightmaps)
 #include "rendering/ParticleEffect.h"  // plain data (effect descriptions)
 #include "rendering/ProbeDesc.h"       // plain data (light probes)
 #include "simulation/CloudsDesc.h"      // plain data (cloud layer)
@@ -201,6 +202,17 @@ struct RenderLightProbes {
     std::vector<RenderReflectionProbe> reflection_probes;
 };
 
+// The scene's baked lightmaps (Phase 10b; README "Baked lightmaps"): the bake the session loaded
+// (assets/LightmapFile.h) for its `lightmaps` component. The renderer uploads the pages with the
+// scene and keeps them while `version` is unchanged; RenderMeshInstance::lightmap picks an instance's
+// record. Its baked probe volume replaces the volume's updates when the grid matches.
+struct RenderLightmaps {
+    bool enabled = false;
+    lightmap::LightmapSettings settings;
+    std::shared_ptr<const lightmap::LightmapBundle> bundle;
+    std::uint64_t version = 0;
+};
+
 struct SceneRenderAssets {
     std::vector<RenderModelAsset> models;  // each model once, however many entities use it
     RenderEnvironment environment;
@@ -218,6 +230,8 @@ struct SceneRenderAssets {
     bool weather = false;
     // Light probes (Phase 10a).
     RenderLightProbes probes;
+    // Baked lightmaps (Phase 10b).
+    RenderLightmaps lightmaps;
 };
 
 // The wind (Phase 9c) for this frame: the scene's wind field and where its gusts and swirls
@@ -264,6 +278,9 @@ struct RenderMeshInstance {
     // Static geometry (Phase 10a): no moving body, character or animator. Light probes and
     // reflection probes trace rays against these instances only.
     bool static_geometry = false;
+    // Baked lightmaps (Phase 10b): the instance's record in SceneRenderAssets::lightmaps (the session
+    // matched the entity, its model and its transform); -1 = not lightmapped.
+    std::int32_t lightmap = -1;
 };
 
 struct RenderCamera {
@@ -346,6 +363,8 @@ struct RenderWorld {
     // Exposure at run time: Lua's exposure.* (automatic exposure on or off, an offset), and
     // where the renderer reports what the automatic exposure measured.
     exposure::ExposureControl exposure;
+    // Baked lightmaps at run time (Lua lightmaps.*).
+    lightmap::LightmapControl lightmaps;
 
     void clear() {  // keeps capacity
         meshes.clear();
@@ -368,6 +387,7 @@ struct RenderWorld {
         fluid = {};
         probe_control = {};
         exposure = {};
+        lightmaps = {};
     }
 };
 

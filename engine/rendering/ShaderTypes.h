@@ -60,6 +60,11 @@ struct InstanceData {
     // buffer minus `y` (wraps: unsigned), y..z = the model's skinned vertex range [first, end),
     // w = 1 when the vertex shader reads skinned vertices; all 0 for an unskinned instance.
     glm::uvec4 skin{0u};
+    // Baked lightmaps (Phase 10b; README "Baked lightmaps"): lightmap UV = uv2 * xy + zw; info x page
+    // + 1 (0 = not lightmapped), y flags (1 full mode, 2 directional), z intensity (float bits),
+    // w page size in texels.
+    glm::vec4 lightmap{0.0f};
+    glm::uvec4 lightmap_info{0u};
 };
 
 // GPU skinning (gpu_cull.slang, skinVertices): one skinned instance of a dispatch.
@@ -266,7 +271,7 @@ static_assert(sizeof(AtmosphereData) % 16 == 0);
 static_assert(sizeof(FogData) % 16 == 0);
 static_assert(sizeof(CloudData) % 16 == 0);
 static_assert(sizeof(Light) == 64);
-static_assert(sizeof(InstanceData) == 208);
+static_assert(sizeof(InstanceData) == 240);
 static_assert(sizeof(SkinJob) == 16);
 static_assert(sizeof(SkinDispatch) == 16 + 16 * kSkinJobsPerDispatch);
 
