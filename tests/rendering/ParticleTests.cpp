@@ -5,6 +5,8 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+
 #include <cmath>
 
 #include "rendering/ParticleEffect.h"
@@ -219,4 +221,29 @@ TEST_CASE("Local-space follow: a zero-scale previous transform follows the trans
     const fx::LocalFollow f = fx::local_space_follow(before, after);
     CHECK(near(apply_rows(f.transform, glm::vec4(1.0f, 0.5f, 0.0f, 1.0f)), {1.0f, 2.5f, 0.0f}));
     CHECK(f.size_ratio == Approx(1.0f));
+}
+
+TEST_CASE("Fracture effects are one-shot dust and debris bursts", "[particles][fracture]") {
+    for (const char* name : {"fracture", "fracture_wood"}) {
+        const auto e = fx::builtin_effect(name);
+        REQUIRE(e.has_value());
+        CHECK(e->name == name);
+        REQUIRE(e->emitters.size() == 3);
+        CHECK(e->emitters[0].name == "dust");
+        CHECK(e->emitters[2].name == "grit");
+        const float t = fx::effect_total_duration(*e);
+        CHECK(std::isfinite(t));
+        CHECK(t <= 5.0f);  // a spawn removes itself after the dust settles
+        std::uint32_t particles = 0;
+        for (const fx::EmitterDesc& em : e->emitters) {
+            CHECK_FALSE(em.spawn.loop);
+            CHECK(em.render.lighting == fx::LightingMode::Lit);  // reads with the scene's light
+            CHECK(em.render.blend == fx::BlendMode::Alpha);      // dust and chips, not glows
+            particles += em.spawn.max_particles;
+        }
+        CHECK(particles <= 300u);  // cheap enough for several breaks at once
+    }
+    const auto names = fx::builtin_effect_names();
+    CHECK(std::find(names.begin(), names.end(), "fracture") != names.end());
+    CHECK(std::find(names.begin(), names.end(), "fracture_wood") != names.end());
 }

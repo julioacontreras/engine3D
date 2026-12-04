@@ -522,8 +522,149 @@ EffectDesc magic_impact() {
     return e;
 }
 
-constexpr std::array<std::string_view, 8> kNames = {"fire",       "smoke",     "rain",        "snow",
-                                                    "sparks",     "dust_motes", "magic_orb", "magic_impact"};
+// A breaking object (Phase 11): a lit dust cloud that billows out and settles, chips that fly,
+// fall and bounce off the scene, and fine grit. Colours and sizes for stone; the wood variant
+// below swaps the chips for splinters. One-shot, about 4 s. Effect scale = the object's size
+// (1 = about a metre across).
+struct FractureLook {
+    glm::vec3 dust{0.36f, 0.34f, 0.31f};
+    glm::vec3 chips{0.12f, 0.115f, 0.11f};
+    float dust_opacity = 0.55f;
+    std::uint32_t dust_count = 48;
+    std::uint32_t chip_count = 70;
+    bool splinters = false;
+};
+
+EffectDesc fracture_effect(const char* name, const FractureLook& look) {
+    EffectDesc e;
+    e.name = name;
+    {
+        EmitterDesc d;
+        d.name = "dust";
+        d.shape.type = EmitterShape::Sphere;
+        d.shape.radius = 0.45f;
+        d.shape.thickness = 1.0f;
+        d.spawn.rate = 0.0f;
+        d.spawn.loop = false;
+        d.spawn.duration = 0.2f;
+        d.spawn.bursts = {BurstDesc{0.0f, look.dust_count, 1, 1.0f}};
+        d.spawn.max_particles = look.dust_count + 8;
+        d.motion.lifetime_min = 2.6f;
+        d.motion.lifetime_max = 4.2f;
+        d.motion.speed_min = 0.6f;
+        d.motion.speed_max = 2.0f;
+        d.motion.drag = 1.8f;
+        d.motion.gravity = 0.015f;  // heavy dust sinks slowly once it stops billowing
+        d.motion.wind = 0.7f;
+        d.motion.turbulence = 0.5f;
+        d.motion.turbulence_frequency = 0.7f;
+        d.motion.turbulence_speed = 0.3f;
+        d.appearance.size_min = 0.55f;
+        d.appearance.size_max = 1.0f;
+        d.appearance.spin_min = -25.0f;
+        d.appearance.spin_max = 25.0f;
+        d.appearance.size = Curve::from({{0.0f, 0.5f}, {0.15f, 1.3f}, {1.0f, 2.8f}});
+        d.appearance.color = Gradient::constant(look.dust);
+        d.appearance.color_variation = 0.15f;
+        d.appearance.opacity =
+            Curve::from({{0.0f, 0.0f}, {0.04f, look.dust_opacity}, {0.35f, look.dust_opacity * 0.55f}, {1.0f, 0.0f}});
+        d.render.texture = BuiltinTexture::Smoke;
+        d.render.blend = BlendMode::Alpha;
+        d.render.lighting = LightingMode::Lit;
+        d.render.lit_wrap = 0.6f;
+        d.render.lit_translucency = 0.35f;
+        d.render.soft_fade = 0.5f;
+        d.render.draw_order = 1;  // over the chips
+        e.emitters.push_back(d);
+    }
+    {
+        EmitterDesc c;
+        c.name = look.splinters ? "splinters" : "chips";
+        c.shape.type = EmitterShape::Sphere;
+        c.shape.radius = 0.35f;
+        c.shape.thickness = 1.0f;
+        c.spawn.rate = 0.0f;
+        c.spawn.loop = false;
+        c.spawn.duration = 0.2f;
+        c.spawn.bursts = {BurstDesc{0.0f, look.chip_count, 1, 1.0f}};
+        c.spawn.max_particles = look.chip_count + 10;
+        c.motion.lifetime_min = 1.4f;
+        c.motion.lifetime_max = 2.4f;
+        c.motion.speed_min = 2.0f;
+        c.motion.speed_max = 5.0f;
+        c.motion.velocity = {0.0f, 1.5f, 0.0f};  // thrown up a little before they fall
+        c.motion.gravity = 1.0f;
+        c.motion.drag = 0.3f;
+        c.appearance.size_min = look.splinters ? 0.04f : 0.035f;
+        c.appearance.size_max = look.splinters ? 0.08f : 0.08f;
+        c.appearance.spin_min = -540.0f;
+        c.appearance.spin_max = 540.0f;
+        c.appearance.color = Gradient::constant(look.chips);
+        c.appearance.color_variation = 0.35f;
+        c.appearance.opacity = Curve::from({{0.0f, 1.0f}, {0.85f, 1.0f}, {1.0f, 0.0f}});
+        c.render.mode = look.splinters ? RenderMode::Stretched : RenderMode::Billboard;
+        c.render.stretch = 0.02f;
+        c.render.texture = look.splinters ? BuiltinTexture::RainStreak : BuiltinTexture::SoftCircle;
+        c.render.blend = BlendMode::Alpha;
+        c.render.lighting = LightingMode::Lit;
+        c.render.lit_wrap = 0.3f;
+        c.render.lit_translucency = 0.0f;
+        c.render.soft_fade = 0.0f;
+        c.render.sort = false;  // small and opaque-looking: order does not show
+        c.collision.mode = CollisionMode::Depth;
+        c.collision.bounce = 0.25f;
+        c.collision.friction = 0.6f;
+        e.emitters.push_back(c);
+    }
+    {
+        EmitterDesc g;
+        g.name = "grit";
+        g.shape.type = EmitterShape::Sphere;
+        g.shape.radius = 0.3f;
+        g.spawn.rate = 0.0f;
+        g.spawn.loop = false;
+        g.spawn.duration = 0.2f;
+        g.spawn.bursts = {BurstDesc{0.0f, 90, 1, 1.0f}};
+        g.spawn.max_particles = 100;
+        g.motion.lifetime_min = 0.5f;
+        g.motion.lifetime_max = 1.1f;
+        g.motion.speed_min = 3.0f;
+        g.motion.speed_max = 7.0f;
+        g.motion.gravity = 1.0f;
+        g.motion.drag = 1.0f;
+        g.appearance.size_min = 0.008f;
+        g.appearance.size_max = 0.016f;
+        g.appearance.color = Gradient::constant(look.chips * 1.2f);
+        g.appearance.color_variation = 0.3f;
+        g.appearance.opacity = Curve::from({{0.0f, 0.9f}, {1.0f, 0.0f}});
+        g.render.mode = RenderMode::Stretched;
+        g.render.stretch = 0.03f;
+        g.render.texture = BuiltinTexture::SoftCircle;
+        g.render.blend = BlendMode::Alpha;
+        g.render.lighting = LightingMode::Lit;
+        g.render.soft_fade = 0.0f;
+        g.render.sort = false;
+        e.emitters.push_back(g);
+    }
+    return e;
+}
+
+EffectDesc fracture() { return fracture_effect("fracture", FractureLook{}); }
+
+EffectDesc fracture_wood() {
+    FractureLook wood;
+    wood.dust = {0.34f, 0.29f, 0.22f};
+    wood.chips = {0.2f, 0.12f, 0.06f};
+    wood.dust_opacity = 0.45f;  // wood breaks with less dust
+    wood.dust_count = 26;
+    wood.chip_count = 60;
+    wood.splinters = true;
+    return fracture_effect("fracture_wood", wood);
+}
+
+constexpr std::array<std::string_view, 10> kNames = {"fire",       "smoke",     "rain",         "snow",
+                                                     "sparks",     "dust_motes", "magic_orb",   "magic_impact",
+                                                     "fracture",   "fracture_wood"};
 
 }  // namespace
 
@@ -538,6 +679,8 @@ std::optional<EffectDesc> builtin_effect(std::string_view name) {
     if (name == "dust_motes") return dust_motes();
     if (name == "magic_orb") return magic_orb();
     if (name == "magic_impact") return magic_impact();
+    if (name == "fracture") return fracture();
+    if (name == "fracture_wood") return fracture_wood();
     return std::nullopt;
 }
 
