@@ -57,6 +57,9 @@ struct TerrainHeightfield;
 namespace ocean {
 class OceanWaves;
 }
+namespace fracture {
+class DestructionControl;
+}
 namespace fluid {
 class FluidController;
 }
@@ -130,6 +133,9 @@ struct ScriptContext {
     // runs with a bake. Null control = unavailable.
     lightmap::LightmapControl* lightmap_control = nullptr;
     bool lightmaps_baked = false;
+    // destructible.* and e:fracture (Phase 11): the destruction system, owned by the session.
+    // Null = unavailable.
+    fracture::DestructionControl* destruction = nullptr;
     std::function<bool(const std::string& reference, std::string& error)> effect_available;
     // Instruction budget per callback (endless-loop protection); 0 = unlimited.
     std::uint64_t instruction_budget = 200'000'000;
