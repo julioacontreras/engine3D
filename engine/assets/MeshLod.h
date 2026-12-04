@@ -17,7 +17,7 @@
 //    meshoptimizer measures it) is kept for screen-space LOD selection.
 // 3. The primitive's vertices are reordered for vertex fetch locality across all its
 //    levels (meshopt_optimizeVertexFetchRemap) when every vertex of its range is used;
-//    ModelData::skin_vertices are reordered with them.
+//    ModelData::skin_vertices and ModelData::uv2 are reordered with them.
 //
 // ModelPrimitive::first_index / index_count keep describing LOD 0, so code that wants the
 // full-detail mesh (collision) is unaffected; the LODs are in ModelPrimitive::lods.

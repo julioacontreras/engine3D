@@ -89,6 +89,12 @@ void process_primitive(ModelData& model, ModelPrimitive& p, const LodOptions& op
                 meshopt_remapVertexBuffer(reordered_skin.data(), skin, vertex_count, sizeof(SkinVertex), remap.data());
                 std::copy(reordered_skin.begin(), reordered_skin.end(), skin);
             }
+            if (!model.uv2.empty()) {  // lightmap UVs (Phase 10b) follow their vertices
+                glm::vec2* uv2 = model.uv2.data() + vmin;
+                std::vector<glm::vec2> reordered_uv2(vertex_count);
+                meshopt_remapVertexBuffer(reordered_uv2.data(), uv2, vertex_count, sizeof(glm::vec2), remap.data());
+                std::copy(reordered_uv2.begin(), reordered_uv2.end(), uv2);
+            }
             for (std::uint32_t l = 0; l < out.count; ++l) {
                 meshopt_remapIndexBuffer(levels[l].data(), levels[l].data(), levels[l].size(), remap.data());
             }
