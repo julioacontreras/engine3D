@@ -195,6 +195,7 @@ private:
     std::uint64_t updates_done_ = 0;         // probe updates since the volume started (sweeps = / count)
     std::uint64_t relearn_until_ = 0;        // updates_done_ below this: no hysteresis
     std::uint32_t relight_serial_ = 0;
+    std::uint32_t changed_serial_ = 0;  // ProbeControl::changed_serial last seen
     std::uint32_t rng_ = 0x9E3779B9u;
 
     // Reflection probes.

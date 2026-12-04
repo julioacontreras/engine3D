@@ -479,8 +479,14 @@ void ProbeLighting::prepare(const FrameInputs& in) {
         stats_.spacing = min_spacing;
     }
 
+    // Static geometry changed in a region (ProbeControl::changed_serial).
+    const bool region_changed = control.changed_serial != changed_serial_;
+    changed_serial_ = control.changed_serial;
+    const auto overlaps = [&](const glm::vec3& lo, const glm::vec3& hi) {
+        return glm::all(glm::lessThanEqual(control.changed_min, hi)) && glm::all(glm::lessThanEqual(lo, control.changed_max));
+    };
     if (volume_on && scene_.active() && !frozen_) {
-        if (control.relight_serial != relight_serial_) {
+        if (control.relight_serial != relight_serial_ || (region_changed && overlaps(grid_.origin, grid_.extent_max()))) {
             relight_serial_ = control.relight_serial;
             relearn_until_ = updates_done_ + count;
         }
@@ -524,6 +530,9 @@ void ProbeLighting::prepare(const FrameInputs& in) {
         for (ReflectionState& r : reflection_) {
             const std::uint32_t s = control.probe_capture_serial[std::min(r.source, probes::kMaxReflectionProbes - 1)];
             if (all || s != r.serial || in.settings.recapture) r.pending = true;
+            if (region_changed && overlaps(r.position - 0.5f * r.desc.size, r.position + 0.5f * r.desc.size)) {
+                r.pending = true;
+            }
             r.serial = s;
             any_captured = any_captured || r.captured;
         }
