@@ -9,6 +9,7 @@
 #include "assets/EffectFile.h"
 #include "rendering/ParticleLibrary.h"
 #include "assets/EnvironmentImage.h"
+#include "assets/GeneratedModel.h"
 #include "assets/GltfLoader.h"
 #include "assets/LightmapUv.h"
 #include "core/JobSystem.h"
@@ -29,7 +30,19 @@ std::size_t model_bytes(const ModelData& m) {
 // Runs on a worker thread. Touches only `task`.
 void run_load(AssetKind kind, AssetLoadTask& task) {
     task.start_ns = Clock::now_ns();
-    if (kind == AssetKind::Model) {
+    if (kind == AssetKind::Model && task.generated) {
+        ENGINE_PROFILE_SCOPE("Finish generated model");
+        std::function<void(std::uint32_t, const std::function<void(std::uint32_t)>&)> parallel_for;
+        if (JobSystem* js = task.jobs; js != nullptr && js->running()) {
+            parallel_for = [js](std::uint32_t count, const std::function<void(std::uint32_t)>& body) {
+                js->parallel_for(count, body, JobPriority::Background);
+            };
+        }
+        task.ok = finish_generated_model(*task.generated, true, parallel_for, task.error);
+        if (task.ok) task.model = std::move(task.generated);
+        task.generated.reset();
+        task.steps_done.store(1, std::memory_order_relaxed);
+    } else if (kind == AssetKind::Model) {
         ENGINE_PROFILE_SCOPE("Load model");
         GltfLoadOptions options;
         options.transcode_target = task.transcode_target;
@@ -86,6 +99,12 @@ float AssetLoadTask::progress() const {
     const std::uint32_t d = steps_done.load(std::memory_order_relaxed);
     return std::min(1.0f, static_cast<float>(d) / static_cast<float>(total));
 }
+
+namespace {
+// Versions of generated models: unique in the process, so the renderer's (path, version)
+// identity never matches an earlier generated model of the same name.
+std::atomic<std::uint64_t> g_generated_version{0};
+}  // namespace
 
 std::string normalize_game_path(std::string_view relative) {
     return std::filesystem::path(relative).lexically_normal().generic_string();
@@ -149,6 +168,7 @@ std::uint32_t AssetManager::new_slot() {
 
 void AssetManager::start_load(std::uint32_t index) {
     AssetSlot& s = slots_[index];
+    if (s.generated) return;  // no file to load again (add_generated_model started its only task)
     if (s.task) {
         s.reload_after_task = true;
         return;
@@ -178,12 +198,12 @@ void AssetManager::finish_load(std::uint32_t index) {
     s.last_load_ms = ms;
     if (!task->warning.empty()) ENGINE_LOG_WARN("{}", task->warning);
     if (!task->soft_errors.empty()) ENGINE_LOG_ERROR("{}", task->soft_errors);
-    const bool cancelled = !task->ok && task->cancel.load(std::memory_order_relaxed);
+    const bool cancelled = !task->ok && !s.generated && task->cancel.load(std::memory_order_relaxed);
     if (s.references == 0) {
         // Nobody wants it any more (cancelled or not): free the slot.
         retire_cpu_data(s);
         retire(std::move(task->model), std::move(task->environment));
-        s = AssetSlot{};
+        free_slot(s);
         return;
     }
     if (cancelled) {
@@ -191,13 +211,21 @@ void AssetManager::finish_load(std::uint32_t index) {
         return;
     }
     if (task->ok) {
-        ++s.version;
+        s.version = s.generated ? g_generated_version.fetch_add(1, std::memory_order_relaxed) + 1 : s.version + 1;
         s.failed = false;
         s.error.clear();
         if (s.kind == AssetKind::Model) {
-            ENGINE_LOG_INFO("Asset {} loaded in {:.1f} ms on the job system ({:.1f} MB decoded){}", s.path, ms,
-                            static_cast<double>(model_bytes(*task->model)) / (1024.0 * 1024.0),
-                            s.version > 1 ? std::format(", version {}", s.version) : std::string());
+            if (s.generated) {
+                std::size_t triangles = 0;
+                for (const ModelPrimitive& p : task->model->primitives) triangles += p.index_count / 3;
+                ENGINE_LOG_INFO("Model {} finished in {:.1f} ms on the job system: {} meshes, {} triangles ({:.1f} MB)",
+                                s.path, ms, task->model->meshes.size(), triangles,
+                                static_cast<double>(model_bytes(*task->model)) / (1024.0 * 1024.0));
+            } else {
+                ENGINE_LOG_INFO("Asset {} loaded in {:.1f} ms on the job system ({:.1f} MB decoded){}", s.path, ms,
+                                static_cast<double>(model_bytes(*task->model)) / (1024.0 * 1024.0),
+                                s.version > 1 ? std::format(", version {}", s.version) : std::string());
+            }
             retire(std::move(s.model), nullptr);  // a previous version not uploaded yet
             s.model = std::move(task->model);
             s.animation = s.model->animation;
@@ -249,6 +277,76 @@ ModelHandle AssetManager::acquire_model(std::string_view relative, std::string& 
     s.references = 1;
     start_load(i);
     return ModelHandle{i};
+}
+
+std::string AssetManager::generated_model_key(std::string_view name) { return "generated:" + std::string(name); }
+
+ModelHandle AssetManager::add_generated_model(std::string_view name, ModelData&& data, std::string& error) {
+    if (name.empty()) {
+        error = "a generated model needs a name";
+        return {};
+    }
+    const std::string key = generated_model_key(name);
+    if (find_slot(AssetKind::Model, key, 0.0f) != ~0u) {
+        error = std::format("a model \"{}\" is already registered (share it: find_generated_model + add_reference)", key);
+        return {};
+    }
+    ModelHandle texture_model;
+    if (data.texture_model.valid()) {
+        const AssetSlot* src = model(data.texture_model);
+        // A generated texture model shares its own source's textures: point at the owner.
+        if (src != nullptr && src->generated) src = model(src->texture_model);
+        if (src == nullptr || src->version == 0 || src->failed) {
+            error = std::format("generated model \"{}\": its texture model is not a loaded model", name);
+            return {};
+        }
+        texture_model = ModelHandle{static_cast<std::uint32_t>(src - slots_.data())};
+        data.texture_model = texture_model;
+        data.texture_model_path = src->absolute;
+        data.texture_model_version = src->version;
+    } else {
+        data.texture_model_path.clear();
+        data.texture_model_version = 0;
+    }
+    const std::uint32_t i = new_slot();
+    if (texture_model.valid()) ++slots_[texture_model.index].references;
+    AssetSlot& s = slots_[i];
+    s = AssetSlot{};
+    s.kind = AssetKind::Model;
+    s.path = key;
+    s.absolute = key;  // the renderer's identity (with the version); no file
+    s.references = 1;
+    s.generated = true;
+    s.texture_model = texture_model;
+    auto task = std::make_shared<AssetLoadTask>();
+    task->key = key;
+    task->jobs = jobs_;
+    task->generated = std::make_shared<ModelData>(std::move(data));
+    s.task = task;
+    if (jobs_ != nullptr) {
+        jobs_->submit([task] { run_load(AssetKind::Model, *task); }, JobPriority::Background);
+    } else {
+        run_load(AssetKind::Model, *task);
+        finish_load(i);
+    }
+    return ModelHandle{i};
+}
+
+ModelHandle AssetManager::find_generated_model(std::string_view name) const {
+    const std::uint32_t i = find_slot(AssetKind::Model, generated_model_key(name), 0.0f);
+    return i == ~0u ? ModelHandle{} : ModelHandle{i};
+}
+
+std::size_t AssetManager::generated_model_count() const {
+    std::size_t n = 0;
+    for (const AssetSlot& s : slots_) n += s.generated && s.references > 0 ? 1 : 0;
+    return n;
+}
+
+void AssetManager::free_slot(AssetSlot& s) {
+    const ModelHandle texture_model = s.generated ? s.texture_model : ModelHandle{};
+    s = AssetSlot{};
+    release_model(texture_model);  // its slot is freed by a later collect_unused()
 }
 
 void AssetManager::add_reference(ModelHandle h) {
@@ -437,7 +535,7 @@ bool AssetManager::reload(std::string_view relative) {
     const std::string key = normalize_game_path(relative);
     bool any = false;
     for (std::uint32_t i = 0; i < slots_.size(); ++i) {
-        if (slots_[i].path == key && !key.empty() && slots_[i].references > 0) {
+        if (slots_[i].path == key && !key.empty() && slots_[i].references > 0 && !slots_[i].generated) {
             start_load(i);
             any = true;
         }
@@ -447,7 +545,7 @@ bool AssetManager::reload(std::string_view relative) {
 
 void AssetManager::find_in_folder(std::string_view folder, std::vector<std::string>& out) const {
     for (const AssetSlot& s : slots_) {
-        if (s.path.empty() || s.references == 0) continue;
+        if (s.path.empty() || s.references == 0 || s.generated) continue;
         const std::string parent = std::filesystem::path(s.path).parent_path().generic_string();
         if (parent == folder) out.push_back(s.path);
     }
@@ -547,13 +645,19 @@ std::size_t AssetManager::cpu_bytes() const {
 }
 
 void AssetManager::collect_unused() {
-    for (AssetSlot& s : slots_) {
-        if (s.references > 0) continue;
-        if (s.task) {
-            s.task->cancel.store(true, std::memory_order_relaxed);  // slot freed when it stops (update)
-        } else {
-            retire_cpu_data(s);
-            s = AssetSlot{};
+    // Freeing a generated model releases its texture model, which may then be unused too.
+    bool again = true;
+    while (again) {
+        again = false;
+        for (AssetSlot& s : slots_) {
+            if (s.references > 0 || is_free(s)) continue;
+            if (s.task) {
+                s.task->cancel.store(true, std::memory_order_relaxed);  // slot freed when it stops (update)
+            } else {
+                again = again || (s.generated && s.texture_model.valid());
+                retire_cpu_data(s);
+                free_slot(s);
+            }
         }
     }
 }

@@ -265,6 +265,12 @@ private:
         std::string label;
         rhi::BufferHandle vertex_buffer, index_buffer, material_buffer;
         std::vector<rhi::TextureHandle> textures;
+        // Shared ownership of `textures` (README "Generated models"): a generated model that
+        // uses another model's textures (ModelData::texture_model) copies its handles and its
+        // lease; whichever model unloads last destroys them.
+        std::shared_ptr<const int> texture_lease;
+        std::filesystem::path texture_model_path;  // the model whose textures it shares (generated models)
+        std::uint64_t texture_model_version = 0;   // 0 = owns its textures
         std::vector<GpuMaterial> materials;
         std::vector<DrawItem> items;                // sorted by PassKind, then material
         std::vector<std::uint32_t> mesh_items;      // item indices grouped by mesh (MeshInfo)
