@@ -2484,7 +2484,7 @@ Everything the scene runtime fills is plain data in `ParticleEffect.h` and `Rend
   Curves: `fx::Curve::from({{t, v}, ...})` (<= 8 keys), `fx::Gradient::from({{t, {r,g,b}}, ...})`.
   Built-in flipbook textures (Smoke, Fire) always use their own 4 x 4 layout.
 - `fx::builtin_effect(name)` / `fx::builtin_effect_names()`: fire, smoke, rain, snow, sparks,
-  dust_motes, magic_orb, magic_impact. A JSON file can start from one of these.
+  dust_motes, magic_orb, magic_impact, fracture, fracture_wood (Phase 11). A JSON file can start from one of these.
 - Registration: `SceneRenderAssets::effects` (`RenderEffectAsset {id, name, version,
   shared_ptr<const fx::EffectDesc> desc}`), uploaded with the scene (commit_scene_upload
   writes the descriptions into a persistent table; unchanged (id, name, version, desc)
