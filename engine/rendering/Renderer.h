@@ -279,6 +279,7 @@ private:
         std::shared_ptr<const int> texture_lease;
         std::filesystem::path texture_model_path;  // the model whose textures it shares (generated models)
         std::uint64_t texture_model_version = 0;   // 0 = owns its textures
+        bool generated = false;  // AssetManager::add_generated_model ("generated:<name>"): fracture chunks
         std::vector<GpuMaterial> materials;
         std::vector<DrawItem> items;                // sorted by PassKind, then material
         std::vector<std::uint32_t> mesh_items;      // item indices grouped by mesh (MeshInfo)

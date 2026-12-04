@@ -72,6 +72,10 @@ struct OverlayInfo {
     // Particles (Phase 6c): GPU counts are 2-3 frames old.
     std::uint32_t particles_alive = 0, particle_pool = 0, particle_instances = 0, particle_emitters = 0;
     std::uint32_t particle_dropped = 0, particle_effects = 0;
+    // Destruction (Phase 11): instances of chunk meshes of generated models this frame, and the
+    // generated models the renderer holds (their vertex + index MB).
+    std::uint32_t chunk_instances = 0, generated_models = 0;
+    double generated_mb = 0.0;
     // GPU time per pass group, moving average over ~0.5 s (ms, < 0 = not measured).
     static constexpr std::size_t kMaxPassGroups = 32;
     std::array<const char*, kMaxPassGroups> pass_names{};

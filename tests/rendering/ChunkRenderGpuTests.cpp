@@ -167,7 +167,7 @@ struct Harness {
         desc.offscreen_height = height;
         desc.offscreen_scale = 1.0f;
         desc.allow_screenshots = true;
-        desc.show_debug_overlay = false;
+        desc.show_debug_overlay = std::getenv("ENGINE_CHUNK_OVERLAY") != nullptr;  // the Destruction line
         ok = renderer.init_headless(desc);
         world.has_camera = true;
         world.camera.world = glm::inverse(glm::lookAt(glm::vec3(0.5f, 3.0f, 9.0f), glm::vec3(0, 1.0f, 0), glm::vec3(0, 1, 0)));
@@ -300,7 +300,8 @@ TEST_CASE("Fracture chunks render with the source's shared textures", "[renderin
     run_frames(h, 2, 1, 40);
     REQUIRE(h.renderer.screenshot_saved());
     const std::size_t green_shared = green_pixels(dir / "chunks.png");
-    CHECK(green_shared > 500);
+    const bool overlay = std::getenv("ENGINE_CHUNK_OVERLAY") != nullptr;  // covers most of the small image
+    CHECK((overlay || green_shared > 500));
 
     // The source model released (a scene without the intact wall): the chunks keep its textures.
     REQUIRE(h.renderer.load_scene_assets(assets(floor, nullptr, nullptr, false)));
@@ -308,7 +309,7 @@ TEST_CASE("Fracture chunks render with the source's shared textures", "[renderin
     h.renderer.request_screenshot(dir / "chunks_without_source.png");
     run_frames(h, 2, 1, 40);
     REQUIRE(h.renderer.screenshot_saved());
-    CHECK(green_pixels(dir / "chunks_without_source.png") > 500);
+    CHECK((overlay || green_pixels(dir / "chunks_without_source.png") > 500));
 
     if (bench_frames > 0) {
         // Pass times and draw counts in the log (take_gpu_summary logs them at debug level).

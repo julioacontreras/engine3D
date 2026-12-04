@@ -300,6 +300,10 @@ void DebugOverlay::build_stats_window(const FrameHistory& history, const Overlay
             ImGui::Text("Particles %u / %u | %u effects, %u emitters | %u dropped", info.particles_alive,
                         info.particle_pool, info.particle_instances, info.particle_emitters, info.particle_dropped);
         }
+        if (info.generated_models > 0) {
+            ImGui::Text("Destruction: %u chunks drawn | %u generated models (%.1f MB)", info.chunk_instances,
+                        info.generated_models, info.generated_mb);
+        }
         if (info.model[0] != '\0') ImGui::Text("%s", info.model);
         if (info.environment[0] != '\0') ImGui::Text("Environment: %s", info.environment);
         ImGui::Text("GPU memory %.0f MB (material textures %.0f MB, %s)", info.gpu_memory_mb,

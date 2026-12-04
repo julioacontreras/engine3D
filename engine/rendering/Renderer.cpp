@@ -987,6 +987,7 @@ bool Renderer::prepare_model_tables(const RenderModelAsset& asset, StagedModel& 
     out.label = asset.path.filename().string();
     out.textures.assign(model.textures.size(), {});  // created by create_next_model_resource
     out.texture_model_version = model.texture_model_version;
+    out.generated = asset.path.native().starts_with("generated:");
     out.texture_model_path = model.texture_model_path;
     if (out.texture_model_version == 0) out.texture_lease = std::make_shared<const int>(0);
 
@@ -1327,6 +1328,15 @@ void Renderer::update_model_labels() {
     overlay_info_.environment = environment_label_.c_str();
     overlay_info_.texture_format = texture_label_.c_str();
     overlay_info_.texture_memory_mb = static_cast<double>(texture_bytes_) / (1024.0 * 1024.0);
+    overlay_info_.generated_models = 0;
+    overlay_info_.generated_mb = 0.0;
+    for (const GpuModel& m : models_) {
+        if (!m.generated) continue;
+        ++overlay_info_.generated_models;
+        overlay_info_.generated_mb +=
+            static_cast<double>(std::size_t{m.vertex_count} * sizeof(MeshVertex) + std::size_t{m.index_count} * 4) /
+            (1024.0 * 1024.0);
+    }
 }
 
 // ---- Asynchronous scene upload ---------------------------------------------------------------
@@ -1782,6 +1792,7 @@ template void Renderer::push_logged<Renderer::SkinWork>(std::vector<Renderer::Sk
 
 void Renderer::resolve_instances(const RenderWorld& world) {
     instances_.clear();
+    overlay_info_.chunk_instances = 0;
     skin_jobs_.clear();
     skinned_vertices_used_ = 0;
     // Skinning palettes, parallel to world.meshes (README "Skinning"); ignored if malformed.
@@ -1839,6 +1850,7 @@ void Renderer::resolve_instances(const RenderWorld& world) {
             static_bounds = &mi.static_bounds;
         }
         fi.mesh = mesh;
+        if (model.generated && mesh >= 0) ++overlay_info_.chunk_instances;
         fi.static_geometry = m.static_geometry;
         fi.world = m.world * unbake;
         fi.previous_world = m.previous_world * unbake;
