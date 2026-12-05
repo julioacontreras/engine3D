@@ -26,7 +26,7 @@ local function detonate(self, center)
       local p = e:world_position()
       local out = p - center
       out.y = math.max(out.y, 0.3)
-      if e:fracture(p, out:normalized() * 250) then count = count + 1 end
+      if e:fracture(p, out:normalized() * 90) then count = count + 1 end
     end
   end
   return count
@@ -53,7 +53,7 @@ function on_start(self)
 end
 
 local DEMO = {
-  { 1.0, function(self) fire(self) end },
+  { 1.0, function(self) self.yaw, self.pitch = 20, 1; fire(self) end },
   { 2.0, function(self) detonate(self, vec3(0, 0, 12)) end },
   { 6.0, function(self) restore(self) end },
 }

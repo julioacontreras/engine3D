@@ -87,6 +87,7 @@
         "chunks": 40,
         "seed": 3,
         "strength": 120,
+        "debris_mass": 600,
         "debris_lifetime": 12,
         "interior_material": "bricks"
       }
@@ -127,6 +128,7 @@
         "chunks": 40,
         "seed": 5,
         "strength": 120,
+        "debris_mass": 600,
         "debris_lifetime": 12,
         "interior_material": "bricks"
       }
@@ -162,6 +164,7 @@
         "chunks": 64,
         "seed": 9,
         "strength": 0,
+        "debris_mass": 600,
         "debris_lifetime": 12,
         "interior_material": "bricks"
       }
@@ -197,6 +200,7 @@
         "chunks": 24,
         "seed": 11,
         "strength": 80,
+        "debris_mass": 250,
         "debris_lifetime": 12,
         "interior_material": "stone"
       }
@@ -232,6 +236,7 @@
         "chunks": 24,
         "seed": 13,
         "strength": 80,
+        "debris_mass": 250,
         "debris_lifetime": 12,
         "interior_material": "stone"
       }
@@ -267,6 +272,7 @@
         "chunks": 24,
         "seed": 17,
         "strength": 80,
+        "debris_mass": 250,
         "debris_lifetime": 12,
         "interior_material": "stone"
       }
@@ -302,6 +308,7 @@
         "chunks": 24,
         "seed": 19,
         "strength": 80,
+        "debris_mass": 250,
         "debris_lifetime": 12,
         "interior_material": "stone"
       }
