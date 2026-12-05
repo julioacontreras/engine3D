@@ -4,8 +4,9 @@ An open-source 3D game engine in C++20. Metal is the first rendering backend (ma
 for Windows and Linux. Games are folders of JSON scenes and Lua scripts that the engine opens:
 `engine my-game/`. The full specification is in [docs/plan.md](docs/plan.md).
 
-Status: Phase 1 (core foundation) is done: window, input (keyboard, mouse, gamepads), events,
-time management and the main loop. Phase 2 (RHI and Metal renderer) is next.
+Status: Phases 1 to 10 are done (core, Metal renderer, ECS and scenes, Lua scripting, physics,
+effects, animation, terrain, ocean, vegetation, fluid, light probes and baked lightmaps);
+Phase 11 (destruction) is in progress. The per-phase status is in [docs/plan.md](docs/plan.md).
 
 ## Build on macOS
 
@@ -58,6 +59,19 @@ Without a renderer, the main loop is paced to the display refresh rate by a prec
 logs average, best and worst frame time once per second, plus a summary at exit. Exit codes:
 0 success, 1 startup failure (for example a missing game folder), 2 bad command line.
 
+## Development overrides
+
+Environment variables for measuring and debugging; none is needed to play a game. The
+rendering ones are listed in [engine/rendering/README.md](engine/rendering/README.md).
+
+- `ENGINE_HEADLESS_HZ=60`: with `--headless`, paces the frames like a display of that refresh rate
+  (the GPU idles between frames, as in a window), to measure GPU time at that cadence. Without
+  it headless frames run as fast as the GPU allows. Game time is unaffected (still `--fixed-dt` per frame).
+- `ENGINE_DEBUG_OVERLAY=0|1`: overrides `render.show_debug_overlay` of `game.json`.
+- `ENGINE_PHYSICS_VIEW=1`: starts with the physics debug view on.
+- `ENGINE_AA`, `ENGINE_RENDER_SCALE`, `ENGINE_VSYNC`, `ENGINE_DEBUG_VIEW`, ...: override the render settings
+  (see the rendering README).
+
 ## Layout
 
     engine/core       application loop, time, events, logging, command line, game.json reading
@@ -66,6 +80,9 @@ logs average, best and worst frame time once per second, plus a summary at exit.
     engine/scene      Scene (registry, ids, hierarchy), scene JSON loading and saving
     engine/assets     asset registry and handles (models shared between entities)
     engine/scripting  Lua 5.4 host and bindings (sol2), sandboxed, one state per scene
+    engine/physics    Jolt Physics behind PhysicsWorld, scene physics, collision meshes
+    engine/animation  skins, clips, blending, state machines
+    engine/simulation CPU-side simulation: terrain, ocean, wind, clouds, fluid, fracture
     engine/runtime    GameSession: current scene, scripts, scene switching, hot reload, RenderWorld
     engine/rendering  RHI, Metal backend, renderer; RenderWorld.h is the scene-to-renderer interface
     engine/main.cpp   the `engine` executable

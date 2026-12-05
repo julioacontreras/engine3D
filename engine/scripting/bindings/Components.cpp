@@ -7,7 +7,8 @@
 //   e:has_mesh_renderer()  e:has_camera()  e:has_light()  e:has_script()  e:has_environment()
 //   e:has_component(name)  name: "mesh_renderer", "camera", "light", "script", "environment",
 //                          "rigid_body", "collider", "character" (physics: see Physics.cpp),
-//                          "particles" (see Effects.cpp), "animator" (see Animation.cpp)
+//                          "particles" (see Effects.cpp), "animator" (see Animation.cpp),
+//                          "destructible" (see Destruction.cpp)
 // mesh_renderer:
 //   e:visible() -> bool          e:set_visible(bool)            drawn or hidden (the model stays loaded)
 //   e:casts_shadows() -> bool    e:set_casts_shadows(bool)
@@ -81,10 +82,11 @@ void bind_components(ScriptHost::Impl& host) {
         if (name == "light_probes") return has<LightProbes>(e, "has_component");
         if (name == "reflection_probe") return has<ReflectionProbe>(e, "has_component");
         if (name == "lightmaps") return has<Lightmaps>(e, "has_component");
+        if (name == "destructible") return has<Destructible>(e, "has_component");
         throw sol::error(std::format("entity:has_component(name): unknown component \"{}\"; expected \"mesh_renderer\", "
                                      "\"camera\", \"light\", \"script\", \"environment\", \"particles\", \"animator\", "
                                      "\"rigid_body\", \"collider\", \"character\", \"terrain\", \"ocean\", \"buoyancy\", "
-                                     "\"fluid\", \"light_probes\", \"reflection_probe\" or \"lightmaps\"",
+                                     "\"fluid\", \"light_probes\", \"reflection_probe\", \"lightmaps\" or \"destructible\"",
                                      name));
     };
 
