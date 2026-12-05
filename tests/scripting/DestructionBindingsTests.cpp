@@ -3,6 +3,10 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <unistd.h>
+
+#include <cstdio>
+
 #include "TempGameFolder.h"
 #include "ecs/TransformSystem.h"
 #include "scene/Scene.h"
@@ -133,4 +137,41 @@ TEST_CASE("destructible: has_component knows the component", "[scripting][destru
     f.scene->registry().emplace<Destructible>(f.wall);
     std::string error;
     REQUIRE(f.host.run_string("assert(scene.find('wall'):has_component('destructible'))", "=test", &error));
+}
+
+TEST_CASE("destructible.available reports the destruction system", "[scripting][destruction]") {
+    std::string error;
+    {
+        Fixture f(true);
+        REQUIRE(f.host.run_string("assert(destructible.available() == true)", "=test", &error));
+    }
+    {
+        Fixture f(false);
+        REQUIRE(f.host.run_string("assert(destructible.available() == false)", "=test", &error));
+    }
+}
+
+TEST_CASE("destructible: a failing binding under pcall prints nothing from sol2", "[scripting][destruction]") {
+    Fixture f(false);
+    std::fflush(stderr);
+    const int saved = dup(fileno(stderr));
+    std::FILE* tmp = std::tmpfile();
+    REQUIRE(tmp != nullptr);
+    dup2(fileno(tmp), fileno(stderr));
+    std::string error;
+    const bool ok = f.host.run_string(
+        "local ok, msg = pcall(destructible.is_fractured, scene.find('wall'))\n"
+        "assert(ok == false and msg:find('no destruction system'))",
+        "=test", &error);
+    std::fflush(stderr);
+    dup2(saved, fileno(stderr));
+    close(saved);
+    std::rewind(tmp);
+    std::string captured;
+    char buf[256];
+    while (std::size_t n = std::fread(buf, 1, sizeof buf, tmp)) captured.append(buf, n);
+    std::fclose(tmp);
+    INFO(error);
+    REQUIRE(ok);
+    CHECK_THAT(captured, !ContainsSubstring("exception occurred"));
 }
