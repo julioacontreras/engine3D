@@ -71,6 +71,7 @@ add_library(engine STATIC
     rendering/rhi/Types.cpp
     runtime/GameSession.cpp
     runtime/LightBake.cpp
+    runtime/SceneDestruction.cpp
     runtime/SceneLightmaps.cpp
     runtime/SceneFluid.cpp
     runtime/SceneTerrain.cpp
@@ -81,6 +82,7 @@ add_library(engine STATIC
     simulation/FluidController.cpp
     simulation/FluidDesc.cpp
     simulation/FluidSolver.cpp
+    simulation/Fracture.cpp
     simulation/OceanSpectrum.cpp
     simulation/OceanWaves.cpp
     simulation/TerrainHeightfield.cpp
