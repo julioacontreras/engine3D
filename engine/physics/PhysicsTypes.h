@@ -78,6 +78,9 @@ struct BodyDesc {
     std::uint8_t layer = kLayerDefault;               // 0..7
     std::uint8_t collides_with = kPhysicsAllLayers;   // bit mask of layers
     std::uint64_t user_data = 0;                      // the owner's id (ScenePhysics: the entity); 63 bits
+    // False: the body is created out of the world (no collisions, queries, events or debug
+    // lines) until PhysicsWorld::set_body_in_world (pools of debris, Phase 11).
+    bool add_to_world = true;
 };
 
 struct CharacterDesc {
@@ -117,7 +120,9 @@ enum class PhysicsEventType : std::uint8_t {
 
 // One event of the last step. For collisions, `normal` points from a to b and `point` is
 // on a's surface; `speed` is how fast they approached along the normal (m/s, >= 0).
-// For triggers, `a` is the trigger.
+// For triggers, `a` is the trigger. `impulse` (CollisionBegin between bodies, N*s) is the impulse
+// that stops that approach: speed times the pair's reduced mass (a static or kinematic body
+// counts as infinitely heavy); 0 for characters, which push with a limited force instead.
 struct PhysicsEvent {
     PhysicsEventType type = PhysicsEventType::CollisionBegin;
     std::uint64_t user_a = 0;
@@ -125,6 +130,7 @@ struct PhysicsEvent {
     glm::vec3 point{0.0f};
     glm::vec3 normal{0.0f};
     float speed = 0.0f;
+    float impulse = 0.0f;
 };
 
 struct PhysicsWorldDesc {

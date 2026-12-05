@@ -197,6 +197,7 @@ struct RawContact {
     glm::vec3 point{0.0f};
     glm::vec3 normal{0.0f};  // from body1 to body2
     float speed = 0.0f;
+    float impulse = 0.0f;
     bool sensor = false;
     bool trigger_is_1 = false;
 };
@@ -578,6 +579,10 @@ struct PhysicsWorld::Impl final : public JPH::ContactListener {
         c.normal = to_glm(m.mWorldSpaceNormal);
         const JPH::Vec3 relative = b1.GetPointVelocity(p) - b2.GetPointVelocity(p);
         c.speed = std::max(0.0f, relative.Dot(m.mWorldSpaceNormal));
+        // Impulse that stops the approach: speed * reduced mass (static and kinematic: infinite mass).
+        const float inv1 = b1.IsDynamic() ? b1.GetMotionPropertiesUnchecked()->GetInverseMass() : 0.0f;
+        const float inv2 = b2.IsDynamic() ? b2.GetMotionPropertiesUnchecked()->GetInverseMass() : 0.0f;
+        c.impulse = inv1 + inv2 > 0.0f ? c.speed / (inv1 + inv2) : 0.0f;
         push(raw_added, c);
     }
 
@@ -664,6 +669,7 @@ struct PhysicsWorld::Impl final : public JPH::ContactListener {
             e.point = c.point;
             e.normal = swap ? -c.normal : c.normal;
             e.speed = c.speed;
+            e.impulse = c.impulse;
             add_event(e);
             if (!c.sensor) {
                 recent_contacts[recent_contacts_next] = {e.point, e.normal, steps + 1};
@@ -815,7 +821,12 @@ void PhysicsWorld::shutdown() {
     JPH::BodyIDVector ids;
     impl_->system.GetBodies(ids);
     if (!ids.empty()) {
-        impl_->bodies().RemoveBodies(ids.data(), static_cast<int>(ids.size()));
+        JPH::BodyIDVector added;  // bodies out of the world (set_body_in_world) are only destroyed
+        added.reserve(ids.size());
+        for (const JPH::BodyID& id : ids) {
+            if (impl_->bodies().IsAdded(id)) added.push_back(id);
+        }
+        if (!added.empty()) impl_->bodies().RemoveBodies(added.data(), static_cast<int>(added.size()));
         impl_->bodies().DestroyBodies(ids.data(), static_cast<int>(ids.size()));
     }
     impl_.reset();
@@ -881,11 +892,32 @@ BodyId PhysicsWorld::create_body(const BodyDesc& d, std::string& error) {
         error = std::format("the physics world is full ({} bodies)", impl_->desc.max_bodies);
         return {};
     }
-    const JPH::EActivation activation =
-        d.type == RigidBodyType::Static ? JPH::EActivation::DontActivate : JPH::EActivation::Activate;
-    impl_->bodies().AddBody(body->GetID(), activation);
-    if (d.type == RigidBodyType::Static) ++impl_->static_generation;
+    if (d.add_to_world) {
+        const JPH::EActivation activation =
+            d.type == RigidBodyType::Static ? JPH::EActivation::DontActivate : JPH::EActivation::Activate;
+        impl_->bodies().AddBody(body->GetID(), activation);
+        if (d.type == RigidBodyType::Static) ++impl_->static_generation;
+    }
     return BodyId{body->GetID().GetIndexAndSequenceNumber()};
+}
+
+void PhysicsWorld::set_body_in_world(BodyId id, bool in_world) {
+    if (!valid(id)) return;
+    const JPH::BodyID bid(id.value);
+    const bool added = impl_->bodies().IsAdded(bid);
+    if (added == in_world) return;
+    const bool is_static = impl_->bodies().GetMotionType(bid) == JPH::EMotionType::Static;
+    if (in_world) {
+        impl_->bodies().AddBody(bid, is_static ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
+    } else {
+        impl_->forget_pairs_of(id.value);
+        impl_->bodies().RemoveBody(bid);
+    }
+    if (is_static) ++impl_->static_generation;
+}
+
+bool PhysicsWorld::body_in_world(BodyId id) const {
+    return valid(id) && impl_->bodies().IsAdded(JPH::BodyID(id.value));
 }
 
 void PhysicsWorld::destroy_body(BodyId id) {
@@ -1582,6 +1614,7 @@ void PhysicsWorld::collect_debug_lines(DebugLineList& out, const DebugViewParams
         if (!lock.Succeeded()) continue;
         const JPH::Body& body = lock.GetBody();
         if ((body.GetUserData() & kInnerBodyFlag) != 0) continue;  // characters are drawn below
+        if (!body.IsInBroadPhase()) continue;  // out of the world (pooled debris)
         if (body.IsStatic() && !body.IsSensor()) {
             if (dd.static_bodies.size() < dd.static_bodies.capacity()) dd.static_bodies.push_back(id);
             continue;

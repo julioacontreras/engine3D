@@ -59,6 +59,12 @@ public:
     // the shape is invalid or the world is full.
     BodyId create_body(const BodyDesc& desc, std::string& error);
     void destroy_body(BodyId id);  // removes its pairs silently (no end/exit events)
+    // Takes a body out of the world or puts it back (BodyDesc::add_to_world): out of the world it
+    // keeps its shape, mass and pose but collides with nothing, is not simulated and queries do
+    // not see it; its pairs are forgotten silently. Back in, a dynamic or kinematic body is
+    // active. Does not allocate (debris pools, Phase 11).
+    void set_body_in_world(BodyId id, bool in_world);
+    bool body_in_world(BodyId id) const;
     bool valid(BodyId id) const;
 
     RigidBodyType body_type(BodyId id) const;
