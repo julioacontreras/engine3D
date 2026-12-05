@@ -203,7 +203,7 @@ target_link_libraries(engine PUBLIC EnTT::EnTT)
 target_link_libraries(engine PRIVATE nlohmann_json::nlohmann_json sol2::sol2 lua::lua)
 # sol2: check argument types and stack use on every call into and out of Lua, so script
 # mistakes become Lua errors (caught and logged) instead of undefined behaviour.
-target_compile_definitions(engine PRIVATE SOL_ALL_SAFETIES_ON=1)
+target_compile_definitions(engine PRIVATE SOL_ALL_SAFETIES_ON=1 SOL_PRINT_ERRORS=0)
 
 # ---- Phase 7: physics ------------------------------------------------------------------
 # Jolt is PRIVATE and used only inside physics/ (its headers are included by the .cpp files

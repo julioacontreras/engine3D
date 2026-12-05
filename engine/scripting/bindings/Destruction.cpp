@@ -6,6 +6,8 @@
 // system". World coordinates in metres, impulses in N*s.
 //
 // destructible.*:
+//   destructible.available() -> bool
+//       True when the session has a destruction system; probe with it instead of pcall.
 //   destructible.fracture(e, point[, impulse]) -> bool
 //       Breaks `e` now. `point` (vec3, world) is where the force applies; `impulse` (vec3, world,
 //       N*s; default vec3(0, 0, 0)) is the push the pieces receive, spread by distance from the
@@ -51,6 +53,7 @@ glm::vec3 finite_vec(const glm::vec3& v, const char* fn, const char* name) {
 void bind_destruction(ScriptHost::Impl& host) {
     ScriptHost::Impl* h = &host;
     sol::table t = host.lua.create_named_table("destructible");
+    t["available"] = [h]() { return h->context.destruction != nullptr; };
     t["fracture"] = [h](const LuaEntity& e, const glm::vec3& point, sol::optional<glm::vec3> impulse) {
         constexpr const char* fn = "destructible.fracture(e, point[, impulse])";
         e.require_alive("fracture");
