@@ -101,6 +101,7 @@ pitch about X (positive looks up). Time is in seconds.
 | `reflection_probe` | `count`, `update` |
 | `exposure` | `auto`, `set_auto`, `offset`, `set_offset`, `adaptation` |
 | `lightmaps` | `exists`, `enabled`, `set_enabled`, `intensity`, `set_intensity` |
+| `destructible` | `fracture`, `is_fractured`, `chunk_count`, `restore`; entity method `fracture` |
 | animation | entity methods `play_animation`, `cross_fade`, `stop_animation`, `set_animation_speed`, `set_anim_param`, `anim_trigger`, `set_anim_state`, `anim_state`, `anim_clip`, `anim_time`, ...; callback `on_animation_event` |
 | `require` | modules from `scripts/` |
 
@@ -157,7 +158,7 @@ Which components an entity has (an entity always has a transform):
 | Method | Returns |
 |---|---|
 | `e:has_mesh_renderer()`, `e:has_camera()`, `e:has_light()`, `e:has_script()`, `e:has_environment()`, `e:has_particles()`, `e:has_animator()` | boolean |
-| `e:has_component(name)` | boolean. `name`: `"mesh_renderer"`, `"camera"`, `"light"`, `"script"`, `"environment"`, `"particles"`, `"animator"`, or a physics component (`"rigid_body"`, `"collider"`, `"character"`), or `"terrain"`, `"ocean"`, `"buoyancy"`, `"fluid"`. Error for another name. |
+| `e:has_component(name)` | boolean. `name`: `"mesh_renderer"`, `"camera"`, `"light"`, `"script"`, `"environment"`, `"particles"`, `"animator"`, or a physics component (`"rigid_body"`, `"collider"`, `"character"`), or `"terrain"`, `"ocean"`, `"buoyancy"`, `"fluid"`, `"light_probes"`, `"reflection_probe"`, `"lightmaps"`, `"destructible"`. Error for another name. |
 
 Mesh renderer (error if the entity has none; check with `has_mesh_renderer()`):
 
@@ -851,6 +852,30 @@ The scene's bake (`docs/scene-format.md`, "lightmaps"). Changes apply on the nex
 | `lightmaps.exists()` | bool | The scene runs with a bake (its `lightmaps` component found the files). |
 | `lightmaps.enabled()` / `lightmaps.set_enabled(on)` | bool | Off: static surfaces are lit by the probes and the sky, as without a bake. |
 | `lightmaps.intensity()` / `lightmaps.set_intensity(x)` | number | Multiplies the baked light, 0 to 16 (on top of the component's `intensity`). |
+
+### Destruction: `destructible.*` and `e:fracture`
+
+Entities with a `destructible` component (`docs/scene-format.md`, "destructible") break into
+pieces on a hard contact (their `strength`) or when a script asks. World coordinates, metres;
+impulses in N*s. When the scene has no destruction system these raise the Lua error
+"the scene has no destruction system"; a destroyed entity is an error too.
+
+| Function | Returns | Notes |
+|---|---|---|
+| `destructible.fracture(e, point, [impulse])` | bool | Breaks `e` now. `point` (vec3, world) is where the force applies; `impulse` (vec3, world, N*s, default `vec3(0, 0, 0)`) is the push the pieces get, spread by distance from the point. False if `e` is not destructible or is already broken. Vectors must be finite. |
+| `e:fracture([point], [impulse])` | bool | The same as a method; `point` defaults to the entity's world position. |
+| `destructible.is_fractured(e)` | bool | `e` has broken (and was not restored). |
+| `destructible.chunk_count(e)` | integer | Pieces alive from `e`'s break: 0 before it, and again once every piece has expired. |
+| `destructible.restore(e)` | bool | Removes every piece of `e` now and puts its whole model back (a level reset). False if `e` is not destructible. |
+
+`e:has_component("destructible")` tells whether an entity can break.
+
+```lua
+-- Break every wall near a point.
+for _, wall in ipairs(scene.entities{ tag = "wall" }) do
+  if wall:world_position():distance(blast) < 6 then wall:fracture(blast, vec3(0, 200, 0)) end
+end
+```
 
 ### Exposure: `exposure.*`
 

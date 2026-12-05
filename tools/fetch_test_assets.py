@@ -51,6 +51,12 @@ Getting `ktx`: https://github.com/KhronosGroup/KTX-Software/releases, or
 examples/fluid/assets/ (Phase 9d, if that game folder exists) gets a courtyard with a sunken
 pool, a fountain column, a wooden bucket and a ball, all generated here (meshes and painted
 PNG textures, nothing downloaded; CC0 like the rest of the generated props).
+
+examples/destruction/assets/ (Phase 11, if that game folder exists) gets a ground slab, a brick wall,
+a stone pillar and a cannonball, generated here the same way.
+
+At the end it lists the examples whose scenes have a `lightmaps` component: they need
+`engine examples/<name> --bake-lighting` after fetching (the bake is not stored).
 """
 import argparse
 import base64
@@ -946,6 +952,44 @@ def place_fluid_assets():
     print("placed examples/fluid/assets/ (generated courtyard, pool, fountain, bucket, ball)")
 
 
+def place_destruction_assets():
+    """examples/destruction/assets/ gets generated walls, pillars, a ground slab and a cannonball (gitignored there).
+    Every destructible model is one box mesh with one textured material, origin at its centre."""
+    game = ROOT / "examples/destruction"
+    if not (game / "game.json").is_file():
+        return
+    dest = game / "assets"
+    dest.mkdir(parents=True, exist_ok=True)
+    paint_tiles(dest / "flagstones.png", 512, 4, [168, 158, 140], 0.12, [92, 86, 78], 5, 7)
+    paint_tiles(dest / "bricks.png", 512, 8, [156, 92, 70], 0.16, [196, 188, 172], 4, 21)
+    paint_tiles(dest / "stone.png", 256, 2, [150, 150, 146], 0.1, [110, 110, 106], 3, 23)
+
+    def material(name, index, roughness):
+        return {"name": name, "pbrMetallicRoughness": {"baseColorTexture": {"index": index}, "metallicFactor": 0.0,
+                                                       "roughnessFactor": roughness}}
+
+    write_textured_gltf(dest / "ground.gltf", [textured_box("ground", [20, 0.1, 20], [0, -0.1, 0], 0, 1.0)],
+                        [material("flagstones", 0, 0.85)], ["flagstones.png"])
+    write_textured_gltf(dest / "wall.gltf", [textured_box("wall", [2.0, 1.25, 0.2], [0, 0, 0], 0, 0.5)],
+                        [material("bricks", 0, 0.8)], ["bricks.png"])
+    write_textured_gltf(dest / "pillar.gltf", [textured_box("pillar", [0.3, 1.5, 0.3], [0, 0, 0], 0, 0.5)],
+                        [material("stone", 0, 0.7)], ["stone.png"])
+    write_prop_gltf(dest / "cannonball.gltf", [sphere_part("cannonball", 0.2, 16, 32, pbr([0.12, 0.12, 0.13], 0.4, 0.9))])
+    print("placed examples/destruction/assets/ (generated ground, wall, pillar, cannonball)")
+
+
+def print_bake_reminder():
+    """Examples whose scenes have a `lightmaps` component need a bake after fetching (baked/ is not stored)."""
+    names = sorted(g.parent.parent.name for g in (ROOT / "examples").glob("*/scenes/*.json")
+                   if '"lightmaps"' in g.read_text(encoding="utf-8", errors="replace"))
+    names = sorted(set(names))
+    if names:
+        print("\nReminder: these examples have a `lightmaps` component; bake after fetching (see docs/making-a-game.md, "
+              "\"Baked lighting\"):")
+        for name in names:
+            print(f"  engine examples/{name} --bake-lighting")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ktx", help="path to the KTX-Software `ktx` CLI; builds the KTX2 Sponza variant")
@@ -962,6 +1006,8 @@ def main():
     place_ocean_assets()
     place_vegetation_assets()
     place_fluid_assets()
+    place_destruction_assets()
+    print_bake_reminder()
     return 0
 
 
