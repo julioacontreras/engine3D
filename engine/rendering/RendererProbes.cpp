@@ -16,6 +16,9 @@ namespace engine {
 void Renderer::commit_probes(const RenderLightProbes& probes, const lightmap::BakedProbes* baked) {
     ENGINE_PROFILE_FUNCTION();
     std::vector<RayTracedScene::ModelView> views;
+    // Every model held now is part of this commit (by index); bottom levels a models-only
+    // commit released go once the old top level is replaced.
+    for (GpuModel& m : models_) m.rt_committed = m.vertex_buffer.valid();
     const bool wanted = probes.volume || !probes.reflection_probes.empty() || bake_mode_;
     if (wanted && device_->supports_ray_tracing()) {
         views.resize(models_.size());
@@ -46,6 +49,8 @@ void Renderer::commit_probes(const RenderLightProbes& probes, const lightmap::Ba
         }
     }
     probes_.commit(probes, views, baked, bake_mode_);
+    for (rhi::AccelerationStructureHandle& b : rt_retired_blas_) device_->destroy(b);
+    rt_retired_blas_.clear();
 }
 
 void Renderer::prepare_probes(const glm::vec3& sun_direction) {
@@ -57,7 +62,10 @@ void Renderer::prepare_probes(const glm::vec3& sun_direction) {
     if (probes_.supported()) {
         for (const FrameInstance& fi : instances_) {
             if (!(fi.static_geometry || warming_up_) || fi.mesh >= 0 || fi.skinned) continue;
-            if (fi.model >= models_.size() || !models_[fi.model].rt_blas.valid()) continue;
+            // Models swapped in by a models-only commit are not in the traced scene until the next commit.
+            if (fi.model >= models_.size() || !models_[fi.model].rt_blas.valid() || !models_[fi.model].rt_committed) {
+                continue;
+            }
             if (probe_instances_.size() >= RayTracedScene::kMaxInstances) break;  // reserved: no growth
             probe_instances_.push_back({fi.model, fi.world});
             bmin = have_bounds ? glm::min(bmin, fi.bounds_min) : fi.bounds_min;

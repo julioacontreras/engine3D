@@ -32,11 +32,80 @@ void grow_ring(rhi::Device& device, UniformRing& ring, std::size_t bytes, const 
     if (!ring.resize(device, size)) ENGINE_LOG_ERROR("Renderer: {} ring growth failed", what);
 }
 
+// Sizes a per-frame ring for `bytes` at scene upload time (not the frame loop): no warning.
+void reserve_ring(rhi::Device& device, UniformRing& ring, std::size_t bytes, const char* what) {
+    if (bytes <= ring.capacity_per_frame()) return;
+    const std::size_t size = (bytes + 4095) / 4096 * 4096;
+    if (!ring.resize(device, size)) {
+        ENGINE_LOG_ERROR("Renderer: {} ring could not be sized to {} KB", what, size / 1024);
+        return;
+    }
+    ENGINE_LOG_INFO("Renderer: {} ring sized to {} KB per frame in flight at the scene upload", what, size / 1024);
+}
+
+// Default room for models added while a scene runs (run-time fracture), on top of the
+// committed scene and SceneRenderAssets::reserve_*: a quarter more, at least this many.
+constexpr std::size_t kHeadroomBatches = 256;
+constexpr std::size_t kHeadroomObjects = 256;
+
 }  // namespace
+
+// ---- Capacity (scene upload; may allocate) -----------------------------------------------------
+
+void Renderer::reserve_scene_capacity(const SceneRenderAssets& assets, std::span<const StagedModel> staged) {
+    ENGINE_PROFILE_FUNCTION();
+    // Batches and objects of the request's models: held ones (kept by the commit) and staged ones.
+    std::size_t batches = 0, items = 0, generated_items = 0;
+    auto count = [&](const GpuModel& m) {
+        for (const DrawItem& d : m.items) batches += d.lod_count;
+        items += m.items.size();
+        if (m.generated) generated_items += m.items.size();
+    };
+    for (const RenderModelAsset& a : assets.models) {
+        const GpuModel* g = nullptr;
+        for (const StagedModel& m : staged) {
+            if (m.model.path == a.path && m.model.version == a.version) g = &m.model;
+        }
+        for (const GpuModel& m : models_) {
+            if (g == nullptr && m.vertex_buffer.valid() && m.path == a.path && m.version == a.version) g = &m;
+        }
+        if (g != nullptr) count(*g);
+    }
+    // A models-only commit keeps released models' slots (holes) and appends new ones.
+    const std::size_t models = models_.size() + staged.size();
+    batches += assets.reserve_batches + std::max(batches / 4, kHeadroomBatches);
+    // Objects: last frame's, every chunk of every generated model visible at once, the reserve.
+    const std::size_t objects = std::max(objects_.size(), items) + generated_items + assets.reserve_objects +
+                                kHeadroomObjects;
+    const std::size_t instances = std::max(instances_.size(), assets.models.size()) + generated_items +
+                                  assets.reserve_objects + kHeadroomObjects;
+
+    reserve_ring(*device_, args_ring_, std::size_t{kDrawSets} * batches * kArgsBytes + 256, "draw argument");
+    reserve_ring(*device_, instance_ring_, instances * sizeof(gpu::InstanceData) + 256, "instance");
+    reserve_ring(*device_, object_ring_, objects * sizeof(gpu::CullObject) + 256, "cull object");
+    reserve_ring(*device_, entry_ring_, std::size_t{kDrawSets} * objects * kMaxDrawLods * sizeof(std::uint32_t) + 256,
+                 "draw entry");
+    // The commit's per-batch tables (assign/resize within capacity allocate nothing).
+    models_.reserve(models);
+    batch_info_.reserve(batches);
+    batch_order_.reserve(batches);
+    batches_.reserve(static_cast<std::uint32_t>(batches));
+    cpu_counts_.reserve(std::size_t{kDrawSets} * batches);
+    occlusion_counts_.reserve(batches);
+    occlusion_first_.reserve(batches);
+    for (DrawStatsSlot& st : draw_stats_) st.active.reserve(batches);
+    objects_.reserve(objects);
+    lod_key_.reserve(objects);
+    lod_state_.reserve(objects);
+    instances_.reserve(instances);
+    std::size_t max_id = 0;
+    for (const RenderModelAsset& a : assets.models) max_id = std::max<std::size_t>(max_id, a.id);
+    model_slot_.reserve(max_id + 1 + kHeadroomObjects);
+}
 
 // ---- Batches (scene commit; may allocate) ------------------------------------------------------
 
-void Renderer::rebuild_batches() {
+void Renderer::rebuild_batches(bool keep_shadow_cache) {
     ENGINE_PROFILE_FUNCTION();
     batch_info_.clear();
     std::uint32_t next = 0;
@@ -78,12 +147,13 @@ void Renderer::rebuild_batches() {
     cpu_counts_.assign(std::size_t{kDrawSets} * std::max(next, 1u), 0u);
     lod_state_.clear();
     lod_key_.clear();
-    shadow_cache_valid_ = 0;
+    if (!keep_shadow_cache) shadow_cache_valid_ = 0;
     for (DrawStatsSlot& s : draw_stats_) {
         s.args = nullptr;
         s.active.clear();
         s.active.reserve(next);
     }
+    // Sized at the upload (reserve_scene_capacity); growing here means it was not (logged).
     grow_ring(*device_, args_ring_, std::size_t{kDrawSets} * std::max(next, 1u) * kArgsBytes + 256, "draw argument");
     args_ring_.begin_frame(device_->frame_index());
     ENGINE_LOG_INFO("Renderer: {} batches (model x draw item x LOD) for {} models", next, models_.size());

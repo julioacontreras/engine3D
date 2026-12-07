@@ -232,6 +232,21 @@ struct SceneRenderAssets {
     RenderLightProbes probes;
     // Baked lightmaps (Phase 10b).
     RenderLightmaps lightmaps;
+    // Models added or released while the scene runs (Phase 11 run-time fracture; README
+    // "Models added while a scene runs"). True when this request is the committed scene with
+    // only its model list changed (no scene switch, no other asset changed): the renderer
+    // uploads the new models on the background queue and swaps them in without resetting
+    // the temporal histories, the exposure, the probes or the sky's IBL; models no longer
+    // listed are released. Renderer::has_model() then reports them resident. The renderer
+    // checks the environment and lightmaps are the committed ones and falls back to a full
+    // commit (logged) when they are not.
+    bool models_only = false;
+    // Room for what the scene may add while it runs (models_only requests): draw batches
+    // (generated model chunks x parts x levels of detail) and drawn objects (pieces visible
+    // at once). Reserved at the upload on top of the committed scene and a default headroom
+    // (README "Destruction"), so a model added mid-scene never grows a buffer in the frame loop.
+    std::uint32_t reserve_batches = 0;
+    std::uint32_t reserve_objects = 0;
 };
 
 // The wind (Phase 9c) for this frame: the scene's wind field and where its gusts and swirls
