@@ -270,6 +270,11 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
     StartupSettings startup;
     startup.show_debug_overlay = desc.show_debug_overlay;
     apply_environment_overrides(settings_, startup);
+    if (const char* log = std::getenv("ENGINE_FRAME_LOG"); log != nullptr && log[0] != '\0') {
+        frame_log_path_ = log;
+        frame_log_.reserve(36000);  // 10 minutes at 60 Hz; later frames are not logged
+        ENGINE_LOG_INFO("ENGINE_FRAME_LOG={} (development override): per-frame CPU and GPU times", log);
+    }
     if (desc.bake_lighting) {
         // A bake (--bake-lighting): every scene gets a ray tracing scene, and the probe volume
         // converges four times faster in the frames before the bake.
@@ -441,9 +446,35 @@ void Renderer::start_hot_reload() {
 #endif
 }
 
+void Renderer::write_frame_log() {
+    if (frame_log_path_.empty() || frame_log_.empty()) return;
+    std::FILE* f = std::fopen(frame_log_path_.c_str(), "w");
+    if (f == nullptr) {
+        ENGINE_LOG_ERROR("ENGINE_FRAME_LOG: cannot write {}", frame_log_path_);
+        return;
+    }
+    static constexpr std::array<const char*, kPassGroups> kNames = {
+        "shadows",   "depth",     "ssao",          "forward",       "resolve",      "bloom",     "output",
+        "volumetrics", "ssr",     "culling",       "contact",       "particle_sim", "particles", "skinning",
+        "terrain_cull", "ocean_sim", "ocean",       "vegetation_cull", "clouds",     "fluid_sim", "fluid",
+        "probe_rays", "probe_blend", "probe_capture", "probe_gather", "exposure"};
+    std::fprintf(f, "frame,interval_ms,outside_ms,render_ms,record_ms,gpu_ms");
+    for (const char* n : kNames) std::fprintf(f, ",%s", n);
+    std::fprintf(f, ",instances,batches,models,upload,commit\n");
+    for (const FrameLogRow& r : frame_log_) {
+        std::fprintf(f, "%llu,%.3f,%.3f,%.3f,%.3f,%.3f", static_cast<unsigned long long>(r.frame), r.interval_ms,
+                     r.outside_ms, r.render_ms, r.record_ms, r.gpu_ms);
+        for (const float ms : r.pass_ms) std::fprintf(f, ",%.3f", ms);
+        std::fprintf(f, ",%u,%u,%u,%u,%u\n", r.instances, r.batches, r.models, r.upload, r.commit);
+    }
+    std::fclose(f);
+    ENGINE_LOG_INFO("ENGINE_FRAME_LOG: {} frames written to {}", frame_log_.size(), frame_log_path_);
+}
+
 void Renderer::shutdown() {
     if (!device_) return;
     device_->wait_idle();
+    write_frame_log();
     hot_reload_.stop();
     overlay_.shutdown();
     debug_lines_.shutdown(*device_);
@@ -485,6 +516,8 @@ void Renderer::shutdown() {
     ibl_.destroy(*device_);
     for (GpuModel& m : models_) unload_model(m);
     models_.clear();
+    for (rhi::AccelerationStructureHandle& b : rt_retired_blas_) device_->destroy(b);
+    rt_retired_blas_.clear();
     destroy_render_targets();
     pipelines_.destroy_all(*device_);
     auto destroy = [&](auto& h) {
@@ -1352,13 +1385,22 @@ void Renderer::begin_scene_upload(const SceneRenderAssets& assets) {
     if (!device_) return;
     SceneUpload& u = upload_;
     const bool replacing = u.active;
+    // Models-only (run-time models; README "Models added while a scene runs"): only when this
+    // request and the one it replaces (if any) change nothing but the model list.
+    const bool models_only = assets.models_only && (!replacing || u.models_only) && models_only_request(assets);
     u.active = true;
+    u.models_only = models_only;
     u.assets = assets;
     u.start_ns = replacing ? u.start_ns : Clock::now_ns();
     if (!replacing) {
         u.frames = 0;
         u.bytes = 0;
         u.worst_frame_ms = 0.0;
+    }
+    if (models_only) {
+        u.bakes_started = false;  // the new models' materials and bottom levels
+        begin_models(assets, replacing);
+        return;
     }
 
     // Environment: keep the active one, or the one already being precomputed, when the
@@ -1399,6 +1441,25 @@ void Renderer::begin_scene_upload(const SceneRenderAssets& assets) {
         atmosphere_.begin_ibl(*device_, ibl_, d, environment_.environment_cube(), frames_rendered_);
     }
 
+    begin_models(assets, replacing);
+}
+
+bool Renderer::models_only_request(const SceneRenderAssets& assets) const {
+    const RenderEnvironment& env = assets.environment;
+    const bool same_env = environment_loaded_ && env.hdri == environment_path_ &&
+                          env.rotation_degrees == environment_rotation_ && env.version == environment_version_ &&
+                          (env.sky == RenderSky::Atmosphere) == atmosphere_mode_;
+    const bool lightmaps_wanted = assets.lightmaps.enabled && assets.lightmaps.bundle != nullptr;
+    const bool same_lightmaps = lightmaps_wanted ? lightmap_pages_.valid() && lightmap_pages_.version == assets.lightmaps.version
+                                                 : !lightmap_pages_.valid();
+    if (same_env && same_lightmaps) return true;
+    ENGINE_LOG_WARN("Scene upload: a models-only request changes the {}; uploading it as a full scene request",
+                    same_env ? "lightmaps" : "environment");
+    return false;
+}
+
+void Renderer::begin_models(const SceneRenderAssets& assets, bool replacing) {
+    SceneUpload& u = upload_;
     // Models: those the renderer holds (active or staged) at the same (path, version) are
     // kept; staged ones the request no longer uses are dropped; the rest are staged.
     auto same = [](const GpuModel& m, const RenderModelAsset& a) { return m.path == a.path && m.version == a.version; };
@@ -1424,10 +1485,19 @@ void Renderer::begin_scene_upload(const SceneRenderAssets& assets) {
     // Cull objects: room for every item of every model a few times over before any growth
     // (allocates here, at load time, not in the frame loop).
     objects_.reserve(std::max(objects_.capacity(), total_items * 4));
+    // Draw arguments and the other per-batch and per-object buffers: sized now for the request
+    // (and room for models added while it runs), so the commit and the frames after it do not
+    // grow them.
+    reserve_scene_capacity(assets, u.staged);
     if (assets.models.empty() && !create_triangle()) ENGINE_LOG_ERROR("Test triangle creation failed");
 
     std::size_t new_textures = 0;
     for (const StagedModel& m : u.staged) new_textures += m.model.textures.size();
+    if (u.models_only) {
+        ENGINE_LOG_DEBUG("Scene upload (models only) {}: {} new models ({} textures)", replacing ? "replaced" : "started",
+                         u.staged.size(), new_textures);
+        return;
+    }
     ENGINE_LOG_INFO("Scene upload {}: {} new models ({} textures), environment {}", replacing ? "replaced" : "started",
                     u.staged.size(), new_textures,
                     u.has_env ? "new" : "unchanged");
@@ -1491,6 +1561,9 @@ bool Renderer::advance_scene_upload(bool blocking) {
                 if (m.model.rt_blas.valid()) uploads_.commands().build_bottom_level(m.model.rt_blas);
             }
         }
+    }
+    if (!u.bakes_started && !u.models_only && models_ready && !uploads_.has_tasks()) {
+        // (A models-only request changes no vegetation: no impostor to bake.)
         std::vector<VegetationRenderer::ModelView> views;
         std::vector<RenderModelId> ids;
         views.reserve(u.assets.models.size());
@@ -1512,8 +1585,8 @@ bool Renderer::advance_scene_upload(bool blocking) {
             }
             return nullptr;
         });
-        u.bakes_started = true;
     }
+    if (models_ready && !uploads_.has_tasks()) u.bakes_started = true;
     if (vegetation_.bakes_pending()) {
         const double headroom = smoothed_interval_ms_ - smoothed_gpu_ms_ - kIblMarginMs;
         vegetation_.record_bakes(*device_, uploads_, blocking ? -1.0 : std::clamp(headroom, kIblMinGpuMs, kIblMaxGpuMs));
@@ -1530,7 +1603,10 @@ bool Renderer::advance_scene_upload(bool blocking) {
         if (!m.prepared && !m.failed) return false;
     }
     if (u.has_env && !u.env.recorded()) return false;
-    if (atmosphere_upload_ && (atmosphere_.ibl_building() || atmosphere_.active_ibl() == nullptr)) return false;
+    // A models-only request does not wait for a sky IBL rebuild of the running scene.
+    if (!u.models_only && atmosphere_upload_ && (atmosphere_.ibl_building() || atmosphere_.active_ibl() == nullptr)) {
+        return false;
+    }
     if (terrain_.upload_pending()) return false;
     if (!u.bakes_started || vegetation_.bakes_pending()) return false;
     if (!uploads_.idle()) return false;
@@ -1581,10 +1657,109 @@ bool Renderer::update_scene_upload() {
     return advance_scene_upload(false);
 }
 
+bool Renderer::has_model(RenderModelId id, std::uint64_t version) const {
+    if (id >= model_slot_.size() || model_slot_[id] == ~0u) return false;
+    const GpuModel& m = models_[model_slot_[id]];
+    return m.vertex_buffer.valid() && m.version == version;
+}
+
+void Renderer::commit_models_only() {
+    ENGINE_PROFILE_FUNCTION();
+    SceneUpload& u = upload_;
+    const SceneRenderAssets& assets = u.assets;
+    for (StagedModel& m : u.staged) {
+        if (!m.failed && m.prepared) resolve_materials(m.model);
+    }
+    auto requested = [&](const GpuModel& m) -> const RenderModelAsset* {
+        for (const RenderModelAsset& a : assets.models) {
+            if (m.path == a.path && m.version == a.version) return &a;
+        }
+        return nullptr;
+    };
+    // Held models keep their index (the ray tracing scene and the level-of-detail state refer to
+    // it); ones the request no longer lists are released and leave an empty slot. The RHI keeps
+    // released resources alive for the frames in flight that still read them.
+    std::size_t released = 0, added = 0;
+    for (GpuModel& m : models_) {
+        if (!m.vertex_buffer.valid()) continue;
+        if (const RenderModelAsset* a = requested(m)) {
+            m.id = a->id;
+            continue;
+        }
+        if (m.rt_committed && m.rt_blas.valid()) {
+            rt_retired_blas_.push_back(m.rt_blas);  // still listed by the top level until the next commit_probes
+            m.rt_blas = {};
+        }
+        unload_model(m);
+        ++released;
+    }
+    // New models: into the first empty slot, else appended (capacity reserved at the upload).
+    for (const RenderModelAsset& a : assets.models) {
+        auto staged = std::find_if(u.staged.begin(), u.staged.end(), [&](const StagedModel& m) {
+            return m.model.path == a.path && m.model.version == a.version && m.model.vertex_buffer.valid();
+        });
+        if (staged == u.staged.end()) continue;  // held already, or failed to load
+        if (staged->failed) {
+            ENGINE_LOG_ERROR("Model {}: GPU resource creation failed; its instances are not drawn", staged->model.label);
+            drop_staged(*staged);
+            continue;
+        }
+        staged->model.id = a.id;
+        auto hole = std::find_if(models_.begin(), models_.end(), [](const GpuModel& m) { return !m.vertex_buffer.valid(); });
+        if (hole != models_.end()) {
+            *hole = std::move(staged->model);
+        } else {
+            models_.push_back(std::move(staged->model));
+        }
+        staged->model = GpuModel{};
+        ++added;
+    }
+    for (StagedModel& m : u.staged) {
+        if (m.model.vertex_buffer.valid()) drop_staged(m);
+    }
+    u.staged.clear();
+    // Trailing empty slots go (indices of the others do not change).
+    while (!models_.empty() && !models_.back().vertex_buffer.valid() && !models_.back().rt_committed) models_.pop_back();
+
+    std::fill(model_slot_.begin(), model_slot_.end(), ~0u);
+    for (std::uint32_t i = 0; i < models_.size(); ++i) {
+        if (!models_[i].vertex_buffer.valid()) continue;
+        const RenderModelId id = models_[i].id;
+        if (id >= model_slot_.size()) model_slot_.resize(std::size_t{id} + 1, ~0u);
+        model_slot_[id] = i;
+    }
+    update_model_labels();
+    rebuild_batches(true);  // the shadow cascades' content did not change
+    {
+        constexpr std::size_t kInitialSkinnedInstances = 16;
+        std::size_t vertices = 0, matrices = 0;
+        for (const GpuModel& m : models_) {
+            if (!m.skin_range.valid()) continue;
+            vertices += std::size_t{m.skin_range.count()} * kInitialSkinnedInstances;
+            matrices += std::size_t{m.skin_range.palette_size} * kInitialSkinnedInstances;
+        }
+        if (vertices > 0) reserve_skinning(vertices, matrices);
+    }
+    occlusion_counts_.assign(batch_info_.size(), 0u);
+    occlusion_first_.assign(batch_info_.size(), 0u);
+    committed_this_frame_ = true;
+    ENGINE_LOG_DEBUG("Scene upload (models only) committed {:.1f} ms after it started: {} frames, {:.2f} MB staged; "
+                     "{} added, {} released, {} models",
+                     ns_to_ms(Clock::now_ns() - u.start_ns), u.frames, static_cast<double>(u.bytes) / (1024.0 * 1024.0),
+                     added, released, models_.size());
+    u.assets = {};
+    u.active = false;
+    u.models_only = false;
+}
+
 void Renderer::commit_scene_upload() {
     ENGINE_PROFILE_FUNCTION();
     SceneUpload& u = upload_;
     if (!u.active) return;
+    if (u.models_only) {
+        commit_models_only();
+        return;
+    }
     // The swap and the frames after it are not steady state: no present-rate decisions.
     present_pacer_.hold(std::chrono::duration<double>(std::chrono::steady_clock::now() - present_clock_start_).count());
     if (u.has_env && !u.env.ready()) {
@@ -1750,6 +1925,7 @@ void Renderer::commit_scene_upload() {
     warned_bad_mesh_ = false;
     warned_lights_ = false;
 
+    committed_this_frame_ = true;
     ENGINE_LOG_INFO("Scene upload committed {:.1f} ms after it started: {} frames, {:.1f} MB staged, worst "
                     "main-thread step {:.2f} ms; {} models",
                     ns_to_ms(Clock::now_ns() - u.start_ns), u.frames,
@@ -2110,6 +2286,7 @@ void Renderer::update_pass_timings() {
         sum(sum(ms[kTimingClouds], ms[kTimingCloudShadow]), ms[kTimingCloudTemporal]), ms[kTimingFluidSim],
         ms[kTimingFluid],               ms[kTimingProbeTrace], ms[kTimingProbes], ms[kTimingProbeCapture],
         ms[kTimingProbeGather],         ms[kTimingExposure]};
+    for (std::size_t i = 0; i < kPassGroups; ++i) pass_last_ms_[i] = static_cast<float>(groups[i]);
     const char* resolve = aa_mode_ == AaMode::Taa ? "TAA" : aa_mode_ == AaMode::Upscaler ? "upscale" : "resolve";
     const std::array<const char*, kPassGroups> names = {"shadows", "depth",       "SSAO", "forward",
                                                         resolve,   "bloom",       "output", "volumetrics",
@@ -2622,6 +2799,25 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
     // Main-thread cost of the frame without the waits for a free frame slot and the drawable.
     last_cpu_record_ms_ = ns_to_ms(Clock::now_ns() - render_start_ns - waited_ns);
     device_->end_frame();
+    if (!frame_log_path_.empty() && frame_log_.size() < frame_log_.capacity()) {
+        const std::int64_t end_ns = Clock::now_ns();
+        FrameLogRow& r = frame_log_.emplace_back();
+        r.frame = frames_rendered_;
+        r.interval_ms = cpu_frame_ms;
+        r.outside_ms = frame_log_last_end_ns_ != 0 ? static_cast<float>(ns_to_ms(render_start_ns - frame_log_last_end_ns_))
+                                                   : -1.0f;
+        r.render_ms = static_cast<float>(ns_to_ms(end_ns - render_start_ns));
+        r.record_ms = static_cast<float>(last_cpu_record_ms_);
+        r.gpu_ms = static_cast<float>(gpu_ms);
+        r.pass_ms = pass_last_ms_;
+        r.instances = static_cast<std::uint32_t>(instances_.size());
+        r.batches = static_cast<std::uint32_t>(batch_info_.size());
+        r.models = static_cast<std::uint32_t>(models_.size());
+        r.upload = upload_.active ? 1 : 0;
+        r.commit = committed_this_frame_ ? 1 : 0;
+        frame_log_last_end_ns_ = end_ns;
+    }
+    committed_this_frame_ = false;
 }
 
 double Renderer::present_period_seconds() const {

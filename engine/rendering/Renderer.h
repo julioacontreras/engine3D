@@ -159,6 +159,11 @@ public:
     // Never waits for the GPU.
     bool update_scene_upload();
     bool scene_upload_in_progress() const { return upload_.active; }
+    // Whether the renderer holds model `id` at `version` (RenderModelAsset::id / version) and
+    // draws its instances: true from the frame commit_scene_upload() swapped it in (the same
+    // frame GameSession::render_assets_uploaded() is called), false while it is still
+    // uploading, after it was released, or if its upload failed. Constant time.
+    bool has_model(RenderModelId id, std::uint64_t version) const;
     // Swaps the uploaded scene in: the next render() draws it. Releases models the scene
     // no longer uses and the previous environment (no GPU wait: the RHI keeps resources
     // alive for frames in flight). Cheap; no warm-up frame and no wait_idle.
@@ -307,6 +312,10 @@ private:
         std::uint32_t triangles = 0;
         std::uint64_t texture_bytes = 0;
         std::string texture_label;
+        // Part of the ray tracing scene's last commit (commit_probes): its index there is its
+        // index in models_. Models swapped in by a models-only request are not (until the next
+        // full commit) and stay out of the traced instances.
+        bool rt_committed = false;
     };
 
     // One drawn instance this frame (a RenderMeshInstance that resolved to a model).
@@ -397,7 +406,17 @@ private:
     // Grows the instance ring (logged) so `count` instances fit; call before begin_frame().
     void ensure_instance_capacity(std::size_t count);
     // GPU-driven draws (RendererDraws.cpp).
-    void rebuild_batches();
+    // `keep_shadow_cache`: a models-only commit (the cascades' content did not change).
+    void rebuild_batches(bool keep_shadow_cache = false);
+    // Sizes the per-batch and per-object buffers for a scene request (README "Destruction"):
+    // its batches and objects plus the request's reserve and a default headroom. Upload time.
+    void reserve_scene_capacity(const SceneRenderAssets& assets, std::span<const StagedModel> staged);
+    // The swap of a models-only request (SceneRenderAssets::models_only).
+    void commit_models_only();
+    // Models part of begin_scene_upload(): stages what is new, drops staged models no longer wanted.
+    void begin_models(const SceneRenderAssets& assets, bool replacing);
+    // The request may take the models-only path: the environment and lightmaps are the committed ones.
+    bool models_only_request(const SceneRenderAssets& assets) const;
     void ensure_draw_capacity(std::size_t objects);
     void read_gpu_draw_stats();
     void record_batches(rhi::CommandList& cmd, std::uint32_t set, BatchPass pass, std::uint32_t cascade);
@@ -705,7 +724,11 @@ private:
         std::size_t bytes = 0;
         double worst_frame_ms = 0.0;  // main-thread time of update_scene_upload
         bool bakes_started = false;  // vegetation impostors (Phase 9c) queued for this request
+        bool models_only = false;    // SceneRenderAssets::models_only, checked (no scene swap)
     };
+    // Bottom levels of models released by a models-only commit while the ray tracing scene's
+    // top level still lists them; destroyed at the next commit_probes().
+    std::vector<rhi::AccelerationStructureHandle> rt_retired_blas_;
     SceneUpload upload_;
     double last_cpu_record_ms_ = 0.0;
     std::uint32_t next_owner_ = 1;
@@ -935,7 +958,27 @@ private:
     std::array<double, kPassGroups> pass_sum_ms_{};
     std::uint32_t pass_frames_ = 0;
     std::array<float, kPassGroups> pass_smoothed_ms_{};  // overlay: moving average (~0.5 s)
+    std::array<float, kPassGroups> pass_last_ms_{};      // the most recent completed frame's groups (-1 = not timed)
     void update_pass_timings();
+    // Per-frame log (development override ENGINE_FRAME_LOG=<file.csv>; README "Development
+    // overrides"): one row per rendered frame in a list reserved at init, written at shutdown.
+    // GPU columns belong to the most recent completed frame (about frames-in-flight earlier).
+    struct FrameLogRow {
+        std::uint64_t frame = 0;
+        float interval_ms = 0.0f;   // since the previous frame's start (Application's timer)
+        float outside_ms = 0.0f;    // main thread between the previous render() and this one
+        float render_ms = 0.0f;     // render(), waits included
+        float record_ms = 0.0f;     // render() without the frame-slot and drawable waits
+        float gpu_ms = 0.0f;
+        std::array<float, kPassGroups> pass_ms{};
+        std::uint32_t instances = 0, batches = 0, models = 0;
+        std::uint8_t upload = 0, commit = 0;
+    };
+    std::vector<FrameLogRow> frame_log_;
+    std::string frame_log_path_;
+    std::int64_t frame_log_last_end_ns_ = 0;
+    bool committed_this_frame_ = false;
+    void write_frame_log();
 
     // ---- Per-frame state (no allocation) -------------------------------------------------------
     gpu::FrameData frame_{};

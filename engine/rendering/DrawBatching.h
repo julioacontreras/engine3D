@@ -95,6 +95,12 @@ public:
         active_.clear();
         total_ = 0;
     }
+    // Capacity for `batch_count` ids, so a later begin() with up to that many allocates nothing.
+    void reserve(std::uint32_t batch_count) {
+        counts_.reserve(batch_count);
+        first_.reserve(batch_count);
+        active_.reserve(batch_count);
+    }
     void add(std::uint32_t batch) { ++counts_[batch]; }
     // Assigns ranges in `order` (a permutation of every batch id, or a subset that contains
     // every batch that was added to). Batches with no object are left out of active().
