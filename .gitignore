@@ -11,3 +11,7 @@ Testing/
 
 # Downloaded Slang compiler (see cmake/EngineSlang.cmake)
 third_party/slang/
+game/
+docs/
+# Claude Code agent worktrees
+.claude/worktrees/
