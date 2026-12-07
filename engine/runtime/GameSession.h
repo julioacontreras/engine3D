@@ -131,8 +131,12 @@ public:
     // under an older serial is stale and must not be reported.
     std::uint64_t render_assets_serial() const { return serial_; }
     // The renderer has uploaded render_assets(): swaps in the pending scene that waited
-    // for it (swap_after_upload), then drops the CPU copies of the uploaded data.
-    void render_assets_uploaded();
+    // for it (swap_after_upload), records which models are now on the GPU
+    // (AssetManager::mark_uploaded) and drops the CPU copies of the uploaded data.
+    // `resident(id, version)`: whether the renderer holds that model (Renderer::has_model; a
+    // failed upload is not resident). Empty (tests, tools without a renderer): every model of
+    // the request counts as uploaded.
+    void render_assets_uploaded(const std::function<bool(std::uint32_t, std::uint64_t)>& resident = {});
 
     // Loads `path` (relative to the game folder) and waits for its assets (tests and
     // tools; blocks). Returns false (and keeps the current scene) if it cannot be parsed.
@@ -256,7 +260,9 @@ private:
     void dispatch_physics_events();
     void update_physics_debug_lines();
     void handle_file_changes();
-    bool current_assets_changed();
+    // An asset of the current scene has a new version (hot reload, or a run-time model that
+    // finished). `models_only`: every change is a generated model (destruction's run-time pieces).
+    bool current_assets_changed(bool& models_only);
     std::vector<std::pair<std::uint32_t, std::uint64_t>> asset_versions(const Scene& scene,
                                                                         EnvironmentHandle environment,
                                                                         const std::vector<EffectHandle>& preload) const;
@@ -308,6 +314,8 @@ private:
     // Versions of the current scene's assets last handed to the renderer (asset hot reload).
     std::vector<std::pair<std::uint32_t, std::uint64_t>> requested_versions_;
     std::uint64_t serial_ = 0;
+    // The last request only changed the current scene's model list (SceneRenderAssets::models_only).
+    bool models_only_request_ = false;
 
     FileWatcher watcher_;
     FileWatcher asset_watcher_;

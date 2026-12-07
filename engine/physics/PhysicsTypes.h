@@ -155,6 +155,11 @@ struct PhysicsStats {
 CookedShapeRef cook_triangle_mesh(std::span<const glm::vec3> vertices, std::span<const std::uint32_t> indices,
                                   std::string& error);
 CookedShapeRef cook_convex_hull(std::span<const glm::vec3> points, std::string& error);
+// `shape` scaled by `scale` (a new cooked shape that wraps it; the same reference when the scale is
+// 1 within 1e-6). Thread-safe like the cook functions; allocates (one small Jolt shape), so call it
+// when a scale changes, not every frame (destruction pieces: runtime/SceneDestruction.h). Null +
+// `error` for a missing shape or a zero scale component.
+CookedShapeRef scale_cooked_shape(const CookedShapeRef& shape, const glm::vec3& scale, std::string& error);
 // A height field (terrain, Phase 9a): `samples` x `samples` heights, row-major (index
 // j * samples + i), sample (i, j) at local (i * spacing, height, j * spacing). Each cell is two
 // triangles split along the diagonal (i, j) -> (i + 1, j + 1). Heights are compressed to

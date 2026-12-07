@@ -89,7 +89,8 @@
         "strength": 120,
         "debris_mass": 600,
         "debris_lifetime": 12,
-        "interior_material": "bricks"
+        "interior_material": "bricks",
+        "impact_fracture": true
       }
     },
     {
@@ -130,7 +131,8 @@
         "strength": 120,
         "debris_mass": 600,
         "debris_lifetime": 12,
-        "interior_material": "bricks"
+        "interior_material": "bricks",
+        "impact_fracture": true
       }
     },
     {

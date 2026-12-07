@@ -36,6 +36,8 @@ bool GameSession::init(const GameSessionDesc& desc) {
     assets_.set_game_folder(desc.game_folder);
     assets_.set_job_system(desc.jobs);
     assets_.set_transcode_target(desc.transcode_target);
+    // With a renderer, run-time fracture models must be on the GPU before an entity shows them.
+    destruction_.set_wait_for_upload(desc.swap_after_upload);
     overlay_text_.reserve(8192);
     changed_files_.reserve(16);
     // The physics view (U) fills this list every frame; reserving it here keeps the first
@@ -930,12 +932,18 @@ std::vector<std::pair<std::uint32_t, std::uint64_t>> GameSession::asset_versions
     return out;
 }
 
-bool GameSession::current_assets_changed() {
-    // An asset hot reload finished for a model or the environment of the current scene.
+bool GameSession::current_assets_changed(bool& models_only) {
+    // An asset hot reload finished for a model or the environment of the current scene, or a
+    // generated model (destruction's run-time pieces) finished on the job system.
+    bool changed = false;
+    models_only = true;
     for (const auto& [index, version] : requested_versions_) {
-        if (index < assets_.slots().size() && assets_.slots()[index].version != version) return true;
+        if (index >= assets_.slots().size() || assets_.slots()[index].version == version) continue;
+        changed = true;
+        const AssetSlot& s = assets_.slots()[index];
+        if (s.kind != AssetKind::Model || !s.generated) models_only = false;
     }
-    return false;
+    return changed;
 }
 
 bool GameSession::apply_pending() {
@@ -967,6 +975,7 @@ bool GameSession::apply_pending() {
                                       effects_of(*pending_->scene, pending_->preload_effects), pending_graphs()) &&
             meshes && terrain && plants && baked) {
             ++serial_;
+            models_only_request_ = false;
             if (!desc_.swap_after_upload) {
                 activate_pending();
                 return true;
@@ -980,8 +989,14 @@ bool GameSession::apply_pending() {
             return true;
         }
     }
-    if (started_ && current_assets_changed()) {
+    // Destruction's run-time models (impact fracture) added or released mid-scene: a models-only
+    // request, so the renderer keeps its histories (README "Models added while a scene runs").
+    bool models_only = true;
+    const bool changed = started_ && current_assets_changed(models_only);
+    const bool runtime_models = destruction_.take_upload_request();
+    if (started_ && (changed || runtime_models)) {
         requested_versions_ = asset_versions(*scene_, environment_, preload_effects_);
+        models_only_request_ = models_only;
         ++serial_;
         return true;
     }
@@ -1211,6 +1226,9 @@ SceneRenderAssets GameSession::render_assets() const {
     const EnvironmentHandle environment = pending ? pending_->environment : environment_;
     const std::vector<EffectHandle>& preload = pending ? pending_->preload_effects : preload_effects_;
     SceneRenderAssets a;
+    // Only the current scene's model list changed (a run-time model added or released).
+    a.models_only = !pending && models_only_request_;
+    destruction_.render_reserve(pending, a.reserve_batches, a.reserve_objects);
     // Models in the order the scene's entities first use them, so "the first model" is
     // the first mesh_renderer in the file.
     std::vector<std::pair<std::uint64_t, std::uint32_t>> first_use;
@@ -1225,6 +1243,16 @@ SceneRenderAssets GameSession::render_assets() const {
             }
         }
         if (!found) first_use.emplace_back(id.order, m.handle.index);
+    }
+    // Destruction's load-time piece models, also while every piece shows a run-time model (impact
+    // fracture): the renderer must keep them for the restore.
+    {
+        std::vector<ModelHandle> pieces;
+        destruction_.load_time_models(pending, pieces);
+        for (ModelHandle h : pieces) {
+            const bool found = std::any_of(first_use.begin(), first_use.end(), [&](const auto& u) { return u.second == h.index; });
+            if (!found) first_use.emplace_back(~0ull - 1, h.index);
+        }
     }
     // Vegetation models after every mesh_renderer model.
     for (auto [e, v] : scene.registry().view<const Vegetation>().each()) {
@@ -1354,11 +1382,17 @@ SceneRenderAssets GameSession::render_assets() const {
     return a;
 }
 
-void GameSession::render_assets_uploaded() {
+void GameSession::render_assets_uploaded(const std::function<bool(std::uint32_t, std::uint64_t)>& resident) {
     if (pending_ && pending_->uploading) activate_pending();  // the swap waited for the upload
-    // CPU copies of what the renderer now holds (a newer version still needs its data).
     for (const auto& [index, version] : requested_versions_) {
-        if (index < assets_.slots().size() && assets_.slots()[index].version == version) assets_.release_cpu_data(index);
+        if (index >= assets_.slots().size() || assets_.slots()[index].version != version) continue;
+        // GPU residency of the models (destruction points an entity at a run-time model only
+        // once it is resident, so no frame draws nothing).
+        if (assets_.slots()[index].kind == AssetKind::Model && (!resident || resident(index, version))) {
+            assets_.mark_uploaded(index, version);
+        }
+        // CPU copies of what the renderer now holds (a newer version still needs its data).
+        assets_.release_cpu_data(index);
     }
 }
 

@@ -252,6 +252,9 @@ void Application::upload_scene_assets() {
         renderer_->load_scene_assets(session_->render_assets());
         ENGINE_LOG_INFO("Renderer upload of the scene's assets: {:.1f} ms on the main thread",
                         ns_to_ms(Clock::now_ns() - t0));
+        session_->render_assets_uploaded(
+            [this](std::uint32_t id, std::uint64_t version) { return renderer_->has_model(id, version); });
+        return;
     }
     session_->render_assets_uploaded();
 }
@@ -276,7 +279,9 @@ void Application::poll_scene_upload() {
         return;
     }
     renderer_->commit_scene_upload();
-    session_->render_assets_uploaded();  // swaps the scene in: this frame draws it
+    // Swaps the scene in (this frame draws it) and records which models the renderer holds.
+    session_->render_assets_uploaded(
+        [this](std::uint32_t id, std::uint64_t version) { return renderer_->has_model(id, version); });
 }
 
 void Application::run_startup_phase() {

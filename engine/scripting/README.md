@@ -101,7 +101,7 @@ pitch about X (positive looks up). Time is in seconds.
 | `reflection_probe` | `count`, `update` |
 | `exposure` | `auto`, `set_auto`, `offset`, `set_offset`, `adaptation` |
 | `lightmaps` | `exists`, `enabled`, `set_enabled`, `intensity`, `set_intensity` |
-| `destructible` | `available`, `fracture`, `is_fractured`, `chunk_count`, `restore`; entity method `fracture` |
+| `destructible` | `available`, `fracture`, `is_fractured`, `is_pending`, `chunk_count`, `restore`; entity method `fracture` |
 | animation | entity methods `play_animation`, `cross_fade`, `stop_animation`, `set_animation_speed`, `set_anim_param`, `anim_trigger`, `set_anim_state`, `anim_state`, `anim_clip`, `anim_time`, ...; callback `on_animation_event` |
 | `require` | modules from `scripts/` |
 
@@ -863,11 +863,12 @@ impulses in N*s. When the scene has no destruction system these raise the Lua er
 | Function | Returns | Notes |
 |---|---|---|
 | `destructible.available()` | bool | True when the session has a destruction system (the scene has a `destructible` entity). Probe with it instead of `pcall`; the other functions raise when it is false. |
-| `destructible.fracture(e, point, [impulse])` | bool | Breaks `e` now. `point` (vec3, world) is where the force applies; `impulse` (vec3, world, N*s, default `vec3(0, 0, 0)`) is the push the pieces get, spread by distance from the point. False if `e` is not destructible or is already broken. Vectors must be finite. |
+| `destructible.fracture(e, point, [impulse])` | bool | Breaks `e` now. `point` (vec3, world) is where the force applies; `impulse` (vec3, world, N*s, default `vec3(0, 0, 0)`) is the push the pieces get, spread by distance from the point. False if `e` is not destructible, is already broken or has an impact fracture pending. With `impact_fracture` in the scene file, true means the break was accepted: the effect plays now and `e` breaks around the point a few frames later (`is_pending`). Vectors must be finite. |
 | `e:fracture([point], [impulse])` | bool | The same as a method; `point` defaults to the entity's world position. |
 | `destructible.is_fractured(e)` | bool | `e` has broken (and was not restored). |
+| `destructible.is_pending(e)` | bool | An impact fracture of `e` is waiting for its pieces (a few frames): `e` is still whole and `is_fractured` is false. Always false without `impact_fracture`. |
 | `destructible.chunk_count(e)` | integer | Pieces alive from `e`'s break: 0 before it, and again once every piece has expired. |
-| `destructible.restore(e)` | bool | Removes every piece of `e` now and puts its whole model back (a level reset). False if `e` is not destructible. |
+| `destructible.restore(e)` | bool | Removes every piece of `e` now and puts its whole model back (a level reset), or cancels a pending impact fracture. False if `e` is not destructible or is whole. |
 
 `e:has_component("destructible")` tells whether an entity can break.
 

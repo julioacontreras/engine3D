@@ -11,14 +11,18 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "TempGameFolder.h"
 #include "assets/AssetManager.h"
 #include "assets/GltfLoader.h"
+#include "core/JobSystem.h"
 #include "physics/ScenePhysics.h"
 #include "runtime/GameSession.h"
 #include "runtime/SceneDestruction.h"
@@ -100,7 +104,10 @@ struct World {
         return e;
     }
 
-    explicit World(bool release_source = false) {
+    // `jobs`: the builds (and impact fractures) run on it. `setup` changes the scene before the
+    // pools are made (impact_fracture, children, scale).
+    explicit World(bool release_source = false, JobSystem* jobs = nullptr,
+                   const std::function<void(World&)>& setup = {}) {
         game.write("assets/box.gltf", box_gltf());
         assets.set_game_folder(game.path());
         auto& reg = scene.registry();
@@ -125,8 +132,9 @@ struct World {
         assets.wait_all();
         // The source was uploaded for an earlier scene: its decoded data is gone, the build reads the file.
         if (release_source) assets.release_cpu_data(reg.get<MeshRenderer>(crate).handle.index);
+        if (setup) setup(*this);
         // GameSession: prepare until ready, swap, physics, start.
-        while (!destruction.prepare(scene, assets, nullptr)) destruction.wait();
+        while (!destruction.prepare(scene, assets, jobs)) destruction.wait();
         assets.wait_all();  // the generated models are finished like loads
         destruction.activate(assets);
         scene.update_transforms();
@@ -275,4 +283,302 @@ TEST_CASE("Destruction: a source whose CPU data was released is read again", "[d
     REQUIRE(w.destruction.pieces_of(w.crate).size() == 12);
     REQUIRE(w.destruction.fracture(w.crate, {0.0f, 1.0f, 0.0f}, {0.0f, -10.0f, 0.0f}));
     CHECK(w.destruction.chunk_count(w.crate) == 12);
+}
+
+// ---- Phase 11 leftovers: descendants, scale, impact fracture ----------------------------------------
+
+namespace {
+
+bool is_piece_of(const World& w, entt::entity owner, entt::entity e) {
+    for (entt::entity p : w.destruction.pieces_of(owner)) {
+        if (p == e) return true;
+    }
+    return false;
+}
+
+// What a downward ray at (x, z) from 5 m up hits first (entt::null for nothing).
+entt::entity hit_down(World& w, float x, float z) {
+    SceneRayHit hit;
+    if (!w.physics.raycast({x, 5.0f, z}, {0.0f, -1.0f, 0.0f}, 20.0f, kPhysicsAllLayers, entt::null, hit)) return entt::null;
+    return hit.entity;
+}
+
+// Steps until `e`'s impact fracture is no longer pending (the worker's cut takes real time).
+int step_until_broken(World& w, entt::entity e, int max_steps = 4000) {
+    int n = 0;
+    while (w.destruction.impact_pending(e) && n < max_steps) {
+        w.step();
+        ++n;
+        std::this_thread::sleep_for(std::chrono::microseconds(500));
+    }
+    return n;
+}
+
+// Pieces of `e` within `radius` of `point` (their transforms right after the break).
+int pieces_near(const World& w, entt::entity e, const glm::vec3& point, float radius) {
+    int n = 0;
+    for (entt::entity p : w.destruction.pieces_of(e)) {
+        if (!w.scene.registry().get<MeshRenderer>(p).visible) continue;
+        if (glm::length(w.scene.registry().get<Transform>(p).position() - point) < radius) ++n;
+    }
+    return n;
+}
+
+}  // namespace
+
+TEST_CASE("Destruction: non-destructible children disappear with their owner and come back", "[destruction][session]") {
+    entt::entity lamp = entt::null, bulb = entt::null, plank = entt::null;
+    World w(false, nullptr, [&](World& x) {
+        auto& reg = x.scene.registry();
+        // A lamp (drawn, with a static body) on the wall, a bulb under the lamp, and a destructible
+        // plank on the wall that keeps its own behaviour (fracture_children is off).
+        lamp = x.scene.create_entity("lamp");
+        x.scene.set_parent(lamp, x.wall);
+        reg.get<Transform>(lamp).set_position({0.0f, 1.0f, 0.0f});
+        MeshRenderer m;
+        m.model = "assets/box.gltf";
+        std::string error;
+        m.handle = x.assets.acquire_model(m.model, error);
+        reg.emplace<MeshRenderer>(lamp, m);
+        Collider c;
+        c.shape = ColliderShape::Box;
+        c.size = glm::vec3(0.2f);
+        reg.emplace<Collider>(lamp, c);
+        bulb = x.scene.create_entity("bulb");
+        x.scene.set_parent(bulb, lamp);
+        MeshRenderer hidden_bulb = m;
+        hidden_bulb.visible = false;  // stays invisible after the restore
+        reg.emplace<MeshRenderer>(bulb, hidden_bulb);
+        plank = x.add_box("plank", {0.0f, 0.0f, 0.6f}, 4, 0.0f);
+        x.scene.set_parent(plank, x.wall);
+    });
+    auto& reg = w.scene.registry();
+    w.step(2);
+    REQUIRE(w.physics.find(lamp) != nullptr);
+    CHECK(w.physics.world().body_in_world(w.physics.find(lamp)->body));
+    REQUIRE(w.destruction.fracture(w.wall, {6.0f, 0.5f, 0.0f}, {}));
+    CHECK_FALSE(reg.get<MeshRenderer>(lamp).visible);
+    CHECK_FALSE(reg.get<MeshRenderer>(bulb).visible);
+    CHECK_FALSE(w.physics.world().body_in_world(w.physics.find(lamp)->body));
+    CHECK(reg.get<MeshRenderer>(plank).visible);  // destructible: its own behaviour
+    CHECK_FALSE(w.destruction.is_fractured(plank));
+
+    REQUIRE(w.destruction.restore(w.wall));
+    CHECK(reg.get<MeshRenderer>(lamp).visible);
+    CHECK_FALSE(reg.get<MeshRenderer>(bulb).visible);  // as it was
+    CHECK(w.physics.world().body_in_world(w.physics.find(lamp)->body));
+}
+
+TEST_CASE("Destruction: pieces take the owner's scale at the fracture (mesh and hull)", "[destruction][session]") {
+    World w;
+    auto& reg = w.scene.registry();
+    // The wall (1 m box at x = 6) grows to 2 m after the scene started, raised so it clears the floor.
+    reg.get<Transform>(w.wall).set_local({6.0f, 1.2f, 0.0f}, glm::quat(1.0f, 0.0f, 0.0f, 0.0f), glm::vec3(2.0f));
+    w.step();
+    REQUIRE(w.destruction.fracture(w.wall, {6.0f, 1.2f, 0.0f}, {}));
+    for (entt::entity p : w.destruction.pieces_of(w.wall)) {
+        CHECK(glm::length(reg.get<Transform>(p).scale() - glm::vec3(2.0f)) < 1e-4f);
+    }
+    // 0.8 m from the centre: inside the 2 m pieces' hulls, outside a 1 m one.
+    const entt::entity hit = hit_down(w, 6.8f, 0.0f);
+    CHECK(is_piece_of(w, w.wall, hit));
+
+    // Back to 1 m: the hulls follow.
+    REQUIRE(w.destruction.restore(w.wall));
+    reg.get<Transform>(w.wall).set_local({6.0f, 0.5f, 0.0f}, glm::quat(1.0f, 0.0f, 0.0f, 0.0f), glm::vec3(1.0f));
+    w.step();
+    REQUIRE(w.destruction.fracture(w.wall, {6.0f, 0.5f, 0.0f}, {}));
+    CHECK(w.physics.find(hit_down(w, 6.8f, 0.0f)) != nullptr);
+    CHECK(hit_down(w, 6.8f, 0.0f) == w.floor);
+    CHECK(is_piece_of(w, w.wall, hit_down(w, 6.0f, 0.0f)));
+}
+
+TEST_CASE("Destruction: impact fracture cuts the model again around the point, on a worker", "[destruction][session]") {
+    JobSystem jobs;
+    REQUIRE(jobs.init({2}));
+    World w(false, &jobs, [](World& x) { x.scene.registry().get<Destructible>(x.wall).desc.impact_fracture = true; });
+    auto& reg = w.scene.registry();
+    w.destruction.set_impact_deadline(100000);  // this test waits for the run-time pieces
+    w.step(2);
+    const ModelHandle load_model = reg.get<MeshRenderer>(w.destruction.pieces_of(w.wall)[0]).handle;
+    const glm::vec3 corner(6.45f, 0.95f, 0.45f);
+
+    // Load-time pieces first (deadline 0: the fallback), to compare.
+    w.destruction.set_impact_deadline(0);
+    REQUIRE(w.destruction.fracture(w.wall, corner, {}));
+    CHECK(w.destruction.impact_pending(w.wall));
+    CHECK(w.destruction.is_pending(w.wall));
+    w.step();
+    REQUIRE(w.destruction.is_fractured(w.wall));
+    CHECK(w.destruction.stats().impact_fallbacks == 1);
+    CHECK(reg.get<MeshRenderer>(w.destruction.pieces_of(w.wall)[0]).handle == load_model);
+    const int near_load = pieces_near(w, w.wall, corner, 0.45f);
+    REQUIRE(w.destruction.restore(w.wall));
+    w.destruction.wait();  // the abandoned cut
+    w.step();
+
+    w.destruction.set_impact_deadline(100000);
+    const std::size_t entities = w.scene.entity_count();
+    REQUIRE(w.destruction.fracture(w.wall, corner, {0.0f, 0.0f, -40.0f}));
+    // Accepted, still whole: the intact wall stays and keeps its body until the pieces come.
+    CHECK_FALSE(w.destruction.is_fractured(w.wall));
+    CHECK(reg.get<MeshRenderer>(w.wall).visible);
+    CHECK(w.physics.world().body_in_world(w.physics.find(w.wall)->body));
+    CHECK_FALSE(w.destruction.fracture(w.wall, corner, {}));  // pending
+    const int steps = step_until_broken(w, w.wall);
+    INFO("steps until the run-time pieces: " << steps);
+    REQUIRE(w.destruction.is_fractured(w.wall));
+    CHECK(w.destruction.stats().impact_fractures == 1);
+    CHECK_FALSE(reg.get<MeshRenderer>(w.wall).visible);
+    const std::uint32_t count = w.destruction.chunk_count(w.wall);
+    CHECK(count > 0);
+    CHECK(count <= 32);
+    const ModelHandle runtime_model = reg.get<MeshRenderer>(w.destruction.pieces_of(w.wall)[0]).handle;
+    CHECK_FALSE(runtime_model == load_model);
+    const AssetSlot* slot = w.assets.model(runtime_model);
+    REQUIRE(slot != nullptr);
+    CHECK(slot->generated);
+    CHECK(slot->model->meshes.size() == count);
+    // Sites cluster at the point: more (smaller) pieces there than the load-time cut has.
+    const int near_impact = pieces_near(w, w.wall, corner, 0.45f);
+    INFO("pieces near the corner: load time " << near_load << ", impact " << near_impact);
+    CHECK(near_impact > near_load);
+    CHECK(w.scene.entity_count() == entities);  // the pool's entities, re-pointed
+    CHECK(w.destruction.take_upload_request());
+    CHECK_FALSE(w.destruction.take_upload_request());  // once
+
+    // Restore: the load-time model and hulls are back, the run-time model is released.
+    w.step(5);
+    REQUIRE(w.destruction.restore(w.wall));
+    for (entt::entity p : w.destruction.pieces_of(w.wall)) CHECK(reg.get<MeshRenderer>(p).handle == load_model);
+    CHECK(w.assets.slots()[runtime_model.index].references == 0);
+    CHECK(w.destruction.take_upload_request());  // the renderer drops its copy
+    w.step();
+    // An ordinary break uses the load-time pieces again (32 of them).
+    w.destruction.set_impact_deadline(0);
+    REQUIRE(w.destruction.fracture(w.wall, {6.0f, 0.5f, 0.0f}, {}));
+    w.step();
+    CHECK(w.destruction.chunk_count(w.wall) == 32);
+    w.destruction.wait();
+}
+
+TEST_CASE("Destruction: an impact fracture waits for the GPU upload, restore cancels it", "[destruction][session]") {
+    JobSystem jobs;
+    REQUIRE(jobs.init({2}));
+    World w(false, &jobs, [](World& x) { x.scene.registry().get<Destructible>(x.crate).desc.impact_fracture = true; });
+    w.destruction.set_wait_for_upload(true);
+    w.destruction.set_impact_deadline(100000);
+    w.step(2);
+    const glm::vec3 point(0.3f, 0.9f, 0.3f);
+
+    // Cancelled while pending: nothing of the crate changed.
+    REQUIRE(w.destruction.fracture(w.crate, point, {}));
+    REQUIRE(w.destruction.impact_pending(w.crate));
+    REQUIRE(w.destruction.restore(w.crate));
+    CHECK_FALSE(w.destruction.impact_pending(w.crate));
+    CHECK_FALSE(w.destruction.is_fractured(w.crate));
+    w.destruction.wait();
+    w.step(3);
+    CHECK_FALSE(w.destruction.is_fractured(w.crate));
+    CHECK(w.scene.registry().get<MeshRenderer>(w.crate).visible);
+
+    // Not on the GPU yet: still pending however long the cut is done.
+    REQUIRE(w.destruction.fracture(w.crate, point, {}));
+    w.destruction.wait();
+    bool requested = false;
+    for (int i = 0; i < 10; ++i) {
+        w.step();
+        requested = requested || w.destruction.take_upload_request();
+    }
+    CHECK(requested);  // the session would hand the renderer a models-only request now
+    REQUIRE(w.destruction.impact_pending(w.crate));
+    const ModelHandle model = w.scene.registry().get<MeshRenderer>(w.destruction.pieces_of(w.crate)[0]).handle;
+    CHECK_FALSE(w.assets.model_uploaded(model));
+    for (entt::entity p : w.destruction.pieces_of(w.crate)) CHECK_FALSE(w.scene.registry().get<MeshRenderer>(p).visible);
+    // The renderer reports it (GameSession::render_assets_uploaded): the next update breaks it.
+    w.assets.mark_uploaded(model.index, w.assets.model(model)->version + 1);  // another version: no
+    CHECK_FALSE(w.assets.model_uploaded(model));
+    w.assets.mark_uploaded(model.index, w.assets.model(model)->version);
+    CHECK(w.assets.model_uploaded(model));
+    w.step();
+    CHECK_FALSE(w.destruction.impact_pending(w.crate));
+    CHECK(w.destruction.is_fractured(w.crate));
+    CHECK(w.destruction.stats().impact_fractures == 1);
+}
+
+TEST_CASE("Destruction: without workers an impact fracture breaks at once into the load-time pieces",
+          "[destruction][session]") {
+    World w(false, nullptr, [](World& x) { x.scene.registry().get<Destructible>(x.wall).desc.impact_fracture = true; });
+    w.step();
+    REQUIRE(w.destruction.fracture(w.wall, {6.0f, 0.5f, 0.0f}, {}));
+    CHECK_FALSE(w.destruction.impact_pending(w.wall));
+    CHECK(w.destruction.chunk_count(w.wall) == 32);
+}
+
+TEST_CASE("Destruction: the session uploads run-time pieces as a models-only request", "[destruction][session]") {
+    test::TempGameFolder game;
+    game.write("assets/box.gltf", box_gltf());
+    game.write("scenes/main.json", R"({ "format_version": 1, "entities": [
+        { "id": "wall", "transform": { "position": [0, 0.5, 0] }, "mesh_renderer": { "model": "assets/box.gltf" },
+          "rigid_body": { "type": "static" }, "collider": { "shape": "box", "size": [1, 1, 1] },
+          "destructible": { "chunks": 16, "impact_fracture": true } } ] })");
+    JobSystem jobs;
+    REQUIRE(jobs.init({2}));
+    GameSessionDesc d;
+    d.game_folder = game.path();
+    d.start_scene = "scenes/main.json";
+    d.hot_reload = false;
+    d.jobs = &jobs;
+    d.swap_after_upload = true;  // as the Application: impact fractures wait for the GPU
+    GameSession session;
+    REQUIRE(session.init(d));
+    std::vector<SceneRenderAssets> requests;
+    auto frame = [&](const std::function<bool(std::uint32_t, std::uint64_t)>& resident) {
+        jobs.run_main_thread_tasks();
+        if (session.apply_pending()) {
+            requests.push_back(session.render_assets());
+            session.render_assets_uploaded(resident);
+        }
+        if (session.has_started()) {
+            session.fixed_update(kStep);
+            session.update(kStep, 1.0);
+        }
+    };
+    for (int i = 0; i < 2000 && !session.has_started(); ++i) {
+        frame({});
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(session.has_started());
+    REQUIRE_FALSE(requests.empty());
+    CHECK_FALSE(requests.back().models_only);
+    CHECK(requests.back().reserve_batches >= 16u);  // room for the run-time model
+    CHECK(requests.back().reserve_objects == 16u);
+    const std::size_t first = requests.size();
+
+    SceneDestruction& dest = session.destruction();
+    dest.set_impact_deadline(100000);
+    const entt::entity wall = session.scene().find("wall");
+    REQUIRE(dest.fracture(wall, {0.4f, 0.9f, 0.4f}, {}));
+    REQUIRE(dest.is_pending(wall));
+    // A renderer that has not got it yet: no swap.
+    for (int i = 0; i < 2000 && requests.size() == first; ++i) {
+        frame([](std::uint32_t, std::uint64_t) { return false; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(requests.size() > first);
+    CHECK(requests.back().models_only);
+    CHECK(requests.back().models.size() == 3);  // the box, the load-time pieces, the run-time pieces
+    for (int i = 0; i < 5; ++i) frame({});
+    CHECK(dest.is_pending(wall));
+    // Re-reported as resident (the next request's upload): the wall breaks.
+    REQUIRE(dest.restore(wall));
+    REQUIRE(dest.fracture(wall, {0.4f, 0.9f, 0.4f}, {}));
+    for (int i = 0; i < 2000 && dest.is_pending(wall); ++i) {
+        frame({});
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(dest.is_fractured(wall));
+    CHECK(dest.stats().impact_fractures == 1);
+    CHECK(requests.back().models_only);
+    dest.wait();
 }

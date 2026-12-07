@@ -107,6 +107,19 @@ is in the water (the pressure on its hull would count the lift twice).
 Cost: a few hundred nanoseconds per sample cell (one CPU wave query each); the waves are
 evaluated once per step when anything floats (about 0.4 ms, `OceanWaves`).
 
+## Pooled bodies and shape swaps (Phase 11)
+
+Destruction keeps one dynamic body per debris piece, created at scene start out of the world
+(`ScenePhysics::add_pooled_body`) and put in or taken out with `set_body_enabled` (no
+allocation). A piece's scale is baked into its shape: `scale_cooked_shape(shape, scale, error)`
+wraps a cooked shape in a Jolt ScaledShape (any thread; one small allocation, so only when the
+scale changed). `PhysicsWorld::set_body_shape` / `ScenePhysics::set_body_shape(e, shape, mass)`
+replaces a body's shape and, for a dynamic body, sets `mass` with the new shape's inertia (as
+`EOverrideMassProperties::CalculateInertia` at creation). On a body out of the world it allocates
+nothing; on a body in the world Jolt also records it for a contact-cache refresh (an internal list
+that may grow once). runtime/SceneDestruction.h uses both: rescaled hulls when the owner's scale
+changed, and the run-time hulls of an impact fracture (cut and scaled on a worker).
+
 ## Physics view (U)
 
 `PhysicsWorld::collect_debug_lines` / `ScenePhysics::collect_debug_lines` fill a

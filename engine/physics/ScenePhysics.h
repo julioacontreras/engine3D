@@ -125,6 +125,10 @@ public:
     // bodies wake) or takes it out (no collisions, queries or events; the PhysicsBody stays).
     // Does not allocate. False if `e` has no body.
     bool set_body_enabled(entt::entity e, bool enabled);
+    // Replaces the shape of `e`'s body (PhysicsWorld::set_body_shape: `shape` already scaled, see
+    // scale_cooked_shape; dynamic bodies get `mass`). Destruction swaps a pooled piece's hull this
+    // way while the body is out of the world: no allocation. False if `e` has no body.
+    bool set_body_shape(entt::entity e, const CookedShapeRef& shape, float mass);
     void remove_entity(entt::entity e);
 
     void fixed_step(float dt);
