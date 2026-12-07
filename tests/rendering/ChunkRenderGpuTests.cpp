@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include <glm/gtc/matrix_transform.hpp>
@@ -331,4 +332,85 @@ TEST_CASE("Fracture chunks render with the source's shared textures", "[renderin
         std::printf("chunk bench screenshots in %s\n", dir.string().c_str());
         if (!logging) log::shutdown();
     }
+}
+
+// Run-time fracture (README "Models added while a scene runs"): a generated model added after the
+// scene's first frames through a models-only request uploads on the background queue while the
+// scene keeps rendering, is resident (has_model) within a few frames, is drawn at once, and is
+// released again mid-scene; nothing grows in the frame loop.
+TEST_CASE("A generated model added and released while the scene runs", "[rendering][fracture][gpu]") {
+    Harness h(640, 360);
+    if (!h.ok) SKIP("no GPU device");
+    const auto floor = make_floor();
+    const auto source = make_source();
+    const auto chunks = make_chunks(*source, kSourcePath);
+    SceneRenderAssets initial = assets(floor, source, nullptr, true);
+    initial.models.pop_back();  // no generated model yet
+    REQUIRE(h.renderer.load_scene_assets(initial));
+    REQUIRE_FALSE(h.renderer.has_model(kChunksId, 7));
+    run_frames(h, 3, 10);  // the intact wall
+    const std::uint32_t growths = h.renderer.frame_loop_growths();
+
+    // The pieces' model arrives mid-scene: a models-only request; one update per frame, as the
+    // application does, the wall still drawn meanwhile.
+    SceneRenderAssets added = assets(floor, source, chunks, true);
+    added.models_only = true;
+    // Frames paced at 60 Hz, as in a window (unpaced, the test's small frames take ~2 ms each).
+    const auto start = std::chrono::steady_clock::now();
+    h.renderer.begin_scene_upload(added);
+    int frames = 0;
+    while (!h.renderer.update_scene_upload() && frames < 120) {
+        run_frames(h, 3, 1, frames);
+        ++frames;
+        std::this_thread::sleep_until(start + std::chrono::microseconds(16'667) * frames);
+    }
+    const double upload_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    std::printf("mid-scene generated model (256 chunks, %zu triangles): resident after %d frames, %.1f ms\n",
+                chunks->indices.size() / 3, frames, upload_ms);
+    REQUIRE(frames < 120);
+    CHECK(frames <= 3);  // the runtime swaps the intact entity within 1-3 frames
+    CHECK_FALSE(h.renderer.has_model(kChunksId, 7));
+    h.renderer.commit_scene_upload();
+    REQUIRE(h.renderer.has_model(kChunksId, 7));
+    CHECK(h.renderer.has_model(kSourceId, 1));
+    CHECK_FALSE(h.renderer.has_model(kChunksId, 6));  // another version is not resident
+
+    // Drawn from the first frame: the pieces show the source's checker.
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "engine_chunk_test";
+    std::filesystem::create_directories(dir);
+    run_frames(h, 2, 40);
+    h.renderer.request_screenshot(dir / "chunks_added_mid_scene.png");
+    run_frames(h, 2, 1, 40);
+    REQUIRE(h.renderer.screenshot_saved());
+    CHECK(green_pixels(dir / "chunks_added_mid_scene.png") > 500);
+    CHECK(h.renderer.frame_loop_growths() == growths);
+
+    // The pieces back in the pool: the model is released mid-scene (frames in flight keep its
+    // buffers alive) and the scene keeps rendering.
+    SceneRenderAssets released = assets(floor, source, nullptr, true);
+    released.models.pop_back();  // the generated model is no longer listed
+    released.models_only = true;
+    h.renderer.begin_scene_upload(released);
+    frames = 0;
+    while (!h.renderer.update_scene_upload() && frames < 120) {
+        run_frames(h, 3, 1, frames);
+        ++frames;
+    }
+    h.renderer.commit_scene_upload();
+    CHECK_FALSE(h.renderer.has_model(kChunksId, 7));
+    CHECK(h.renderer.has_model(kSourceId, 1));
+    run_frames(h, 3, 10);
+    // Added again (a second fracture of the same kind): back in the slot the first one left.
+    added.models[2].version = 8;
+    h.renderer.begin_scene_upload(added);
+    frames = 0;
+    while (!h.renderer.update_scene_upload() && frames < 120) {
+        run_frames(h, 3, 1, frames);
+        ++frames;
+    }
+    h.renderer.commit_scene_upload();
+    CHECK(h.renderer.has_model(kChunksId, 8));
+    run_frames(h, 2, 10);
+    CHECK(h.renderer.frame_loop_growths() == growths);
 }

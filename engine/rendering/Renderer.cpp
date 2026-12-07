@@ -1552,7 +1552,9 @@ bool Renderer::advance_scene_upload(bool blocking) {
         }
         // Ray tracing (Phase 10a; README "Ray tracing scene"): each new model's bottom-level
         // structure, built on the same queue after its copies.
-        if (device_->supports_ray_tracing()) {
+        // Not for a models-only request: its models stay out of the traced scene until the next
+        // full commit (fracture pieces never enter it), and the build would delay residency.
+        if (device_->supports_ray_tracing() && !u.models_only) {
             for (StagedModel& m : u.staged) {
                 if (!m.prepared || m.failed || m.model.rt_geometries.empty() || m.model.rt_blas.valid()) continue;
                 m.model.rt_blas = RayTracedScene::create_model_blas(*device_, m.model.vertex_buffer, m.model.vertex_count,
@@ -1954,6 +1956,7 @@ bool Renderer::load_scene_assets(const SceneRenderAssets& assets) {
 template <typename T>
 void Renderer::push_logged(std::vector<T>& list, const T& value, const char* what) {
     if (list.size() == list.capacity()) {
+        ++frame_loop_growths_;
         ENGINE_LOG_WARN("Renderer: more than {} {} this frame; the list grows to {} (allocates in the frame loop)",
                         list.capacity(), what, list.capacity() * 2);
         list.reserve(list.capacity() * 2);

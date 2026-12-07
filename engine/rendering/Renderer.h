@@ -192,6 +192,9 @@ public:
     // Instances in the last frame's ray tracing scene (static geometry: RenderMeshInstance::
     // static_geometry, whole models, unskinned); 0 without ray tracing. Tests.
     std::size_t traced_instance_count() const { return probe_instances_.size(); }
+    // Buffers and lists grown in the frame loop since init (each logged "allocates in the frame
+    // loop"); sizing at a scene upload does not count. Tests.
+    std::uint32_t frame_loop_growths() const { return frame_loop_growths_; }
 
     // ---- Lightmap bake (Phase 10b; README "Baked lightmaps", runtime/LightBake.h) -------------
     // Path traces `texels` (world positions and normals of lightmap texels) against the committed
@@ -731,6 +734,7 @@ private:
     std::vector<rhi::AccelerationStructureHandle> rt_retired_blas_;
     SceneUpload upload_;
     double last_cpu_record_ms_ = 0.0;
+    std::uint32_t frame_loop_growths_ = 0;  // frame_loop_growths()
     std::uint32_t next_owner_ = 1;
     double smoothed_interval_ms_ = 16.7;  // frame interval and GPU frame time (EMA, ~10 frames)
     double smoothed_gpu_ms_ = 16.7;       // pessimistic until measured

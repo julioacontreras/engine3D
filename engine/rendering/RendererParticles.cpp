@@ -63,6 +63,7 @@ void Renderer::prepare_particles() {
     if (bytes + 256 > occlusion_entry_ring_.capacity_per_frame()) {
         std::size_t size = occlusion_entry_ring_.capacity_per_frame();
         while (size < bytes + 256) size *= 2;
+        ++frame_loop_growths_;
         ENGINE_LOG_WARN("Renderer: occlusion map entry ring grows to {} KB (allocates in the frame loop)", size / 1024);
         occlusion_entry_ring_.resize(*device_, size);
         occlusion_entry_ring_.begin_frame(device_->frame_index());
