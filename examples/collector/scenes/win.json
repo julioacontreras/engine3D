@@ -14,6 +14,19 @@
       }
     },
     {
+      "id": "music",
+      "name": "Music",
+      "audio_source": {
+        "clip": "assets/sounds/music_loop.wav",
+        "volume": 0.5,
+        "loop": true,
+        "autoplay": true,
+        "spatial": false,
+        "stream": true,
+        "bus": "music"
+      }
+    },
+    {
       "id": "camera",
       "name": "Win Camera",
       "transform": {

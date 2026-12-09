@@ -17,6 +17,7 @@ function on_message(self, name, payload)
       self.won = true
       self.final_time = time.elapsed()
       log.info("all collected, final time", self.final_time)
+      if audio.available() then audio.play("assets/sounds/win.wav", { volume = 0.9 }) end
       -- The win scene shows the result: scene.load hands it a copy of this table (scene.data()).
       local result = { final_time = self.final_time, bottles = self.total }
       timer.after(self.win_message_seconds, function() scene.load("scenes/win.json", result) end)
