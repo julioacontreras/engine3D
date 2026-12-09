@@ -17,6 +17,9 @@ struct WindowDesc {
     // puts it behind the other windows instead of raising it. Requires a Platform
     // initialized in Background mode, so the app itself does not activate either.
     bool quiet = false;
+    // Window for the Vulkan backend (SDL_WINDOW_VULKAN; also on macOS, through MoltenVK)
+    // instead of Metal. create_vulkan_surface() needs it.
+    bool vulkan = false;
 };
 
 struct Extent2D {
@@ -83,6 +86,12 @@ public:
     // is owned by the window and destroyed with it. Returns nullptr (and logs why) on
     // failure or on platforms without Metal. Repeated calls return the same layer.
     void* metal_layer();
+
+    // Vulkan: creates a VkSurfaceKHR for this window on `instance` (a VkInstance, opaque so no
+    // Vulkan header leaks out) through SDL_Vulkan_CreateSurface, and returns its handle bits;
+    // 0 (logged) on failure. The window must have been created with WindowDesc::vulkan. The
+    // caller owns the surface and destroys it before the window.
+    std::uint64_t create_vulkan_surface(void* instance);
 
 private:
     void destroy_metal_view();

@@ -1,8 +1,10 @@
 #include "platform/Window.h"
 
 #include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
 
 #include <string>
+#include <cstring>
 #include <utility>
 
 #if defined(__APPLE__)
@@ -42,9 +44,13 @@ bool Window::create(const WindowDesc& desc) {
     if (desc.resizable) flags |= SDL_WINDOW_RESIZABLE;
     if (desc.hidden) flags |= SDL_WINDOW_HIDDEN;
     if (desc.quiet) flags |= SDL_WINDOW_NOT_FOCUSABLE;
+    if (desc.vulkan) {
+        flags |= SDL_WINDOW_VULKAN;
+    } else {
 #if defined(__APPLE__)
-    flags |= SDL_WINDOW_METAL;
+        flags |= SDL_WINDOW_METAL;
 #endif
+    }
     const std::string title(desc.title);  // SDL needs a NUL-terminated string
     SDL_Window* window = SDL_CreateWindow(title.c_str(), desc.width, desc.height, flags);
     if (window == nullptr) {
@@ -156,6 +162,19 @@ void* Window::metal_layer() {
     ENGINE_LOG_ERROR("Metal is not available on this platform");
     return nullptr;
 #endif
+}
+
+std::uint64_t Window::create_vulkan_surface(void* instance) {
+    if (handle_ == nullptr || instance == nullptr) return 0;
+    VkSurfaceKHR surface{};
+    if (!SDL_Vulkan_CreateSurface(sdl(handle_), static_cast<VkInstance>(instance), nullptr, &surface)) {
+        ENGINE_LOG_ERROR("Vulkan surface creation failed: {}", SDL_GetError());
+        return 0;
+    }
+    // VkSurfaceKHR is a 64-bit handle: a pointer on 64-bit platforms, an integer on 32-bit ones.
+    std::uint64_t bits = 0;
+    std::memcpy(&bits, &surface, sizeof(surface));
+    return bits;
 }
 
 void Window::destroy_metal_view() {

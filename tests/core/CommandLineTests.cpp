@@ -41,6 +41,18 @@ TEST_CASE("Bad command lines are rejected with a message", "[cli]") {
     REQUIRE_FALSE(parse(std::array{"engine", "--log-level", "loud"}).ok());
 }
 
+TEST_CASE("Backend option selects metal or vulkan", "[cli]") {
+    auto r = parse(std::array{"engine", "game", "--backend", "vulkan"});
+    REQUIRE(r.ok());
+    REQUIRE(r.options.backend == "vulkan");
+    r = parse(std::array{"engine", "--backend=metal"});
+    REQUIRE(r.ok());
+    REQUIRE(r.options.backend == "metal");
+    REQUIRE(parse(std::array{"engine"}).options.backend.empty());  // ENGINE_BACKEND or the platform default
+    REQUIRE_FALSE(parse(std::array{"engine", "--backend", "d3d12"}).ok());
+    REQUIRE_FALSE(parse(std::array{"engine", "--backend"}).ok());
+}
+
 TEST_CASE("Log level and help options", "[cli]") {
     auto r = parse(std::array{"engine", "--log-level", "debug"});
     REQUIRE(r.ok());

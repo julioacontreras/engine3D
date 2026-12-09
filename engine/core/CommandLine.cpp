@@ -161,6 +161,13 @@ CommandLineResult parse_command_line(int argc, const char* const* argv) {
                     return result;
                 }
                 opt.quality = std::string(*value);
+            } else if (flag.name == "--backend") {
+                const auto value = take_value();
+                if (!value || (*value != "metal" && *value != "vulkan")) {
+                    result.error = "--backend expects metal or vulkan";
+                    return result;
+                }
+                opt.backend = std::string(*value);
             } else if (flag.name == "--log-level") {
                 const auto value = take_value();
                 const auto level = value ? parse_level(*value) : std::nullopt;
@@ -226,6 +233,8 @@ std::string_view command_line_usage() {
            "  --bake-lighting      bake the scene's lightmaps and light probes into the game folder, headless,\n"
            "                       then exit (docs/making-a-game.md, \"Baked lighting\")\n"
            "  --quality Q          with --bake-lighting: low, medium (default) or high\n"
+           "  --backend B          rendering backend: metal (default on macOS) or vulkan (default elsewhere;\n"
+           "                       MoltenVK on macOS). ENGINE_BACKEND=metal|vulkan does the same\n"
            "  -h, --help           show this help\n";
 }
 

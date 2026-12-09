@@ -284,6 +284,7 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
     show_debug_overlay_ = startup.show_debug_overlay;
 
     rhi::DeviceDesc dd;
+    dd.backend = rhi::resolve_backend(desc.backend);
     dd.shader_dir = desc.shader_dir.empty() ? fs::executable_directory() / "shaders" : desc.shader_dir;
     dd.frames_in_flight = 3;
     // Development overrides for pacing experiments (README "Pacing").
@@ -302,12 +303,20 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
     rhi::SwapchainDesc sd;
     float scale = 1.0f;
     if (window != nullptr) {
-        void* layer = window->metal_layer();
-        if (layer == nullptr) return false;
+        if (dd.backend == rhi::Backend::Vulkan) {
+            // The device creates the surface on its instance, through the window (SDL).
+            sd.create_surface = [](void* context, void* instance) {
+                return static_cast<Window*>(context)->create_vulkan_surface(instance);
+            };
+            sd.surface_context = window;
+        } else {
+            void* layer = window->metal_layer();
+            if (layer == nullptr) return false;
+            sd.native_surface = layer;
+        }
         const Extent2D px = window->pixel_size();
         const Extent2D pt = window->size();
         scale = pt.width > 0 ? static_cast<float>(px.width) / static_cast<float>(pt.width) : 1.0f;
-        sd.native_surface = layer;
         sd.width = static_cast<std::uint32_t>(px.width);
         sd.height = static_cast<std::uint32_t>(px.height);
     } else {
