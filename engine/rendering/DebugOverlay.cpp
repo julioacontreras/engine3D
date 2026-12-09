@@ -9,6 +9,7 @@
 #include "core/Log.h"
 #include "core/Profiler.h"
 #include "platform/Input.h"
+#include "platform/Platform.h"
 
 namespace engine {
 namespace {
@@ -22,6 +23,30 @@ rhi::TextureHandle from_imgui(ImTextureID id) {
 }
 
 ImGuiContext* ctx(void* p) { return static_cast<ImGuiContext*>(p); }
+
+// Clipboard for the editor's chat (the text lives until the next call).
+const char* get_clipboard(ImGuiContext*) {
+    static std::string text;
+    text = Platform::clipboard_text();
+    return text.c_str();
+}
+void set_clipboard(ImGuiContext*, const char* text) { Platform::set_clipboard_text(text != nullptr ? text : ""); }
+
+struct KeyMap {
+    Key key;
+    ImGuiKey imgui;
+};
+// The keys a text field needs: navigation, editing, and the letters behind the shortcuts
+// (select all, copy, paste, cut, undo).
+constexpr KeyMap kKeyMap[] = {
+    {Key::Tab, ImGuiKey_Tab},         {Key::Left, ImGuiKey_LeftArrow},   {Key::Right, ImGuiKey_RightArrow},
+    {Key::Up, ImGuiKey_UpArrow},      {Key::Down, ImGuiKey_DownArrow},   {Key::PageUp, ImGuiKey_PageUp},
+    {Key::PageDown, ImGuiKey_PageDown}, {Key::Home, ImGuiKey_Home},      {Key::End, ImGuiKey_End},
+    {Key::Delete, ImGuiKey_Delete},   {Key::Backspace, ImGuiKey_Backspace}, {Key::Enter, ImGuiKey_Enter},
+    {Key::KeypadEnter, ImGuiKey_KeypadEnter}, {Key::Escape, ImGuiKey_Escape}, {Key::Space, ImGuiKey_Space},
+    {Key::A, ImGuiKey_A}, {Key::C, ImGuiKey_C}, {Key::V, ImGuiKey_V}, {Key::X, ImGuiKey_X},
+    {Key::Y, ImGuiKey_Y}, {Key::Z, ImGuiKey_Z},
+};
 
 }  // namespace
 
@@ -57,7 +82,7 @@ float FrameHistory::worst(const std::array<float, kSize>& a) const {
 DebugOverlay::~DebugOverlay() { shutdown(); }
 
 bool DebugOverlay::init(rhi::Device& device, rhi::Format color_format, rhi::Format depth_format,
-                        float content_scale) {
+                        float content_scale, const std::vector<UiFont>& ui_fonts) {
     device_ = &device;
     IMGUI_CHECKVERSION();
     ImGuiContext* context = ImGui::CreateContext();
@@ -81,6 +106,28 @@ bool DebugOverlay::init(rhi::Device& device, rhi::Format color_format, rhi::Form
     ImFontConfig hud;
     hud.SizePixels = std::round(26.0f * scale);
     hud_font_ = io.Fonts->AddFontDefault(&hud);
+    // Editor fonts (indices 2...): Latin, general punctuation, arrows and geometric shapes.
+    static const ImWchar kRanges[] = {0x0020, 0x00FF, 0x0100, 0x017F, 0x2010, 0x205E, 0x2190, 0x21FF, 0x25A0, 0x25FF, 0};
+    for (const UiFont& f : ui_fonts) {
+        ImFontConfig cfg;
+        cfg.SizePixels = std::round(f.size_points * scale);
+        cfg.GlyphRanges = kRanges;
+        ImFont* loaded = nullptr;
+        std::error_code ec;
+        if (std::filesystem::exists(f.path, ec)) {
+            loaded = io.Fonts->AddFontFromFileTTF(f.path.string().c_str(), cfg.SizePixels, &cfg, kRanges);
+        }
+        if (loaded == nullptr) {
+            ENGINE_LOG_WARN("Editor font {} not found; using the built-in font", f.path.string());
+            cfg.GlyphRanges = nullptr;
+            io.Fonts->AddFontDefault(&cfg);
+        }
+    }
+    if (!ui_fonts.empty()) {
+        ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
+        pio.Platform_GetClipboardTextFn = get_clipboard;
+        pio.Platform_SetClipboardTextFn = set_clipboard;
+    }
     ImGui::GetStyle().FontScaleMain = 1.0f / scale;
     ImGui::StyleColorsDark();
     ImGui::GetStyle().WindowRounding = 4.0f;
@@ -189,6 +236,22 @@ void DebugOverlay::begin_frame(const Input& input, float dt, float width_points,
     io.AddMouseButtonEvent(ImGuiMouseButton_Middle, input.mouse_down(MouseButton::Middle));
     const Vec2f wheel = input.mouse_wheel();
     if (wheel.x != 0.0f || wheel.y != 0.0f) io.AddMouseWheelEvent(wheel.x, wheel.y);
+    if (keyboard_enabled_) {
+        io.AddKeyEvent(ImGuiMod_Ctrl, input.key_down(Key::LeftCtrl) || input.key_down(Key::RightCtrl));
+        io.AddKeyEvent(ImGuiMod_Shift, input.key_down(Key::LeftShift) || input.key_down(Key::RightShift));
+        io.AddKeyEvent(ImGuiMod_Alt, input.key_down(Key::LeftAlt) || input.key_down(Key::RightAlt));
+        io.AddKeyEvent(ImGuiMod_Super, input.key_down(Key::LeftSuper) || input.key_down(Key::RightSuper));
+        for (const KeyMap& m : kKeyMap) {
+            if (input.key_pressed(m.key)) io.AddKeyEvent(m.imgui, true);
+            if (!input.key_down(m.key) && (input.key_pressed(m.key) || input.key_released(m.key))) {
+                io.AddKeyEvent(m.imgui, false);
+            } else if (input.key_down(m.key)) {
+                io.AddKeyEvent(m.imgui, true);
+            }
+        }
+        const std::string_view text = input.text_input();
+        if (!text.empty()) io.AddInputCharactersUTF8(std::string(text).c_str());
+    }
 
     ImGui::NewFrame();
     frame_ready_ = false;
@@ -205,11 +268,13 @@ void DebugOverlay::build_hud(std::string_view text, bool debug_windows) {
     const ImVec2 text_size = ImGui::CalcTextSize(text.data(), text.data() + text.size());
     const ImVec2 padding(18.0f, 8.0f);
     const float width = text_size.x + 2.0f * padding.x;
-    const float left = io.DisplaySize.x * 0.5f - width * 0.5f;
-    float top = 14.0f;
+    const float left = (game_rect_[2] > 0.0f ? game_rect_[0] + game_rect_[2] * 0.5f : io.DisplaySize.x * 0.5f) - width * 0.5f;
+    float top = 14.0f + (game_rect_[2] > 0.0f ? game_rect_[1] : 0.0f);
     if (debug_windows && stats_visible_ && left < stats_right_ + 10.0f) top = stats_bottom_ + 10.0f;
 
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, top), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+    const bool in_rect = game_rect_[2] > 0.0f;
+    const float centre_x = in_rect ? game_rect_[0] + game_rect_[2] * 0.5f : io.DisplaySize.x * 0.5f;
+    ImGui::SetNextWindowPos(ImVec2(centre_x, top), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
     ImGui::SetNextWindowBgAlpha(0.35f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, padding);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f);
@@ -238,7 +303,8 @@ void DebugOverlay::build_hud(std::string_view text, bool debug_windows) {
 void DebugOverlay::build_physics_label(std::size_t lines, std::size_t drawn, bool truncated,
                                        const DebugLineStats& stats, std::string_view legend) {
     const ImGuiIO& io = ImGui::GetIO();
-    ImGui::SetNextWindowPos(ImVec2(10.0f, io.DisplaySize.y - 10.0f), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+    const float rect_bottom = game_rect_[2] > 0.0f ? game_rect_[1] + game_rect_[3] : io.DisplaySize.y;
+    ImGui::SetNextWindowPos(ImVec2(10.0f + game_rect_[0], rect_bottom - 10.0f), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
     ImGui::SetNextWindowBgAlpha(0.6f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
@@ -280,7 +346,7 @@ void DebugOverlay::build_physics_label(std::size_t lines, std::size_t drawn, boo
 }
 
 void DebugOverlay::build_stats_window(const FrameHistory& history, const OverlayInfo& info) {
-    ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowPos(ImVec2(10.0f + game_rect_[0], 10.0f + game_rect_[1]), ImGuiCond_Always);
     ImGui::SetNextWindowBgAlpha(0.65f);
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |

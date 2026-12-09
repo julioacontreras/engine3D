@@ -35,6 +35,10 @@ bool Application::init(const ApplicationConfig& config) {
         desc.title = game_config_.window_title;
         desc.width = game_config_.window_width;
         desc.height = game_config_.window_height;
+        if (config_.editor != nullptr) {
+            desc.width = std::max(desc.width, 1600);  // room for the chat next to the game
+            desc.height = std::max(desc.height, 900);
+        }
         desc.hidden = true;  // shown by run() once the first scene can be drawn
         desc.quiet = config_.run_mode == RunMode::Background;
         if (!window_.create(desc)) {
@@ -72,7 +76,7 @@ bool Application::init(const ApplicationConfig& config) {
         GameSessionDesc sd;
         sd.game_folder = game_folder_;
         sd.start_scene = config_.start_scene.empty() ? game_config_.start_scene : config_.start_scene;
-        sd.input = &input_;
+        sd.input = config_.editor != nullptr ? &game_input_ : &input_;
         if (config_.run_mode == RunMode::Interactive) {
             sd.set_mouse_captured = [this](bool on) { return window_.set_relative_mouse_mode(on); };
         } else {
@@ -85,6 +89,16 @@ bool Application::init(const ApplicationConfig& config) {
         sd.swap_after_upload = true;  // the swap waits for the renderer's asynchronous upload
         if (renderer_) sd.transcode_target = renderer_->texture_transcode_target();
         session_->init(sd);
+    }
+
+    if (config_.editor != nullptr && renderer_) {
+        EditorHooks* editor = config_.editor;
+        config_.exit_on_escape = false;
+        if (!headless()) window_.set_text_input(true);
+        renderer_->set_game_input(&game_input_);
+        renderer_->set_ui_callback([editor] { editor->build_ui(); });
+        editor->attach(*this);
+        editor_attached_ = true;
     }
 
     {
@@ -158,6 +172,13 @@ bool Application::init_renderer() {
     desc.show_debug_overlay = game_config_.show_debug_overlay;  // ENGINE_DEBUG_OVERLAY still overrides (Renderer::init)
     desc.allow_screenshots = !config_.screenshot_path.empty();
     desc.bake_lighting = config_.bake_lighting;
+    if (config_.editor != nullptr) {
+        // Inter for the editor's UI: regular (index 2) and semibold (index 3) at 15 points.
+        const std::filesystem::path fonts = config_.editor_font_dir;
+        desc.ui_fonts = {{fonts / "Inter-Regular.ttf", 15.0f}, {fonts / "Inter-SemiBold.ttf", 15.0f}};
+        desc.ui_keyboard = true;
+        desc.show_debug_overlay = false;
+    }
     desc.offscreen_width = config_.headless_width;
     desc.offscreen_height = config_.headless_height;
     // Headless pixels per point: lay out the overlay and HUD as in the default 1280-point-wide
@@ -396,6 +417,16 @@ int Application::run() {
             ENGINE_PROFILE_SCOPE("Events and input");
             input_.begin_frame();
             platform_.pump_events(window_, input_, events_);
+            if (editor_attached_) {
+                // The UI always sees the raw input; the game only while its panel has focus.
+                game_input_ = input_;
+                if (config_.editor->game_focused()) {
+                    game_input_.offset_mouse(config_.editor->game_origin());
+                } else {
+                    game_input_.suppress();
+                }
+                if (config_.editor->quit_requested()) request_quit();
+            }
         }
         if (config_.exit_on_escape && input_.key_pressed(Key::Escape)) {
             ENGINE_LOG_INFO("Escape pressed; quitting");
@@ -472,6 +503,11 @@ int Application::run() {
 
 void Application::shutdown() {
     if (!initialized_ && !window_.is_open() && !platform_.is_initialized()) return;
+    if (editor_attached_) {
+        config_.editor->detach();
+        editor_attached_ = false;
+    }
+    if (renderer_) renderer_->set_ui_callback({});
     renderer_.reset();  // GPU resources and the swapchain go before the window
     if (session_) session_->shutdown();  // scripts' on_destroy, then the scene
     session_.reset();

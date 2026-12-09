@@ -13,6 +13,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <vector>
 
 #include "physics/DebugLines.h"  // plain data (no physics-library types)
 #include "rendering/UniformRing.h"
@@ -190,6 +192,12 @@ struct RenderSettings {
     bool lightmap_full = false, lightmap_probes_baked = false;
 };
 
+// An extra TrueType font the editor UI uses (baked into the overlay's atlas at init).
+struct UiFont {
+    std::filesystem::path path;
+    float size_points = 15.0f;  // baked at size_points x the display scale, drawn at size_points
+};
+
 class DebugOverlay {
 public:
     DebugOverlay() = default;
@@ -199,12 +207,20 @@ public:
 
     // `content_scale` = pixels per point; fonts are rasterized at that density.
     // `depth_format` may be Undefined when the overlay's pass has no depth attachment.
-    bool init(rhi::Device& device, rhi::Format color_format, rhi::Format depth_format, float content_scale);
+    // `ui_fonts` (the editor): loaded after the two built-in fonts, so the first one is the
+    // font with index 2 in the atlas; a font that fails to load is replaced by the default font.
+    bool init(rhi::Device& device, rhi::Format color_format, rhi::Format depth_format, float content_scale,
+              const std::vector<UiFont>& ui_fonts = {});
     void shutdown();
 
     // Starts the ImGui frame from engine input; sizes in points and pixels.
     void begin_frame(const Input& input, float dt_seconds, float width_points, float height_points,
                      float width_pixels, float height_pixels);
+    // Editor: the rectangle (points) the game occupies. The game HUD and the debug windows are
+    // placed inside it instead of in the whole window. Empty (w = 0) = the whole window.
+    void set_game_rect(float x, float y, float w, float h) { game_rect_[0] = x, game_rect_[1] = y, game_rect_[2] = w, game_rect_[3] = h; }
+    // Editor: keyboard and text input go to ImGui (the chat). Off, only the mouse does.
+    void set_keyboard_enabled(bool on) { keyboard_enabled_ = on; }
     // True when ImGui wants the mouse (hovering a window): the camera ignores it then.
     bool wants_mouse() const;
 
@@ -242,6 +258,8 @@ private:
     // Stats window rectangle (points) of the current frame, for HUD placement.
     float stats_right_ = 0.0f, stats_bottom_ = 0.0f;
     bool stats_visible_ = false;
+    float game_rect_[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    bool keyboard_enabled_ = false;
     rhi::SamplerHandle sampler_;
     rhi::BufferHandle vertex_buffer_;  // frames_in_flight regions of kMaxVertices
     rhi::BufferHandle index_buffer_;   // frames_in_flight regions of kMaxIndices

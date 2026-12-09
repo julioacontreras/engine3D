@@ -73,6 +73,10 @@ public:
     // Hides the cursor and reports unbounded relative motion (mouse-look).
     bool set_relative_mouse_mode(bool enabled);
 
+    // Starts or stops text input (Input::text_input(), TextInputEvent). Off by default: games
+    // read physical keys, and on macOS text input has a start-up cost (see Application.cpp).
+    void set_text_input(bool enabled);
+
     // Platform-neutral id used to route OS events to this window.
     std::uint32_t id() const;
 

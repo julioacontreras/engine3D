@@ -1,0 +1,194 @@
+#include "editor/Editor.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+
+#include <imgui.h>
+#include <imgui_internal.h>
+
+#include "core/Application.h"
+#include "core/Log.h"
+#include "editor/ChatController.h"
+#include "editor/ChatPanel.h"
+#include "editor/EditorUi.h"
+#include "editor/GamePanel.h"
+#include "editor/ToolPanels.h"
+#include "platform/FileSystem.h"
+#include "rendering/Renderer.h"
+
+#ifndef ENGINE_EDITOR_SOURCE_ROOT
+#define ENGINE_EDITOR_SOURCE_ROOT ""
+#endif
+
+namespace engine::editor {
+namespace {
+
+double now_seconds() {
+    using Clock = std::chrono::steady_clock;
+    static const Clock::time_point start = Clock::now();
+    return std::chrono::duration<double>(Clock::now() - start).count();
+}
+
+class EditorImpl final : public EditorHooks {
+public:
+    explicit EditorImpl(EditorOptions options) : options_(std::move(options)) {}
+
+    void attach(Application& app) override {
+        app_ = &app;
+        ui::init_fonts();
+        ui::apply_style();
+        if (Renderer* r = app.renderer()) {
+            const ui::Theme& t = ui::theme();
+            const ImVec4 bg = ImGui::ColorConvertU32ToFloat4(t.background);
+            r->set_background(bg.x, bg.y, bg.z);
+        }
+        ChatControllerConfig cfg;
+        cfg.game_folder = app.game_folder();
+        cfg.claude_path = options_.claude_path;
+        const std::filesystem::path root = options_.engine_root.empty() ? std::filesystem::path(ENGINE_EDITOR_SOURCE_ROOT)
+                                                                        : options_.engine_root;
+        cfg.docs = find_engine_docs(root);
+        if (!cfg.docs.found()) ENGINE_LOG_WARN("Editor: the engine documents were not found; Claude Code gets no pointers to them");
+        controller_ = std::make_unique<ChatController>();
+        controller_->init(cfg);
+        if (!controller_->claude_available()) {
+            ENGINE_LOG_WARN("Editor: Claude Code (`claude`) was not found; the chat shows how to install it");
+        } else {
+            ENGINE_LOG_INFO("Editor: Claude Code at {} (permission mode: {})", controller_->claude_path().string(), cfg.permission_mode);
+        }
+        if (controller_->wrote_claude_md()) ENGINE_LOG_INFO("Editor: wrote CLAUDE.md into the game folder");
+        chat_ = std::make_unique<ChatPanel>(*controller_);
+        game_ = std::make_unique<GamePanel>(*controller_, *chat_);
+        tools_ = std::make_unique<ToolPanels>(app, *controller_);
+        ChatController* c = controller_.get();
+        log::set_callback([c](log::Level level, std::string_view text) { c->on_log(level, text); });
+        chat_->focus_input();
+    }
+
+    void detach() override {
+        log::set_callback({});
+        tools_.reset();
+        game_.reset();
+        chat_.reset();
+        controller_.reset();  // ends the Claude Code process
+        app_ = nullptr;
+    }
+
+    void build_ui() override {
+        if (app_ == nullptr || !controller_) return;
+        const double now = now_seconds();
+        controller_->update(now);
+        ImGuiIO& io = ImGui::GetIO();
+        const float W = io.DisplaySize.x, H = io.DisplaySize.y;
+        constexpr float kMargin = 8.0f;
+        const float chat_w = std::clamp(W * 0.25f, 320.0f, 460.0f);
+        const ImVec2 chat_pos(kMargin, kMargin);
+        const ImVec2 chat_size(chat_w, H - 2.0f * kMargin);
+        const ImVec2 game_pos(kMargin * 2.0f + chat_w, kMargin);
+        const ImVec2 game_size(W - game_pos.x - kMargin, H - 2.0f * kMargin);
+
+        chat_->draw(chat_pos, chat_size, now);
+        const GamePanel::Result g = game_->draw(game_pos, game_size, now, tool_flags_);
+        tools_->draw(tool_flags_, game_pos, game_size);
+        shortcuts();
+
+        // Where the game is drawn. The other tabs hide it; it keeps running underneath at a minimal size.
+        Renderer* r = app_->renderer();
+        if (g.game_visible) {
+            if (r) r->set_game_viewport(g.game_pos.x, g.game_pos.y, g.game_size.x, g.game_size.y);
+            game_origin_ = {g.game_pos.x, g.game_pos.y};
+        } else {
+            if (r) r->set_game_viewport(g.game_pos.x, g.game_pos.y, 16.0f, 16.0f);
+        }
+        update_focus(g, io);
+        draw_focus_hint(g, io);
+    }
+
+    bool game_focused() const override { return game_focus_; }
+    Vec2f game_origin() const override { return game_origin_; }
+
+private:
+    void shortcuts() {
+        const Input& in = app_->input();
+        const bool chord = in.key_down(Key::LeftShift) && (in.key_down(Key::LeftSuper) || in.key_down(Key::LeftCtrl) ||
+                                                           in.key_down(Key::RightSuper) || in.key_down(Key::RightCtrl));
+        if (!chord) return;
+        if (in.key_pressed(Key::H)) tool_flags_.hierarchy = !tool_flags_.hierarchy;
+        if (in.key_pressed(Key::I)) tool_flags_.inspector = !tool_flags_.inspector;
+        if (in.key_pressed(Key::C)) tool_flags_.console = !tool_flags_.console;
+        if (in.key_pressed(Key::P)) tool_flags_.performance = !tool_flags_.performance;
+        if (in.key_pressed(Key::D)) tool_flags_.debug = !tool_flags_.debug;
+    }
+
+    // The game gets the keyboard and mouse after a click on it, until the user clicks anywhere else
+    // (or presses Escape).
+    void update_focus(const GamePanel::Result& g, ImGuiIO& io) {
+        const ImVec2 m = io.MousePos;
+        const bool inside = g.game_visible && m.x >= g.game_pos.x && m.y >= g.game_pos.y && m.x < g.game_pos.x + g.game_size.x &&
+                            m.y < g.game_pos.y + g.game_size.y;
+        mouse_in_game_ = inside && !other_window_hovered();
+        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::IsMouseClicked(ImGuiMouseButton_Right)) game_focus_ = mouse_in_game_;
+        if (!g.game_visible || chat_->input_active()) game_focus_ = false;
+        if (game_focus_ && app_->input().key_pressed(Key::Escape)) {
+            game_focus_ = false;
+            app_->window().set_relative_mouse_mode(false);
+        }
+    }
+
+    // The mouse is over a window other than the two panels: a tool window or a popup floating over them.
+    static bool other_window_hovered() {
+        const ImGuiWindow* w = ImGui::GetCurrentContext()->HoveredWindow;
+        if (w == nullptr) return false;
+        const std::string_view name = w->Name;
+        return name.find("##game_panel") == std::string_view::npos && name.find("##chat_panel") == std::string_view::npos;
+    }
+
+    void draw_focus_hint(const GamePanel::Result& g, ImGuiIO& io) {
+        (void)io;
+        if (!g.game_visible || !controller_) return;
+        const ui::Theme& t = ui::theme();
+        const char* text = game_focus_ ? "Playing. Press Esc to give the keyboard back to the chat" : "Click the game to play";
+        ImDrawList* dl = ImGui::GetForegroundDrawList();
+        ui::push_font(ui::regular(), 13.0f);
+        const ImVec2 sz = ImGui::CalcTextSize(text);
+        const float pad = 12.0f;
+        const ImVec2 p(g.game_pos.x + (g.game_size.x - sz.x) * 0.5f - pad, g.game_pos.y + g.game_size.y - sz.y - 2.0f * pad - 14.0f);
+        const bool show = game_focus_ ? focus_hint_until_ > now_seconds() : mouse_in_game_;
+        if (game_focus_ && !was_focused_) focus_hint_until_ = now_seconds() + 3.0;
+        was_focused_ = game_focus_;
+        if (show) {
+            dl->AddRectFilled(p, ImVec2(p.x + sz.x + 2.0f * pad, p.y + sz.y + pad), IM_COL32(24, 24, 27, 190), 14.0f);
+            dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(p.x + pad, p.y + pad * 0.5f), IM_COL32(255, 255, 255, 235), text);
+        }
+        ui::pop_font();
+        (void)t;
+    }
+
+    EditorOptions options_;
+    Application* app_ = nullptr;
+    std::unique_ptr<ChatController> controller_;
+    std::unique_ptr<ChatPanel> chat_;
+    std::unique_ptr<GamePanel> game_;
+    std::unique_ptr<ToolPanels> tools_;
+    ToolPanelFlags tool_flags_;
+    bool game_focus_ = false;
+    bool mouse_in_game_ = false;
+    bool was_focused_ = false;
+    double focus_hint_until_ = 0.0;
+    Vec2f game_origin_{};
+};
+
+}  // namespace
+
+std::unique_ptr<EditorHooks> create_editor(const EditorOptions& options) { return std::make_unique<EditorImpl>(options); }
+
+std::filesystem::path find_font_dir() {
+    std::error_code ec;
+    if (const char* env = std::getenv("ENGINE_EDITOR_FONT_DIR"); env != nullptr && *env != '\0') return env;
+    const std::filesystem::path beside = engine::fs::executable_directory() / "fonts";
+    if (std::filesystem::exists(beside / "Inter-Regular.ttf", ec)) return beside;
+    return std::filesystem::path(ENGINE_EDITOR_SOURCE_ROOT) / "engine" / "editor" / "fonts";
+}
+
+}  // namespace engine::editor

@@ -14,7 +14,7 @@ namespace engine {
 //
 //   engine [game-folder] [--frames N] [--screenshot PATH.png] [--headless [--size WxH]]
 //          [--background | --foreground] [--fixed-dt DT] [--log-level LEVEL] [--no-frame-limit]
-//          [--scene PATH] [--bake-lighting [--quality low|medium|high]] [--help]
+//          [--scene PATH] [--editor] [--bake-lighting [--quality low|medium|high]] [--help]
 //
 // --bake-lighting (Phase 10b): bake the start scene's (or --scene's) lightmaps and light probes
 // headless, write them into the game folder and exit (engine/rendering/README.md "Baked lightmaps").
@@ -44,6 +44,7 @@ struct CommandLineOptions {
     std::uint32_t height = 0;
     double fixed_dt = 0.0;              // --fixed-dt in seconds; 0 = not given
     std::string scene;                  // --scene: start with this scene instead of game.json's
+    bool editor = false;                // --editor: the chat + game window (engine/editor)
     bool bake_lighting = false;         // --bake-lighting: bake and exit (implies --headless)
     std::string quality = "medium";     // --quality for the bake: low, medium, high
     bool show_help = false;

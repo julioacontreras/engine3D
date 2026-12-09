@@ -27,6 +27,25 @@ void Input::begin_frame() {
     }
     mouse_delta_ = {};
     mouse_wheel_ = {};
+    text_size_ = 0;
+}
+
+void Input::handle(const TextInputEvent& e) {
+    std::size_t n = 0;
+    while (n < sizeof(e.text) && e.text[n] != '\0') ++n;
+    if (text_size_ + n > text_.size()) return;  // a burst beyond a frame's worth: dropped
+    for (std::size_t i = 0; i < n; ++i) text_[text_size_ + i] = e.text[i];
+    text_size_ += n;
+}
+
+void Input::suppress() {
+    keys_.fill(0);
+    mouse_buttons_.fill(0);
+    for (auto& pad : gamepads_) pad = Gamepad{};
+    mouse_delta_ = {};
+    mouse_wheel_ = {};
+    text_size_ = 0;
+    mods_ = KeyMod::None;
 }
 
 void Input::handle(const KeyEvent& e) {

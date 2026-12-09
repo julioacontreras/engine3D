@@ -139,6 +139,15 @@ bool Window::set_relative_mouse_mode(bool enabled) {
     return true;
 }
 
+void Window::set_text_input(bool enabled) {
+    if (handle_ == nullptr) return;
+    if (enabled) {
+        SDL_StartTextInput(sdl(handle_));
+    } else {
+        SDL_StopTextInput(sdl(handle_));
+    }
+}
+
 void* Window::metal_layer() {
 #if defined(__APPLE__)
     if (handle_ == nullptr) return nullptr;

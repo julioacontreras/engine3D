@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 
+#include "core/EditorHooks.h"
 #include "core/EventDispatcher.h"
 #include "core/GameConfig.h"
 #include "core/JobSystem.h"
@@ -41,6 +42,11 @@ struct ApplicationConfig {
     // probes converge), bake its lightmaps into the game folder and exit (runtime/LightBake.h).
     bool bake_lighting = false;
     std::string bake_quality = "medium";
+    // --editor: the editor's UI (chat and game panel); not owned. Needs a window and renderer.
+    // The window opens at least 1600x900 points, Escape no longer quits, text input is on,
+    // and the game gets its own filtered Input (see EditorHooks).
+    EditorHooks* editor = nullptr;
+    std::string editor_font_dir;  // folder with Inter-Regular.ttf and Inter-SemiBold.ttf
 };
 
 // Engine lifecycle: init() brings up the platform and the window, run() executes
@@ -130,6 +136,7 @@ private:
     Platform platform_;
     Window window_;
     Input input_;
+    Input game_input_;  // --editor: input_ as the game sees it (empty without focus on the game panel)
     EventDispatcher events_;
     FrameTimer timer_;
     FrameStats stats_;
@@ -150,6 +157,7 @@ private:
     std::uint64_t upload_serial_ = 0;   // GameSession::render_assets_serial() of that upload
     bool initialized_ = false;
     bool quit_requested_ = false;
+    bool editor_attached_ = false;
     // Where the last iteration of the main loop spent its time (hitch reports).
     struct FrameBreakdown {
         std::int64_t events_ns = 0;
