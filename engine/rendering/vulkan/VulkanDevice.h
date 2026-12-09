@@ -239,6 +239,12 @@ private:
     void write_timestamp(std::uint32_t query, bool end);
     void begin_debug_label(std::string_view name);
     void end_debug_label();
+    // Copies run in batches between passes, as Metal's blit encoders do. Opening a batch waits
+    // for all earlier work (write-after-read and write-after-write on the destinations, reads of
+    // GPU-written sources); closing it makes the copies visible to everything after, including
+    // the host (readback). The RHI asks for no barriers around buffer copies: Metal orders them.
+    void begin_copies();
+    void end_copies();
 
     VulkanDevice& device_;
     VkCommandBuffer cb_ = VK_NULL_HANDLE;
@@ -248,6 +254,7 @@ private:
     std::uint32_t pass_timing_slot_ = kNoTiming;
 
     bool in_render_pass_ = false;
+    bool copies_open_ = false;
     bool in_compute_pass_ = false;
     std::uint32_t pass_width_ = 0, pass_height_ = 0;
 

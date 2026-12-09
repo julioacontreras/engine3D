@@ -676,7 +676,15 @@ tracing path compiles but has never run**: no GPU with these extensions was avai
 
 **Results on MoltenVK (Apple M4 Pro, Debug build, 2026-12-09).** Every example renders headless
 (`--backend vulkan --headless --frames 120 --screenshot ...`, 2560x1440) with no validation
-errors or warnings.
+errors or warnings, also with synchronization validation
+(`VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true`), which found the two hazards fixed while
+bringing the backend up:
+- read-only depth attachments now use `storeOp NONE`;
+- buffer copies run in barrier-bracketed batches.
+
+The GPU unit tests (`engine_tests "[gpu]"` with `ENGINE_BACKEND=vulkan`) pass, and the three
+ray tracing tests are skipped. Shader hot reload swaps SPIR-V pipelines in a running Vulkan
+frame loop.
 
 Compared with Metal outside the overlay:
 - hello, effects, fluid, ocean, terrain, vegetation and destruction: 42-70 dB PSNR (TAA noise

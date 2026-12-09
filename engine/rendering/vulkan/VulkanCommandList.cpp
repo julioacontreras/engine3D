@@ -95,6 +95,7 @@ void VulkanCommandList::begin(VkCommandBuffer cb, VkQueryPool timing, std::uint3
     frame_slot_ = frame_slot;
     in_render_pass_ = false;
     in_compute_pass_ = false;
+    copies_open_ = false;
     debug_depth_ = 0;
     pipeline_ = nullptr;
     compute_pipeline_ = nullptr;
@@ -105,6 +106,7 @@ void VulkanCommandList::begin(VkCommandBuffer cb, VkQueryPool timing, std::uint3
 void VulkanCommandList::finish() {
     if (in_render_pass_) end_render_pass();
     if (in_compute_pass_) end_compute_pass();
+    end_copies();
     while (debug_depth_ > 0) pop_debug_group();
     cb_ = VK_NULL_HANDLE;
 }
@@ -134,6 +136,34 @@ bool VulkanCommandList::outside_pass(const char* what) {
 void VulkanCommandList::write_timestamp(std::uint32_t query, bool end) {
     if (timing_ == VK_NULL_HANDLE) return;
     vkCmdWriteTimestamp2(cb_, end ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_NONE, timing_, query);
+}
+
+void VulkanCommandList::begin_copies() {
+    if (copies_open_ || cb_ == VK_NULL_HANDLE) return;
+    copies_open_ = true;
+    VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    b.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.memoryBarrierCount = 1;
+    dep.pMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cb_, &dep);
+}
+
+void VulkanCommandList::end_copies() {
+    if (!copies_open_ || cb_ == VK_NULL_HANDLE) return;
+    copies_open_ = false;
+    VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
+    b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT;
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.memoryBarrierCount = 1;
+    dep.pMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cb_, &dep);
 }
 
 // ---- Layout transitions -------------------------------------------------------------------------
@@ -253,6 +283,7 @@ void VulkanCommandList::begin_render_pass(const RenderPassDesc& desc) {
         end_compute_pass();
     }
     device_.flush_initial_layouts(*this);  // textures created since this command list began
+    end_copies();
     std::array<VkRenderingAttachmentInfo, kMaxColorTargets> colors{};
     std::uint32_t color_count = 0;
     std::uint32_t width = ~0u, height = ~0u;
@@ -291,6 +322,13 @@ void VulkanCommandList::begin_render_pass(const RenderPassDesc& desc) {
             depth.imageLayout = layout;
             depth.loadOp = to_vk(desc.depth.load);
             depth.storeOp = to_vk(desc.depth.store);
+            if (layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+                // Read-only depth (DepthRead / ShaderRead): STORE would still count as a write
+                // at the end of the pass, unsynchronized with the next transition. NONE leaves
+                // the contents untouched without accessing them.
+                depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                depth.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+            }
             depth.clearValue.depthStencil = {desc.depth.clear_depth, 0};
             width = std::min(width, t->desc.width);
             height = std::min(height, t->desc.height);
@@ -595,6 +633,7 @@ void VulkanCommandList::begin_compute_pass(std::string_view label, std::uint32_t
     }
     if (in_compute_pass_) end_compute_pass();
     device_.flush_initial_layouts(*this);  // textures created since this command list began
+    end_copies();
     if (timing_slot < kMaxTimedPasses && timing_ != VK_NULL_HANDLE) {
         write_timestamp(timing_slot * 2, false);
         timed_mask_ |= std::uint64_t{1} << timing_slot;
@@ -675,6 +714,7 @@ void VulkanCommandList::copy_texture_to_buffer(TextureHandle src, BufferHandle d
     VulkanTexture* t = device_.texture(src);
     const VulkanBuffer* b = device_.buffer(dst);
     if (t == nullptr || !t->image || b == nullptr || !outside_pass("copy_texture_to_buffer")) return;
+    begin_copies();
     const std::uint32_t bpp = format_bytes_per_pixel(t->desc.format);
     const std::size_t needed = dst_offset + row_pitch * t->desc.height;
     if (bpp == 0 || needed > b->size || row_pitch < std::size_t{t->desc.width} * bpp || row_pitch % bpp != 0) {
@@ -701,6 +741,7 @@ void VulkanCommandList::copy_buffer(BufferHandle src, std::size_t src_offset, Bu
         ENGINE_LOG_ERROR("copy_buffer: range out of bounds");
         return;
     }
+    begin_copies();
     const VkBufferCopy region{src_offset, dst_offset, size};
     vkCmdCopyBuffer(cb_, s->buffer, d->buffer, 1, &region);
 }
@@ -720,6 +761,7 @@ void VulkanCommandList::copy_buffer_to_texture(BufferHandle src, std::size_t src
         ENGINE_LOG_ERROR("copy_buffer_to_texture: region out of range");
         return;
     }
+    begin_copies();
     const std::uint32_t image_mip = t->base_mip + mip, image_layer = t->base_layer + layer;
     if (t->image->layout(image_mip, image_layer) != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
         transition(*t->image, image_mip, 1, image_layer, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, false);

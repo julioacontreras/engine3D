@@ -189,6 +189,7 @@ void VulkanDevice::destroy(AccelerationStructureHandle h) {
 void VulkanCommandList::build_bottom_level(AccelerationStructureHandle handle) {
     VulkanAccelerationStructure* a = device_.acceleration_structure(handle);
     if (a == nullptr || a->top_level || a->geometries.empty() || !outside_pass("build_bottom_level")) return;
+    end_copies();  // the geometry may have just been copied
     VkAccelerationStructureBuildGeometryInfoKHR build{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
     build.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
     build.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
@@ -220,6 +221,7 @@ void VulkanCommandList::build_top_level(AccelerationStructureHandle handle,
                                         std::span<const RayTracingInstance> instances) {
     VulkanAccelerationStructure* a = device_.acceleration_structure(handle);
     if (a == nullptr || !a->top_level || a->instances_mapped == nullptr || !outside_pass("build_top_level")) return;
+    end_copies();
     const std::size_t region = std::size_t{a->max_instances} * sizeof(VkAccelerationStructureInstanceKHR);
     const std::size_t offset = std::size_t{frame_slot_} * region;
     auto* out = reinterpret_cast<VkAccelerationStructureInstanceKHR*>(static_cast<std::uint8_t*>(a->instances_mapped) +
