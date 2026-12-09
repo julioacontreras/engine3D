@@ -89,7 +89,9 @@ endif()
 #
 # Compiles every entry point of each .slang source ahead of time and adds a custom
 # target <target>_shaders that <target> depends on. Per source `foo.slang` it writes
-#   <OUTPUT_DIR>/foo.spv        SPIR-V (Vulkan backend, all platforms)
+#   <OUTPUT_DIR>/foo.spv        SPIR-V (Vulkan backend, all platforms). Entry points keep
+#                               their names (-fvk-use-entrypoint-name; Slang would rename a
+#                               lone entry point to "main"), as the RHI looks them up by name.
 #   <OUTPUT_DIR>/foo.metal      Metal Shading Language source (Apple only)
 #   <OUTPUT_DIR>/foo.metallib   compiled Metal library (Apple, only if the Metal
 #                               toolchain is installed; see ENGINE_METAL_COMPILER_AVAILABLE)
@@ -119,7 +121,7 @@ function(engine_add_shaders)
         add_custom_command(
             OUTPUT "${base}.spv"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${ARG_OUTPUT_DIR}"
-            COMMAND "${ENGINE_SLANGC}" "${src_abs}" ${include_flags} -target spirv -o "${base}.spv"
+            COMMAND "${ENGINE_SLANGC}" "${src_abs}" ${include_flags} -target spirv -fvk-use-entrypoint-name -o "${base}.spv"
             DEPENDS "${src_abs}"
             COMMENT "Slang -> SPIR-V: ${name}.slang"
             VERBATIM)

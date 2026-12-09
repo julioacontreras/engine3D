@@ -175,20 +175,41 @@ struct DrawIndexedIndirectArgs {
 };
 static_assert(sizeof(DrawIndexedIndirectArgs) == 20);
 
+// Graphics API behind the RHI. Default: Metal on Apple, Vulkan elsewhere; the ENGINE_BACKEND
+// environment variable (metal | vulkan) overrides Default (resolve_backend()). Vulkan on Apple
+// runs through MoltenVK (development and testing only: no hardware ray tracing there).
+enum class Backend : std::uint8_t { Default, Metal, Vulkan };
+
+std::string_view backend_name(Backend backend);  // "default", "metal", "vulkan"
+// "metal" / "vulkan" (case-insensitive); Default for anything else, with `ok` false.
+Backend parse_backend(std::string_view text, bool* ok = nullptr);
+// True when this build contains the backend (Vulkan: ENGINE_ENABLE_VULKAN).
+bool backend_available(Backend backend);
+// Default -> ENGINE_BACKEND if set and valid, else the platform default. Never returns Default.
+Backend resolve_backend(Backend requested);
+
 struct DeviceDesc {
     std::filesystem::path shader_dir;  // where <name>.metallib / <name>.spv live
+    Backend backend = Backend::Default;
     std::uint32_t frames_in_flight = 3;  // 1..kMaxFramesInFlight; CPU may run this far ahead
     bool validation = false;           // backend debug layers where available
 };
 
 struct SwapchainDesc {
-    // Metal: CAMetalLayer*. Vulkan: VkSurfaceKHR (cast to void*).
+    // Metal: CAMetalLayer*. Vulkan: a VkSurfaceKHR (cast to void*) created for the device's
+    // instance, or nullptr with create_surface set (the usual way: the window system creates the
+    // surface once the device's VkInstance exists).
     // nullptr = offscreen swapchain (headless runs): one render target of width x height per
     // frame in flight; acquire returns the frame slot's texture, end_frame presents nothing,
     // and only the frame slots pace the loop (vsync is ignored). The textures can always be
     // read back. Metal: private MTLTextures. Vulkan: VkImages (COLOR_ATTACHMENT |
     // TRANSFER_SRC); the Present state maps to COLOR_ATTACHMENT_OPTIMAL or TRANSFER_SRC.
     void* native_surface = nullptr;
+    // Vulkan: creates the window's VkSurfaceKHR for `instance` (a VkInstance) and returns it
+    // (0 on failure); see platform/Window::create_vulkan_surface. Metal ignores it. Offscreen
+    // when both this and native_surface are null.
+    std::uint64_t (*create_surface)(void* context, void* instance) = nullptr;
+    void* surface_context = nullptr;
     std::uint32_t width = 0;  // pixels
     std::uint32_t height = 0;
     float content_scale = 1.0f;          // pixels per point (Retina = 2)
@@ -403,8 +424,8 @@ public:
     virtual bool read_pass_timings(std::span<double, kMaxTimedPasses> out_ms) const = 0;
 };
 
-// Creates the native backend for this platform (Metal on Apple). Returns nullptr and logs
-// the reason on failure.
+// Creates the backend desc.backend selects (resolve_backend()). Returns nullptr and logs the
+// reason on failure.
 std::unique_ptr<Device> create_device(const DeviceDesc& desc);
 
 }  // namespace engine::rhi
