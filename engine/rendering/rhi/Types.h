@@ -408,6 +408,10 @@ struct RenderPassDesc {
 // Textures are transitioned explicitly with CommandList::barrier(). Vulkan turns this into
 // image layout transitions and pipeline barriers; Metal tracks hazards itself, so the Metal
 // backend treats barriers as no-ops. Code must still issue them so that Vulkan is correct.
+// Vulkan tracks each texture's layout per mip and layer, so `before` only matters when it is
+// Undefined (contents discarded). A texture created without initial data, outside a heap and
+// not Transient starts in its read layout, so sampling it before anything wrote it (a
+// history buffer on its first frame) is valid, as on Metal.
 enum class ResourceState : std::uint8_t {
     Undefined,     // contents may be discarded
     RenderTarget,  // color attachment
@@ -488,11 +492,11 @@ struct RayTracingInstance {
 // ---- Temporal upscaling ---------------------------------------------------------------------
 // A temporal upscaler turns a jittered, aliased color image at the internal resolution into
 // an anti-aliased image at the output resolution, using depth, motion vectors and its own
-// history. It replaces TAA when active. Backends: MetalFX temporal scaler (Apple); the
-// Vulkan backend maps the same object to AMD FidelityFX FSR (2.x/3.x upscaler, Vulkan
-// backend of the FidelityFX SDK): ffxFsr*ContextCreate at create time, ffxFsr*ContextDispatch
-// on the frame's VkCommandBuffer at upscale(). Creation may compile pipelines and allocate
-// internal history: load or resize time only.
+// history. It replaces TAA when active. Backends: MetalFX temporal scaler (Apple). The
+// Vulkan backend has none yet (UpscalerKind::None): the plan is AMD FidelityFX FSR (2.x/3.x
+// upscaler, Vulkan backend of the FidelityFX SDK), ffxFsr*ContextCreate at create time and
+// ffxFsr*ContextDispatch on the frame's VkCommandBuffer at upscale(). Creation may compile
+// pipelines and allocate internal history: load or resize time only.
 enum class UpscalerKind : std::uint8_t { None, MetalFXTemporal, FidelityFXSuperResolution };
 
 struct UpscalerDesc {

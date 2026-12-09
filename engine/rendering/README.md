@@ -13,7 +13,8 @@ Phase 8 GPU skinning (see "Skinning"), Phase 9a terrain (see "Terrain"), Phase 9
 volumetric clouds and weather (see "Volumetric clouds" and "Weather"), Phase 9d GPU particle fluid
 with a screen-space surface (see "Fluid"), Phase 10a light probes: a DDGI irradiance volume and
 local reflection probes updated with hardware ray tracing (see "Light probes", "Ray tracing
-scene" and "Ray tracing" under "RHI design"), Phase 10b baked lightmaps (see "Baked lightmaps").
+scene" and "Ray tracing" under "RHI design"), Phase 10b baked lightmaps (see "Baked lightmaps"),
+and the Vulkan backend (parallel track; MoltenVK on macOS, see "Vulkan backend").
 Build wiring is in
 `engine/CMakeLists.txt`.
 
@@ -297,8 +298,8 @@ Settings: `RendererDesc::present_rate` (`PresentRateMode::Auto` default, `Displa
 refresh, the old behaviour, `Fixed` = the display rate divided down to at most
 `present_fixed_hz`, default 60), `ENGINE_PRESENT_RATE=auto|display|<Hz>`. Inactive headless
 and without vsync. `Renderer::present_period_seconds()` gives the expected present period
-(interval / refresh) for game time. Vulkan (planned): `VK_EXT_present_timing` /
-`VK_GOOGLE_display_timing` where available, else CPU-side pacing before `vkQueuePresentKHR`.
+(interval / refresh) for game time. Vulkan: CPU-side pacing before `vkQueuePresentKHR`
+(`VK_EXT_present_timing` is not used yet).
 
 Not verified on screen: frames of a quiet background window are never presented, and test
 runs are headless now, so the actual on-screen cadence (steady 16.7 ms at 60 Hz, how a probe
@@ -519,7 +520,7 @@ order. Slang also lays out globals across *all* entry points of a file, so entry
 different bindings go in different files (hence the three `ibl_*.slang` files). Check the
 generated `<build>/engine/shaders/*.metal` when adding bindings.
 
-The Vulkan backend should implement this with one descriptor set layout per pipeline and push
+The Vulkan backend implements this with one descriptor set layout per pipeline and push
 descriptors (`VK_KHR_push_descriptor`, core in 1.4), which needs no descriptor pool management
 in the frame loop. Bindless (argument buffers / descriptor indexing) is a Phase 6 addition for
 GPU-driven rendering, not a replacement of this model.
@@ -579,7 +580,7 @@ build inputs) and a barrier `ACCELERATION_STRUCTURE_WRITE -> READ` after each bu
 `kMaxTimedPasses` is 40.
 
 **Coordinate conventions.** Right-handed world, +Y up. Clip space +Y up, depth 0..1
-(`GLM_FORCE_DEPTH_ZERO_TO_ONE`). The Vulkan backend must flip Y with a negative viewport height
+(`GLM_FORCE_DEPTH_ZERO_TO_ONE`). The Vulkan backend flips Y with a negative viewport height
 (core since 1.1) so the same matrices and the counter-clockwise front face work on both APIs.
 Viewport and scissor rectangles are in pixels, origin top-left. Texture UV (0,0) is the top-left
 of the first row in memory, matching glTF and stb_image, so images are never flipped. Reverse Z
@@ -595,6 +596,129 @@ UNORM. CPU mips are generated in linear space. Scene color is linear HDR (`RGBA1
 **Matrices.** glm matrices are column-major; Slang uses `mul(M, v)` with its default layout, and
 the generated MSL and SPIR-V read them column-major. Uniform structs use only `float4x4`,
 `float4` and `uint4` so the C++ (glm), Metal and std140 layouts agree (see `ShaderTypes.h`).
+
+## Vulkan backend (parallel track, 2026-12-09)
+
+`engine/rendering/vulkan/` implements `rhi::Device` and `rhi::CommandList` on Vulkan 1.3. No
+Vulkan type leaves that folder: the window side is `platform/Window::create_vulkan_surface()`
+(SDL), which the swapchain calls through `SwapchainDesc::create_surface`.
+
+**Selecting it.** Metal is the default on Apple, Vulkan everywhere else. `--backend vulkan`
+(or `metal`) on the command line, or `ENGINE_BACKEND=vulkan|metal`, picks one
+(`rhi::resolve_backend`); on macOS Vulkan runs on MoltenVK. The window is created for the chosen
+backend (`WindowDesc::vulkan`: `SDL_WINDOW_VULKAN` instead of `SDL_WINDOW_METAL`).
+`ENGINE_GPU_VALIDATION=1` (or `DeviceDesc::validation`) turns on the Khronos validation layers
+and the debug messenger. Validation messages are logged as errors and warnings, at most three
+times per message id, and the run ends with a count ("Vulkan validation: no errors or
+warnings").
+
+**Build.** CMake option `ENGINE_ENABLE_VULKAN`, ON wherever `find_package(Vulkan)` succeeds.
+Headers and loader come from the system, not from Conan:
+- macOS: Homebrew `vulkan-headers`, `vulkan-loader`, `molten-vk`, and
+  `vulkan-validationlayers` for validation;
+- Linux: `libvulkan-dev`;
+- Windows: the LunarG SDK.
+
+These are the packages that also install the driver side (the MoltenVK ICD, Mesa drivers, the
+validation layer manifests). The loader must find them at run time, so a Conan loader would
+need the same system setup anyway. CI installs the same packages with apt. Memory goes through
+the Vulkan Memory Allocator (VMA 3.3.0, MIT), vendored as one header in `third_party/vma`.
+On macOS the loader's directory is added to the executable's rpath, because Homebrew's layer
+manifest names the validation library without a path.
+
+**Shaders.** Every Slang shader is also compiled to SPIR-V (`<name>.spv` next to the
+`.metallib`). Slang renames a lone entry point to `main` in SPIR-V unless
+`-fvk-use-entrypoint-name` is passed, so the build and hot reload both pass it. Hot reload
+recompiles to SPIR-V on Vulkan through the same `ShaderHotReload` path. A small SPIR-V reflector
+(`SpirvReflection.cpp`, no Vulkan headers) reads each entry point's bindings and workgroup size.
+
+**Bindings.** There is one push-descriptor set layout per pipeline (`VK_KHR_push_descriptor`),
+holding only the bindings its stages use. This matters because desktop drivers allow 32 push
+descriptors, while the RHI binding map spans 0..83. Unbound bindings that a shader declares get
+dummy resources: a 1x1 texture of the right view type, a sampler, a 256-byte buffer. No
+descriptor pools are used in the frame loop.
+
+**Synchronization and layouts.**
+- `barrier()` uses the tracked layout as the old layout, and trusts `before` only when it is
+  `Undefined`. A discard waits for all earlier work on the memory, which covers aliased
+  placed textures.
+- Each image's layout is tracked per mip and layer on the CPU.
+- Render passes transition their attachments themselves.
+- A texture created without data, outside a heap and not Transient starts in its read layout.
+  The renderer samples some textures before anything writes them (the TAA history on its
+  first frame, the 1x1x1 fog volume when fog is off), which Metal allows.
+- Depth that is sampled or attached read-only uses `DEPTH_STENCIL_READ_ONLY_OPTIMAL`.
+- Buffers use `VkBufferMemoryBarrier2` from `buffer_barrier()`.
+- Y is flipped with a negative viewport height, so matrices and the front face are the same as
+  on Metal.
+
+**Queues and frames.**
+- The background queue is a second queue of the graphics family. If there is none, it is a
+  queue of another graphics + compute family, with every resource created `CONCURRENT`
+  between the two families (MoltenVK exposes four families of one queue each). As a last
+  resort, background work goes to the main queue.
+- Background tickets signal a timeline semaphore.
+- Frames use a fence, a command pool and a timestamp query pool per frame in flight.
+  Destruction is deferred until the frame and the background ticket that last used a resource
+  have finished.
+- Pass timings use the same exclusive accounting as Metal.
+- Headless runs use an offscreen swapchain: one `COLOR_ATTACHMENT | TRANSFER_SRC` image per
+  frame in flight, read back for screenshots.
+- `set_present_min_duration` is CPU pacing before `vkQueuePresentKHR`.
+
+**Ray tracing.** `VK_KHR_acceleration_structure` + `VK_KHR_ray_query` + buffer device address
+when the device has them: BLAS/TLAS builds with their barriers, and the TLAS as an
+`ACCELERATION_STRUCTURE_KHR` push descriptor. Shader modules that need `RayQueryKHR` are
+skipped when ray tracing is unsupported. MoltenVK has neither extension, so there
+`supports_ray_tracing()` is false and the renderer's fallbacks run: light probes and
+reflection probes are off, and the scene is lit by the sky and its baked lightmaps. **The ray
+tracing path compiles but has never run**: no GPU with these extensions was available.
+
+**Results on MoltenVK (Apple M4 Pro, Debug build, 2026-12-09).** Every example renders headless
+(`--backend vulkan --headless --frames 120 --screenshot ...`, 2560x1440) with no validation
+errors or warnings.
+
+Compared with Metal outside the overlay:
+- hello, effects, fluid, ocean, terrain, vegetation and destruction: 42-70 dB PSNR (TAA noise
+  and particle timing).
+- sponza, collector and animation: 15-19 dB, entirely from their light probes, which need ray
+  tracing. With `ENGINE_LIGHT_PROBES=0` on Metal they match at 39-43 dB. With the baked
+  lightmaps present, sponza and collector reach 30 and 26 dB; dynamic objects such as the
+  bottles keep only sky light.
+
+Throughput, unpaced, 1500 frames, last second (fps, Metal / Vulkan):
+
+| Example | Metal | Vulkan |
+|---|---|---|
+| hello | 421 | 403 |
+| sponza | 160 | 171 |
+| collector | 167 | 175 |
+| effects | 173 | 168 |
+| fluid | 172 | 165 |
+| ocean | 189 | 185 |
+| terrain | 209 | 213 |
+| vegetation | 140 | 136 |
+| animation | 168 | 185 |
+| destruction | 298 | 289 |
+
+The scenes with probes are cheaper on Vulkan because the probes are off there. The GPU-time
+averages differ in meaning between the backends:
+- Metal reports each command buffer's start to end, which includes overlap with the previous
+  frame.
+- Vulkan reports top-of-pipe to bottom-of-pipe timestamps.
+
+So compare frames per second, not "GPU time".
+
+**Not done.**
+- FidelityFX FSR: `temporal_upscaler()` is `None`, and `AntiAliasing::TemporalUpscaler` falls
+  back to TAA.
+- `VK_EXT_present_timing`: pacing is CPU-side.
+- Merging indirect draws into `vkCmdDrawIndexedIndirectCount`.
+- A pipeline cache saved to disk.
+- The windowed path (surface, swapchain, acquire/present, resize, `swapchain_visible`) is
+  written but untested, because test runs never open a window.
+- The ray tracing path is untested (above).
+- Lavapipe (Linux CI) builds the backend and runs a headless smoke test only.
 
 ## Materials
 
@@ -941,6 +1065,8 @@ Phase 10a: `ENGINE_LIGHT_PROBES=0|1` (the volume), `ENGINE_REFLECTION_PROBES=0|1
 `ENGINE_PROBE_SPHERES=0|1|2` (debug spheres by irradiance, distance or state),
 `ENGINE_PROBE_BUDGET=x` (update budget scale, 0..4), `ENGINE_PROBE_RECAPTURE=1` (capture the
 reflection probes continuously, for measurements); see "Light probes".
+Vulkan backend: `ENGINE_BACKEND=metal|vulkan` (as `--backend`), `ENGINE_GPU_VALIDATION=1`
+(validation layers); see "Vulkan backend".
 
 ## Reference measurements (Phase 3a)
 

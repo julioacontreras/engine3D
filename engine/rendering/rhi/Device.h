@@ -64,8 +64,8 @@ public:
     // ShaderWrite -> IndirectArgument first. first_index is relative to the bound index
     // buffer's offset. Metal: drawIndexedPrimitives:...indirectBuffer:indirectBufferOffset:
     // (MTLDrawIndexedPrimitivesIndirectArguments has the same layout). Vulkan:
-    // vkCmdDrawIndexedIndirect(drawCount 1); consecutive draws that share all bindings can
-    // become one vkCmdDrawIndexedIndirectCount (see engine/rendering/README.md).
+    // vkCmdDrawIndexedIndirect(drawCount 1). (Merging consecutive draws that share all
+    // bindings into one vkCmdDrawIndexedIndirectCount is not done.)
     virtual void draw_indexed_indirect(BufferHandle args, std::size_t offset) = 0;
 
     // Binds a storage buffer (StructuredBuffer / RWStructuredBuffer) range at slot
@@ -132,8 +132,9 @@ public:
     // ---- Temporal upscaling -------------------------------------------------------------
     // Runs `upscaler` on the given inputs (see UpscaleParams for states and usage). Outside
     // passes. Metal: sets the MTLFXTemporalScaler's textures and parameters and encodes it
-    // into the frame's command buffer. Vulkan (planned): ffxFsr*ContextDispatch with the
-    // frame's VkCommandBuffer; the FidelityFX Vulkan backend records its own barriers.
+    // into the frame's command buffer. Vulkan: FidelityFX FSR is not integrated yet (the
+    // plan: ffxFsr*ContextDispatch on the frame's VkCommandBuffer); temporal_upscaler() is
+    // None, create_upscaler() fails and upscale() does nothing.
     virtual void upscale(UpscalerHandle upscaler, const UpscaleParams& params) = 0;
 
     // ---- Ray tracing (Phase 10a; Device::supports_ray_tracing()) ---------------------------
@@ -203,7 +204,7 @@ struct SwapchainDesc {
     // frame in flight; acquire returns the frame slot's texture, end_frame presents nothing,
     // and only the frame slots pace the loop (vsync is ignored). The textures can always be
     // read back. Metal: private MTLTextures. Vulkan: VkImages (COLOR_ATTACHMENT |
-    // TRANSFER_SRC); the Present state maps to COLOR_ATTACHMENT_OPTIMAL or TRANSFER_SRC.
+    // TRANSFER_SRC); the Present state maps to COLOR_ATTACHMENT_OPTIMAL (nothing presents).
     void* native_surface = nullptr;
     // Vulkan: creates the window's VkSurfaceKHR for `instance` (a VkInstance) and returns it
     // (0 on failure); see platform/Window::create_vulkan_surface. Metal ignores it. Offscreen
@@ -269,8 +270,8 @@ public:
     // each texture in its own allocation.
     // Metal: MTLHeap of type Placement, private storage, hazardTrackingMode Tracked, so
     // Metal orders every access to the heap's resources itself (dependencies at heap
-    // granularity), which also covers aliasing hazards. Vulkan: one VkDeviceMemory
-    // (DEVICE_LOCAL) and vkBindImageMemory at the offset; the first barrier of each placed
+    // granularity), which also covers aliasing hazards. Vulkan: one DEVICE_LOCAL VMA
+    // allocation and vmaBindImageMemory2 at the offset; the first barrier of each placed
     // image has oldLayout UNDEFINED and must wait for all earlier work on the memory
     // (srcStageMask ALL_COMMANDS, srcAccessMask MEMORY_WRITE), which barrier() does for any
     // transition from ResourceState::Undefined.
@@ -343,10 +344,14 @@ public:
     // still uses is legal, as for frames.
     // Metal: a second MTLCommandQueue; completion is the command buffer's status, polled.
     // Vulkan: a second VkQueue of the graphics family (blits and compute are needed, and the
-    // same family needs no queue-family ownership transfers), a command pool per in-flight
-    // submit, and a timeline semaphore signalled with the ticket (polled with
-    // vkGetSemaphoreCounterValue, waited with vkWaitSemaphores). A device without a second
-    // queue submits to the main queue in order (still non-blocking).
+    // same family needs no queue-family ownership transfers), else a queue of another
+    // graphics + compute family with every resource created CONCURRENT between the two
+    // families (MoltenVK exposes four families of one queue each), a command pool per
+    // in-flight submit, and a timeline semaphore signalled with the ticket (polled with
+    // vkGetSemaphoreCounterValue, waited with vkWaitSemaphores). Each frame submit also waits
+    // on the timeline for the tickets the CPU has seen complete (free, and it makes the
+    // ordering explicit to validation). A device without a second queue submits to the main
+    // queue in order (still non-blocking).
     virtual CommandList& begin_background() = 0;
     virtual std::uint64_t submit_background() = 0;
     // Non-blocking: true when the ticket's work finished (or failed: see the log).
@@ -396,8 +401,8 @@ public:
     // a multiple of the refresh period (minus a little slack) to present at a steady divisor
     // of the display rate, e.g. 60 Hz on a 120 Hz display (README "Present rate"). Ignored
     // without vsync and offscreen. Metal: presentDrawable:afterMinimumDuration:. Vulkan:
-    // VK_EXT_present_timing / VK_GOOGLE_display_timing where available, otherwise CPU-side
-    // pacing before vkQueuePresentKHR (FIFO).
+    // CPU-side pacing before vkQueuePresentKHR (FIFO): the present waits until the duration
+    // has passed since the previous one (VK_EXT_present_timing is not used yet).
     virtual void set_present_min_duration(double seconds) = 0;
 
     // Blocks until all submitted GPU work has finished (load time, readback, shutdown).
