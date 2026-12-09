@@ -65,6 +65,9 @@ public:
     // effects of `particles` components are always loaded; every effect must be loaded with
     // the scene (the renderer uploads them then). References as in particles.effect.
     std::vector<std::string> preload_effects;
+    // "preload_sounds": sound files that only scripts play (audio.play), loaded with the scene so
+    // the first play is not late. Clips of `audio_source` components always load with the scene.
+    std::vector<std::string> preload_sounds;
 
 private:
     void unlink(entt::entity child);

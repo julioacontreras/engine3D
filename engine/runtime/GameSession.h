@@ -57,6 +57,8 @@
 #include "animation/SceneAnimation.h"
 #include "animation/SkinningFrame.h"
 #include "assets/AssetManager.h"
+#include "audio/AudioEngine.h"
+#include "audio/SceneAudio.h"
 #include "ecs/PropertyValue.h"
 #include "physics/CollisionMeshCache.h"
 #include "physics/DebugLines.h"
@@ -92,6 +94,10 @@ struct GameSessionDesc {
     // The swap of a loaded scene waits for render_assets_uploaded() (asynchronous GPU
     // upload). False: it happens in apply_pending() (tests, tools without a renderer).
     bool swap_after_upload = false;
+    // Audio (plan 3.9): bus volumes and voice count (game.json "audio"); whether to open the
+    // output device (false: sounds run silently, as in headless runs and tests).
+    audio::AudioSettings audio;
+    bool audio_device = false;
 };
 
 class GameSession {
@@ -157,6 +163,10 @@ public:
     const PropertyValue& scene_data() const { return scene_data_; }
     ScenePhysics* physics() { return physics_.get(); }  // null before the first scene starts
     SceneAnimation& animation() { return animation_; }
+    // Audio (plan 3.9): the engine (device, clip cache, voices; lives as long as the session) and
+    // the running scene's sources and listener (audio/SceneAudio.h).
+    audio::AudioEngine& audio() { return audio_; }
+    audio::SceneAudio& scene_audio() { return scene_audio_; }
     // The running scene's terrain (heights, physics shape); null when it has none.
     const SceneTerrain::Build* terrain() const { return terrain_.active(); }
     // The running scene's ocean waves on the CPU (buoyancy, Lua); null when it has no ocean.
@@ -210,6 +220,7 @@ private:
         std::unique_ptr<Scene> scene;
         EnvironmentHandle environment;
         std::vector<EffectHandle> preload_effects;  // Scene::preload_effects, resolved
+        std::vector<audio::ClipHandle> preload_sounds;  // Scene::preload_sounds, resolved
         PropertyValue data;
         std::int64_t start_ns = 0;
         std::size_t error_count = 0;
@@ -221,6 +232,7 @@ private:
     void activate_pending();
     void drop_pending();
     std::vector<ModelHandle> pending_models() const;
+    bool pending_sounds_settled() const;
     std::vector<AnimationGraphHandle> pending_graphs() const;
     void dispatch_animation_events();
     // Acquires the asset handles of every MeshRenderer of `scene` (errors are logged).
@@ -298,6 +310,8 @@ private:
     };
     mutable std::vector<EffectVariant> effect_variants_;
     AssetManager assets_;
+    audio::AudioEngine audio_;        // shared across scenes (clip cache)
+    audio::SceneAudio scene_audio_;   // the running scene's sources
     ScriptHost scripts_;
     ScriptTime time_;
     std::string requested_scene_;

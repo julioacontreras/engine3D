@@ -42,11 +42,21 @@ bool GameSession::init(const GameSessionDesc& desc) {
     // press from growing it inside the frame loop.
     physics_debug_lines_.lines.reserve(physics_debug_lines_.max_lines);
     time_.fixed_delta = desc.fixed_step_seconds;
+    {
+        audio::AudioEngineDesc ad;
+        ad.device = desc.audio_device;
+        ad.settings = desc.audio;
+        ad.jobs = desc.jobs;
+        ad.game_folder = desc.game_folder;
+        audio_.init(ad);
+        scene_audio_.set_engine(audio_.initialized() ? &audio_ : nullptr);
+    }
 
     if (desc.start_scene.empty()) {
         ENGINE_LOG_INFO("No start_scene in game.json; running an empty scene");
         start_physics();
         animation_.start(*scene_, assets_);
+        scene_audio_.start(*scene_, {});
         start_scripts();
         started_ = true;
     } else if (!begin_load(desc.start_scene, {})) {
@@ -55,6 +65,7 @@ bool GameSession::init(const GameSessionDesc& desc) {
         scene_path_ = normalize_game_path(desc.start_scene);  // so a fixed file hot-reloads
         start_physics();
         animation_.start(*scene_, assets_);
+        scene_audio_.start(*scene_, {});
         start_scripts();
         started_ = true;
     } else {
@@ -65,7 +76,7 @@ bool GameSession::init(const GameSessionDesc& desc) {
         const bool plants = terrain && prepare_vegetation();
         const bool baked = lightmaps_.prepare(*pending_->scene, pending_->path, desc_.game_folder, desc_.jobs);
         if (assets_.settled(pending_models(), std::span(&pending_->environment, 1), effects, pending_graphs()) &&
-            meshes && terrain && plants && baked) {
+            pending_sounds_settled() && meshes && terrain && plants && baked) {
             activate_pending();
         }
     }
@@ -79,7 +90,7 @@ bool GameSession::init(const GameSessionDesc& desc) {
         watcher_.start(std::move(wc));
         FileWatcher::Config ac;
         ac.folders = {desc.game_folder / "assets"};
-        ac.extensions = {".gltf", ".glb", ".bin", ".png", ".jpg", ".jpeg", ".ktx2", ".hdr"};
+        ac.extensions = {".gltf", ".glb", ".bin", ".png", ".jpg", ".jpeg", ".ktx2", ".hdr", ".wav", ".ogg", ".mp3", ".flac"};
         ac.interval_ms = 500;
         asset_watcher_.start(std::move(ac));
         ENGINE_LOG_INFO("Hot reload: watching scenes/, scripts/, effects/, animations/ and assets/");
@@ -95,12 +106,15 @@ void GameSession::shutdown() {
     destruction_.shutdown(assets_);
     physics_.reset();
     if (scene_) {
+        scene_audio_.stop(*scene_);
         release_assets(*scene_);
         release_effects(*scene_, preload_effects_);
     }
     assets_.release_environment(environment_);
     environment_ = {};
     assets_.collect_unused();
+    scene_audio_.set_engine(nullptr);
+    audio_.shutdown();
 }
 
 void GameSession::start_scripts() {
@@ -119,6 +133,7 @@ void GameSession::start_scripts() {
     ctx.overlay_text = &overlay_text_;
     ctx.on_spawned = [this](entt::entity e) {
         acquire_assets(*scene_, e, "scene.spawn");
+        scene_audio_.add_entity(*scene_, e);
         if (physics_) physics_->add_entity(e);
         animation_.add_entity(*scene_, assets_, e);
     };
@@ -148,6 +163,7 @@ void GameSession::start_scripts() {
     ctx.ocean = has_ocean_ ? &ocean_ : nullptr;
     ctx.fluid = fluid_.controller();
     ctx.destruction = &destruction_;
+    ctx.audio = scene_audio_.engine() != nullptr ? &scene_audio_ : nullptr;
     ctx.effect_available = [this](const std::string& reference, std::string& error) {
         if (assets_.find_effect(reference).valid()) return true;
         error = std::format("the effect \"{}\" is not loaded by this scene; effects load with the scene, so list it in "
@@ -728,6 +744,13 @@ std::vector<AnimationGraphHandle> GameSession::pending_graphs() const {
     return out;
 }
 
+bool GameSession::pending_sounds_settled() const {
+    if (!pending_) return true;
+    std::vector<audio::ClipHandle> clips;
+    audio::SceneAudio::clips_of(*pending_->scene, pending_->preload_sounds, clips);
+    return audio_.settled(clips);
+}
+
 std::vector<ModelHandle> GameSession::pending_models() const {
     std::vector<ModelHandle> out;
     if (!pending_) return out;
@@ -772,6 +795,7 @@ bool GameSession::begin_load(const std::string& path, PropertyValue data) {
     acquire_assets(*next->scene, rel);
     acquire_effects(*next->scene, rel, next->preload_effects);
     next->environment = acquire_environment(*next->scene, rel);
+    next->preload_sounds = scene_audio_.acquire(*next->scene, rel);
     drop_pending();
     pending_ = std::move(next);
     ENGINE_LOG_INFO("Scene {} parsed in {:.2f} ms; loading {} assets in the background", rel,
@@ -784,6 +808,7 @@ void GameSession::drop_pending() {
     if (pending_->uploading) ++serial_;  // the renderer's upload of it is stale
     release_assets(*pending_->scene);
     release_effects(*pending_->scene, pending_->preload_effects);
+    scene_audio_.release(*pending_->scene, pending_->preload_sounds);
     assets_.release_environment(pending_->environment);
     terrain_.clear();
     vegetation_.clear();
@@ -798,6 +823,7 @@ void GameSession::activate_pending() {
     std::unique_ptr<Pending> p = std::move(pending_);
     const bool uploaded = p->uploading;
     scripts_.shutdown();  // on_destroy for the old scene's instances
+    scene_audio_.stop(*scene_);  // the old scene's sounds (clips the new scene uses stay loaded)
     physics_.reset();
     terrain_.activate();  // the pending scene's terrain (nothing uses the old one any more)
     vegetation_.activate();
@@ -818,6 +844,7 @@ void GameSession::activate_pending() {
     time_.frame = 0;
     start_physics();
     animation_.start(*scene_, assets_);
+    scene_audio_.start(*scene_, std::move(p->preload_sounds));
     start_scripts();
     started_ = true;
     requested_versions_ = uploaded ? std::move(p->versions) : asset_versions(*scene_, environment_, preload_effects_);
@@ -839,6 +866,7 @@ bool GameSession::load_scene(const std::string& path, PropertyValue data) {
     while (!lightmaps_.prepare(*pending_->scene, pending_->path, desc_.game_folder, desc_.jobs)) lightmaps_.wait();
     while (!destruction_.prepare(*pending_->scene, assets_, desc_.jobs)) destruction_.wait();
     assets_.wait_all();  // effects the destructible entities use
+    audio_.wait_for_loads();
     activate_pending();
     return true;
 }
@@ -890,6 +918,10 @@ void GameSession::handle_file_changes() {
         std::vector<std::string> targets;
         for (const auto& abs : changed_files_) {
             const std::string rel = abs.lexically_relative(desc_.game_folder).generic_string();
+            if (audio_.reload(rel)) {
+                ENGINE_LOG_INFO("Hot reload: {} changed; reloading the sound in the background", rel);
+                continue;
+            }
             if (assets_.reload(rel)) {
                 ENGINE_LOG_INFO("Hot reload: {} changed; reloading it in the background", rel);
                 continue;
@@ -965,7 +997,7 @@ bool GameSession::apply_pending() {
         const bool broken = destruction_.prepare(*pending_->scene, assets_, desc_.jobs);
         if (broken && assets_.settled(pending_models(), std::span(&pending_->environment, 1),
                                       effects_of(*pending_->scene, pending_->preload_effects), pending_graphs()) &&
-            meshes && terrain && plants && baked) {
+            pending_sounds_settled() && meshes && terrain && plants && baked) {
             ++serial_;
             if (!desc_.swap_after_upload) {
                 activate_pending();
@@ -1024,6 +1056,7 @@ void GameSession::update(double dt, double alpha) {
     if (scene_->has_pending_destroy()) {
         scene_->flush_destroyed([this](entt::entity e) {
             scripts_.on_entity_destroyed(e);
+            scene_audio_.remove_entity(*scene_, e);
             if (physics_) physics_->remove_entity(e);
             if (MeshRenderer* m = scene_->registry().try_get<MeshRenderer>(e)) {
                 assets_.release_model(m->handle);
@@ -1043,6 +1076,8 @@ void GameSession::update(double dt, double alpha) {
     animation_.update(*scene_, assets_, static_cast<float>(dt), desc_.jobs);
     dispatch_animation_events();
     scene_->update_transforms();
+    scene_audio_.update(*scene_, dt);  // after the transforms: sources and the listener where they are drawn
+    audio_.update(dt);
     update_physics_debug_lines();
 }
 

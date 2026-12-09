@@ -6,6 +6,8 @@
 #include <string_view>
 #include <vector>
 
+#include "audio/AudioTypes.h"  // plain data
+
 namespace engine {
 
 // A game's game.json (the game folder's manifest):
@@ -28,6 +30,9 @@ namespace engine {
 //   game HUD (hud.text) is drawn either way. "present_rate" is "auto" (default), "display" or a
 //   number of Hz; "taa_render_scale" in [0.5, 1] renders below native resolution with TAA
 //   reconstructing the full image (default 1).
+// - "audio": linear volumes of the mixer buses "master", "music", "sfx" and "ambient" in [0, 4]
+//   (default 1; scripts change them with audio.set_bus_volume), and "voices", how many sounds
+//   can play at once, in [8, 256] (default 64; the pool is allocated at startup).
 //
 // Every key is optional. Bad values and unknown keys produce warnings and fall back to
 // the defaults; only a document that is not valid JSON (or not an object) is an error.
@@ -67,6 +72,7 @@ struct GameConfig {
     std::optional<float> taa_render_scale;
     bool vsync = true;
     bool show_debug_overlay = true;
+    audio::AudioSettings audio;  // "audio"
 };
 
 struct GameConfigResult {

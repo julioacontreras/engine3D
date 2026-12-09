@@ -63,6 +63,9 @@ class DestructionControl;
 namespace fluid {
 class FluidController;
 }
+namespace audio {
+class SceneAudio;
+}
 
 // Clock values the `time` API returns; the owner updates them each frame.
 struct ScriptTime {
@@ -137,6 +140,9 @@ struct ScriptContext {
     // Null = unavailable.
     fracture::DestructionControl* destruction = nullptr;
     std::function<bool(const std::string& reference, std::string& error)> effect_available;
+    // audio.* and the entity sound methods (plan 3.9): the running scene's audio, owned by the
+    // session. Null = unavailable (audio.available() is false; the other functions report it).
+    audio::SceneAudio* audio = nullptr;
     // Instruction budget per callback (endless-loop protection); 0 = unlimited.
     std::uint64_t instruction_budget = 200'000'000;
 };

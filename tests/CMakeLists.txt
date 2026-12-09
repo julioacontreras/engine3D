@@ -16,6 +16,7 @@ add_executable(engine_tests
     assets/MeshLodTests.cpp
     assets/Ktx2TranscodeTests.cpp
     assets/TangentTests.cpp
+    audio/AudioEngineTests.cpp
     core/CommandLineTests.cpp
     core/EventDispatcherTests.cpp
     core/GameConfigTests.cpp
@@ -42,6 +43,7 @@ add_executable(engine_tests
     rendering/StagingRingTests.cpp
     rendering/TemporalJitterTests.cpp
     runtime/AnimationSessionTests.cpp
+    runtime/AudioSessionTests.cpp
     runtime/DestructionSessionTests.cpp
     runtime/EffectsSessionTests.cpp
     runtime/FluidSessionTests.cpp
@@ -51,6 +53,7 @@ add_executable(engine_tests
     runtime/TerrainSessionTests.cpp
     runtime/VegetationSessionTests.cpp
     runtime/WeatherSessionTests.cpp
+    scene/AudioComponentTests.cpp
     scene/ExposureComponentTests.cpp
     scene/FluidComponentTests.cpp
     scene/DestructibleComponentTests.cpp

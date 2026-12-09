@@ -102,6 +102,7 @@ pitch about X (positive looks up). Time is in seconds.
 | `exposure` | `auto`, `set_auto`, `offset`, `set_offset`, `adaptation` |
 | `lightmaps` | `exists`, `enabled`, `set_enabled`, `intensity`, `set_intensity` |
 | `destructible` | `available`, `fracture`, `is_fractured`, `chunk_count`, `restore`; entity method `fracture` |
+| `audio` | `available`, `has_device`, `play`, `stop_all`, `set_bus_volume`, `bus_volume`, `pause_all`, `resume_all`, `paused`; sound values `stop`, `is_playing`, `set_volume`, `set_pitch`, `set_position`; entity methods `play_sound`, `stop_sound`, `sound_playing`, `audio_source`, `set_audio_source`, `has_audio_source` |
 | animation | entity methods `play_animation`, `cross_fade`, `stop_animation`, `set_animation_speed`, `set_anim_param`, `anim_trigger`, `set_anim_state`, `anim_state`, `anim_clip`, `anim_time`, ...; callback `on_animation_event` |
 | `require` | modules from `scripts/` |
 
@@ -876,6 +877,68 @@ impulses in N*s. When the scene has no destruction system these raise the Lua er
 for _, wall in ipairs(scene.entities{ tag = "wall" }) do
   if wall:world_position():distance(blast) < 6 then wall:fracture(blast, vec3(0, 200, 0)) end
 end
+```
+
+### Audio: `audio.*`, sound values and entity methods
+
+Music, ambience and 3D sound effects. Sound files are paths relative to the game folder:
+`.wav`, `.ogg` (Vorbis), `.mp3` or `.flac`. Scene files place sounds with the `audio_source` and
+`audio_listener` components (`docs/scene-format.md`). game.json sets the bus volumes
+(`docs/making-a-game.md`, "Sound"). Headless runs, `--frames` runs (unless `--foreground`) and `--mute` open no output
+device: everything below still works, but nothing is heard (`audio.has_device()` is false).
+`audio.available()` is false only when the session has no audio engine at all; then the other
+functions raise "audio is not available".
+
+**Sounds load with the scene.** A clip used by an `audio_source` or listed in the scene file's
+top-level `"preload_sounds"` is decoded before the scene starts. `audio.play` of any other file
+loads it at that moment, on a worker thread, so the sound starts a few milliseconds late the
+first time. List the one-shots your scripts play in `preload_sounds`.
+
+| Function | Returns | Notes |
+|---|---|---|
+| `audio.available()` | bool | The session has an audio engine. Probe with it instead of `pcall`. |
+| `audio.has_device()` | bool | Sound is heard: false in headless runs, `--frames` runs without `--foreground`, and with `--mute`. |
+| `audio.play(clip, [opts])` | sound or nil | Plays `clip` once, or looping. `opts` keys, all optional: `position` (vec3, world: makes the sound spatial, attenuated and panned; without it the sound is not positioned, as for music and interface sounds), `volume` (linear gain, 0 to 4, default 1), `pitch` (0.05 to 8, default 1; speed and pitch together), `loop` (default false; a looping sound plays until `stop()`), `bus` (`"sfx"` (default), `"music"` or `"ambient"`), `stream` (decode while playing: long music; default false), `pan` (-1 left to 1 right, non-spatial sounds only), and the spatial settings of `audio_source`: `min_distance`, `max_distance`, `rolloff`, `attenuation`, `doppler`, `velocity` (vec3, m/s, for doppler). Returns nil when the sound did not start: a spatial one-shot too far away to be heard, or every voice busy (a warning says so). A missing file, an unknown key or an out-of-range value is an error. |
+| `audio.stop_all()` | | Stops every sound of the scene, `audio_source` components included (5 ms fade). |
+| `audio.set_bus_volume(bus, v)` | | `bus`: `"master"`, `"music"`, `"sfx"` or `"ambient"`; `v`: 0 to 4. Starts from game.json's `audio` values. |
+| `audio.bus_volume(bus)` | number | |
+| `audio.pause_all()`, `audio.resume_all()` | | Pauses what is playing now (a pause menu) and resumes it where it was. Sounds started while paused play normally. |
+| `audio.paused()` | bool | |
+| `s:stop()` | | `s` is what `audio.play` returned. Safe to call on a sound that has already ended; that is also true of the other `s:` methods. |
+| `s:is_playing()` | bool | False once it has ended or been stopped. |
+| `s:set_volume(v)`, `s:set_pitch(p)` | | Same ranges as the options; apply at once. |
+| `s:set_position(p)` | | Moves a spatial sound (vec3, world). |
+| `e:has_audio_source()` | bool | Same as `e:has_component("audio_source")`. |
+| `e:play_sound()` | bool | (Re)starts the entity's `audio_source` from the beginning. False if its clip failed to load. |
+| `e:stop_sound()` | | |
+| `e:sound_playing()` | bool | |
+| `e:audio_source()` | table | `{ clip, volume, pitch, loop, autoplay, spatial, stream, bus, min_distance, max_distance, rolloff, attenuation, doppler }` |
+| `e:set_audio_source(t)` | | Changes the given fields, with the same names and ranges as the scene file. On an entity without the component it adds one, and `clip` is then required. `volume` and `pitch` apply at once. `clip`, `stream`, `bus`, `spatial` and `loop` restart a playing sound. The distance settings apply from the next start. |
+
+The `e:` methods other than `set_audio_source` are errors on an entity without an
+`audio_source`. They are not named `play` and `stop` because those belong to particle effects.
+An `audio_source` follows its entity every frame, also when the entity is a child of a moving
+one. A destroyed entity's sound stops.
+
+```lua
+-- A pickup: a short spatial sound where the item was, with a little pitch variation.
+audio.play("assets/sounds/pickup.wav", { position = self.entity:world_position(), pitch = random.range(0.95, 1.08) })
+
+-- Impact sounds from physics: louder and lower the harder the hit (info.speed is in m/s).
+function on_collision(self, other, info)
+  if info.speed < 1.5 then return end
+  local strength = math.min(info.speed / 20, 1)
+  audio.play("assets/sounds/impact.wav", { position = info.point, volume = 0.3 + 0.9 * strength, pitch = 1.15 - 0.3 * strength })
+end
+
+-- A pause menu: turn the music down and freeze the rest.
+audio.set_bus_volume("music", 0.3)
+audio.pause_all()
+
+-- A looping engine hum whose pitch follows the speed.
+self.hum = audio.play("assets/sounds/engine.ogg", { position = self.entity:world_position(), loop = true })
+self.hum:set_pitch(0.8 + speed / 30)
+self.hum:set_position(self.entity:world_position())
 ```
 
 ### Exposure: `exposure.*`

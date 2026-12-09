@@ -120,6 +120,12 @@ CommandLineResult parse_command_line(int argc, const char* const* argv) {
                     return result;
                 }
                 opt.no_frame_limit = true;
+            } else if (flag.name == "--mute") {
+                if (flag.value) {
+                    result.error = "--mute takes no value";
+                    return result;
+                }
+                opt.mute = true;
             } else if (flag.name == "--headless" || flag.name == "--background" || flag.name == "--foreground") {
                 if (flag.value) {
                     result.error = std::format("{} takes no value", flag.name);
@@ -222,6 +228,8 @@ std::string_view command_line_usage() {
            "  --foreground         with --frames: a normal window that takes focus (frame-pacing measurements)\n"
            "  --log-level LEVEL    trace, debug, info, warn, error, critical or off\n"
            "  --no-frame-limit     for measurements: turn off the frame limiter and vsync (frames run as fast as possible)\n"
+           "  --mute               no sound: no audio device is opened (sounds still run silently); headless and\n"
+           "                       quiet-window (--frames) runs are always muted\n"
            "  --scene PATH         start with this scene (game-relative) instead of game.json's start_scene\n"
            "  --bake-lighting      bake the scene's lightmaps and light probes into the game folder, headless,\n"
            "                       then exit (docs/making-a-game.md, \"Baked lighting\")\n"

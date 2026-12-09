@@ -84,6 +84,8 @@ bool Application::init(const ApplicationConfig& config) {
         sd.jobs = &jobs_;
         sd.swap_after_upload = true;  // the swap waits for the renderer's asynchronous upload
         if (renderer_) sd.transcode_target = renderer_->texture_transcode_target();
+        sd.audio = game_config_.audio;
+        sd.audio_device = config_.audio_device;
         session_->init(sd);
     }
 

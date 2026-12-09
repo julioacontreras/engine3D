@@ -5,7 +5,7 @@
 #include "core/Log.h"
 
 // The engine runtime: `engine [game-folder] [--frames N] [--screenshot PATH] [--headless [--size WxH]]
-// [--background | --foreground] [--fixed-dt DT] [--log-level LEVEL] [--no-frame-limit]`.
+// [--background | --foreground] [--fixed-dt DT] [--log-level LEVEL] [--no-frame-limit] [--mute]`.
 // Exit codes: 0 success, 1 startup failure, 2 bad command line.
 int main(int argc, char** argv) {
     engine::log::init();
@@ -40,6 +40,7 @@ int main(int argc, char** argv) {
     config.start_scene = cl.options.scene;
     config.bake_lighting = cl.options.bake_lighting;
     config.bake_quality = cl.options.quality;
+    config.audio_device = cl.options.audio_device();
 
     int exit_code = 1;
     {
