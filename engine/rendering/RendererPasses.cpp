@@ -1121,7 +1121,7 @@ void Renderer::record_output_pass(rhi::CommandList& cmd) {
     tp.texel = glm::vec4(1.0f / static_cast<float>(resolved_width_), 1.0f / static_cast<float>(resolved_height_),
                          1.0f / static_cast<float>(output_width_), 1.0f / static_cast<float>(output_height_));
     const UniformRing::Allocation params = uniforms_.push(tp);
-    if (params && resolved_.valid()) {
+    if (params && resolved_.valid() && !game_hidden_) {
         cmd.set_pipeline(tonemap_pipeline_);
         cmd.set_uniform_buffer(0, params.buffer, params.offset);
         cmd.set_texture(0, resolved_);
@@ -1132,7 +1132,7 @@ void Renderer::record_output_pass(rhi::CommandList& cmd) {
     }
     // Physics view lines over the tone-mapped image, under the overlay. The resolved image is
     // unjittered, so the lines use the unjittered view-projection.
-    debug_lines_.record(cmd, uniforms_, frame_.unjittered_view_proj, output_width_, output_height_, depth_,
+    if (!game_hidden_) debug_lines_.record(cmd, uniforms_, frame_.unjittered_view_proj, output_width_, output_height_, depth_,
                         render_width_, render_height_, graph_built_.lines_depth,
                         settings_.physics_line_width * content_scale_);
     if (vp.active) {

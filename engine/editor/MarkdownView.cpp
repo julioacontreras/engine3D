@@ -86,6 +86,7 @@ float layout_spans(const std::vector<MdSpan>& spans, ImVec2 origin, float width,
         const float space_w = ImGui::CalcTextSize(" ").x;
         const float text_h = ImGui::GetFontSize();
         const ImU32 col = sp.code ? ui::theme().text : color;
+        if (sp.code && x > 0.0f) x += 3.0f;  // room for the chip's padding, so it does not cover the text before it
         for (const Piece& pc : split_pieces(sp.text)) {
             if (pc.newline) {
                 newline();
@@ -120,6 +121,7 @@ float layout_spans(const std::vector<MdSpan>& spans, ImVec2 origin, float width,
             }
             if (pc.space_after) x += space_w;
         }
+        if (sp.code) x += 3.0f;
         ui::pop_font();
     }
     widest = std::max(widest, x);

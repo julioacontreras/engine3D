@@ -194,6 +194,8 @@ public:
     // Everything outside the rectangle is cleared to the background colour (set_background,
     // sRGB), and the UI draws over it. A change of size recreates the render targets.
     void set_game_viewport(float x, float y, float w, float h) { game_viewport_ = {x, y, w, h}; }
+    // Editor: the game is not shown (another tab): the output pass draws no game image and no HUD.
+    void set_game_hidden(bool hidden) { game_hidden_ = hidden; }
     void set_background(float r, float g, float b) { background_ = {r, g, b}; }
     // The input the game's orbit camera and F-keys read; render()'s `input` (raw: the UI)
     // otherwise. The editor passes a copy that is empty while the game panel has no focus.
@@ -656,6 +658,7 @@ private:
     struct ViewportPoints {
         float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
     };
+    bool game_hidden_ = false;           // editor: the game's tab is not shown
     ViewportPoints game_viewport_;       // editor: points; w <= 0 = the whole window
     struct Rgb {
         float r = 0.0f, g = 0.0f, b = 0.0f;

@@ -101,6 +101,10 @@ bool Window::is_visible() const {
     return handle_ != nullptr && (SDL_GetWindowFlags(sdl(handle_)) & SDL_WINDOW_HIDDEN) == 0;
 }
 
+void Window::raise() {
+    if (handle_ != nullptr && !quiet_) SDL_RaiseWindow(sdl(handle_));
+}
+
 void Window::show() {
     if (handle_ == nullptr) return;
     SDL_ShowWindow(sdl(handle_));

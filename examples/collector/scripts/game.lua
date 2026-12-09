@@ -24,7 +24,10 @@ function on_message(self, name, payload)
   end
 end
 
-local function clock(t) return string.format("%d:%04.1f", math.floor(t / 60), t % 60) end
+local function clock(t)
+  local tenths = math.floor(t * 10 + 0.5)  -- round first, so 59.97 s reads 1:00.0, not 0:60.0
+  return string.format("%d:%04.1f", math.floor(tenths / 600), (tenths % 600) / 10)
+end
 
 function on_update(self, dt)
   if self.won then

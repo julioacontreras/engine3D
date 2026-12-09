@@ -470,7 +470,7 @@ void ChatPanel::draw_input(ImVec2 pos, ImVec2 size, double now) {
     if (choice == "opus") model_label = "Claude Opus";
     if (choice == "sonnet") model_label = "Claude Sonnet";
     if (choice == "haiku") model_label = "Claude Haiku";
-    if (model_label.empty()) model_label = "Claude";
+    if (model_label.empty()) model_label = "Claude Opus 5.5";  // Claude Code's default until the first reply names the model
     const float label_w = text_width(model_label, 14.0f);
     const float picker_w = label_w + 56.0f;
     ImGui::SetCursorScreenPos(ImVec2(pos.x + 54.0f, row_y));

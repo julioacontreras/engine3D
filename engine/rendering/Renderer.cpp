@@ -2740,7 +2740,7 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
             overlay_.build_stats_window(history_, overlay_info_);
             overlay_.build_settings_window(settings_);
         }
-        overlay_.build_hud(world.overlay_text, show_debug_overlay_);
+        if (!game_hidden_) overlay_.build_hud(world.overlay_text, show_debug_overlay_);
         if (world.physics_debug_view) {
             const std::size_t lines = world.debug_lines.size();
             overlay_.build_physics_label(lines, std::min<std::size_t>(lines, DebugLineRenderer::kMaxLines),

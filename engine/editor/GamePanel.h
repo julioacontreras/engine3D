@@ -69,6 +69,7 @@ private:
     };
     std::vector<TreeEntry> tree_;
     std::set<std::string> collapsed_;
+    bool tree_initialised_ = false;
     double tree_checked_ = -10.0;
     std::string selected_;
     std::vector<std::string> file_lines_;

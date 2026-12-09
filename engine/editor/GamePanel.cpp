@@ -201,6 +201,7 @@ void GamePanel::refresh_tree(double now) {
         const fs::path& root;
         const std::set<std::string>& collapsed;
         std::size_t& budget;
+        std::size_t hidden_binary = 0;
         void walk(const fs::path& dir, int depth) {
             std::vector<fs::directory_entry> dirs, files;
             std::error_code ec2;
@@ -209,14 +210,27 @@ void GamePanel::refresh_tree(double now) {
                 if (name.empty() || name[0] == '.') continue;
                 (e.is_directory(ec2) ? dirs : files).push_back(e);
             }
-            auto by_name = [](const fs::directory_entry& a, const fs::directory_entry& b) { return a.path().filename() < b.path().filename(); };
+            // The game's own files come first at the top level; heavy asset folders last.
+            auto rank = [&](const fs::directory_entry& e) {
+                if (depth != 0) return 0;
+                static const char* kFirst[] = {"scripts", "scenes", "effects", "animations", "game.json", "design.md", "CLAUDE.md"};
+                const std::string n = e.path().filename().string();
+                for (int i = 0; i < 7; ++i) {
+                    if (n == kFirst[i]) return i;
+                }
+                return n == "assets" || n == "baked" ? 100 : 50;
+            };
+            auto by_name = [&](const fs::directory_entry& a, const fs::directory_entry& b) {
+                const int ra = rank(a), rb = rank(b);
+                return ra != rb ? ra < rb : a.path().filename() < b.path().filename();
+            };
             std::sort(dirs.begin(), dirs.end(), by_name);
             std::sort(files.begin(), files.end(), by_name);
             for (const fs::directory_entry& e : dirs) {
                 if (budget == 0) return;
                 --budget;
                 TreeEntry te;
-                te.rel = fs::relative(e.path(), root).generic_string();
+                te.rel = e.path().lexically_relative(root).generic_string();
                 te.name = e.path().filename().string();
                 te.depth = depth;
                 te.dir = true;
@@ -227,18 +241,23 @@ void GamePanel::refresh_tree(double now) {
                 if (budget == 0) return;
                 --budget;
                 TreeEntry te;
-                te.rel = fs::relative(e.path(), root).generic_string();
+                te.rel = e.path().lexically_relative(root).generic_string();
                 te.name = e.path().filename().string();
                 te.depth = depth;
                 std::string ext = e.path().extension().string();
                 std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
                 te.text = is_text_extension(ext);
+                if (!te.text) {
+                    ++hidden_binary;
+                    continue;  // images, models, audio, baked data: not listed
+                }
                 out.push_back(te);
             }
         }
     };
     // Heavy asset folders start collapsed.
-    if (collapsed_.empty()) {
+    if (!tree_initialised_) {
+        tree_initialised_ = true;
         for (const char* d : {"assets", "baked"}) collapsed_.insert(d);
     }
     Walker{tree_, root, collapsed_, budget}.walk(root, 0);

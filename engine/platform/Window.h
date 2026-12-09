@@ -65,6 +65,8 @@ public:
     // Makes a hidden window visible and brings it to the front; a quiet window is shown
     // behind every other window without activating.
     void show();
+    // Brings the window to the front (not in the quiet modes, which never take focus).
+    void raise();
     bool has_focus() const;
 
     // Copies the title (allocates); not for per-frame use.

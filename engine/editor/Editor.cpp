@@ -49,6 +49,8 @@ public:
         // Development overrides (docs/editor.md): another program in place of `claude`, and a request sent at start.
         if (const char* c = std::getenv("ENGINE_EDITOR_CLAUDE"); c != nullptr && *c != '\0') cfg.claude_path = c;
         if (const char* a = std::getenv("ENGINE_EDITOR_AUTOSEND"); a != nullptr) autosend_ = a;
+        if (const char* s = std::getenv("ENGINE_EDITOR_STOP_AFTER"); s != nullptr && *s != '\0') stop_after_ = std::atof(s);
+        if (const char* t = std::getenv("ENGINE_EDITOR_TAB"); t != nullptr) initial_tab_ = t;
         const std::filesystem::path root = options_.engine_root.empty() ? std::filesystem::path(ENGINE_EDITOR_SOURCE_ROOT)
                                                                         : options_.engine_root;
         cfg.docs = find_engine_docs(root);
@@ -63,6 +65,8 @@ public:
         if (controller_->wrote_claude_md()) ENGINE_LOG_INFO("Editor: wrote CLAUDE.md into the game folder");
         chat_ = std::make_unique<ChatPanel>(*controller_);
         game_ = std::make_unique<GamePanel>(*controller_, *chat_);
+        if (initial_tab_ == "design") game_->set_tab(GamePanel::Tab::Design);
+        if (initial_tab_ == "code") game_->set_tab(GamePanel::Tab::Code);
         tools_ = std::make_unique<ToolPanels>(app, *controller_);
         ChatController* c = controller_.get();
         log::set_callback([c](log::Level level, std::string_view text) { c->on_log(level, text); });
@@ -85,6 +89,11 @@ public:
         if (!autosend_.empty() && ++frames_ == 20) {
             controller_->send(autosend_, {}, now);
             autosend_.clear();
+            sent_at_ = now;
+        }
+        if (stop_after_ > 0.0 && sent_at_ >= 0.0 && now - sent_at_ >= stop_after_) {
+            controller_->stop(now);
+            stop_after_ = 0.0;
         }
         ImGuiIO& io = ImGui::GetIO();
         const float W = io.DisplaySize.x, H = io.DisplaySize.y;
@@ -103,10 +112,16 @@ public:
         // Where the game is drawn. The other tabs hide it; it keeps running underneath at a minimal size.
         Renderer* r = app_->renderer();
         if (g.game_visible) {
-            if (r) r->set_game_viewport(g.game_pos.x, g.game_pos.y, g.game_size.x, g.game_size.y);
+            if (r) {
+                r->set_game_hidden(false);
+                r->set_game_viewport(g.game_pos.x, g.game_pos.y, g.game_size.x, g.game_size.y);
+            }
             game_origin_ = {g.game_pos.x, g.game_pos.y};
         } else {
-            if (r) r->set_game_viewport(g.game_pos.x, g.game_pos.y, 16.0f, 16.0f);
+            if (r) {
+                r->set_game_hidden(true);
+                r->set_game_viewport(g.game_pos.x, g.game_pos.y, 16.0f, 16.0f);
+            }
         }
         update_focus(g, io);
         draw_focus_hint(g, io);
@@ -140,6 +155,7 @@ private:
         if (game_focus_ && app_->input().key_pressed(Key::Escape)) {
             game_focus_ = false;
             app_->window().set_relative_mouse_mode(false);
+            app_->window().raise();  // leaving mouse capture must not leave the window behind others
         }
     }
 
@@ -155,13 +171,13 @@ private:
         (void)io;
         if (!g.game_visible || !controller_) return;
         const ui::Theme& t = ui::theme();
-        const char* text = game_focus_ ? "Playing. Press Esc to give the keyboard back to the chat" : "Click the game to play";
+        const char* text = game_focus_ ? "Esc to return to the chat" : "Click the game to play";
         ImDrawList* dl = ImGui::GetForegroundDrawList();
         ui::push_font(ui::regular(), 13.0f);
         const ImVec2 sz = ImGui::CalcTextSize(text);
         const float pad = 12.0f;
         const ImVec2 p(g.game_pos.x + (g.game_size.x - sz.x) * 0.5f - pad, g.game_pos.y + g.game_size.y - sz.y - 2.0f * pad - 14.0f);
-        const bool show = game_focus_ ? focus_hint_until_ > now_seconds() : mouse_in_game_;
+        const bool show = game_focus_ || mouse_in_game_;
         if (game_focus_ && !was_focused_) focus_hint_until_ = now_seconds() + 3.0;
         was_focused_ = game_focus_;
         if (show) {
@@ -180,6 +196,9 @@ private:
     std::unique_ptr<ToolPanels> tools_;
     ToolPanelFlags tool_flags_;
     std::string autosend_;
+    std::string initial_tab_;   // ENGINE_EDITOR_TAB: design | code
+    double stop_after_ = 0.0;   // ENGINE_EDITOR_STOP_AFTER: seconds after the autosend, then stop
+    double sent_at_ = -1.0;
     int frames_ = 0;
     bool game_focus_ = false;
     bool mouse_in_game_ = false;

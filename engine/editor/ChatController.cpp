@@ -123,7 +123,7 @@ void ChatController::handle_log(const LogLine& line) {
 }
 
 void ChatController::handle_line(const std::string& line, double now_seconds) {
-    for (const ChatEvent& e : parse_claude_line(line, game_folder_text_)) {
+    for (ChatEvent e : parse_claude_line(line, game_folder_text_)) {
         if (e.kind == ChatEvent::Kind::Ignored) {
             // Output that is not an event (a stderr line): kept for the error message if the process dies.
             if (!e.text.empty()) {
@@ -133,7 +133,15 @@ void ChatController::handle_line(const std::string& line, double now_seconds) {
             continue;
         }
         const bool was_running = chat_.running();
+        const bool user_stop = stop_requested_at_ >= 0.0 && e.kind == ChatEvent::Kind::TurnResult;
+        if (e.kind == ChatEvent::Kind::TurnResult && e.text.starts_with("[ede_diagnostic]")) {
+            ENGINE_LOG_DEBUG("Claude Code diagnostic: {}", e.text);
+            e.text.clear();
+            e.is_error = false;
+        }
+        if (user_stop && e.is_error) { e.text.clear(); e.is_error = false; }
         chat_.apply(e, now_seconds);
+        if (user_stop && was_running) chat_.add_info("Stopped.");
         if (e.kind == ChatEvent::Kind::SessionInit || e.kind == ChatEvent::Kind::TurnResult) {
             if (!chat_.session_id().empty() && !chat_.first_request().empty()) {
                 store_.touch(chat_.session_id(), chat_.first_request(), epoch_seconds());
