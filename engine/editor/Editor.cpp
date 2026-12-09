@@ -46,6 +46,9 @@ public:
         ChatControllerConfig cfg;
         cfg.game_folder = app.game_folder();
         cfg.claude_path = options_.claude_path;
+        // Development overrides (docs/editor.md): another program in place of `claude`, and a request sent at start.
+        if (const char* c = std::getenv("ENGINE_EDITOR_CLAUDE"); c != nullptr && *c != '\0') cfg.claude_path = c;
+        if (const char* a = std::getenv("ENGINE_EDITOR_AUTOSEND"); a != nullptr) autosend_ = a;
         const std::filesystem::path root = options_.engine_root.empty() ? std::filesystem::path(ENGINE_EDITOR_SOURCE_ROOT)
                                                                         : options_.engine_root;
         cfg.docs = find_engine_docs(root);
@@ -79,6 +82,10 @@ public:
         if (app_ == nullptr || !controller_) return;
         const double now = now_seconds();
         controller_->update(now);
+        if (!autosend_.empty() && ++frames_ == 20) {
+            controller_->send(autosend_, {}, now);
+            autosend_.clear();
+        }
         ImGuiIO& io = ImGui::GetIO();
         const float W = io.DisplaySize.x, H = io.DisplaySize.y;
         constexpr float kMargin = 8.0f;
@@ -172,6 +179,8 @@ private:
     std::unique_ptr<GamePanel> game_;
     std::unique_ptr<ToolPanels> tools_;
     ToolPanelFlags tool_flags_;
+    std::string autosend_;
+    int frames_ = 0;
     bool game_focus_ = false;
     bool mouse_in_game_ = false;
     bool was_focused_ = false;

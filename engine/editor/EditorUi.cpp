@@ -1,5 +1,6 @@
 #include "editor/EditorUi.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <vector>
@@ -240,14 +241,20 @@ bool icon_button(const char* id, Icon icon, float size, float icon_size, ImU32 c
 
 void corner_masks(ImDrawList* dl, ImVec2 mn, ImVec2 mx, float r, ImU32 color, bool top, bool bottom) {
     constexpr float kPi = 3.14159265f;
+    constexpr int kSteps = 14;
+    // The part of the corner square outside the quarter circle: a fan of triangles from the
+    // square's corner to the arc.
     auto corner = [&](ImVec2 corner_pos, ImVec2 centre, float a0, float a1) {
-        dl->PathClear();
-        dl->PathLineTo(corner_pos);
-        dl->PathArcTo(centre, r, a0, a1, 12);
-        dl->PathFillConcave(color);
+        ImVec2 prev(centre.x + std::cos(a0) * r, centre.y + std::sin(a0) * r);
+        for (int i = 1; i <= kSteps; ++i) {
+            const float a = a0 + (a1 - a0) * static_cast<float>(i) / static_cast<float>(kSteps);
+            const ImVec2 p(centre.x + std::cos(a) * r, centre.y + std::sin(a) * r);
+            dl->AddTriangleFilled(corner_pos, prev, p, color);
+            prev = p;
+        }
     };
     if (top) {
-        corner(mn, ImVec2(mn.x + r, mn.y + r), kPi * 1.5f, kPi);  // top-left: from the top edge to the left edge
+        corner(mn, ImVec2(mn.x + r, mn.y + r), kPi * 1.5f, kPi);
         corner(ImVec2(mx.x, mn.y), ImVec2(mx.x - r, mn.y + r), kPi * 1.5f, kPi * 2.0f);
     }
     if (bottom) {
