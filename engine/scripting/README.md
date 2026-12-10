@@ -673,6 +673,27 @@ that point. On a hole (`terrain.holes`, "Terrain holes") there is no ground on t
 | `terrain.contains(x, z [, id])` | boolean | (x, z) is on a terrain's square. |
 | `terrain.size([id])` | number | Side of the (first or named) square in metres; 0 without a terrain. |
 | `terrain.center([id])` | vec3 or nil | The (first or named) square's centre at the terrain's base height (the entity's position). |
+| `terrain.erode(x, z, radius [, options [, id]])` | integer | Erodes a disc of the ground while the game runs (below); returns the request's id, 0 when (x, z) is on no terrain. |
+| `terrain.erosion_pending()` | integer | Erosion requests not finished yet (queued or running). |
+
+**Run-time erosion** (`engine/rendering/README.md`, "Run-time erosion"). `terrain.erode` queues
+the hydraulic (droplets) and thermal erosion of the disc of `radius` metres around (x, z) on the
+terrain there (or the one named by `id`). It runs on the job system a batch at a time (8192
+droplets or 8 thermal passes); each finished batch changes the heights `terrain.height` returns,
+the physics ground (bodies on it wake up) and the drawn ground (heights and normals), all in the
+same frame. The edge of the disc is blended (full erosion inside 70% of the radius).
+The result is deterministic: the same requests in the same order give the same heights whatever
+the frame rate and number of workers. Options (all optional): `droplets` (in all, default 2000),
+`thermal` (thermal passes, default 0), `strength`, `steps`, `inertia`, `capacity`, `erode`,
+`deposit`, `evaporate`, `brush` (the brush radius in cells), `talus` (degrees), `thermal_rate`,
+`seed` (the knobs of `terrain.hydraulic` / `terrain.thermal` in `docs/scene-format.md`). Errors:
+a radius under 2 or over 512 height samples, nothing to do (no droplets and no thermal passes),
+more than 64 requests waiting. A scene switch drops pending requests.
+
+```lua
+-- A crater: carve the ground where something exploded (a few frames later, a gully).
+terrain.erode(p.x, p.z, 12, { droplets = 6000, strength = 2, thermal = 8 })
+```
 
 The functions are cheap (a few loads and a little arithmetic per terrain) and allocate nothing
 except the returned vec3, string or table. Non-finite arguments are an error.

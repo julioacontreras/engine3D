@@ -1157,7 +1157,8 @@ Phase 6a: `ENGINE_SSR=0|1`, `ENGINE_SSR_MAX_ROUGHNESS=x`, `ENGINE_FOG=0|1`,
 2026-12-01: `ENGINE_PRESENT_RATE=auto|display|<Hz>`, `ENGINE_TAA_SCALE=0.5..1` (TAA upsampling).
 Phase 9c: `ENGINE_VEGETATION=0|1` (model layers and impostors), `ENGINE_GRASS=0|1`,
 `ENGINE_IMPOSTORS=0|1` (off: meshes all the way out); also the overlay's "Vegetation", "Grass" and
-"Impostors" checkboxes. Phase 9d: `ENGINE_FLUID_SIM=0`, `ENGINE_FLUID_DRAW=0` (see "Fluid").
+"Impostors" checkboxes; 2026-12-10: `ENGINE_VEGETATION_OCCLUSION=1` (vegetation tested against
+the Hi-Z and drawn in the depth prepass phase 2; see "Vegetation", "Hi-Z occlusion"). Phase 9d: `ENGINE_FLUID_SIM=0`, `ENGINE_FLUID_DRAW=0` (see "Fluid").
 Phase 10b: `ENGINE_AUTO_EXPOSURE=0|1` (automatic exposure; see "Automatic exposure"),
 `ENGINE_LIGHTMAP_PREVIEW=1` (a bake also writes each page as `preview_<n>.png`; see "Baked lightmaps").
 Phase 10a: `ENGINE_LIGHT_PROBES=0|1` (the volume), `ENGINE_REFLECTION_PROBES=0|1`,
@@ -1435,8 +1436,8 @@ coast. `material.beach_height` (in `material1.w`) forces the dirt layer below a 
 under the water (sand and pebbles with a sandy `dirt_tint`).
 
 **Not done.** The terrain does not move with its entity after load; textures are procedural only
-(no photo-texture layers yet); the terrain's edge is a rim (`border`) or a cut; erosion runs at
-load only (no erosion while playing, no sediment or wetness texture for the material). Vulkan: no
+(no photo-texture layers yet); the terrain's edge is a rim (`border`) or a cut; no sediment or
+wetness texture for the material after erosion (at load or while playing, "Run-time erosion"). Vulkan: no
 new RHI calls; the same buffer barriers are recorded.
 
 ### Terrain erosion
@@ -1467,6 +1468,65 @@ examples/terrain (4097^2 samples, 40 000 droplets/km^2 = 670 429 droplets, 24 th
 Release, M4 Pro: 374 ms of erosion while the scene loads (heights 354 -> 762 ms; the scene is
 active 1.42 s after the request instead of 0.79 s); up to 5.8 m lowered, 3.6 m raised, mean change
 6.6 cm. The Jolt cook grows from 383 to 595 ms (rougher heights compress less).
+
+### Run-time erosion
+
+Lua `terrain.erode(x, z, radius [, options [, id]])` (`engine/scripting/README.md`, "Terrain")
+erodes a disc of a running terrain. Files: `runtime/TerrainErosionRunner.h/.cpp` (requests,
+batches, the job), `simulation/TerrainErosion.h` (`erode_disc`), `TerrainHeightfield.h`
+(`refresh_bounds`), `GameSession::update_terrain_erosion` (publish), `physics/PhysicsWorld`
+(`set_heightfield_heights`), `TerrainRenderer::apply_live` and `shaders/terrain_patch.slang`.
+
+- **Batches.** A request runs as batches of up to 8192 droplets, then batches of up to 8 thermal
+  passes, one batch in flight at a time on the job system (background priority); up to 64
+  requests wait in order. A batch copies the terrain's current height field (the published one
+  stays untouched for Lua, physics and the renderer), erodes the square around the disc with the
+  load-time algorithm (`erode_disc`: the same tiled checkerboard, so deterministic on any number
+  of workers, its seed hashed from the request's seed and the batch index), blends the result
+  into the copy (weight 1 inside 70% of the radius, smoothstep to 0 at the radius: no step at the
+  edge) and recomputes the LOD bounds of the nodes it touched and every coarser level.
+- **Publish** (main thread, the frame the batch finishes, after the scripts and physics): the
+  terrain's heights are swapped for the copy (`SceneTerrain::replace_heights`, new version), so
+  `terrain.height` / `terrain.normal` see them at once; the physics height field gets the square's
+  samples (`HeightFieldShape::SetHeights`, padded to Jolt's 4-sample blocks; holes kept) and bodies
+  above it wake up; `RenderWorld::terrain_live` carries the new heights and an edit (previous
+  version, version, rectangle; a ring of 16).
+- **GPU** (`TerrainRenderer::apply_live`, then the "Terrain culling" pass): the union of the
+  rectangles since the version the GPU has (the whole terrain if more than 16 edits were missed)
+  is uploaded through a 1 MB-per-frame ring and copied into the height texture by `patchHeights`
+  (rows in bands over several frames when larger than 1 MB), then the normal map is regenerated
+  around it (`generateNormals` over the rectangle plus the filter's reach, band `z`/`w` = columns)
+  and its mips rebuilt. The next frame the sun shadow mask (terrain shadows beyond the cascades,
+  1024^2) is marched again only where the edit can change it: a window over the edited rectangle
+  swept away from the sun by the farthest distance at which the ground can still shade a ray
+  (height range / (sun rise - penumbra / 2)), and inside it only the texels whose ray passes over
+  the edit (a slab test); the rest keep their values, which a full march would give unchanged
+  (headless screenshots with a full march after each patch differ by 0.05-0.07 levels on average,
+  the TAA noise between runs). A full march costs about 6.5 ms on the M4 Pro and ran after every
+  batch in the first version (GPU frame up to 18 ms while eroding). No allocation, no pipeline change.
+- **Tests**: `tests/simulation/TerrainErosionTests.cpp` ("run-time erosion of a disc": identical
+  heights with no jobs and 2 / 7 workers, changes only inside the disc's square, bounds
+  refreshed), `tests/runtime/TerrainSessionTests.cpp` ("run-time erosion": `terrain.erode` from
+  Lua changes Lua heights, physics raycasts and the render world's edits, bit-identical heights
+  without a job system and with 4 workers).
+
+Measured (2026-12-10, M4 Pro, Release, headless 2560x1440 TAA, `ENGINE_HEADLESS_HZ=120`;
+examples/terrain's 4097^2 terrain at 1 m, a fixed camera 90 m from the disc; three
+`terrain.erode(x, z, 40, { droplets = 60000, strength = 2 })` calls at frame 20; Debug log
+"Terrain erosion: ... published"): 24 batches (8 per request, 81 x 81-sample squares), 12.7-13
+ms each on one worker for 8192 droplets (21 ms for the first; an estimated 2 ms of it, from the shorter last batches, is copying the
+4097^2 height field), all published 0.36 s after the first (one batch per 1-2 frames at 120 Hz,
+before frame 100); publishing 0.15-0.25 ms on the
+main thread (physics `SetHeights`, Lua, render world). GPU frame while eroding: Metal median 5.12
+ms (p90 5.48, worst 8.4) against 5.14 ms (p90 6.02, worst 6.6) for the same view without erosion;
+Vulkan 5.65 (p90 6.31, worst 6.9) against 5.36 ms (p90 6.14, worst 6.6). Main thread outside
+`render()` +0.3-0.4 ms median while batches publish. The same requests give the same heights on
+both backends and every run (`terrain.height` at the centre 285.288 m after, from 289.9 m).
+
+Not done: the scattered vegetation and trunk colliders keep their height (a tree on an eroded
+slope floats or sinks: place them again or keep erosion away from them); the ocean's shore
+depth, the fluid's ground and the ray-traced terrain copy are not updated; the normal map's whole
+mip chain is regenerated per patch; no sediment or wetness texture.
 
 ### Terrain holes
 
@@ -1754,8 +1814,10 @@ culling", before the shadows; timing group "vegetation cull", 0.03-0.06 ms):
    distance, in the frustum (a box from five height samples padded by the blade height); appended
    to the list of its distance band (0-25%, 25-50%, 50-100% of the distance).
 Draws: one indexed indirect draw per (layer, level, draw item) and view, the impostor quads per
-layer, three grass draws; in the depth prepass (phase 1, so vegetation occludes models in the
-Hi-Z culling), the forward pass (depth Equal) and each cascade. 87 draws per view in the example.
+layer, three grass draws; in the depth prepass, the forward pass (depth Equal) and each cascade.
+87 draws per view in the example. The model layers and impostors are drawn in the depth prepass
+phase 1 (so they occlude models in the Hi-Z culling), or in phase 2 after their own Hi-Z test
+when that is on ("Hi-Z occlusion" below; off by default). Grass is always in phase 1.
 
 **Model layers** (`vegetation.slang`). The instance transform is a yaw about +Y and a tilt of +Y
 toward the ground normal (`align`), uniform scale. Sway: the plant bends downwind with the wind's
@@ -1821,7 +1883,40 @@ budget": a budget of 12, never more bodies in the world than that, the nearest t
 and belongs to the terrain entity, a trunk beyond reach is passable, nothing moves under the
 refresh distance, the pool follows a moving camera, at most 40 cooked shapes).
 
-**Not done.** Vegetation is not in the Hi-Z occlusion culling (frustum and distance only); grass
+### Hi-Z occlusion
+
+Off by default (measured below: it does not pay in the example); `ENGINE_VEGETATION_OCCLUSION=1`
+turns it on. Then, with the renderer's two-phase occlusion culling on (`occlusion_culling`, GPU
+culling; not in the warm-up frames), the main view's model layers and impostors are culled against the Hi-Z of the
+phase-1 depth (models, terrain, grass) like the models are: `vegetationCull` runs twice. The
+early dispatch ("Vegetation culling", before the shadows) fills the shadow cascades' lists only
+(flag 4: no main view); the late one (graph pass "Vegetation culling (phase 2)", after "Hi-Z
+(culling)", before "Depth prepass (phase 2)"; flags 1 | 8) tests the frustum, then the bounding
+sphere's screen rectangle against the Hi-Z (the min-depth texel of the level where the rectangle
+spans at most 2 x 2 texels, reverse Z, the same test as `gpu_cull.slang` `occluded()`; a
+rectangle too large for the pyramid counts as visible), picks the level and appends to the main
+view's lists; then `vegetationArgs` recomputes the draw counts. The main view's vegetation draws
+move to the depth prepass phase 2 (`record_depth_late`); the forward pass draws the same lists.
+Off (the default, `ENGINE_OCCLUSION=0`, `occlusion_culling` false, or CPU culling) everything
+stays in one dispatch and phase 1. Shadows are not occlusion-culled (a tree behind a hill still
+casts into the view). Vegetation itself no longer occludes models in the Hi-Z (it is drawn after
+it); grass still does. The shutdown log line ("Vegetation, last counted frame") says which mode
+counted.
+
+Measured (2026-12-10, M4 Pro, Release, headless 2560x1440 TAA, `ENGINE_HEADLESS_HZ=120`,
+examples/vegetation's start view, median GPU time of the last 600 of 900 frames, two runs each,
+alternating): the Hi-Z test draws 7353 impostors instead of 9781 (-25%; the 107 meshes are all
+visible) and the depth prepass is 0.17 ms cheaper on Metal (0.55 against 0.72 ms), but the frame
+is not: Metal 7.75 / 7.74 ms with it against 7.67 / 7.67 ms without, Vulkan (MoltenVK) 8.10 / 8.09
+against 8.02 / 8.00 ms (+0.08 ms, 1%). The second cull dispatch over all 195 842 instances, the
+argument pass, the barriers and models no longer occluded by vegetation in phase 1 (scene culling
+0.19 against 0.15 ms) cost what the hidden impostors save: they are cheap. Hence off by default;
+it can pay where many full meshes hide behind terrain or buildings (not measured: no such
+example). Images: Metal on/off differ by 0.011 levels on average, Vulkan 0.010 (1280x720, 0% of
+pixels over 40); no Vulkan validation messages.
+
+**Not done.** Grass is not tested against the Hi-Z (its tiles are culled by frustum and distance;
+it is in phase 1 and occludes the rest); the shadow lists are not occlusion-culled; grass
 does not cast shadows; only trunks of layers with a `collider` are physics bodies (no branches);
 no per-instance LOD hysteresis (levels switch at the 2-pixel threshold, which hid it in the
 example); grass needs a terrain; one vegetation component per scene. Vulkan: no new RHI calls
@@ -1872,7 +1967,28 @@ see a flat card at that distance.
 
 **Any model.** Impostors are baked from any glTF a layer uses (trees, rocks: the example's boulder
 from Poly Haven), opaque or alpha-tested, with `hemisphere: false` for things seen from below.
-Not yet for `mesh_renderer` entities: only vegetation layers use them.
+`mesh_renderer` entities get them too, with `"impostor": true` (or an impostor object, the same
+keys as a vegetation layer's `impostor`; `docs/scene-format.md`, "mesh_renderer"): the session
+groups such entities by (model, impostor settings, casts shadows) into static vegetation layers
+(`runtime/SceneVegetation.h`, `StaticLayer`; named "mesh_renderer <model>" in the log), each
+entity an instance (its position, uniform scale, yaw and tilt from its world transform), and
+leaves them out of the regular models (`RenderWorld` instances). They are then drawn by the
+vegetation renderer like a scattered layer: LODs, cross-fade to the impostor, GPU culling (with
+the Hi-Z), shadows, no sway. This needs no terrain and no `vegetation` component. Which entities
+qualify: visible, the whole model (no `mesh` selection), static (no animator, bone
+attachment, character or non-static rigid body on it or its parents), an up axis tilted under
+about 78 degrees. The instance has one scale (the mean of the three axes: keep the scale
+uniform). Others are drawn as regular models, with a warning. The instances are fixed when the
+scene loads: a script that moves such an entity does not move its drawing.
+
+Measured (2026-12-10, M4 Pro, Release, headless 2560x1440 TAA, `ENGINE_HEADLESS_HZ=120`, median
+GPU time of the last 400 of 600 frames): `examples/vegetation/scenes/impostor_props.json`, 1640
+`mesh_renderer` props (1228 broadleaf trees, 412 66k-triangle boulders on a 9 m grid, no
+terrain) with `"impostor": true` against the same scene without the key (regular models: GPU
+culling, LODs, shadows). Metal 5.68 ms against 11.25 ms (shadows 1.29 / 4.77, depth prepass 1.02
+/ 1.45, forward 0.84 / 1.64); Vulkan (MoltenVK) 5.99 against 12.02 ms. In view: 143 meshes and
+1086 impostors, 302 shadow casters. The bake adds the two models' impostors at load (10.7 MB
+each). Metal and Vulkan screenshots differ by 0.004 levels on average.
 
 ### Measurements (2026-12-02)
 
@@ -1996,10 +2112,19 @@ composite pass also covers sky pixels (the image sky shader has no cloud composi
 `clouds` no longer requires the atmosphere.
 
 **Not done.** The march is not amortized over several frames (checkerboard) yet, which the
-measured cost did not need; no cloud occlusion of the punctual lights; with an image sky the
+measured cost did not need; with an image sky the
 clouds do not shade the image itself and are not in its IBL (the cube is the image); one layer
 per scene. Vulkan: no new RHI calls (compute passes, 2D and 3D storage textures, one full-screen
 blend).
+
+**Cloud occlusion of lights** (2026-12-10). The sun is occluded by the clouds already: the cloud
+shadow map is looked up by `sunShadow()` in `pbr_lighting.slang` and by the terrain, vegetation,
+ocean, fog and particles, so cloud shadows move over everything the sun lights. Punctual lights
+(point, spot, area) are not occluded, on purpose: the layer starts at `bottom` (1400 m in the
+examples, at least hundreds of metres in any sensible scene) and every punctual light of a scene
+sits below it, so the segment from the light to a lit surface never enters the cloud layer;
+a lookup per light and pixel would cost forward-pass time and change nothing. The one light
+inside the clouds, lightning, is already drawn by the march (the glow around the strokes).
 
 ## Weather (Phase 9c)
 
@@ -2032,8 +2157,7 @@ around the camera of the highest surface the rain falls on: 48 x 48 cells of 1.5
 built with downward physics raycasts that start 60 m above the camera and reach 160 m down. The
 grid follows the camera and scrolls when it crosses a cell; only cells not cast yet are cast, at
 most 384 rays a frame (a whole new map in 6 frames: when the rain starts or after a teleport).
-Cells are not cast again while they stay in the map, so a roof that moves keeps its old shelter
-until the camera leaves the area. Only geometry with colliders shelters; the terrain never does (a height field has no overhangs, so
+Cells are not cast again while they stay in the map, unless a shelter moves (below). Only geometry with colliders shelters; the terrain never does (a height field has no overhangs, so
 its own surface is open sky). A sloped hit is lowered by the slope across a cell, so a roof does
 not shelter itself. The map travels in `FrameData` (`rain_occlusion`: origin and cell size;
 `rain_heights`: half floats relative to the camera's height, open sky = -inf), no texture. A
@@ -2042,7 +2166,20 @@ neighbouring cells' tests blended bilinearly (soft edges); outside the map it is
 Nothing is cast in dry weather. Cost: below the measurement noise of the session's CPU time
 (< 0.03 ms a frame, Release, examples/vegetation in a storm). Tests:
 `tests/runtime/RainOcclusionTests.cpp` (a roof shelters and the terrain does not; nothing is cast
-in dry weather).
+in dry weather; a moving shelter is cast again where it was and where it is).
+
+**Moving shelters** (2026-12-10). While it rains the map tracks every body that can shelter
+(the same layers the rays hit; not triggers, not disabled): its pose (dynamic bodies: the physics
+pose; static and kinematic ones: the transform synced to physics) and the xz box of its shape.
+When a body moved more than 1 cm or about 0.1 degree, was added or was removed, the cells under
+its old and new box become stale. Stale cells are cast first, within the same 384 rays a frame
+(then the cells never cast); a stale cell keeps its old height until it is cast again, so a
+shelter that moves leaves no gap of open sky meanwhile. Bodies at rest cost a pose compare a
+frame. Measured (Release, M4 Pro, `engine_tests "[.rain-bench]" -s`, 400 dynamic boxes tumbling
+onto a floor around the camera, 240 frames): the session's frame (fixed update + update) takes
+0.21-0.23 ms in rain against 0.15-0.17 ms dry (the difference, about 0.06-0.07 ms, includes the
+ordinary casting of new cells); about 160 rays a frame went to stale cells, never more than the
+budget (0 stale cells left at the end).
 
 ### Thunder
 
