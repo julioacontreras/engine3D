@@ -503,6 +503,7 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::Checkbox("Grass", &s.grass);
         ImGui::SameLine();
         ImGui::Checkbox("Impostors", &s.impostors);
+        ImGui::SliderFloat("Grass shadow distance scale", &s.grass_shadow_scale, 0.0f, 3.0f, "%.2f");
         ImGui::SameLine();
         ImGui::Checkbox("Clouds", &s.clouds);
         ImGui::SeparatorText("Lighting");

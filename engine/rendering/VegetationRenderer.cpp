@@ -44,6 +44,11 @@ struct GrassCullGpu {
     glm::ivec4 grid;
     glm::uvec4 flags;
 };
+// grass.slang GrassShadowData.
+struct GrassShadowGpu {
+    glm::mat4 light_view_proj;
+    glm::vec4 params;  // x distance (m) from the camera up to which blades cast
+};
 // impostor_bake.slang BakeParams.
 struct BakeParamsGpu {
     glm::vec4 sphere;
@@ -198,6 +203,14 @@ bool VegetationRenderer::init(rhi::Device& device, PipelineRegistry& r, const Fo
         p.color_formats[2] = f.ssr_normal;
         p.color_formats[3] = f.ssr_reflection;
         ok = r.add(device, p, grass_forward_ssr_) && ok;
+        rhi::GraphicsPipelineDesc s;
+        s.debug_name = "Grass shadow";
+        s.vertex = {grass, "grassShadowVertex"};
+        s.cull_mode = rhi::CullMode::None;
+        s.depth = {true, true, rhi::CompareOp::GreaterEqual};
+        s.depth_bias = true;
+        s.depth_format = f.shadow;
+        ok = r.add(device, s, grass_shadow_) && ok;
     }
     {
         rhi::GraphicsPipelineDesc d;
@@ -739,6 +752,8 @@ bool VegetationRenderer::frame_ready() const { return active() && uniforms_alloc
 void VegetationRenderer::prepare(UniformRing& uniforms, const FrameInputs& in, const TerrainRenderer& terrain) {
     args_alloc_ = counters_alloc_ = entries_alloc_ = uniforms_alloc_ = cull_alloc_ = {};
     grass_args_alloc_ = grass_entries_alloc_ = grass_cull_alloc_ = {};
+    grass_shadow_allocs_ = {};
+    grass_shadow_bands_ = {};
     if (!active()) return;
     ENGINE_PROFILE_SCOPE("Vegetation frame data");
     const std::uint32_t slot = in.frame_index % rhi::kMaxFramesInFlight;
@@ -867,6 +882,19 @@ void VegetationRenderer::prepare(UniformRing& uniforms, const FrameInputs& in, c
             g.grid = glm::ivec4(base, side, static_cast<int>(grass_max_tiles_));
             g.flags = glm::uvec4(in.frustum_culling ? 1u : 0u, 0u, 0u, 0u);
             grass_cull_alloc_ = uniforms.push(g);
+            // Grass shadows: the cascades that start before the shadow distance, the bands
+            // that start before it (blades further out collapse in the vertex shader).
+            const float shadow_distance = std::min(grass_.shadow_distance * std::max(in.grass_shadow_scale, 0.0f), distance);
+            const std::array<float, kGrassLods> band_start = {0.0f, kGrassBand1 * distance, kGrassBand2 * distance};
+            for (std::uint32_t c = 0; c < grass_shadow_allocs_.size(); ++c) {
+                const float cascade_start = c == 0 ? 0.0f : in.cascade_split_far[c - 1];
+                if (!in.shadows || shadow_distance <= 0.0f || cascade_start >= shadow_distance) continue;
+                GrassShadowGpu s{in.cascade_view_proj[c], glm::vec4(shadow_distance, 0.0f, 0.0f, 0.0f)};
+                grass_shadow_allocs_[c] = uniforms.push(s);
+                std::uint32_t bands = 0;
+                while (bands < kGrassLods && band_start[bands] < shadow_distance) ++bands;
+                grass_shadow_bands_[c] = bands;
+            }
         } else {
             grass_args_alloc_ = grass_entries_alloc_ = {};
         }
@@ -1082,10 +1110,36 @@ void VegetationRenderer::record_forward(rhi::CommandList& cmd, const UniformRing
 }
 
 void VegetationRenderer::record_shadow(rhi::CommandList& cmd, std::uint32_t cascade, const UniformRing::Allocation& pass,
-                                       float depth_bias, float slope_bias) {
-    if (!frame_ready() || !pass || cascade + 1 >= kSets) return;
-    if (set_first_[cascade + 1] == set_first_[cascade + 2]) return;
-    record_draws(cmd, cascade + 1, 2, pass, nullptr, false, glm::vec2(depth_bias, slope_bias));
+                                       float depth_bias, float slope_bias, const UniformRing::Allocation& frame,
+                                       const TerrainRenderer& terrain) {
+    if (!pass || cascade + 1 >= kSets) return;
+    if (frame_ready() && set_first_[cascade + 1] != set_first_[cascade + 2]) {
+        record_draws(cmd, cascade + 1, 2, pass, nullptr, false, glm::vec2(depth_bias, slope_bias));
+    }
+    // Grass: this frame's visible tiles (the camera's list), blades within the shadow distance.
+    const UniformRing::Allocation& g = grass_shadow_allocs_[cascade];
+    if (!g || !frame || !grass_args_alloc_ || !grass_entries_alloc_ || !terrain.frame_uniforms()) return;
+    cmd.push_debug_group("Grass shadow");
+    cmd.set_pipeline(grass_shadow_);
+    // No slope-scaled bias: a blade seen edge-on from the sun has a huge depth slope, which
+    // would push it behind the ground it shadows.
+    cmd.set_depth_bias(depth_bias, 0.0f, 0.0f);
+    cmd.set_uniform_buffer(0, frame.buffer, frame.offset);
+    const UniformRing::Allocation& t = terrain.frame_uniforms();
+    cmd.set_uniform_buffer(1, t.buffer, t.offset);
+    cmd.set_uniform_buffer(2, uniforms_alloc_.buffer, uniforms_alloc_.offset);
+    cmd.set_uniform_buffer(3, g.buffer, g.offset);
+    cmd.set_texture(0, terrain.heights_texture());
+    cmd.set_texture(1, terrain.normal_map());
+    cmd.set_texture(2, terrain.layer_albedo());
+    cmd.set_sampler(0, terrain.material_sampler());
+    cmd.set_sampler(4, terrain.normal_sampler());
+    cmd.set_storage_buffer(9, grass_entries_alloc_.buffer, grass_entries_alloc_.offset);
+    cmd.set_index_buffer(blade_indices_, rhi::IndexType::Uint16);
+    for (std::uint32_t k = 0; k < grass_shadow_bands_[cascade]; ++k) {
+        cmd.draw_indexed_indirect(grass_args_alloc_.buffer, grass_args_alloc_.offset + std::size_t{k} * kArgsBytes);
+    }
+    cmd.pop_debug_group();
 }
 
 }  // namespace engine

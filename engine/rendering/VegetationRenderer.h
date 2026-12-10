@@ -102,6 +102,9 @@ public:
         bool meshes = true;  // model layers and impostors this frame (overlay "Vegetation")
         bool grass = true;   // overlay "Grass"
         bool impostors = true;  // overlay "Impostors": off = meshes all the way out
+        // Grass into the shadow cascades: scales the grass's shadow_distance (0 = none).
+        float grass_shadow_scale = 1.0f;
+        std::array<float, 4> cascade_split_far{};  // view distance where each cascade ends
     };
 
     VegetationRenderer() = default;
@@ -145,8 +148,10 @@ public:
     void record_depth(rhi::CommandList& cmd, const UniformRing::Allocation& frame, const TerrainRenderer& terrain);
     void record_forward(rhi::CommandList& cmd, const UniformRing::Allocation& frame, const LightingBindings& lighting,
                         bool ssr, const TerrainRenderer& terrain);
+    // `frame` and `terrain`: grass blades (generated from the terrain) in the nearest cascades.
     void record_shadow(rhi::CommandList& cmd, std::uint32_t cascade, const UniformRing::Allocation& pass,
-                       float depth_bias, float slope_bias);
+                       float depth_bias, float slope_bias, const UniformRing::Allocation& frame,
+                       const TerrainRenderer& terrain);
 
 private:
     struct Impostor {
@@ -201,7 +206,7 @@ private:
     std::array<rhi::GraphicsPipelineHandle, 2> mesh_depth_{}, mesh_forward_{}, mesh_forward_ssr_{};
     rhi::GraphicsPipelineHandle mesh_shadow_, mesh_shadow_masked_;
     rhi::GraphicsPipelineHandle impostor_depth_, impostor_forward_, impostor_forward_ssr_, impostor_shadow_;
-    rhi::GraphicsPipelineHandle grass_depth_, grass_forward_, grass_forward_ssr_;
+    rhi::GraphicsPipelineHandle grass_depth_, grass_forward_, grass_forward_ssr_, grass_shadow_;
     rhi::GraphicsPipelineHandle bake_pipeline_, dilate_pipeline_;
     rhi::ComputePipelineHandle cull_pipeline_, args_pipeline_, grass_cull_pipeline_;
     rhi::BufferHandle quad_indices_, blade_indices_;
@@ -238,6 +243,10 @@ private:
     UniformRing::Allocation grass_args_alloc_, grass_entries_alloc_, grass_cull_alloc_;
     std::uint32_t grass_tiles_side_ = 0, grass_max_tiles_ = 0;
     std::array<std::uint32_t, kGrassLods> grass_blades_{};
+    // Grass shadows this frame: per cascade the pass data (none = no grass there) and the
+    // number of distance bands it draws.
+    std::array<UniformRing::Allocation, 4> grass_shadow_allocs_{};
+    std::array<std::uint32_t, 4> grass_shadow_bands_{};
     RenderWind previous_wind_;
     float previous_time_ = 0.0f;
     glm::vec3 previous_camera_{0.0f};

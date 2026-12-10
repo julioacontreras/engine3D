@@ -15,6 +15,9 @@
 // variation and drying), a sun-bleached tip, darker toward the root (self-shadowing), two-sided
 // lighting with light through the blade, cascaded sun shadows, IBL, SSAO and fog.
 //
+// Shadows (grassShadowVertex): the same blades, within a distance of the camera, into the
+// nearest sun cascades (b3 GrassShadowData); only the tiles visible to the camera cast.
+//
 // Bindings: b0 FrameData, b1 TerrainUniforms, b2 VegetationUniforms; t0 heights, t1 terrain
 // normal map, t2 terrain layer albedo array, t5..t12 lighting; s0 material sampler, s4 normal
 // map sampler; storage slot 9 tile entries (this band's list starts at the draw's first instance).
@@ -81,6 +84,13 @@ GrassVSOutput collapsed()
     return o;
 }
 
+struct GrassShadowData
+{
+    float4x4 lightViewProj;  // the cascade's
+    float4 params;           // x distance from the camera up to which blades cast (m)
+};
+[[vk::binding(3)]] ConstantBuffer<GrassShadowData> grassShadow : register(b3);
+
 // The blade's center line at t (local offset from the root) for a lean vector (units of height).
 float3 bladePoint(float t, float height, float2 lean)
 {
@@ -90,8 +100,9 @@ float3 bladePoint(float t, float height, float2 lean)
     return float3(lean.x * height * t * t, height * t * (1.0 - 0.38 * l2 * t), lean.y * height * t * t);
 }
 
-[shader("vertex")]
-GrassVSOutput grassVertex(GrassVSInput input)
+// One blade vertex (both vertex entry points; an entry point is not called from another, whose
+// outputs Slang legalizes for its own stage).
+GrassVSOutput grassBladeVertex(GrassVSInput input)
 {
     uint code = terrainEntries[input.instanceId + input.baseInstance];
     int2 tile = int2(int(code & 0xFFFFu) - 32768, int(code >> 16) - 32768);
@@ -189,6 +200,21 @@ GrassVSOutput grassVertex(GrassVSInput input)
     o.currentClip = mul(frame.unjitteredViewProj, w4);
     o.previousClip = mul(frame.prevUnjitteredViewProj, float4(previousWorld, 1.0));
     return o;
+}
+
+[shader("vertex")]
+GrassVSOutput grassVertex(GrassVSInput input)
+{
+    return grassBladeVertex(input);
+}
+
+[shader("vertex")]
+float4 grassShadowVertex(GrassVSInput input) : SV_Position
+{
+    GrassVSOutput o = grassBladeVertex(input);
+    if (o.position.z < -1.0) return o.position;  // collapsed blade
+    if (length(o.worldPosition.xz - veg.camera.xz) > grassShadow.params.x) return float4(0.0, 0.0, -2.0, 1.0);
+    return mul(grassShadow.lightViewProj, float4(o.worldPosition, 1.0));
 }
 
 float4 shadeGrass(GrassVSOutput input, bool frontFacing)

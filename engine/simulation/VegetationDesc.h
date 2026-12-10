@@ -44,6 +44,7 @@ struct GrassDesc {
     float height_variation = 0.45f;  // share of the height that varies per blade (0..1)
     float width = 0.035f;           // blade width at its base (m)
     float distance = 70.0f;         // drawn up to this distance (m, 10..250); thins out over the last half
+    float shadow_distance = 20.0f;  // casts into the nearest sun cascades up to this distance (m, 0..100; 0 = no)
     float bend = 0.35f;             // how much blades curve over at rest (0..1)
     float sway = 1.0f;              // response to the wind (0..3)
     glm::vec3 color{1.0f};          // multiplies the terrain's grass color at the blade's root

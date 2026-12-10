@@ -769,7 +769,8 @@ void Renderer::record_shadow_cascade(rhi::CommandList& cmd, std::uint32_t c) {
         record_batches(cmd, kSetShadow0 + c, BatchPass::Shadow, c);
         terrain_.record_shadow(cmd, c, shadow_allocs_[c], settings_.depth_bias, settings_.slope_bias);
         if (graph_built_.vegetation) {
-            vegetation_.record_shadow(cmd, c, shadow_allocs_[c], settings_.depth_bias, settings_.slope_bias);
+            vegetation_.record_shadow(cmd, c, shadow_allocs_[c], settings_.depth_bias, settings_.slope_bias, frame_alloc_,
+                                      terrain_);
         }
     }
     cmd.end_render_pass();

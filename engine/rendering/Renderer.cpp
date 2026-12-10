@@ -2602,6 +2602,10 @@ void Renderer::update_frame_data(float aspect) {
         vi.meshes = settings_.vegetation;
         vi.grass = settings_.grass;
         vi.impostors = settings_.impostors;
+        vi.grass_shadow_scale = settings_.grass_shadow_scale;
+        for (std::uint32_t c = 0; c < kShadowCascades && c < vi.cascade_split_far.size(); ++c) {
+            vi.cascade_split_far[c] = cascades_.split_far[c];
+        }
         vegetation_.prepare(uniforms_, vi, terrain_);
     }
     {

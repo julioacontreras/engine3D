@@ -184,6 +184,9 @@ struct RenderSettings {
     // Vegetation (Phase 9c; README "Vegetation").
     bool vegetation = true;         // model layers and impostors
     bool grass = true;
+    // Grass into the nearest shadow cascades: scale on each scene's grass shadow_distance
+    // (0 = no grass shadows; 1 = as the scene sets it).
+    float grass_shadow_scale = 1.0f;
     bool impostors = true;          // off: meshes (coarsest LOD) all the way out
     bool clouds = true;             // volumetric clouds (scenes with a cloud layer; README "Volumetric clouds")
     // Light probes (Phase 10a; README "Light probes"); scenes with a light_probes or reflection_probe.
