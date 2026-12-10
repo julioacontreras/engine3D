@@ -2645,7 +2645,7 @@ the visibility buffer is device local. Metal tracks all of these hazards itself.
 ## Skinning (Phase 8)
 
 `Skinning.h` (pure, tested), `RendererDraws.cpp` (bottom), `skinVertices` in
-`shaders/gpu_cull.slang`, the vertex fetch in `shaders/include/instancing.slang`. The CPU side
+`shaders/skinning.slang`, the vertex fetch in `shaders/include/instancing.slang`. The CPU side
 (clips, state machines, palettes, posed bounds) is `engine/animation/`; the boundary is
 `anim::SkinningFrame` (`animation/SkinningFrame.h`), handed over as `RenderWorld::skinning`
 (the application sets it after `GameSession::build_render_world`).
@@ -2679,7 +2679,20 @@ instances: x = vertex of the model's skinned range, y = instance) computes per v
 with joint indices clamped below the instance's palette count (never past `count`), zero
 weights passing the vertex through (unskinned primitives inside the range), and writes three
 float4 per vertex (position + previous x, previous yz + normal xy, normal z + tangent xyz) into
-this frame's skinned vertex buffer. With GPU culling (the default) the dispatches run in
+this frame's skinned vertex buffer.
+
+**Morph targets.** A skinned model with `ModelData::morph_vertices` gets two more storage
+buffers: per vertex (first delta, delta count | weight base << 8) and the deltas (36 bytes:
+position, normal, tangent; one per target that moves the vertex). Animated nodes and meshes
+with morph targets but no skin come from the loader as rigid one-joint skins, so they go
+through the same pass. Each job carries `morph_offset`, the instance's first weight in
+`SkinningFrame::morph_weights` (or ~0); this frame's and last frame's weights are copied into
+the palette ring after the matrices and bound at slot 11 (vertex ranges slot 8, deltas slot
+10; dummies when the model has none). The shader adds `sum(weight * delta)` to position,
+normal and tangent before the palette, once with this frame's weights and palette and once
+with last frame's for the previous position, so motion vectors include the morph.
+
+With GPU culling (the default) the dispatches run in
 culling phase 1's compute encoder, right after the cull dispatch; with CPU culling they are a
 pass of their own, `Skinning` (timing group "skinning").
 
@@ -2706,7 +2719,7 @@ from the depth and normals.
 model space, times the world matrix) united with the static bounds of its unskinned items;
 with several items, skinned items are culled with the posed box. This box feeds frustum,
 cascade and Hi-Z occlusion culling (CPU objects and GPU cull objects), the shadow depth
-range and the LOD distance. Skinned primitives have no simplified LODs.
+range and the LOD distance. Skinned primitives use the same LOD selection (see "Skinned LODs").
 
 **Memory, no allocation.** One skinned vertex buffer per frame in flight (48 bytes per vertex),
 not regions of one buffer: Metal tracks hazards and Vulkan barriers act per buffer, so a
@@ -2718,7 +2731,8 @@ logged, like the instance ring), which happens once for a scene with more than 1
 character, on its first frame. The job list keeps its capacity (`push_logged`).
 
 **Vulkan mapping.** Storage buffers at binding 64 + slot (9 output, 13 source vertices, 14
-weights, 15 palettes; 10 in the draw shaders), `b1` for the dispatch uniforms. The calls are
+weights, 15 palettes, 8 morph vertex ranges, 10 morph deltas, 11 morph weights; 10 in the draw
+shaders), `b1` for the dispatch uniforms. The calls are
 already in place: `buffer_barrier` on the frame's skinned buffer ShaderRead -> ShaderWrite
 before the dispatches and ShaderWrite -> ShaderRead after them (COMPUTE_SHADER SHADER_WRITE ->
 VERTEX_SHADER SHADER_READ). `SV_VertexID` of an indexed draw is `VertexIndex` (index + vertex
@@ -2739,8 +2753,15 @@ prepass, the shadow cascades and the forward pass). With CPU culling the separat
 measures 0.13 ms for 50 Foxes. Buffers for 50 Foxes: 3 x 5.3 MB skinned vertices, 150 KB of
 palettes per frame.
 
-**Not done.** Skinned primitives keep LOD 0 (no simplified LODs; the loader does not make
-them). Morph targets. A model whose palette size is unchanged by a hot reload but whose joint
+Morph targets and many instances (M4 Pro, Release, headless 2560 x 1440 TAA): the animation
+example with 101 skinned Foxes and 100 morphing AnimatedMorphCubes measures 0.18 ms (Metal) and
+0.08 ms (Vulkan) for culling + skinning + morphing, frame 6.2 / 5.7 ms.
+
+**Skinned LODs.** `MeshLod.cpp` simplifies skinned primitives too: the attribute metric gets the
+vertex's weighted joint position (so vertices that different bones move are not merged), and
+the simplified levels index the same vertices, so the skin weights and morph ranges stay valid.
+
+**Not done.** A model whose palette size is unchanged by a hot reload but whose joint
 order changed is skinned with the new palettes against the old weights for the frames until
 its upload commits. Per-item posed boxes (one box per instance covers all its skinned items).
 

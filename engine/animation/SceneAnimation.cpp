@@ -45,8 +45,8 @@ void SceneAnimation::bind(Scene& scene, const AssetManager& assets, entt::entity
         return;
     }
     if (!slot->animation) {
-        report(std::format("the model \"{}\" has no skin, so it cannot be animated (only skeletal animation is "
-                           "supported)",
+        report(std::format("the model \"{}\" has nothing to animate (no skin, no animated node and no morph "
+                           "target)",
                            m->model));
         a.instance.unbind();
         return;

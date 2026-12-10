@@ -584,10 +584,11 @@ puff:emit(30)
 
 ### Animation: entity methods
 
-Skeletal animation of an entity with an `animator` component (scene file; the component, state
-machine files and bone attachments are in `docs/animation.md`). Every method is an error on an
-entity without an animator. The methods that play or query clips are also errors when the
-animator has no animation data (its model has no skin, or failed to load: see the log).
+Animation of an entity with an `animator` component (scene file; the component, state machine
+files, root motion, morph targets, IK and bone attachments are in `docs/animation.md`). Every
+method is an error on an entity without an animator. The methods that play or query clips are
+also errors when the animator has no animation data (its model has no skin, animated node or
+morph target, or failed to load: see the log).
 
 Clips are named as in the glTF file (`e:anim_clips()` lists them). A state machine's parameters
 and states are named in its definition. Times are seconds of clip time.
@@ -610,6 +611,18 @@ and states are named in its definition. Times are seconds of clip time.
 | `e:anim_normalized_time()` | number | 0 to 1 in the current cycle of the current clip or state (1 = a non-looping clip has ended). |
 | `e:anim_duration([clip])` | number | A clip's length in seconds; the current clip's without an argument (0 when nothing plays). |
 | `e:anim_clips()` | list of strings | The model's clips, in file order. A new table each call. |
+| `e:set_root_motion(on, [bone])` | | Switches root motion (`docs/animation.md`, "Root motion"). `bone`: the root bone (default: the animator's `root_motion` bone, else the topmost bone a clip translates). An unknown bone, or clips where no bone moves: error. |
+| `e:root_motion()` / `e:root_motion_bone()` | boolean / string or nil | Whether root motion is on; its bone. |
+| `e:root_motion_delta()` | vec3 | World metres root motion moved the entity (or its character) last frame. |
+| `e:root_motion_turn()` | number | Degrees root motion turned it last frame (about +Y). |
+| `e:set_ik_target(chain, pos, [weight])` / `e:clear_ik_target(chain)` | | A non-ground chain of the animator's `ik` reaches for world position `pos` (weight 0 to 1, default 1). Unknown chain: error that lists the chains. |
+| `e:set_foot_ik(on)` / `e:foot_ik()` | boolean | Ground chains (feet) on or off. |
+| `e:foot_ik_offset(chain)` / `e:pelvis_ik_offset()` | number | Metres a foot was raised (+) or lowered (-), and the pelvis lowered, last frame. |
+| `e:set_look_at(pos, [weight])` / `e:clear_look_at()` | | The `ik.look_at` bone turns toward world position `pos`; the weight eases in and out. |
+| `e:set_morph_weight(i, value, [group])` | | Overrides morph target `i` (1-based) of a group (by name; default the model's first) until cleared; value in [-10, 10]. |
+| `e:clear_morph_weight(i, [group])` / `e:clear_morph_weights()` | | The clips drive the weight(s) again. |
+| `e:morph_weight(i, [group])` | number | This frame's weight. |
+| `e:morph_groups()` | list of tables | `{ name =, targets = { names } }` per morph group (mesh with morph targets). |
 
 The callback `on_animation_event(self, event, clip)` runs for the entity's own script after the
 frame's animation step (after `on_update`): `"loop"` when the current clip or blend wrapped

@@ -72,8 +72,8 @@ Animator& animator(const LuaEntity& e, const char* method) {
 anim::AnimationInstance& instance(const LuaEntity& e, const char* method) {
     Animator& a = animator(e, method);
     if (!a.instance.bound()) {
-        throw sol::error(std::format("entity:{}(): entity \"{}\" has no animation data (its model has no skin, or did "
-                                     "not load; see the log)",
+        throw sol::error(std::format("entity:{}(): entity \"{}\" has no animation data (its model has no skin, "
+                                     "animated node or morph target, or did not load; see the log)",
                                      method, e.scene->id_of(e.e)));
     }
     return a.instance;
