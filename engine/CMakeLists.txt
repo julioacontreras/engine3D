@@ -3,7 +3,10 @@
 add_library(engine STATIC
     animation/AnimationGraphJson.cpp
     animation/AnimationInstance.cpp
+    animation/Ik.cpp
+    animation/IkRig.cpp
     animation/Pose.cpp
+    animation/RootMotion.cpp
     animation/SceneAnimation.cpp
     assets/AssetManager.cpp
     assets/EffectFile.cpp

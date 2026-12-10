@@ -44,6 +44,21 @@ bool GameSession::init(const GameSessionDesc& desc) {
     // press from growing it inside the frame loop.
     physics_debug_lines_.lines.reserve(physics_debug_lines_.max_lines);
     time_.fixed_delta = desc.fixed_step_seconds;
+    // Foot IK: the ground under an animated entity, from the physics world (static and dynamic
+    // bodies; not characters, triggers or debris), ignoring the entity's own body or character.
+    animation_.set_ground_query([this](entt::entity e, const glm::vec3& origin, float max_distance, glm::vec3& hit,
+                                       glm::vec3& normal) {
+        if (!physics_) return false;
+        constexpr std::uint8_t kGroundLayers = static_cast<std::uint8_t>(
+            kPhysicsAllLayers & ~((1u << kLayerCharacter) | (1u << kLayerTrigger) | (1u << 4u /* debris */)));
+        SceneRayHit h;
+        if (!physics_->raycast(origin, glm::vec3(0.0f, -1.0f, 0.0f), max_distance, kGroundLayers, physics_owner(e), h)) {
+            return false;
+        }
+        hit = h.point;
+        normal = h.normal;
+        return true;
+    });
     {
         audio::AudioEngineDesc ad;
         ad.device = desc.audio_device;
@@ -1089,11 +1104,72 @@ void GameSession::update(double dt, double alpha) {
     }
     destruction_.update(static_cast<float>(dt));  // shrinking debris, pooled pieces follow their entity
     animation_.update(*scene_, assets_, static_cast<float>(dt), desc_.jobs);
+    apply_root_motion(static_cast<float>(dt));
     dispatch_animation_events();
     scene_->update_transforms();
     scene_audio_.update(*scene_, dt);  // after the transforms: sources and the listener where they are drawn
     audio_.update(dt);
     update_physics_debug_lines();
+}
+
+entt::entity GameSession::physics_owner(entt::entity e) const {
+    if (!physics_) return entt::null;
+    for (entt::entity x = e; x != entt::null; x = scene_->parent(x)) {
+        if (physics_->find(x) != nullptr) return x;
+    }
+    return entt::null;
+}
+
+void GameSession::apply_root_motion(float dt) {
+    auto& reg = scene_->registry();
+    for (auto [e, a] : reg.view<Animator>().each()) {
+        a.root_motion_moved = glm::vec3(0.0f);
+        a.root_motion_turned = 0.0f;
+    }
+    for (const SceneAnimation::RootMotionOutput& rm : animation_.root_motions()) {
+        Animator* a = reg.try_get<Animator>(rm.entity);
+        const Transform* t = reg.try_get<Transform>(rm.entity);
+        if (a == nullptr || t == nullptr) continue;
+        // The model's frame to the world: the entity's world matrix (its scale turns model units
+        // into metres). The turn is about world +Y.
+        const glm::vec3 moved = glm::vec3(t->world() * glm::vec4(rm.delta.translation, 0.0f));
+        const float turned = rm.delta.yaw;
+        a->root_motion_moved = moved;
+        a->root_motion_turned = turned;
+
+        // The character controller of the entity or an ancestor walks (with collisions);
+        // otherwise the entity itself moves.
+        entt::entity target = rm.entity;
+        const PhysicsBody* pb = nullptr;
+        if (physics_) {
+            for (entt::entity x = rm.entity; x != entt::null; x = scene_->parent(x)) {
+                const PhysicsBody* b = physics_->find(x);
+                if (b != nullptr && physics_->world().valid(b->character)) {
+                    target = x;
+                    pb = b;
+                    break;
+                }
+            }
+        }
+        Transform& tt = reg.get<Transform>(target);
+        const entt::entity parent = scene_->parent(target);
+        const glm::mat4 parent_world = parent != entt::null ? reg.get<Transform>(parent).world() : glm::mat4(1.0f);
+        if (turned != 0.0f) {
+            // World turn about +Y, expressed in the target's parent space.
+            glm::mat3 pr(parent_world);
+            for (int c = 0; c < 3; ++c) pr[c] = glm::length(pr[c]) > 0.0f ? glm::normalize(pr[c]) : pr[c];
+            const glm::quat parent_rotation = glm::quat_cast(pr);
+            const glm::quat turn = glm::angleAxis(turned, glm::vec3(0.0f, 1.0f, 0.0f));
+            tt.set_rotation(glm::inverse(parent_rotation) * turn * parent_rotation * tt.rotation());
+        }
+        if (pb != nullptr) {
+            // Walk at the velocity that covers this frame's motion; gravity keeps the vertical.
+            const glm::vec3 v = dt > 0.0f ? glm::vec3(moved.x, 0.0f, moved.z) / dt : glm::vec3(0.0f);
+            physics_->world().set_character_walk_velocity(pb->character, v);
+        } else {
+            tt.set_position(tt.position() + glm::vec3(glm::inverse(parent_world) * glm::vec4(moved, 0.0f)));
+        }
+    }
 }
 
 void GameSession::dispatch_animation_events() {

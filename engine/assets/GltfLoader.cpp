@@ -2,6 +2,7 @@
 #include "assets/LightmapUv.h"
 #include "assets/MeshLod.h"
 #include "animation/AnimationData.h"
+#include "animation/Pose.h"
 
 #include <algorithm>
 #include <atomic>
@@ -98,9 +99,10 @@ struct VertexKey {
     MeshVertex v;
     SkinVertex s;
     glm::vec2 uv2{0.0f};
+    MorphVertex m;
     bool operator==(const VertexKey& o) const { return std::memcmp(this, &o, sizeof(VertexKey)) == 0; }
 };
-static_assert(sizeof(VertexKey) == sizeof(MeshVertex) + sizeof(SkinVertex) + sizeof(glm::vec2));
+static_assert(sizeof(VertexKey) == sizeof(MeshVertex) + sizeof(SkinVertex) + sizeof(glm::vec2) + sizeof(MorphVertex));
 struct VertexKeyHash {
     std::size_t operator()(const VertexKey& k) const {
         const auto* p = reinterpret_cast<const std::uint32_t*>(&k);
@@ -131,10 +133,20 @@ anim::JointPose node_pose(const fastgltf::Node& node) {
     return p;
 }
 
-// The skeleton (every skin's joints and their ancestors, parents first) and the palette (all
-// skins' joints, skin after skin) with the inverse bind matrices. `joint_of_node` maps a glTF
-// node to its skeleton index (-1 if it is not in the skeleton).
-void build_skeleton(const fastgltf::Asset& asset, anim::AnimationSet& set, std::vector<std::int32_t>& joint_of_node) {
+// What the meshes and clips need to know about the animation set: the skeleton index of each
+// glTF node (-1 if it is not in the skeleton), the palette entry of each rigid node (-1), the
+// morph group of each node (-1).
+struct AnimationBuild {
+    std::vector<std::int32_t> joint_of_node;
+    std::vector<std::int32_t> rigid_entry_of_node;
+    std::vector<std::int32_t> group_of_node;
+};
+
+// Builds the skeleton (every skin's joints, every animated node, every rigid node, and their
+// ancestors, parents first), the palette (all skins' joints, skin after skin, with the inverse
+// bind matrices; then one entry per rigid node) and the morph groups. Returns false when the
+// file needs no animation set (no skin, no node animation, no morph target).
+bool build_animation_set(const fastgltf::Asset& asset, std::size_t scene, anim::AnimationSet& set, AnimationBuild& b) {
     const std::size_t n = asset.nodes.size();
     std::vector<std::int32_t> parent(n, -1);
     for (std::size_t i = 0; i < n; ++i) {
@@ -142,17 +154,70 @@ void build_skeleton(const fastgltf::Asset& asset, anim::AnimationSet& set, std::
             if (c < n) parent[c] = static_cast<std::int32_t>(i);
         }
     }
-    std::vector<char> required(n, 0);
-    for (const fastgltf::Skin& skin : asset.skins) {
-        for (std::size_t j : skin.joints) {
-            // The joint and its ancestors (a cycle cannot occur in valid files; the walk
-            // stops at a node already marked).
-            for (auto x = static_cast<std::int32_t>(j); x >= 0 && static_cast<std::size_t>(x) < n && !required[static_cast<std::size_t>(x)];
-                 x = parent[static_cast<std::size_t>(x)]) {
-                required[static_cast<std::size_t>(x)] = 1;
-            }
+    // Nodes of the default scene (the meshes drawn).
+    std::vector<char> in_scene(n, 0);
+    std::vector<std::size_t> stack(asset.scenes[scene].nodeIndices.begin(), asset.scenes[scene].nodeIndices.end());
+    while (!stack.empty()) {
+        const std::size_t x = stack.back();
+        stack.pop_back();
+        if (x >= n || in_scene[x]) continue;
+        in_scene[x] = 1;
+        for (std::size_t c : asset.nodes[x].children) stack.push_back(c);
+    }
+    // Nodes moved by an animation (translation, rotation, scale channels).
+    std::vector<char> animated(n, 0);
+    for (const fastgltf::Animation& a : asset.animations) {
+        for (const fastgltf::AnimationChannel& ch : a.channels) {
+            if (ch.path != fastgltf::AnimationPath::Weights && ch.nodeIndex && *ch.nodeIndex < n) animated[*ch.nodeIndex] = 1;
         }
     }
+    const auto moved = [&](std::size_t node) {  // the node or an ancestor is animated
+        std::size_t guard = 0;
+        for (auto x = static_cast<std::int32_t>(node); x >= 0 && guard++ <= n; x = parent[static_cast<std::size_t>(x)]) {
+            if (animated[static_cast<std::size_t>(x)]) return true;
+        }
+        return false;
+    };
+    const auto mesh_targets = [&](std::size_t node) -> std::size_t {
+        const fastgltf::Node& nd = asset.nodes[node];
+        if (!nd.meshIndex || *nd.meshIndex >= asset.meshes.size()) return 0;
+        std::size_t t = 0;
+        for (const fastgltf::Primitive& p : asset.meshes[*nd.meshIndex].primitives) t = std::max(t, p.targets.size());
+        return t;
+    };
+
+    std::vector<char> required(n, 0);
+    const auto require = [&](std::size_t node) {
+        // The node and its ancestors (a cycle cannot occur in valid files; the walk stops at a
+        // node already marked).
+        for (auto x = static_cast<std::int32_t>(node); x >= 0 && static_cast<std::size_t>(x) < n && !required[static_cast<std::size_t>(x)];
+             x = parent[static_cast<std::size_t>(x)]) {
+            required[static_cast<std::size_t>(x)] = 1;
+        }
+    };
+    for (const fastgltf::Skin& skin : asset.skins) {
+        for (std::size_t j : skin.joints) {
+            if (j < n) require(j);
+        }
+    }
+    std::vector<std::uint32_t> rigid_nodes;
+    std::vector<std::uint32_t> morph_nodes;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (animated[i]) require(i);
+        if (!in_scene[i] || !asset.nodes[i].meshIndex) continue;
+        const bool skinned = asset.nodes[i].skinIndex.has_value() && *asset.nodes[i].skinIndex < asset.skins.size();
+        const std::size_t targets = mesh_targets(i);
+        if (targets > 0) morph_nodes.push_back(static_cast<std::uint32_t>(i));
+        if (!skinned && (moved(i) || targets > 0)) {
+            rigid_nodes.push_back(static_cast<std::uint32_t>(i));
+            require(i);
+        }
+    }
+    if (asset.skins.empty() && rigid_nodes.empty() && morph_nodes.empty() &&
+        std::none_of(animated.begin(), animated.end(), [](char c) { return c != 0; })) {
+        return false;
+    }
+
     std::vector<std::uint32_t> depth(n, 0);
     std::vector<std::uint32_t> order;
     for (std::size_t i = 0; i < n; ++i) {
@@ -162,14 +227,16 @@ void build_skeleton(const fastgltf::Asset& asset, anim::AnimationSet& set, std::
         depth[i] = d;
         order.push_back(static_cast<std::uint32_t>(i));
     }
-    std::stable_sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) { return depth[a] < depth[b]; });
+    std::stable_sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t c) { return depth[a] < depth[c]; });
 
-    joint_of_node.assign(n, -1);
+    b.joint_of_node.assign(n, -1);
+    b.rigid_entry_of_node.assign(n, -1);
+    b.group_of_node.assign(n, -1);
     anim::Skeleton& sk = set.skeleton;
     for (std::uint32_t node : order) {
-        joint_of_node[node] = static_cast<std::int32_t>(sk.parents.size());
+        b.joint_of_node[node] = static_cast<std::int32_t>(sk.parents.size());
         const std::int32_t p = parent[node];
-        sk.parents.push_back(p >= 0 ? joint_of_node[static_cast<std::size_t>(p)] : -1);
+        sk.parents.push_back(p >= 0 ? b.joint_of_node[static_cast<std::size_t>(p)] : -1);
         sk.names.emplace_back(asset.nodes[node].name);
         sk.rest.push_back(node_pose(asset.nodes[node]));
         sk.gltf_nodes.push_back(node);
@@ -179,7 +246,7 @@ void build_skeleton(const fastgltf::Asset& asset, anim::AnimationSet& set, std::
         set.skin_offsets.push_back(set.palette_size());
         const std::size_t first = set.inverse_bind.size();
         for (std::size_t j : skin.joints) {
-            set.palette_joints.push_back(j < n ? static_cast<std::uint32_t>(std::max(joint_of_node[j], 0)) : 0u);
+            set.palette_joints.push_back(j < n ? static_cast<std::uint32_t>(std::max(b.joint_of_node[j], 0)) : 0u);
             set.inverse_bind.emplace_back(1.0f);
         }
         if (skin.inverseBindMatrices && *skin.inverseBindMatrices < asset.accessors.size()) {
@@ -189,30 +256,63 @@ void build_skeleton(const fastgltf::Asset& asset, anim::AnimationSet& set, std::
             });
         }
     }
+    // Rigid parts: the node's own entry, from its rest transform (the vertices are baked there).
+    set.rigid_offset = set.palette_size();
+    if (!rigid_nodes.empty()) {
+        std::vector<glm::mat4> rest_model(sk.size());
+        anim::local_to_model(sk, sk.rest, rest_model);
+        for (std::uint32_t node : rigid_nodes) {
+            const auto j = static_cast<std::uint32_t>(b.joint_of_node[node]);
+            if (set.palette_size() >= 0xFFFFu) break;  // joints are 16-bit
+            b.rigid_entry_of_node[node] = static_cast<std::int32_t>(set.palette_size());
+            set.palette_joints.push_back(j);
+            set.inverse_bind.push_back(glm::inverse(rest_model[j]));
+        }
+    }
     set.palette_bounds_min.assign(set.palette_size(), glm::vec3(std::numeric_limits<float>::max()));
     set.palette_bounds_max.assign(set.palette_size(), glm::vec3(std::numeric_limits<float>::lowest()));
+
+    // Morph groups: one per node whose mesh has targets.
+    for (std::uint32_t node : morph_nodes) {
+        const fastgltf::Node& nd = asset.nodes[node];
+        const fastgltf::Mesh& mesh = asset.meshes[*nd.meshIndex];
+        anim::MorphGroup g;
+        g.name = !nd.name.empty() ? std::string(nd.name)
+                 : !mesh.name.empty() ? std::string(mesh.name)
+                                      : std::format("morph_{}", set.morph_groups.size());
+        g.node = node;
+        g.first_weight = set.morph_weight_count;
+        g.target_count = static_cast<std::uint32_t>(std::min<std::size_t>(mesh_targets(node), 255));
+        const auto& defaults = !nd.weights.empty() ? nd.weights : mesh.weights;
+        g.default_weights.assign(g.target_count, 0.0f);
+        for (std::size_t t = 0; t < g.target_count && t < defaults.size(); ++t) {
+            g.default_weights[t] = static_cast<float>(defaults[t]);
+        }
+        b.group_of_node[node] = static_cast<std::int32_t>(set.morph_groups.size());
+        set.morph_weight_count += g.target_count;
+        set.morph_groups.push_back(std::move(g));
+    }
+    return true;
 }
 
-// Every animation's channels that target a skeleton joint become a clip.
-void load_clips(const fastgltf::Asset& asset, const std::filesystem::path& path,
-                const std::vector<std::int32_t>& joint_of_node, anim::AnimationSet& set) {
-    bool warned_weights = false;
-    std::size_t skipped_nodes = 0;
+// Every animation's channels that target a skeleton joint (translation, rotation, scale) or a
+// node with morph targets (weights) become a clip.
+void load_clips(const fastgltf::Asset& asset, const std::filesystem::path& path, const AnimationBuild& b,
+                anim::AnimationSet& set) {
+    std::size_t skipped_nodes = 0, skipped_weights = 0;
     for (std::size_t ai = 0; ai < asset.animations.size(); ++ai) {
         const fastgltf::Animation& a = asset.animations[ai];
         anim::AnimationClip clip;
         clip.name = a.name.empty() ? std::format("animation_{}", ai) : std::string(a.name);
         for (const fastgltf::AnimationChannel& ch : a.channels) {
-            if (ch.path == fastgltf::AnimationPath::Weights) {
-                if (!warned_weights) {
-                    warned_weights = true;
-                    ENGINE_LOG_WARN("glTF {}: morph target animation is not supported; those channels are ignored",
-                                    path.string());
-                }
+            const bool weights = ch.path == fastgltf::AnimationPath::Weights;
+            if (!ch.nodeIndex || *ch.nodeIndex >= b.joint_of_node.size()) {
+                ++skipped_nodes;
                 continue;
             }
-            if (!ch.nodeIndex || *ch.nodeIndex >= joint_of_node.size() || joint_of_node[*ch.nodeIndex] < 0) {
-                ++skipped_nodes;
+            const std::int32_t target = weights ? b.group_of_node[*ch.nodeIndex] : b.joint_of_node[*ch.nodeIndex];
+            if (target < 0) {
+                ++(weights ? skipped_weights : skipped_nodes);
                 continue;
             }
             if (ch.samplerIndex >= a.samplers.size()) continue;
@@ -221,66 +321,92 @@ void load_clips(const fastgltf::Asset& asset, const std::filesystem::path& path,
             const fastgltf::Accessor& input = asset.accessors[sampler.inputAccessor];
             const fastgltf::Accessor& output = asset.accessors[sampler.outputAccessor];
             anim::AnimationChannel c;
-            c.joint = static_cast<std::uint32_t>(joint_of_node[*ch.nodeIndex]);
-            c.path = ch.path == fastgltf::AnimationPath::Rotation ? anim::ChannelPath::Rotation
-                     : ch.path == fastgltf::AnimationPath::Scale  ? anim::ChannelPath::Scale
-                                                                  : anim::ChannelPath::Translation;
+            c.joint = static_cast<std::uint32_t>(target);
+            c.path = weights                                            ? anim::ChannelPath::Weights
+                     : ch.path == fastgltf::AnimationPath::Rotation ? anim::ChannelPath::Rotation
+                     : ch.path == fastgltf::AnimationPath::Scale    ? anim::ChannelPath::Scale
+                                                                    : anim::ChannelPath::Translation;
             c.interpolation = sampler.interpolation == fastgltf::AnimationInterpolation::Step ? anim::Interpolation::Step
                               : sampler.interpolation == fastgltf::AnimationInterpolation::CubicSpline
                                   ? anim::Interpolation::CubicSpline
                                   : anim::Interpolation::Linear;
-            const std::size_t per_key = c.interpolation == anim::Interpolation::CubicSpline ? 3 : 1;
-            if (input.count == 0 || output.count != input.count * per_key) {
+            const std::size_t cf = c.interpolation == anim::Interpolation::CubicSpline ? 3 : 1;
+            // Weights: one float per morph target per key (times 3 for cubic splines).
+            const std::size_t file_targets = weights && input.count > 0 ? output.count / (input.count * cf) : 1;
+            if (input.count == 0 || file_targets == 0 || output.count != input.count * cf * file_targets ||
+                (!weights && file_targets != 1)) {
                 ENGINE_LOG_WARN("glTF {}: animation '{}': a channel has {} keys but {} values; channel ignored",
                                 path.string(), clip.name, input.count, output.count);
                 continue;
             }
             c.first_key = static_cast<std::uint32_t>(clip.times.size());
             c.key_count = static_cast<std::uint32_t>(input.count);
-            c.first_value = static_cast<std::uint32_t>(clip.values.size());
             fastgltf::iterateAccessor<float>(asset, input, [&](float t) { clip.times.push_back(t); });
-            if (c.path == anim::ChannelPath::Rotation) {
-                fastgltf::iterateAccessor<glm::vec4>(asset, output, [&](glm::vec4 q) { clip.values.push_back(q); });
+            if (weights) {
+                // Kept per value slot: the group's target count (extra file targets dropped, missing ones 0).
+                const std::size_t kept = set.morph_groups[static_cast<std::size_t>(target)].target_count;
+                c.first_value = static_cast<std::uint32_t>(clip.weight_values.size());
+                std::vector<float> raw;
+                raw.reserve(output.count);
+                fastgltf::iterateAccessor<float>(asset, output, [&](float v) { raw.push_back(v); });
+                for (std::size_t slot = 0; slot < input.count * cf; ++slot) {
+                    for (std::size_t t = 0; t < kept; ++t) {
+                        clip.weight_values.push_back(t < file_targets ? raw[slot * file_targets + t] : 0.0f);
+                    }
+                }
             } else {
-                fastgltf::iterateAccessor<glm::vec3>(asset, output, [&](glm::vec3 v) { clip.values.emplace_back(v, 0.0f); });
+                c.first_value = static_cast<std::uint32_t>(clip.values.size());
+                if (c.path == anim::ChannelPath::Rotation) {
+                    fastgltf::iterateAccessor<glm::vec4>(asset, output, [&](glm::vec4 q) { clip.values.push_back(q); });
+                } else {
+                    fastgltf::iterateAccessor<glm::vec3>(asset, output, [&](glm::vec3 v) { clip.values.emplace_back(v, 0.0f); });
+                }
             }
             // Keys must ascend (glTF requires it); clamp stray ones so sampling stays valid.
             float* keys = clip.times.data() + c.first_key;
             for (std::uint32_t k = 1; k < c.key_count; ++k) keys[k] = std::max(keys[k], keys[k - 1]);
             clip.duration = std::max(clip.duration, keys[c.key_count - 1]);
-            clip.channels.push_back(c);
+            (weights ? clip.weight_channels : clip.channels).push_back(c);
         }
-        if (clip.channels.empty()) {
-            ENGINE_LOG_WARN("glTF {}: animation '{}' animates no joint of a skin; ignored", path.string(), clip.name);
+        if (clip.channels.empty() && clip.weight_channels.empty()) {
+            ENGINE_LOG_WARN("glTF {}: animation '{}' animates nothing the engine draws; ignored", path.string(), clip.name);
             continue;
         }
         set.clips.push_back(std::move(clip));
     }
     if (skipped_nodes > 0) {
-        ENGINE_LOG_WARN("glTF {}: {} animation channels target nodes that are not part of a skeleton; only skeletal "
-                        "animation is supported, they are ignored",
-                        path.string(), skipped_nodes);
+        ENGINE_LOG_WARN("glTF {}: {} animation channels target nodes that move nothing drawn; ignored", path.string(),
+                        skipped_nodes);
+    }
+    if (skipped_weights > 0) {
+        ENGINE_LOG_WARN("glTF {}: {} morph weight channels target nodes without morph targets; ignored", path.string(),
+                        skipped_weights);
     }
 }
 
 }  // namespace
 
 bool generate_tangents(std::vector<MeshVertex>& vertices, std::vector<std::uint32_t>& indices,
-                       std::uint32_t first_vertex, std::vector<SkinVertex>* skin, std::vector<glm::vec2>* uv2) {
+                       std::uint32_t first_vertex, std::vector<SkinVertex>* skin, std::vector<glm::vec2>* uv2,
+                       std::vector<MorphVertex>* morph) {
     if (indices.size() % 3 != 0 || indices.empty()) return false;
     if (skin != nullptr && skin->size() != vertices.size()) return false;
     if (uv2 != nullptr && uv2->size() != vertices.size()) return false;
+    if (morph != nullptr && morph->size() != vertices.size()) return false;
     std::vector<MeshVertex> unwelded;
     std::vector<SkinVertex> unwelded_skin;
     std::vector<glm::vec2> unwelded_uv2;
+    std::vector<MorphVertex> unwelded_morph;
     unwelded.reserve(indices.size());
     if (skin != nullptr) unwelded_skin.reserve(indices.size());
     if (uv2 != nullptr) unwelded_uv2.reserve(indices.size());
+    if (morph != nullptr) unwelded_morph.reserve(indices.size());
     for (std::uint32_t i : indices) {
         if (i < first_vertex || i >= vertices.size()) return false;
         unwelded.push_back(vertices[i]);
         if (skin != nullptr) unwelded_skin.push_back((*skin)[i]);
         if (uv2 != nullptr) unwelded_uv2.push_back((*uv2)[i]);
+        if (morph != nullptr) unwelded_morph.push_back((*morph)[i]);
     }
     MikkMesh mesh{&unwelded};
     SMikkTSpaceInterface iface{};
@@ -299,16 +425,19 @@ bool generate_tangents(std::vector<MeshVertex>& vertices, std::vector<std::uint3
     vertices.resize(first_vertex);
     if (skin != nullptr) skin->resize(first_vertex);
     if (uv2 != nullptr) uv2->resize(first_vertex);
+    if (morph != nullptr) morph->resize(first_vertex);
     std::unordered_map<VertexKey, std::uint32_t, VertexKeyHash> welded;
     welded.reserve(unwelded.size());
     for (std::size_t i = 0; i < unwelded.size(); ++i) {
         VertexKey key{unwelded[i], skin != nullptr ? unwelded_skin[i] : SkinVertex{},
-                      uv2 != nullptr ? unwelded_uv2[i] : glm::vec2(0.0f)};
+                      uv2 != nullptr ? unwelded_uv2[i] : glm::vec2(0.0f),
+                      morph != nullptr ? unwelded_morph[i] : MorphVertex{}};
         const auto [it, inserted] = welded.try_emplace(key, static_cast<std::uint32_t>(vertices.size()));
         if (inserted) {
             vertices.push_back(unwelded[i]);
             if (skin != nullptr) skin->push_back(key.s);
             if (uv2 != nullptr) uv2->push_back(key.uv2);
+            if (morph != nullptr) morph->push_back(key.m);
         }
         indices[i] = it->second;
     }
@@ -461,24 +590,25 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
         return false;
     }
 
-    // ---- Skins (before the meshes: their vertices need the palette offsets) -------------
+    // ---- Skins, animated nodes and morph targets (before the meshes: their vertices need the
+    // palette entries and morph groups) ----------------------------------------------------------
     const bool has_skins = options.load_animations && !asset.skins.empty();
     std::shared_ptr<anim::AnimationSet> animation;
-    std::vector<std::int32_t> joint_of_node;
-    if (has_skins) {
+    AnimationBuild build;
+    if (options.load_animations) {
         animation = std::make_shared<anim::AnimationSet>();
-        build_skeleton(asset, *animation, joint_of_node);
-    } else if (!asset.animations.empty() && options.load_animations) {
-        ENGINE_LOG_WARN("glTF {}: has animations but no skin; only skeletal animation is supported, they are ignored",
-                        path.string());
+        if (!build_animation_set(asset, scene, *animation, build)) animation.reset();
     }
-    bool warned_joints1 = false, warned_unskinned = false;
+    const bool has_morphs = animation && !animation->morph_groups.empty();
+    std::uint32_t rigid_primitives = 0, morph_primitives = 0;
+    bool warned_joints1 = false, warned_unskinned = false, warned_targets = false;
 
     std::uint32_t flat_normal_primitives = 0;
     std::vector<std::uint32_t> prim_indices;
     std::vector<MeshVertex> flat_vertices;
     std::vector<SkinVertex> flat_skin;
     std::vector<glm::vec2> flat_uv2;
+    std::vector<MorphVertex> flat_morph;
     // TEXCOORD_1 (lightmap UVs): primitives that have it, unskinned primitives in all.
     std::uint32_t uv2_primitives = 0, static_primitives = 0;
     out.meshes.resize(asset.meshes.size());
@@ -529,7 +659,8 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
             out.vertices.resize(base + pos_acc.count,
                                 MeshVertex{glm::vec3(0.0f), glm::vec3(0.0f, 1.0f, 0.0f),
                                            glm::vec4(1.0f, 0.0f, 0.0f, 1.0f), glm::vec2(0.0f)});
-            if (has_skins) out.skin_vertices.resize(out.vertices.size());
+            if (animation) out.skin_vertices.resize(out.vertices.size());
+            if (has_morphs) out.morph_vertices.resize(out.vertices.size());
             if (!out.uv2.empty()) out.uv2.resize(out.vertices.size(), glm::vec2(0.0f));
             fastgltf::iterateAccessorWithIndex<glm::vec3>(asset, pos_acc, [&](glm::vec3 p, std::size_t i) {
                 out.vertices[base + i].position = glm::vec3(xf * glm::vec4(p, 1.0f));
@@ -586,6 +717,49 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
                         }
                     }
                 }
+            } else if (animation && build.rigid_entry_of_node[node_index] >= 0) {
+                // A rigid part of an animated node (or a morphed mesh): one joint, weight 1.
+                prim_skin = static_cast<std::int32_t>(asset.skins.size());
+                const auto entry = static_cast<std::uint16_t>(build.rigid_entry_of_node[node_index]);
+                for (std::size_t i = 0; i < pos_acc.count; ++i) {
+                    out.skin_vertices[base + i] = SkinVertex{{entry, entry, entry, entry}, glm::vec4(1.0f, 0.0f, 0.0f, 0.0f)};
+                }
+                ++rigid_primitives;
+            }
+            // Morph targets: the deltas of every target, per vertex (in the vertices' space).
+            std::int32_t prim_morph = -1;
+            if (has_morphs && build.group_of_node[node_index] >= 0 && !prim.targets.empty()) {
+                const anim::MorphGroup& g = animation->morph_groups[static_cast<std::size_t>(build.group_of_node[node_index])];
+                std::size_t targets = std::min<std::size_t>(prim.targets.size(), g.target_count);
+                if (prim.targets.size() > g.target_count && !warned_targets) {
+                    warned_targets = true;
+                    ENGINE_LOG_WARN("glTF {}: mesh '{}' has more morph targets than the engine supports (255); the first "
+                                    "{} are used",
+                                    path.string(), mesh.name, g.target_count);
+                }
+                prim_morph = build.group_of_node[node_index];
+                const auto first_delta = static_cast<std::uint32_t>(out.morph_deltas.size());
+                out.morph_deltas.resize(out.morph_deltas.size() + pos_acc.count * targets);
+                const auto read_target = [&](std::size_t t, const char* name, auto&& store) {
+                    const auto a = prim.findTargetAttribute(t, name);
+                    if (a == prim.targets[t].end() || a->accessorIndex >= asset.accessors.size()) return;
+                    fastgltf::iterateAccessorWithIndex<glm::vec3>(asset, asset.accessors[a->accessorIndex],
+                                                                  [&](glm::vec3 v, std::size_t i) {
+                                                                      if (i < pos_acc.count) {
+                                                                          store(out.morph_deltas[first_delta + i * targets + t], v);
+                                                                      }
+                                                                  });
+                };
+                for (std::size_t t = 0; t < targets; ++t) {
+                    read_target(t, "POSITION", [&](MorphDelta& d, glm::vec3 v) { d.position = glm::mat3(xf) * v; });
+                    read_target(t, "NORMAL", [&](MorphDelta& d, glm::vec3 v) { d.normal = normal_matrix * v; });
+                    read_target(t, "TANGENT", [&](MorphDelta& d, glm::vec3 v) { d.tangent = linear * v; });
+                }
+                for (std::size_t i = 0; i < pos_acc.count; ++i) {
+                    out.morph_vertices[base + i] = MorphVertex{first_delta + static_cast<std::uint32_t>(i * targets),
+                                                               static_cast<std::uint32_t>(targets) | (g.first_weight << 8)};
+                }
+                ++morph_primitives;
             }
             bool has_normals = false;
             if (const auto n = prim.findAttribute("NORMAL"); n != prim.attributes.end()) {
@@ -639,10 +813,12 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
                 flat_vertices.clear();
                 flat_skin.clear();
                 flat_uv2.clear();
+                flat_morph.clear();
                 for (std::uint32_t i : prim_indices) {
                     flat_vertices.push_back(out.vertices[i]);
-                    if (has_skins) flat_skin.push_back(out.skin_vertices[i]);
+                    if (animation) flat_skin.push_back(out.skin_vertices[i]);
                     if (!out.uv2.empty()) flat_uv2.push_back(out.uv2[i]);
+                    if (has_morphs) flat_morph.push_back(out.morph_vertices[i]);
                 }
                 for (std::size_t t = 0; t + 2 < flat_vertices.size(); t += 3) {
                     const glm::vec3 e1 = flat_vertices[t + 1].position - flat_vertices[t].position;
@@ -654,9 +830,13 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
                 }
                 out.vertices.resize(base);
                 out.vertices.insert(out.vertices.end(), flat_vertices.begin(), flat_vertices.end());
-                if (has_skins) {
+                if (animation) {
                     out.skin_vertices.resize(base);
                     out.skin_vertices.insert(out.skin_vertices.end(), flat_skin.begin(), flat_skin.end());
+                }
+                if (has_morphs) {
+                    out.morph_vertices.resize(base);
+                    out.morph_vertices.insert(out.morph_vertices.end(), flat_morph.begin(), flat_morph.end());
                 }
                 if (!out.uv2.empty()) {
                     out.uv2.resize(base);
@@ -670,8 +850,8 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
                                       : default_material;
             // Tangents only matter with a normal map; generate them where they are missing.
             if (!has_tangents && out.materials[material].normal) {
-                if (generate_tangents(out.vertices, prim_indices, base, has_skins ? &out.skin_vertices : nullptr,
-                                      out.uv2.empty() ? nullptr : &out.uv2)) {
+                if (generate_tangents(out.vertices, prim_indices, base, animation ? &out.skin_vertices : nullptr,
+                                      out.uv2.empty() ? nullptr : &out.uv2, has_morphs ? &out.morph_vertices : nullptr)) {
                     ++out.generated_tangent_primitives;
                 } else {
                     ENGINE_LOG_WARN("glTF {}: tangent generation failed for mesh '{}'", path.string(), mesh.name);
@@ -685,6 +865,7 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
             p.mesh = static_cast<std::uint32_t>(*node.meshIndex);
             p.node = node_index;
             p.skin = prim_skin;
+            p.morph = prim_morph;
             p.bounds_min = glm::vec3(std::numeric_limits<float>::max());
             p.bounds_max = glm::vec3(std::numeric_limits<float>::lowest());
             for (std::uint32_t i : prim_indices) {
@@ -717,16 +898,22 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
             for (std::uint32_t i = p.first_index; i < p.first_index + p.index_count; ++i) {
                 const std::uint32_t v = out.indices[i];
                 const SkinVertex& sv = out.skin_vertices[v];
+                // Morph targets can move the vertex by up to the sum of its deltas (weights in [-1, 1]).
+                glm::vec3 reach(0.0f);
+                if (!out.morph_vertices.empty()) {
+                    const MorphVertex& mv = out.morph_vertices[v];
+                    for (std::uint32_t t = 0; t < mv.count(); ++t) reach += glm::abs(out.morph_deltas[mv.first + t].position);
+                }
                 for (std::size_t k = 0; k < 4; ++k) {
                     if (!(sv.weights[static_cast<int>(k)] > 0.0f) || sv.joints[k] >= animation->palette_size()) continue;
                     glm::vec3& lo = animation->palette_bounds_min[sv.joints[k]];
                     glm::vec3& hi = animation->palette_bounds_max[sv.joints[k]];
-                    lo = glm::min(lo, out.vertices[v].position);
-                    hi = glm::max(hi, out.vertices[v].position);
+                    lo = glm::min(lo, out.vertices[v].position - reach);
+                    hi = glm::max(hi, out.vertices[v].position + reach);
                 }
             }
         }
-        load_clips(asset, path, joint_of_node, *animation);
+        load_clips(asset, path, build, *animation);
         out.animation = animation;
     }
     // Lightmap UVs (Phase 10b): the file's TEXCOORD_1 when every unskinned primitive has it; a
@@ -772,8 +959,11 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
         for (const anim::AnimationClip& c : out.animation->clips) {
             clips += std::format("{}{} ({:.2f} s)", clips.empty() ? "" : ", ", c.name, c.duration);
         }
-        ENGINE_LOG_INFO("glTF {}: {} skins, {} joints in the skeleton, palette of {}, clips: {}", path.filename().string(),
-                        asset.skins.size(), out.animation->skeleton.size(), out.animation->palette_size(),
+        ENGINE_LOG_INFO("glTF {}: {} skins, {} joints in the skeleton, palette of {} ({} rigid parts in {} primitives), "
+                        "{} morph weights in {} primitives, clips: {}",
+                        path.filename().string(), asset.skins.size(), out.animation->skeleton.size(),
+                        out.animation->palette_size(), out.animation->palette_size() - out.animation->rigid_offset,
+                        rigid_primitives, out.animation->morph_weight_count, morph_primitives,
                         clips.empty() ? "none" : clips);
     }
     ENGINE_LOG_INFO("glTF {}: {} vertices, {} triangles, {} primitives, {} materials, {} textures ({:.1f} MB), "

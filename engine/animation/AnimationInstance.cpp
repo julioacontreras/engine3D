@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <limits>
 #include <utility>
 
 #include "animation/Pose.h"
@@ -53,6 +54,14 @@ void AnimationInstance::bind(std::shared_ptr<const AnimationSet> set, std::share
     palette_.assign(set_->palette_size(), glm::mat4(1.0f));
     previous_palette_.assign(set_->palette_size(), glm::mat4(1.0f));
 
+    morph_weights_.assign(set_->morph_weight_count, 0.0f);
+    default_morph_weights(set_->morph_groups, morph_weights_);
+    previous_morph_weights_ = morph_weights_;
+    morph_scratch_ = morph_weights_;
+    morph_accum_ = morph_weights_;
+    morph_overrides_.assign(set_->morph_weight_count, std::numeric_limits<float>::quiet_NaN());
+    has_morph_overrides_ = false;
+
     if (graph_) {
         for (const GraphState& s : graph_->states) {
             state_first_motion_.push_back(static_cast<std::uint32_t>(motion_clips_.size()));
@@ -75,6 +84,8 @@ void AnimationInstance::bind(std::shared_ptr<const AnimationSet> set, std::share
             }
         }
     }
+
+    resolve_root_motion(messages);
 
     if (had_current) {
         const std::int32_t state = graph_ && !old_state.empty() ? graph_->find_state(old_state) : -1;
@@ -108,6 +119,236 @@ void AnimationInstance::unbind() {
     has_bounds_ = false;
     evaluated_ = false;
     event_count_ = 0;
+    root_joints_.clear();
+    root_setups_.clear();
+    state_root_slots_.clear();
+    root_slot_ = -1;
+    root_enabled_ = false;
+    root_delta_ = {};
+    morph_weights_.clear();
+    previous_morph_weights_.clear();
+    morph_scratch_.clear();
+    morph_accum_.clear();
+    morph_overrides_.clear();
+    has_morph_overrides_ = false;
+}
+
+// ---- Root motion ------------------------------------------------------------------------------
+
+namespace {
+
+// The topmost joint (parents come first) that a clip translates.
+std::int32_t default_root_joint(const AnimationSet& set) {
+    std::int32_t best = -1;
+    for (const AnimationClip& c : set.clips) {
+        for (const AnimationChannel& ch : c.channels) {
+            if (ch.path != ChannelPath::Translation) continue;
+            if (best < 0 || static_cast<std::int32_t>(ch.joint) < best) best = static_cast<std::int32_t>(ch.joint);
+        }
+    }
+    return best;
+}
+
+}  // namespace
+
+std::int32_t AnimationInstance::add_root_joint(std::uint32_t joint) {
+    for (std::size_t i = 0; i < root_joints_.size(); ++i) {
+        if (root_joints_[i] == joint) return static_cast<std::int32_t>(i);
+    }
+    root_joints_.push_back(joint);
+    return static_cast<std::int32_t>(root_joints_.size() - 1);
+}
+
+void AnimationInstance::resolve_root_motion(std::vector<std::string>& messages) {
+    root_joints_.clear();
+    root_setups_.clear();
+    root_slot_ = -1;
+    root_enabled_ = false;
+    root_delta_ = {};
+    if (!set_) return;
+    const std::size_t states = graph_ ? graph_->states.size() : 0;
+    state_root_slots_.assign(states, -1);
+    bool states_want = false;
+    for (std::size_t i = 0; i < states; ++i) states_want = states_want || graph_->states[i].root_motion == 1;
+    if (root_wanted_ || states_want) {
+        std::int32_t j = -1;
+        if (root_bone_request_.empty()) {
+            j = default_root_joint(*set_);
+            if (j < 0) messages.push_back("root_motion: no clip of the model moves a bone; root motion is off");
+        } else {
+            j = set_->skeleton.find(root_bone_request_);
+            if (j < 0) {
+                messages.push_back(
+                    std::format("root_motion: the skeleton has no bone \"{}\"; root motion is off", root_bone_request_));
+            }
+        }
+        if (j >= 0) root_slot_ = add_root_joint(static_cast<std::uint32_t>(j));
+    }
+    for (std::size_t i = 0; i < states; ++i) {
+        const GraphState& st = graph_->states[i];
+        if (st.root_motion == 0) {
+            state_root_slots_[i] = -2;
+        } else if (st.root_motion == 1 && !st.root_bone.empty()) {
+            const std::int32_t j = set_->skeleton.find(st.root_bone);
+            if (j < 0) {
+                messages.push_back(std::format("state \"{}\": root_motion: the skeleton has no bone \"{}\"; no root "
+                                               "motion in that state",
+                                               st.name, st.root_bone));
+                state_root_slots_[i] = -2;
+            } else {
+                state_root_slots_[i] = add_root_joint(static_cast<std::uint32_t>(j));
+            }
+        } else if (st.root_motion == 1) {
+            state_root_slots_[i] = root_slot_ >= 0 ? root_slot_ : -2;
+        }
+    }
+    prepare_root_setups();
+    bool any = root_slot_ >= 0;
+    for (std::int32_t s : state_root_slots_) any = any || s >= 0;
+    root_enabled_ = (root_wanted_ || states_want) && any;
+}
+
+void AnimationInstance::prepare_root_setups() {
+    const std::size_t clips = set_->clips.size();
+    root_setups_.resize(root_joints_.size() * clips);
+    for (std::size_t s = 0; s < root_joints_.size(); ++s) {
+        for (std::size_t c = 0; c < clips; ++c) {
+            root_setups_[s * clips + c] = make_root_motion_setup(set_->skeleton, set_->clips[c], root_joints_[s]);
+        }
+    }
+}
+
+bool AnimationInstance::set_root_motion(bool enabled, std::string_view bone, const RootMotionOptions& options,
+                                        std::string& message) {
+    root_wanted_ = enabled;
+    root_bone_request_ = std::string(bone);
+    root_options_ = options;
+    if (!set_) return true;  // resolved at bind
+    std::vector<std::string> messages;
+    resolve_root_motion(messages);
+    for (const std::string& m : messages) message += (message.empty() ? "" : "; ") + m;
+    return messages.empty();
+}
+
+std::string_view AnimationInstance::root_bone() const {
+    if (!set_ || root_slot_ < 0) return {};
+    return set_->skeleton.names[root_joints_[static_cast<std::size_t>(root_slot_)]];
+}
+
+std::int32_t AnimationInstance::root_slot_of(const Playback& p) const {
+    if (!root_enabled_) return -1;
+    if (p.state >= 0 && static_cast<std::size_t>(p.state) < state_root_slots_.size()) {
+        const std::int32_t s = state_root_slots_[static_cast<std::size_t>(p.state)];
+        if (s == -2) return -1;
+        if (s >= 0) return s;
+    }
+    return root_slot_;
+}
+
+void AnimationInstance::extract_root_motion() {
+    root_delta_ = {};
+    if (!root_enabled_ || set_->clips.empty()) return;
+    const std::size_t clips = set_->clips.size();
+    float total = 0.0f;
+    RootMotionDelta sum;
+    for (std::uint32_t i = 0; i < playback_count_; ++i) {
+        Playback& p = playbacks_[i];
+        if (!(p.weight > 0.0f)) continue;
+        total += p.weight;
+        p.root_slot = root_slot_of(p);
+        if (!p.advanced || p.root_slot < 0) continue;
+        const auto delta_of = [&](std::uint32_t c) {
+            if (c >= clips) return RootMotionDelta{};
+            const float d = set_->clips[c].duration;
+            const RootMotionSetup& setup = root_setups_[static_cast<std::size_t>(p.root_slot) * clips + c];
+            return root_motion_between(set_->clips[c], set_->skeleton, setup, p.previous_phase * d, p.phase * d, p.wraps,
+                                       root_options_);
+        };
+        RootMotionDelta d = delta_of(p.clip_a);
+        if (p.clip_b != kNoClip && p.blend_b > 0.0f) d = mix(d, delta_of(p.clip_b), p.blend_b);
+        sum.translation += d.translation * p.weight;
+        sum.yaw += d.yaw * p.weight;
+    }
+    if (total > 1e-6f) {
+        root_delta_.translation = sum.translation / total;
+        root_delta_.yaw = sum.yaw / total;
+    }
+}
+
+void AnimationInstance::sample_into(const Playback& p, std::uint32_t clip, std::span<JointPose> pose) const {
+    const AnimationClip& c = set_->clips[clip];
+    sample_clip(c, p.phase * c.duration, pose);
+    if (p.root_slot >= 0) {
+        const RootMotionSetup& setup = root_setups_[static_cast<std::size_t>(p.root_slot) * set_->clips.size() + clip];
+        if (setup.joint < pose.size()) remove_root_motion(pose[setup.joint], setup, root_options_);
+    }
+}
+
+// ---- Morph weights ----------------------------------------------------------------------------
+
+void AnimationInstance::set_morph_weight(std::uint32_t index, float value) {
+    if (index >= morph_overrides_.size()) return;
+    morph_overrides_[index] = value;
+    has_morph_overrides_ = false;
+    for (float v : morph_overrides_) has_morph_overrides_ = has_morph_overrides_ || !std::isnan(v);
+}
+
+void AnimationInstance::clear_morph_weights() {
+    std::fill(morph_overrides_.begin(), morph_overrides_.end(), std::numeric_limits<float>::quiet_NaN());
+    has_morph_overrides_ = false;
+}
+
+void AnimationInstance::evaluate_morph_weights() {
+    if (morph_weights_.empty()) return;
+    std::swap(morph_weights_, previous_morph_weights_);
+    const std::span<const MorphGroup> groups(set_->morph_groups);
+    default_morph_weights(groups, morph_weights_);
+    if (playback_count_ == 1 && playbacks_[0].clip_b == kNoClip) {
+        const Playback& p = playbacks_[0];
+        if (p.clip_a != kNoClip) {
+            const AnimationClip& c = set_->clips[p.clip_a];
+            sample_clip_weights(c, groups, p.phase * c.duration, morph_weights_);
+        }
+    } else if (playback_count_ > 0) {
+        std::fill(morph_accum_.begin(), morph_accum_.end(), 0.0f);
+        float total = 0.0f;
+        for (std::uint32_t i = 0; i < playback_count_; ++i) {
+            const Playback& p = playbacks_[i];
+            const std::uint32_t clips[2] = {p.clip_a, p.clip_b};
+            const float weights[2] = {1.0f - p.blend_b, p.blend_b};
+            for (int k = 0; k < 2; ++k) {
+                const float w = p.weight * weights[k];
+                if (!(w > 0.0f) || (k == 1 && clips[1] == kNoClip)) continue;
+                default_morph_weights(groups, morph_scratch_);
+                if (clips[k] != kNoClip) {
+                    const AnimationClip& c = set_->clips[clips[k]];
+                    sample_clip_weights(c, groups, p.phase * c.duration, morph_scratch_);
+                }
+                for (std::size_t j = 0; j < morph_accum_.size(); ++j) morph_accum_[j] += morph_scratch_[j] * w;
+                total += w;
+            }
+        }
+        if (total > 1e-6f) {
+            for (std::size_t j = 0; j < morph_weights_.size(); ++j) morph_weights_[j] = morph_accum_[j] / total;
+        }
+    }
+    if (has_morph_overrides_) {
+        for (std::size_t j = 0; j < morph_weights_.size(); ++j) {
+            if (!std::isnan(morph_overrides_[j])) morph_weights_[j] = morph_overrides_[j];
+        }
+    }
+    if (!evaluated_) previous_morph_weights_ = morph_weights_;  // same size: no allocation
+}
+
+void AnimationInstance::refresh_model() {
+    if (!set_) return;
+    local_to_model(set_->skeleton, local_, model_);
+}
+
+void AnimationInstance::refresh_skinning() {
+    if (!set_ || !evaluated_) return;
+    skinning_matrices(*set_, model_, palette_);
+    has_bounds_ = skinned_bounds(*set_, palette_, bounds_min_, bounds_max_);
 }
 
 void AnimationInstance::push_playback(const Playback& p, float fade_seconds) {
@@ -306,6 +547,9 @@ void AnimationInstance::update(float dt) {
         Playback& p = playbacks_[i];
         resolve(p);
         const bool current = i + 1 == playback_count_;
+        p.previous_phase = p.phase;
+        p.wraps = 0;
+        p.advanced = true;
         const float step = sdt * p.speed;
         if (step > 0.0f) {
             const float duration = duration_of(p);
@@ -316,6 +560,7 @@ void AnimationInstance::update(float dt) {
                 const float wraps = std::floor(p.phase);
                 p.phase -= wraps;
                 p.loops += static_cast<std::uint32_t>(wraps);
+                p.wraps = static_cast<std::uint32_t>(wraps);
                 if (current) record(AnimationEventType::Loop, current_clip());
             } else {
                 p.phase = 1.0f;
@@ -347,21 +592,25 @@ void AnimationInstance::update(float dt) {
     // 3. State machine.
     run_state_machine();
 
-    // 4. Pose.
+    // 4. Root motion (before the pose: it resolves each motion's root bone).
+    for (std::uint32_t i = 0; i < playback_count_; ++i) resolve(playbacks_[i]);
+    extract_root_motion();
+    for (std::uint32_t i = 0; i < playback_count_; ++i) playbacks_[i].root_slot = root_slot_of(playbacks_[i]);
+
+    // 5. Pose.
     evaluate_pose();
 }
 
 void AnimationInstance::evaluate_pose() {
     const Skeleton& sk = set_->skeleton;
     const std::span<const JointPose> rest(sk.rest);
-    const auto clip_time = [&](std::uint32_t c, float phase) { return phase * set_->clips[c].duration; };
 
     if (playback_count_ == 0) {
         std::copy(rest.begin(), rest.end(), local_.begin());
     } else if (playback_count_ == 1 && playbacks_[0].clip_b == kNoClip) {
         const Playback& p = playbacks_[0];
         std::copy(rest.begin(), rest.end(), local_.begin());
-        if (p.clip_a != kNoClip) sample_clip(set_->clips[p.clip_a], clip_time(p.clip_a, p.phase), local_);
+        if (p.clip_a != kNoClip) sample_into(p, p.clip_a, local_);
     } else {
         float total = 0.0f;
         bool first = true;
@@ -375,7 +624,7 @@ void AnimationInstance::evaluate_pose() {
                 const float w = p.weight * weights[k];
                 if (!(w > 0.0f) || (k == 1 && clips[1] == kNoClip)) continue;
                 std::copy(rest.begin(), rest.end(), scratch_.begin());
-                if (clips[k] != kNoClip) sample_clip(set_->clips[clips[k]], clip_time(clips[k], p.phase), scratch_);
+                if (clips[k] != kNoClip) sample_into(p, clips[k], scratch_);
                 accumulate_pose(local_, scratch_, w, first);
                 first = false;
                 total += w;
@@ -388,6 +637,7 @@ void AnimationInstance::evaluate_pose() {
     std::swap(palette_, previous_palette_);
     skinning_matrices(*set_, model_, palette_);
     if (!evaluated_) previous_palette_ = palette_;  // same size: no allocation
+    evaluate_morph_weights();
     evaluated_ = true;
     has_bounds_ = skinned_bounds(*set_, palette_, bounds_min_, bounds_max_);
 }

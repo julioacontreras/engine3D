@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <vector>
 
+#include <glm/glm.hpp>
 #include <meshoptimizer.h>
 
 #include "assets/GltfLoader.h"
@@ -19,6 +20,49 @@ struct PrimitiveLods {
     std::array<float, kMaxModelLods> error{};
     std::uint32_t count = 1;
 };
+
+// Simplification attributes of a skinned primitive's vertices: normal (3), uv (2), and where its
+// joints are (3): the weighted mean of the bind-space centres of the joints it follows (each
+// joint's centre is the weighted mean of the vertices it moves), divided by the mesh scale.
+// Vertices that follow different joints are far apart in that space, so simplification keeps
+// them apart even where they touch in the bind pose (lips, fingers, the inside of a knee).
+constexpr std::size_t kSkinnedAttributes = 8;
+std::vector<float> skinned_attributes(const ModelData& model, std::uint32_t vmin, std::size_t vertex_count, float scale) {
+    std::uint32_t joints = 0;
+    for (std::size_t v = 0; v < vertex_count; ++v) {
+        const SkinVertex& s = model.skin_vertices[vmin + v];
+        for (int k = 0; k < 4; ++k) joints = std::max<std::uint32_t>(joints, std::uint32_t{s.joints[static_cast<std::size_t>(k)]} + 1u);
+    }
+    std::vector<glm::vec4> centre(joints, glm::vec4(0.0f));  // xyz sum, w weight
+    for (std::size_t v = 0; v < vertex_count; ++v) {
+        const SkinVertex& s = model.skin_vertices[vmin + v];
+        for (int k = 0; k < 4; ++k) {
+            const float w = s.weights[k];
+            if (w > 0.0f) centre[s.joints[static_cast<std::size_t>(k)]] += glm::vec4(model.vertices[vmin + v].position * w, w);
+        }
+    }
+    const float inv_scale = scale > 0.0f ? 1.0f / scale : 1.0f;
+    std::vector<float> out(vertex_count * kSkinnedAttributes);
+    for (std::size_t v = 0; v < vertex_count; ++v) {
+        const MeshVertex& mv = model.vertices[vmin + v];
+        const SkinVertex& s = model.skin_vertices[vmin + v];
+        glm::vec3 where(0.0f);
+        for (int k = 0; k < 4; ++k) {
+            const glm::vec4 c = centre[s.joints[static_cast<std::size_t>(k)]];
+            if (s.weights[k] > 0.0f && c.w > 0.0f) where += s.weights[k] * glm::vec3(c) / c.w;
+        }
+        float* a = out.data() + v * kSkinnedAttributes;
+        a[0] = mv.normal.x;
+        a[1] = mv.normal.y;
+        a[2] = mv.normal.z;
+        a[3] = mv.uv.x;
+        a[4] = mv.uv.y;
+        a[5] = where.x * inv_scale;
+        a[6] = where.y * inv_scale;
+        a[7] = where.z * inv_scale;
+    }
+    return out;
+}
 
 void process_primitive(ModelData& model, ModelPrimitive& p, const LodOptions& options, PrimitiveLods& out) {
     if (p.index_count < 3) return;
@@ -39,15 +83,28 @@ void process_primitive(ModelData& model, ModelPrimitive& p, const LodOptions& op
     std::array<std::vector<std::uint32_t>, kMaxModelLods> levels;
     levels[0] = local;
     const std::uint32_t max_lods = std::clamp(options.max_lods, 1u, kMaxModelLods);
-    // Skinned primitives keep one level: simplification does not know about joints, and the
-    // error it measures is that of the bind pose.
-    if (p.index_count / 3 >= options.min_triangles && max_lods > 1 && !p.skinned()) {
+    // Skinned primitives: the joints a vertex follows count too (skinned_attributes), so that
+    // simplification does not merge vertices that move apart when the character moves. The
+    // error measured is that of the bind pose.
+    const bool skinned = p.skinned() && model.skin_vertices.size() == model.vertices.size();
+    if (p.index_count / 3 >= options.min_triangles && max_lods > 1) {
         const float* positions = &vertices[0].position.x;
         const float scale = meshopt_simplifyScale(positions, vertex_count, sizeof(MeshVertex));
         // Attributes after the position: normal (3), tangent (4), uv (2). Normals and UVs
         // count; tangents follow the normals.
         const float* attributes = &vertices[0].normal.x;
-        const float weights[9] = {0.5f, 0.5f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 0.5f, 0.5f};
+        std::size_t attribute_stride = sizeof(MeshVertex);
+        std::size_t attribute_count = 9;
+        float weights[9] = {0.5f, 0.5f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 0.5f, 0.5f};
+        std::vector<float> skin_attributes;
+        if (skinned) {
+            skin_attributes = skinned_attributes(model, vmin, vertex_count, scale);
+            attributes = skin_attributes.data();
+            attribute_stride = kSkinnedAttributes * sizeof(float);
+            attribute_count = kSkinnedAttributes;
+            const float w[kSkinnedAttributes] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 1.0f, 1.0f, 1.0f};
+            std::copy(w, w + kSkinnedAttributes, weights);
+        }
         std::vector<std::uint32_t> scratch(local.size());
         std::size_t previous = local.size();
         float previous_error = 0.0f;
@@ -57,7 +114,7 @@ void process_primitive(ModelData& model, ModelPrimitive& p, const LodOptions& op
             float error = 0.0f;
             const std::size_t n = meshopt_simplifyWithAttributes(
                 scratch.data(), local.data(), local.size(), positions, vertex_count, sizeof(MeshVertex), attributes,
-                sizeof(MeshVertex), weights, 9, nullptr, target, options.max_relative_error,
+                attribute_stride, weights, attribute_count, nullptr, target, options.max_relative_error,
                 meshopt_SimplifyLockBorder | meshopt_SimplifyErrorClamped, &error);
             if (n < 3 || static_cast<float>(n) > static_cast<float>(previous) * options.min_reduction) break;
             std::vector<std::uint32_t> level(scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(n));
@@ -88,6 +145,12 @@ void process_primitive(ModelData& model, ModelPrimitive& p, const LodOptions& op
                 std::vector<SkinVertex> reordered_skin(vertex_count);
                 meshopt_remapVertexBuffer(reordered_skin.data(), skin, vertex_count, sizeof(SkinVertex), remap.data());
                 std::copy(reordered_skin.begin(), reordered_skin.end(), skin);
+            }
+            if (!model.morph_vertices.empty()) {  // morph targets follow their vertices (the deltas stay)
+                MorphVertex* morph = model.morph_vertices.data() + vmin;
+                std::vector<MorphVertex> reordered_morph(vertex_count);
+                meshopt_remapVertexBuffer(reordered_morph.data(), morph, vertex_count, sizeof(MorphVertex), remap.data());
+                std::copy(reordered_morph.begin(), reordered_morph.end(), morph);
             }
             if (!model.uv2.empty()) {  // lightmap UVs (Phase 10b) follow their vertices
                 glm::vec2* uv2 = model.uv2.data() + vmin;

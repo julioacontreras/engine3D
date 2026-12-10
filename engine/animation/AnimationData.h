@@ -51,9 +51,12 @@ struct Skeleton {
 };
 
 enum class Interpolation : std::uint8_t { Step, Linear, CubicSpline };
-enum class ChannelPath : std::uint8_t { Translation, Rotation, Scale };
+enum class ChannelPath : std::uint8_t { Translation, Rotation, Scale, Weights };
 
-// One animated property of one joint. Keys are AnimationClip::times[first_key ..
+// One animated property of one joint (or, for Weights, of one morph group: `joint` is then the
+// index into AnimationSet::morph_groups and the values are AnimationClip::weight_values, one
+// float per morph target per key (three per target per key for CubicSpline), as glTF stores
+// them). Keys are AnimationClip::times[first_key ..
 // first_key + key_count), ascending. Values are AnimationClip::values from first_value:
 // one per key (Step, Linear) or three per key (CubicSpline: in-tangent, value,
 // out-tangent, as glTF stores them). Translation and scale use xyz; rotation is a
@@ -73,9 +76,27 @@ struct AnimationClip {
     std::vector<float> times;
     std::vector<glm::vec4> values;
     std::vector<AnimationChannel> channels;
+    // Morph target weight channels (ChannelPath::Weights) and their values (see AnimationChannel).
+    std::vector<AnimationChannel> weight_channels;
+    std::vector<float> weight_values;
 };
 
-// Everything a model needs to be animated: one per glTF file that has at least one skin.
+// The morph targets (blend shapes) of one glTF node's mesh: its weights are one contiguous
+// range [first_weight, first_weight + target_count) of an instance's weight array. A glTF
+// animation's "weights" channel targets the node; scripts address the group by its name (the
+// node's name, else the mesh's) and a target by index or by name (the mesh's
+// extras.targetNames, when the file has them).
+struct MorphGroup {
+    std::string name;
+    std::uint32_t node = 0;          // glTF node
+    std::uint32_t first_weight = 0;
+    std::uint32_t target_count = 0;
+    std::vector<float> default_weights;    // node.weights, else mesh.weights, else zeros
+    std::vector<std::string> target_names;  // may be empty
+};
+
+// Everything a model needs to be animated: one per glTF file that has a skin, an animation of
+// its nodes or morph targets.
 struct AnimationSet {
     Skeleton skeleton;
     // The palette (all skins' joints, skin after skin): the skeleton joint of each entry, its
@@ -87,11 +108,20 @@ struct AnimationSet {
     std::vector<glm::vec3> palette_bounds_min;
     std::vector<glm::vec3> palette_bounds_max;
     std::vector<std::uint32_t> skin_offsets;  // first palette entry of each glTF skin
+    // Rigid parts (animated nodes that are not skinned, and morphed meshes): the loader gives each
+    // such node's primitives a palette entry of their own after the skins' entries (joint = the
+    // node, inverse bind = the inverse of its rest model matrix, weight 1), so the skinning path
+    // animates them. rigid_offset is the first of those entries (== palette_size() if none).
+    std::uint32_t rigid_offset = 0;
+    std::vector<MorphGroup> morph_groups;
+    std::uint32_t morph_weight_count = 0;  // sum of the groups' target counts
     std::vector<AnimationClip> clips;
 
     std::uint32_t palette_size() const { return static_cast<std::uint32_t>(palette_joints.size()); }
     // Index of the clip with this name, or -1.
     std::int32_t find_clip(std::string_view name) const;
+    // Index of the morph group with this name, or -1.
+    std::int32_t find_morph_group(std::string_view name) const;
 };
 
 }  // namespace engine::anim

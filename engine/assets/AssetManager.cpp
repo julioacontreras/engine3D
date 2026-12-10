@@ -22,7 +22,8 @@ namespace {
 
 std::size_t model_bytes(const ModelData& m) {
     std::size_t n = m.vertices.size() * sizeof(MeshVertex) + m.skin_vertices.size() * sizeof(SkinVertex) +
-                    m.indices.size() * sizeof(std::uint32_t) + m.uv2.size() * sizeof(glm::vec2);
+                    m.indices.size() * sizeof(std::uint32_t) + m.uv2.size() * sizeof(glm::vec2) +
+                    m.morph_vertices.size() * sizeof(MorphVertex) + m.morph_deltas.size() * sizeof(MorphDelta);
     for (const TextureData& t : m.textures) n += t.byte_size();
     return n;
 }

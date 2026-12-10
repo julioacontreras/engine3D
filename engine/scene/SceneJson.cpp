@@ -1202,7 +1202,7 @@ void read_buoyancy(const Value& v, std::string_view path, Diagnostics& diag, Sce
 void read_animator(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
     if (!expect_object(v, path, diag)) return;
     Animator a;
-    each_field(v, path, {"clip", "speed", "loop", "play_on_start", "state_machine", "parameters"}, diag,
+    each_field(v, path, {"clip", "speed", "loop", "play_on_start", "state_machine", "parameters", "root_motion", "ik"}, diag,
                [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "clip") {
                        read_string(f, p, diag, a.clip, "Walk");
@@ -1219,6 +1219,10 @@ void read_animator(const Value& v, std::string_view path, Diagnostics& diag, Sce
                        } else {
                            read_game_path(f, p, diag, a.state_machine, "animations/locomotion.json");
                        }
+                   } else if (key == "root_motion") {
+                       if (anim::parse_root_motion(f, p, diag, a.root_motion)) a.root_motion_json = f.dump();
+                   } else if (key == "ik") {
+                       if (anim::parse_ik(f, p, diag, a.ik)) a.ik_json = f.dump();
                    } else if (key == "parameters") {
                        if (!f.is_object()) {
                            diag.error(p, std::format("expected an object of starting values such as {{ \"speed\": 0, "
@@ -2168,6 +2172,12 @@ Value write_entity(const Scene& scene, entt::entity e) {
                 }
             }
             aj["parameters"] = std::move(pj);
+        }
+        for (const auto& [key, text] : {std::pair<const char*, const std::string*>{"root_motion", &a->root_motion_json},
+                                        std::pair<const char*, const std::string*>{"ik", &a->ik_json}}) {
+            if (text->empty()) continue;
+            json::ParseResult parsed = json::parse(*text);
+            if (parsed.ok()) aj[key] = std::move(parsed.value);
         }
         out["animator"] = std::move(aj);
     }

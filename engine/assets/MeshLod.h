@@ -7,8 +7,10 @@
 // Per primitive (ModelPrimitive), in place on ModelData:
 // 1. LOD 0 indices are reordered for the post-transform vertex cache
 //    (meshopt_optimizeVertexCache).
-// 2. Except for skinned primitives: up to kMaxModelLods - 1 coarser index lists are simplified from LOD 0
-//    (meshopt_simplifyWithAttributes: position plus normal and UV error, borders locked so
+// 2. Up to kMaxModelLods - 1 coarser index lists are simplified from LOD 0
+//    (meshopt_simplifyWithAttributes: position plus normal and UV error, for skinned primitives
+//    also where the joints a vertex follows are (so vertices that move apart stay apart), borders
+//    locked so
 //    neighbouring primitives keep sharing their edges), each about half the triangles of
 //    the previous one. A level that removes less than a fifth of the triangles of the
 //    previous level is not kept (the primitive has fewer levels). Each level is
@@ -17,7 +19,9 @@
 //    meshoptimizer measures it) is kept for screen-space LOD selection.
 // 3. The primitive's vertices are reordered for vertex fetch locality across all its
 //    levels (meshopt_optimizeVertexFetchRemap) when every vertex of its range is used;
-//    ModelData::skin_vertices and ModelData::uv2 are reordered with them.
+//    ModelData::skin_vertices, morph_vertices and uv2 are reordered with them. Simplification
+//    only drops vertices, never makes new ones, so every kept vertex keeps its exact skin weights
+//    and morph deltas.
 //
 // ModelPrimitive::first_index / index_count keep describing LOD 0, so code that wants the
 // full-detail mesh (collision) is unaffected; the LODs are in ModelPrimitive::lods.

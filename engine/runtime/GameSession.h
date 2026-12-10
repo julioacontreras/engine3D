@@ -239,6 +239,11 @@ private:
     bool pending_sounds_settled() const;
     std::vector<AnimationGraphHandle> pending_graphs() const;
     void dispatch_animation_events();
+    // Root motion (docs/animation.md "Root motion"): moves each animator's entity, or the
+    // character controller of it or of an ancestor, by what its root bone moved this frame.
+    void apply_root_motion(float dt);
+    // The entity whose physics body or character is `e`'s own (e or an ancestor), or null.
+    entt::entity physics_owner(entt::entity e) const;
     // Acquires the asset handles of every MeshRenderer of `scene` (errors are logged).
     void acquire_assets(Scene& scene, std::string_view file);
     void acquire_assets(Scene& scene, entt::entity e, std::string_view file);

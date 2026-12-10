@@ -30,6 +30,12 @@
 // renderer must not read past `count` (clamp the joint index, or skip skinning for that
 // instance until the sizes agree).
 //
+// Morph targets: morph_weights[morph_offset .. + morph_count) are the instance's morph target
+// weights this frame (every anim::MorphGroup of the model, back to back), previous_morph_weights
+// the same range last frame (motion vectors). A vertex with targets (ModelData::morph_vertices)
+// adds sum_t weight[weight_base + t] * delta_t to its bind-space position, normal and tangent
+// before skinning. morph_count 0: no targets (or none this frame).
+//
 // Bounds: bounds_min/max is a conservative model-space box of the skinned primitives in
 // this frame's pose (union of each palette entry's bind-space vertex box under its
 // matrix), for culling and shadow cascades; the bind-pose bounds in ModelPrimitive do not
@@ -48,17 +54,23 @@ struct SkinRange {
     bool has_bounds = false;
     glm::vec3 bounds_min{0.0f};  // model space
     glm::vec3 bounds_max{0.0f};
+    std::uint32_t morph_offset = 0;  // first entry in SkinningFrame::morph_weights / previous_morph_weights
+    std::uint32_t morph_count = 0;   // 0 = no morph weights
 };
 
 struct SkinningFrame {
     std::vector<glm::mat4> matrices;           // every skinned instance's palette, back to back
     std::vector<glm::mat4> previous_matrices;  // last frame's palettes, same layout
     std::vector<SkinRange> meshes;             // parallel to RenderWorld::meshes
+    std::vector<float> morph_weights;          // every instance's morph weights, back to back
+    std::vector<float> previous_morph_weights; // last frame's, same layout
 
     void clear() {  // keeps capacity
         matrices.clear();
         previous_matrices.clear();
         meshes.clear();
+        morph_weights.clear();
+        previous_morph_weights.clear();
     }
 };
 

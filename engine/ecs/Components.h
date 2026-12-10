@@ -19,6 +19,7 @@
 #include <glm/gtc/quaternion.hpp>
 
 #include "animation/AnimationInstance.h"
+#include "animation/IkRig.h"
 #include "assets/AssetHandle.h"
 #include "audio/AudioTypes.h"  // plain data (audio sources)
 #include "ecs/PropertyValue.h"
@@ -315,6 +316,12 @@ struct Animator {
         bool boolean = false;  // written as true / false
     };
     std::vector<StartParameter> parameters;  // starting values of state machine parameters
+    // Root motion ("root_motion") and IK ("ik"); docs/animation.md. The JSON as written is kept
+    // and saved back unchanged.
+    anim::RootMotionConfig root_motion;
+    std::string root_motion_json;
+    anim::IkDesc ik;
+    std::string ik_json;
 
     // Runtime state (not in the scene file).
     AnimationGraphHandle graph_handle;     // the state machine file, resolved with the scene's assets
@@ -324,6 +331,11 @@ struct Animator {
     bool started = false;                  // the start clip or state was applied
     bool reported = false;                 // a binding problem was logged (once)
     anim::AnimationInstance instance;
+    anim::IkRig ik_rig;                    // `ik`, bound to the model's skeleton
+    // Root motion moved the entity (or its character) this much last frame (world, metres and
+    // radians about +Y); set by the session.
+    glm::vec3 root_motion_moved{0.0f};
+    float root_motion_turned = 0.0f;
 };
 
 // The entity follows a bone (a joint of the skeleton) of its parent's animator: "parent_bone"

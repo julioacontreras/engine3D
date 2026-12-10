@@ -135,7 +135,7 @@ bool read_state(const std::string& name, const Value& v, const std::string& path
                                      got(v)));
         return false;
     }
-    json::warn_unknown_keys(v, path, {"clip", "blend", "speed", "loop"}, diag);
+    json::warn_unknown_keys(v, path, {"clip", "blend", "speed", "loop", "root_motion"}, diag);
     const bool has_clip = v.contains("clip"), has_blend = v.contains("blend");
     if (has_clip == has_blend) {
         diag.error(path, "a state needs either \"clip\" (one clip) or \"blend\" (clips blended by a parameter); state "
@@ -144,6 +144,17 @@ bool read_state(const std::string& name, const Value& v, const std::string& path
     }
     if (const auto it = v.find("speed"); it != v.end()) read_number(*it, json::join(path, "speed"), diag, s.speed, 0.0f, 100.0f);
     if (const auto it = v.find("loop"); it != v.end()) read_bool(*it, json::join(path, "loop"), diag, s.loop);
+    if (const auto it = v.find("root_motion"); it != v.end()) {
+        if (it->is_boolean()) {
+            s.root_motion = it->get<bool>() ? 1 : 0;
+        } else if (it->is_string() && !it->get_ref<const std::string&>().empty()) {
+            s.root_motion = 1;
+            s.root_bone = it->get<std::string>();
+        } else {
+            diag.error(json::join(path, "root_motion"),
+                       std::format("expected true, false or a bone name such as \"b_Hip_01\", got {}; ignored", got(*it)));
+        }
+    }
     if (has_clip) {
         GraphMotion m;
         if (!read_clip_name(v["clip"], json::join(path, "clip"), diag, m.clip)) {
@@ -402,6 +413,132 @@ std::shared_ptr<const AnimationGraph> parse_animation_graph(const json::Value& v
     }
     if (const auto it = v.find("transitions"); it != v.end()) read_transitions(*it, json::join(path, "transitions"), diag, *g);
     return g;
+}
+
+
+// ---- Animator options: root motion and IK (docs/animation.md) ----------------------------------
+
+namespace {
+
+bool read_vec3_value(const Value& v, const std::string& path, Diagnostics& diag, glm::vec3& out) {
+    if (!v.is_array() || v.size() != 3 || !v[0].is_number() || !v[1].is_number() || !v[2].is_number()) {
+        diag.error(path, std::format("expected [x, y, z], got {}; ignored", got(v)));
+        return false;
+    }
+    out = glm::vec3(v[0].get<float>(), v[1].get<float>(), v[2].get<float>());
+    return true;
+}
+
+bool read_bone(const Value& v, const std::string& path, Diagnostics& diag, std::string& out) {
+    if (!v.is_string() || v.get_ref<const std::string&>().empty()) {
+        diag.error(path, std::format("expected a bone name such as \"b_Hip_01\", got {}; ignored", got(v)));
+        return false;
+    }
+    out = v.get<std::string>();
+    return true;
+}
+
+}  // namespace
+
+bool parse_root_motion(const json::Value& v, std::string_view path_view, json::Diagnostics& diag, RootMotionConfig& out) {
+    const std::string path(path_view);
+    if (v.is_boolean()) {
+        out.enabled = v.get<bool>();
+        return true;
+    }
+    if (v.is_string()) {
+        out.enabled = read_bone(v, path, diag, out.bone);
+        return out.enabled;
+    }
+    if (!v.is_object()) {
+        diag.error(path, std::format("expected true, false, a bone name or {{ \"bone\": ..., \"vertical\": false, "
+                                     "\"rotation\": true }}, got {}; root motion is off",
+                                     got(v)));
+        return false;
+    }
+    json::warn_unknown_keys(v, path, {"enabled", "bone", "vertical", "rotation"}, diag);
+    out.enabled = true;
+    if (const auto it = v.find("enabled"); it != v.end()) read_bool(*it, json::join(path, "enabled"), diag, out.enabled);
+    if (const auto it = v.find("bone"); it != v.end()) read_bone(*it, json::join(path, "bone"), diag, out.bone);
+    if (const auto it = v.find("vertical"); it != v.end()) read_bool(*it, json::join(path, "vertical"), diag, out.options.vertical);
+    if (const auto it = v.find("rotation"); it != v.end()) read_bool(*it, json::join(path, "rotation"), diag, out.options.rotation);
+    return true;
+}
+
+bool parse_ik(const json::Value& v, std::string_view path_view, json::Diagnostics& diag, IkDesc& out) {
+    const std::string path(path_view);
+    if (!v.is_object()) {
+        diag.error(path, std::format("expected an object such as {{ \"chains\": {{ \"left_foot\": {{ \"bones\": [thigh, "
+                                     "shin, foot], \"ground\": true }} }} }}, got {}; no IK",
+                                     got(v)));
+        return false;
+    }
+    json::warn_unknown_keys(v, path, {"chains", "pelvis", "max_step", "smoothing", "foot_alignment", "feet", "look_at"},
+                            diag);
+    if (const auto it = v.find("chains"); it != v.end()) {
+        const std::string cp = json::join(path, "chains");
+        if (!it->is_object()) {
+            diag.error(cp, std::format("expected an object of named chains, got {}; ignored", got(*it)));
+        } else {
+            for (auto c = it->begin(); c != it->end(); ++c) {
+                const std::string p = json::join(cp, c.key());
+                const Value& cv = c.value();
+                if (!cv.is_object() || !cv.contains("bones")) {
+                    diag.error(p, std::format("expected {{ \"bones\": [upper, middle, end], \"ground\": false }}, got {}; "
+                                              "chain skipped",
+                                              got(cv)));
+                    continue;
+                }
+                json::warn_unknown_keys(cv, p, {"bones", "ground", "pole"}, diag);
+                IkChainDesc d;
+                d.name = c.key();
+                const Value& bones = cv["bones"];
+                bool ok = bones.is_array() && bones.size() == 3;
+                for (std::size_t k = 0; ok && k < 3; ++k) ok = read_bone(bones[k], json::join(json::join(p, "bones"), k), diag, d.bones[k]);
+                if (!ok) {
+                    diag.error(json::join(p, "bones"), "expected three bone names [upper, middle, end]; chain skipped");
+                    continue;
+                }
+                if (const auto g = cv.find("ground"); g != cv.end()) read_bool(*g, json::join(p, "ground"), diag, d.ground);
+                if (const auto pl = cv.find("pole"); pl != cv.end()) read_vec3_value(*pl, json::join(p, "pole"), diag, d.pole);
+                if (out.chains.size() == 8) {
+                    diag.error(p, "at most 8 chains; chain skipped");
+                    continue;
+                }
+                out.chains.push_back(std::move(d));
+            }
+        }
+    }
+    if (const auto it = v.find("pelvis"); it != v.end()) read_bone(*it, json::join(path, "pelvis"), diag, out.pelvis);
+    if (const auto it = v.find("max_step"); it != v.end()) read_number(*it, json::join(path, "max_step"), diag, out.max_step, 0.0f, 10.0f);
+    if (const auto it = v.find("smoothing"); it != v.end()) read_number(*it, json::join(path, "smoothing"), diag, out.smoothing, 0.0f, 10.0f);
+    if (const auto it = v.find("foot_alignment"); it != v.end()) {
+        float degrees = out.foot_alignment * 57.29578f;
+        if (read_number(*it, json::join(path, "foot_alignment"), diag, degrees, 0.0f, 90.0f)) out.foot_alignment = degrees / 57.29578f;
+    }
+    if (const auto it = v.find("feet"); it != v.end()) read_bool(*it, json::join(path, "feet"), diag, out.feet);
+    if (const auto it = v.find("look_at"); it != v.end()) {
+        const std::string lp = json::join(path, "look_at");
+        if (!it->is_object() || !it->contains("bone")) {
+            diag.error(lp, std::format("expected {{ \"bone\": name, \"axis\": [0, 0, 1], \"max_angle\": 70 }}, got {}; no "
+                                       "look-at",
+                                       got(*it)));
+        } else {
+            json::warn_unknown_keys(*it, lp, {"bone", "axis", "max_angle"}, diag);
+            read_bone((*it)["bone"], json::join(lp, "bone"), diag, out.look_bone);
+            if (const auto a = it->find("axis"); a != it->end()) {
+                glm::vec3 axis;
+                if (read_vec3_value(*a, json::join(lp, "axis"), diag, axis) && glm::length(axis) > 0.0f) {
+                    out.look_axis = glm::normalize(axis);
+                }
+            }
+            if (const auto m = it->find("max_angle"); m != it->end()) {
+                float degrees = out.look_max_angle * 57.29578f;
+                if (read_number(*m, json::join(lp, "max_angle"), diag, degrees, 0.0f, 180.0f)) out.look_max_angle = degrees / 57.29578f;
+            }
+        }
+    }
+    return true;
 }
 
 GraphParseResult parse_animation_graph_text(std::string_view text, std::string_view file) {
