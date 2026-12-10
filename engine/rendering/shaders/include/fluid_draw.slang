@@ -11,7 +11,7 @@ struct FluidDraw
     float4 spray;       // x density under which a particle is spray, y droplet size (x radius), z depth splat size (x radius),
                         // w anisotropic splat size (x radius x the axis scales)
     uint4 offsets;      // x particle array (float4 index into work), y capacity (particles per array), z anisotropy
-                        // arrays (float4 index; fluid_simulate.slang fluidAnisotropy), w flags (kFluidDraw*)
+                        // arrays (float4 index; fluid_simulate.slang writeAnisotropy), w flags (kFluidDraw*)
     float4 surface;     // the surface targets (depth, motion, smoothing): x internal pixels per surface pixel (1, or 2
                         // at half resolution), yz their size, w unused
 };
@@ -41,7 +41,7 @@ FluidParticle loadParticle(StructuredBuffer<float4> work, FluidDraw d, uint i)
     return f;
 }
 
-// The particle's ellipsoid (fluidAnisotropy's output): world axes, scales (of the particle's
+// The particle's ellipsoid (writeAnisotropy's output): world axes, scales (of the particle's
 // draw radius) and the drawn centre's offset. `ellipsoid` false: draw a sphere.
 struct FluidAniso
 {
@@ -51,6 +51,14 @@ struct FluidAniso
     bool ellipsoid;
     bool interior;
 };
+
+// Inside the water (fluidFinish's anisotropy flags it; only with interior culling on): skipped by the
+// depth and shadow splats. One load, before the particle's own, so the vertex shader of the many
+// hidden particles ends early.
+bool isInterior(StructuredBuffer<float4> work, FluidDraw d, uint i)
+{
+    return (d.offsets.w & kFluidDrawCullInterior) != 0u && work[d.offsets.z + i + 2u * d.offsets.y].w < 0.0;
+}
 
 FluidAniso loadAniso(StructuredBuffer<float4> work, FluidDraw d, uint i)
 {
