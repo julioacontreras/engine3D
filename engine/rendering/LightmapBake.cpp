@@ -7,6 +7,7 @@
 
 #include "assets/GltfLoader.h"
 #include "assets/LightmapFile.h"
+#include "simulation/TerrainHeightfield.h"
 
 namespace engine::lightmap {
 namespace {
@@ -89,15 +90,41 @@ void pack_rects(std::span<PackRect> rects, std::uint32_t max_size, std::uint32_t
     }
 }
 
+bool in_mesh(const ModelData& model, const ModelPrimitive& p, std::int32_t mesh) {
+    if (p.skinned()) return false;
+    if (mesh < 0) return true;
+    const auto k = static_cast<std::size_t>(mesh);
+    return k < model.meshes.size() && p.mesh == k && p.node == model.meshes[k].first_node;
+}
+
+bool mesh_uv2_bounds(const ModelData& model, std::int32_t mesh, glm::vec2& min, glm::vec2& max) {
+    if (model.uv2.size() != model.vertices.size()) return false;
+    min = glm::vec2(1.0f);
+    max = glm::vec2(0.0f);
+    bool any = false;
+    for (const ModelPrimitive& p : model.primitives) {
+        if (!in_mesh(model, p, mesh)) continue;
+        for (std::uint32_t i = p.first_index; i < p.first_index + p.index_count; ++i) {
+            const glm::vec2 uv = model.uv2[model.indices[i]];
+            min = glm::min(min, uv);
+            max = glm::max(max, uv);
+            any = true;
+        }
+    }
+    min = glm::clamp(min, glm::vec2(0.0f), glm::vec2(1.0f));
+    max = glm::clamp(max, glm::vec2(0.0f), glm::vec2(1.0f));
+    return any && max.x > min.x && max.y > min.y;
+}
+
 void rasterize_instance(const ModelData& model, const glm::mat4& world, glm::vec4 so, std::uint32_t size,
-                        float texel_size, std::uint32_t instance, std::span<Texel> page) {
+                        float texel_size, std::uint32_t instance, std::span<Texel> page, std::int32_t mesh) {
     if (model.uv2.size() != model.vertices.size() || page.size() < std::size_t{size} * size) return;
     const glm::mat3 linear(world);
     const glm::mat3 normal_matrix = glm::transpose(glm::inverse(linear));
     const float fs = static_cast<float>(size);
     const int isize = static_cast<int>(size);
     for (const ModelPrimitive& p : model.primitives) {
-        if (p.skinned()) continue;
+        if (!in_mesh(model, p, mesh)) continue;
         for (std::uint32_t i = p.first_index; i + 2 < p.first_index + p.index_count; i += 3) {
             const std::uint32_t v[3] = {model.indices[i], model.indices[i + 1], model.indices[i + 2]};
             glm::vec2 t[3];
@@ -155,6 +182,85 @@ void rasterize_instance(const ModelData& model, const glm::mat4& world, glm::vec
                     tx.geometric = glm::vec4(ng, static_cast<float>(instance));
                 }
             }
+        }
+    }
+}
+
+std::uint64_t terrain_signature(const terrain::TerrainHeightfield& h) {
+    // FNV-1a over the placement and a 65 x 65 grid of heights (a full hash of millions of heights
+    // would cost milliseconds at every scene commit; an edit that changes no grid sample and no
+    // extreme is not detected).
+    std::uint64_t f = 1469598103934665603ull;
+    const auto mix = [&f](const void* data, std::size_t n) {
+        const auto* b = static_cast<const std::uint8_t*>(data);
+        for (std::size_t i = 0; i < n; ++i) f = (f ^ b[i]) * 1099511628211ull;
+    };
+    mix(&h.samples, sizeof(h.samples));
+    mix(&h.size, sizeof(h.size));
+    mix(&h.min_height, sizeof(h.min_height));
+    mix(&h.max_height, sizeof(h.max_height));
+    if (h.samples < 2 || h.heights.size() < std::size_t{h.samples} * h.samples) return f;
+    constexpr std::uint32_t kGrid = 65;
+    for (std::uint32_t j = 0; j < kGrid; ++j) {
+        for (std::uint32_t i = 0; i < kGrid; ++i) {
+            const float v = h.sample(i * (h.samples - 1) / (kGrid - 1), j * (h.samples - 1) / (kGrid - 1));
+            mix(&v, sizeof(v));
+        }
+    }
+    return f;
+}
+
+std::uint32_t terrain_lightmap_texels(const terrain::TerrainHeightfield& h, float texels_per_unit,
+                                      std::uint32_t max_size) {
+    const float wanted = std::ceil(h.size * std::max(texels_per_unit, 1e-3f));
+    const auto limit = static_cast<float>(std::max(max_size, 2 * kTerrainBorder + 16) - 2 * kTerrainBorder);
+    return static_cast<std::uint32_t>(std::clamp(wanted, 16.0f, limit));
+}
+
+void rasterize_terrain(const terrain::TerrainHeightfield& h, const glm::vec3& origin, std::uint32_t cells,
+                       std::uint32_t texels, glm::vec4 so, std::uint32_t size, std::uint32_t instance,
+                       std::span<Texel> page) {
+    if (h.samples < 2 || h.size <= 0.0f || texels == 0 || page.size() < std::size_t{size} * size) return;
+    const std::uint32_t n = cells == 0 ? h.samples - 1 : std::min(cells, h.samples - 1);
+    const float cell = h.size / static_cast<float>(n);
+    const auto vertex = [&](std::uint32_t i, std::uint32_t j) {
+        const float x = static_cast<float>(i) * cell, z = static_cast<float>(j) * cell;
+        return glm::vec3(x, h.height_at(x, z), z);
+    };
+    const float texel_size = h.size / static_cast<float>(texels);
+    const float fs = static_cast<float>(size);
+    for (std::uint32_t ty = 0; ty < texels; ++ty) {
+        for (std::uint32_t tx = 0; tx < texels; ++tx) {
+            const glm::vec2 uv((static_cast<float>(tx) + 0.5f) / static_cast<float>(texels),
+                               (static_cast<float>(ty) + 0.5f) / static_cast<float>(texels));
+            const glm::vec2 page_uv = uv * glm::vec2(so.x, so.y) + glm::vec2(so.z, so.w);
+            const auto px = static_cast<std::int64_t>(std::floor(page_uv.x * fs));
+            const auto py = static_cast<std::int64_t>(std::floor(page_uv.y * fs));
+            if (px < 0 || py < 0 || px >= static_cast<std::int64_t>(size) || py >= static_cast<std::int64_t>(size)) continue;
+            // The point on the ray-traced copy's triangle (RayTracedOutdoor: cells split along
+            // (i, j) - (i + 1, j + 1)), so its rays leave the surface they would otherwise start under.
+            const float x = uv.x * h.size, z = uv.y * h.size;
+            const auto i = std::min(static_cast<std::uint32_t>(x / cell), n - 1);
+            const auto j = std::min(static_cast<std::uint32_t>(z / cell), n - 1);
+            const float fx = std::clamp(x / cell - static_cast<float>(i), 0.0f, 1.0f);
+            const float fz = std::clamp(z / cell - static_cast<float>(j), 0.0f, 1.0f);
+            const glm::vec3 a = vertex(i, j), b = vertex(i + 1, j), c = vertex(i, j + 1), d = vertex(i + 1, j + 1);
+            glm::vec3 p, ng;
+            if (fx >= fz) {  // triangle a, d, b
+                p = a + fx * (b - a) + fz * (d - b);
+                ng = glm::cross(d - a, b - a);
+            } else {  // triangle a, c, d
+                p = a + fz * (c - a) + fx * (d - c);
+                ng = glm::cross(c - a, d - a);
+            }
+            ng = glm::length(ng) > 1e-20f ? glm::normalize(ng) : glm::vec3(0.0f, 1.0f, 0.0f);
+            if (ng.y < 0.0f) ng = -ng;
+            glm::vec3 nrm = h.normal_at(x, z);
+            if (glm::dot(nrm, ng) < 0.0f) nrm = ng;
+            Texel& t = page[static_cast<std::size_t>(py) * size + static_cast<std::size_t>(px)];
+            t.position = glm::vec4(p + origin, 1.0f);
+            t.normal = glm::vec4(nrm, texel_size);
+            t.geometric = glm::vec4(ng, static_cast<float>(instance));
         }
     }
 }

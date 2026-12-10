@@ -37,6 +37,8 @@
 // Grass interaction (README "Grass interaction"; rendering/GrassTrail.h): the push from
 // characters and bodies around the camera; FrameData::grassTrail places it.
 [[vk::binding(19)]] Texture2D<float2> grassTrail : register(t3);
+// The terrain's baked lightmap (README "Baked lightmaps", terrain; Vulkan binding 80 as in pbr.slang).
+[[vk::binding(80)]] Texture2DArray<float4> lightmapIrradiance : register(t16);
 
 float2 grassTrailPush(float2 xz)
 {
@@ -287,8 +289,17 @@ float4 shadeGrass(GrassVSOutput input, bool frontFacing)
     float3 prefiltered = prefilteredMap.SampleLevel(linearClamp, R, roughness * frame.iblParams.y).rgb;
     // Light probes (README "Light probes"): the volume's gathered irradiance and the reflection
     // probes where they cover the blade, the sky elsewhere.
+    // A lightmapped terrain ("indirect" mode: its lightmap holds no direct light): the ground's baked
+    // irradiance under the blade instead (sky occlusion and bounces by what stands on the ground).
+    bool lightmapped = terrain.lightmapInfo.x != 0u && (terrain.lightmapInfo.y & 1u) == 0u;
     IndirectLight env = indirectLight(input.worldPosition, N, V, R, roughness, irradiance * frame.iblParams.x,
-                                      prefiltered * frame.iblParams.x, input.position.xy, input.viewDepth);
+                                      prefiltered * frame.iblParams.x, input.position.xy, input.viewDepth, !lightmapped);
+    if (lightmapped)
+    {
+        float2 uv = (input.worldPosition.xz - terrain.origin.xz) * terrain.size.z * terrain.lightmap.xy + terrain.lightmap.zw;
+        env.irradiance = lightmapIrradiance.SampleLevel(linearClamp, float3(uv, float(terrain.lightmapInfo.x - 1u)), 0).rgb *
+                         asfloat(terrain.lightmapInfo.z);
+    }
     // The sky's reflection is mostly hidden by the neighbouring blades (grazing angles in a field).
     color += albedo * env.irradiance * (1.0 - E) * multiBounceAO(ao, albedo) + env.specular * E * ao * 0.35;
 

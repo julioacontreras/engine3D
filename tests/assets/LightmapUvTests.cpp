@@ -4,6 +4,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 
 #include "assets/GltfLoader.h"
@@ -204,4 +205,60 @@ TEST_CASE("lightmap UVs: charting in parallel gives the same remap on any thread
     }
     CHECK(covered > 0);
     CHECK(overlapped == 0);
+}
+
+TEST_CASE("lightmap UVs: each glTF mesh of a model gets its own block of the atlas", "[lightmap]") {
+    // Six cubes as three meshes of two primitives each (first nodes 0, 1, 2), interleaved in the
+    // primitive list: a mesh drawn on its own (mesh_renderer.mesh) needs a compact rectangle.
+    ModelData m;
+    for (int k = 0; k < 6; ++k) {
+        const ModelData c = cube();
+        const auto base = static_cast<std::uint32_t>(m.vertices.size());
+        const auto first = static_cast<std::uint32_t>(m.indices.size());
+        for (MeshVertex v : c.vertices) {
+            v.position = v.position * (1.0f + 0.3f * static_cast<float>(k)) + glm::vec3(4.0f * k, 0, 0);
+            m.vertices.push_back(v);
+        }
+        for (std::uint32_t i : c.indices) m.indices.push_back(base + i);
+        ModelPrimitive p;
+        p.first_index = first;
+        p.index_count = static_cast<std::uint32_t>(c.indices.size());
+        p.lods[0] = {first, p.index_count, 0.0f};
+        p.mesh = static_cast<std::uint32_t>(k % 3);
+        p.node = p.mesh;
+        m.primitives.push_back(p);
+    }
+    for (std::uint32_t k = 0; k < 3; ++k) {
+        ModelMesh mesh;
+        mesh.first_node = k;
+        m.meshes.push_back(mesh);
+    }
+    m.materials.emplace_back();
+    lightmap::Uv2Options o;
+    o.texels_per_unit = 16.0f;
+    lightmap::Uv2Remap remap;
+    std::string error;
+    REQUIRE(lightmap::generate_uv2(m, o, remap, error));
+    std::array<glm::vec2, 3> lo, hi;
+    lo.fill(glm::vec2(2.0f));
+    hi.fill(glm::vec2(-1.0f));
+    for (std::size_t p = 0; p < 6; ++p) {
+        for (const glm::vec2 uv : remap.primitives[p].uv) {
+            CHECK(uv.x >= 0.0f);
+            CHECK(uv.y <= 1.0f);
+            lo[p % 3] = glm::min(lo[p % 3], uv);
+            hi[p % 3] = glm::max(hi[p % 3], uv);
+        }
+    }
+    // The meshes' rectangles do not overlap.
+    for (int a = 0; a < 3; ++a) {
+        for (int b = a + 1; b < 3; ++b) {
+            const bool apart = hi[a].x <= lo[b].x || hi[b].x <= lo[a].x || hi[a].y <= lo[b].y || hi[b].y <= lo[a].y;
+            CHECK(apart);
+        }
+    }
+    // Deterministic.
+    lightmap::Uv2Remap again;
+    REQUIRE(lightmap::generate_uv2(m, o, again, error));
+    for (std::size_t p = 0; p < 6; ++p) CHECK(again.primitives[p].uv == remap.primitives[p].uv);
 }

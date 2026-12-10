@@ -907,6 +907,8 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
         lb.probe_atlas = probe_irradiance_texture();
         lb.local_shadows = local_shadow_alloc_;
         lb.local_shadow_map = local_shadow_map_;
+        lb.lightmap_irradiance = lightmap_pages_.valid() ? lightmap_pages_.irradiance : dummy_lightmap_;
+        lb.lightmap_direction = lightmap_pages_.valid() ? lightmap_pages_.direction : dummy_lightmap_;
         terrain_.record_forward(cmd, frame_alloc_, lb, ssr_targets);
         for (TerrainRenderer& t : more_terrains_) t.record_forward(cmd, frame_alloc_, lb, ssr_targets);
     }
@@ -931,6 +933,8 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
         lb.probe_atlas = probe_irradiance_texture();
         lb.local_shadows = local_shadow_alloc_;
         lb.local_shadow_map = local_shadow_map_;
+        lb.lightmap_irradiance = lightmap_pages_.valid() ? lightmap_pages_.irradiance : dummy_lightmap_;
+        lb.lightmap_direction = lightmap_pages_.valid() ? lightmap_pages_.direction : dummy_lightmap_;
         vegetation_.record_forward(cmd, frame_alloc_, lb, ssr_targets, terrain_);
     }
 

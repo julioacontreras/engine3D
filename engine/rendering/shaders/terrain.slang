@@ -21,7 +21,8 @@
 //
 // Bindings: b0 FrameData, b1 TerrainUniforms; t0 heights (R32F), t1 normal map (RGBA8: xyz
 // normal, a occlusion), t2 layer albedo array (rgb sqrt(albedo), a cavity), t3 layer detail
-// array (xy normal, z height, w roughness), t5..t12 lighting (pbr_lighting.slang);
+// array (xy normal, z height, w roughness), t5..t12 lighting (pbr_lighting.slang), t16 / t17 the
+// baked lightmap's irradiance and direction (README "Baked lightmaps", terrain);
 // s0 material sampler (anisotropic, repeat), s1 linear clamp, s2 shadow, s3 data sampler,
 // s4 normal map sampler (anisotropic, clamp).
 // Storage slots 8 nodes, 9 visible entries.
@@ -38,6 +39,9 @@
 [[vk::binding(20)]] Texture2D<float> terrainSunShadow : register(t4);  // TerrainRenderer sun shadow mask
 [[vk::binding(32)]] SamplerState materialSampler : register(s0);
 [[vk::binding(36)]] SamplerState normalMapSampler : register(s4);  // anisotropic, clamp
+// Baked lightmaps (slots 16+ use Vulkan bindings 80+, as in pbr.slang).
+[[vk::binding(80)]] Texture2DArray<float4> lightmapIrradiance : register(t16);
+[[vk::binding(81)]] Texture2DArray<float4> lightmapDirection : register(t17);
 
 struct TerrainVSInput
 {
@@ -274,6 +278,23 @@ float4 shadeTerrain(TerrainVSOutput input, out ReflectionInputs refl)
 
     float3 L = -frame.sunDirection.xyz;
     float geomNoL = saturate(dot(m.macroN, L));
+    // Baked lightmap (README "Baked lightmaps", terrain): sky light and bounces (in "full" mode the
+    // sun's and lamps' diffuse light too) over the heightfield, shaded by what stands on it.
+    bool lightmapped = terrain.lightmapInfo.x != 0u;
+    float3 baked = 0.0;
+    float2 lightmapUv = 0.0;
+    if (lightmapped)
+    {
+        lightmapUv = input.local.xz * terrain.size.z * terrain.lightmap.xy + terrain.lightmap.zw;
+        float3 uvw = float3(lightmapUv, float(terrain.lightmapInfo.x - 1u));
+        baked = lightmapIrradiance.SampleLevel(linearClamp, uvw, 0).rgb * asfloat(terrain.lightmapInfo.z);
+        if ((terrain.lightmapInfo.y & 2u) != 0u)
+        {
+            float3 v = lightmapDirection.SampleLevel(linearClamp, uvw, 0).xyz * 2.0 - 1.0;
+            baked *= max(1.0 + dot(N, v), 0.0) / max(1.0 + dot(m.macroN, v), 0.05);
+        }
+    }
+    float directDiffuse = lightmapped && (terrain.lightmapInfo.y & 1u) != 0u ? 0.0 : 1.0;
     uint cascade = kCascadeCount;
     float shadow = 0.0;
     if (geomNoL > 0.0 || frame.debug.y != 0)
@@ -303,8 +324,8 @@ float4 shadeTerrain(TerrainVSOutput input, out ReflectionInputs refl)
     contact = lerp(1.0, contact, grazing * (1.0 - saturate((input.viewDepth - 6.0) / 6.0)));
     shadow *= contact;
     // The shading normal can face the sun where the heightfield does not: no light there.
-    float3 color = directLight(s, N, V, L, frame.sunColor.rgb * shadow * smoothstep(0.0, 0.08, geomNoL));
-    color += punctualLights(s, N, V, input.worldPosition, 1.0, m.macroN);
+    float3 color = directLight(s, N, V, L, frame.sunColor.rgb * shadow * smoothstep(0.0, 0.08, geomNoL), directDiffuse);
+    color += punctualLights(s, N, V, input.worldPosition, directDiffuse, m.macroN);
 
     float ssao = sampleSsao(input.position.xy, input.viewDepth);
     float ao = min(m.occlusion, ssao);
@@ -315,7 +336,8 @@ float4 shadeTerrain(TerrainVSOutput input, out ReflectionInputs refl)
     float3 prefiltered = prefilteredMap.SampleLevel(linearClamp, R, roughness * frame.iblParams.y).rgb * frame.iblParams.x;
     // Light probes (README "Light probes"), where a volume or reflection probe covers the ground.
     IndirectLight env = indirectLight(input.worldPosition, N, V, R, roughness, irradiance, prefiltered,
-                                      input.position.xy, input.viewDepth);
+                                      input.position.xy, input.viewDepth, !lightmapped);
+    if (lightmapped) env.irradiance = baked;
     float specularAO = saturate(pow(NoV + ao, exp2(-16.0 * s.alpha - 1.0)) - 1.0 + ao);
     float3 indirect = s.diffuseColor * env.irradiance * (1.0 - E) * diffuseAO +
                       env.specular * E * s.energyCompensation * specularAO;
@@ -336,6 +358,15 @@ float4 shadeTerrain(TerrainVSOutput input, out ReflectionInputs refl)
     case 9: color = 0.0; break;
     case 10: color = kTerrainLodColors[min(input.level, 7u)] * (0.25 + 0.75 * saturate(dot(N, L) * 0.5 + 0.5)); break;
     case 11: color = contact.xxx; break;
+    case 12: color = env.irradiance; break;
+    case 16: color = lightmapped ? baked : float3(0.4, 0.0, 0.4); break;  // lightmap only (magenta: none)
+    case 17:  // lightmap UV checker: 4 x 4-texel squares
+    {
+        if (!lightmapped) { color = float3(0.4, 0.0, 0.4); break; }
+        float2 t = floor(lightmapUv * float(terrain.lightmapInfo.w) / 4.0);
+        color = fmod(t.x + t.y, 2.0) < 0.5 ? float3(0.8, 0.8, 0.8) : float3(0.2, 0.2, 0.2);
+        break;
+    }
     default: break;
     }
     if (frame.debug.y != 0 && cascade < kCascadeCount) color *= kCascadeColors[cascade];

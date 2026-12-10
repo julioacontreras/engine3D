@@ -44,6 +44,14 @@ public:
         float metallic = 0.0f;
         bool masked = false;
     };
+    // One glTF mesh of a model drawn on its own (mesh_renderer.mesh; README "Ray tracing scene"):
+    // a bottom-level structure of some of the model's geometries (indices into
+    // ModelView::geometries, in build order) over the model's own vertex and index buffers.
+    // `blas` invalid: the part is not traced.
+    struct Part {
+        rhi::AccelerationStructureHandle blas;
+        std::span<const std::uint32_t> geometries;
+    };
     // A committed model as the scene needs it. `blas` invalid: the model is not traced.
     struct ModelView {
         rhi::BufferHandle vertex_buffer, index_buffer;
@@ -52,16 +60,20 @@ public:
         rhi::AccelerationStructureHandle blas;
         std::span<const Geometry> geometries;
         std::span<const Material> materials;
+        std::span<const Part> parts;  // Instance::part indexes it
     };
     // A static instance of model `model` (index into the committed ModelViews) this frame.
     struct Instance {
         std::uint32_t model = 0;
         glm::mat4 world{1.0f};
+        std::uint32_t part = ~0u;  // index into the model's ModelView::parts; ~0u = the whole model
     };
 
     static constexpr std::uint32_t kAlbedoSize = 128;
     static constexpr std::uint32_t kAlbedoMips = 8;
-    static constexpr std::uint32_t kMaxInstances = 4096;
+    static constexpr std::uint32_t kMaxInstances = 16384;
+    // A lightmap bake's capacity (RendererDesc::bake_lighting): every tree of a large terrain.
+    static constexpr std::uint32_t kMaxBakeInstances = 131072;
     static constexpr std::uint32_t kVertexStride = 48;  // MeshVertex
 
     // The bottom-level structure of a model's geometries (renderer upload; the caller records
@@ -71,7 +83,9 @@ public:
                                                               std::span<const Geometry> geometries,
                                                               std::string_view label);
 
-    bool init(rhi::Device& device, PipelineRegistry& pipelines);
+    // `max_instances`: the top-level structure's capacity (instance ring and list reserved for it).
+    bool init(rhi::Device& device, PipelineRegistry& pipelines, std::uint32_t max_instances = kMaxInstances);
+    std::uint32_t capacity() const { return max_instances_; }
     void shutdown(rhi::Device& device);
 
     // Scene commit: combined buffers, records, the albedo array and the top-level structure for
@@ -103,6 +117,8 @@ private:
         std::uint64_t vertex_bytes = 0, index_bytes = 0;
         std::uint32_t blas_index = ~0u;      // in the top-level structure's list
         std::uint32_t first_geometry = 0;    // record index
+        // Per ModelView::parts entry: its top-level list index (~0u: not traced) and first record.
+        std::vector<glm::uvec2> parts;
     };
     struct PendingMaterial {
         Material material;
@@ -126,6 +142,7 @@ private:
     std::uint32_t triangles_ = 0;
     std::uint64_t gpu_bytes_ = 0;
     bool warned_instances_ = false;
+    std::uint32_t max_instances_ = kMaxInstances;
 };
 
 }  // namespace engine

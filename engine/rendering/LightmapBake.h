@@ -15,7 +15,10 @@
 
 namespace engine {
 struct ModelData;
+namespace terrain {
+struct TerrainHeightfield;
 }
+}  // namespace engine
 
 namespace engine::lightmap {
 
@@ -41,9 +44,31 @@ static_assert(sizeof(Texel) == 48);
 // at `world` into a page of `size` x `size` texels, at lightmap UV = uv2 * scale_offset.xy +
 // scale_offset.zw. A texel whose centre is inside a triangle takes that point; a texel the
 // triangles only graze (within 0.75 texel of an edge) takes the closest point, so bilinear filtering
-// at chart borders reads lit texels.
+// at chart borders reads lit texels. `mesh` >= 0: only that glTF mesh's primitives of its first
+// node (what mesh_renderer.mesh draws; `world` then includes the node transform's removal).
 void rasterize_instance(const ModelData& model, const glm::mat4& world, glm::vec4 scale_offset, std::uint32_t size,
-                        float texel_size, std::uint32_t instance, std::span<Texel> page);
+                        float texel_size, std::uint32_t instance, std::span<Texel> page, std::int32_t mesh = -1);
+// The lightmap UV rectangle of `mesh`'s primitives (-1: every unskinned primitive). False when the
+// model has no lightmap UVs or the mesh has no triangles.
+bool mesh_uv2_bounds(const ModelData& model, std::int32_t mesh, glm::vec2& min, glm::vec2& max);
+
+// ---- Terrain (README "Baked lightmaps", terrain) -------------------------------------------------
+// The main terrain gets one rect: `texels` x `texels` over the heightfield plus kTerrainBorder
+// texels on each side (filled by the dilation, so bilinear filtering at the edges reads lit
+// texels). Terrain UV (local x, z over size) -> page UV = uv * scale_offset.xy + scale_offset.zw.
+inline constexpr std::uint32_t kTerrainBorder = 2;
+// Texels per side for a terrain at `texels_per_unit` (at least 16, at most a page minus the border).
+std::uint32_t terrain_lightmap_texels(const terrain::TerrainHeightfield& h, float texels_per_unit,
+                                      std::uint32_t max_size);
+// Texel centres on the ray tracing scene's copy of the heightfield (`cells` per side, the same
+// triangle split as RayTracedOutdoor; 0 = the heightfield's own cells), so the paths start on the
+// surface the rays see; shading normal from the full heightfield.
+void rasterize_terrain(const terrain::TerrainHeightfield& h, const glm::vec3& origin, std::uint32_t cells,
+                       std::uint32_t texels, glm::vec4 scale_offset, std::uint32_t size, std::uint32_t instance,
+                       std::span<Texel> page);
+// Identifies a terrain's heights for a bake (TerrainRecord::signature): placement, extremes and a
+// 65 x 65 grid of the heights.
+std::uint64_t terrain_signature(const terrain::TerrainHeightfield& h);
 
 // ---- After the path tracer ---------------------------------------------------------------------
 // The GPU's sums per texel (3 x float4, Renderer::bake_lightmap_page): radiance sum + samples,
