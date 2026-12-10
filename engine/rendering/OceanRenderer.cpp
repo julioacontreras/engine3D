@@ -480,15 +480,12 @@ void OceanRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
     if (!sim_alloc_ || !uniforms_alloc_) visible_ = 0;
 }
 
-void OceanRenderer::record_simulation(rhi::CommandList& cmd, std::uint32_t timing_slot) {
+void OceanRenderer::record_simulation(rhi::CommandList& cmd, std::uint32_t timing_slot, std::uint32_t local_slot) {
     if (!enabled_ || !sim_alloc_) return;
     ENGINE_PROFILE_SCOPE("Record ocean simulation");
     using S = rhi::ResourceState;
     const std::uint32_t dcur = static_cast<std::uint32_t>(sim_frame_ % 2);
     const bool gerstner = waves_.model == ocean::WaveModel::Gerstner;
-    // Local detail first (untimed: the timed waves pass below is charged from the end of the
-    // previous timed pass, so the "ocean_sim" time includes it).
-    record_local(cmd);
     if (!gerstner) {
         cmd.buffer_barrier(fft_buffer_, S::ShaderRead, S::ShaderWrite);
         cmd.begin_compute_pass("Ocean FFT rows");
@@ -519,6 +516,8 @@ void OceanRenderer::record_simulation(rhi::CommandList& cmd, std::uint32_t timin
         cmd.generate_mips(t);
         cmd.barrier(t, S::CopyDst, S::ShaderRead);
     }
+    // Local detail after the waves (the caustics read this frame's derivatives).
+    record_local(cmd, local_slot);
 }
 
 void OceanRenderer::record_refraction(rhi::CommandList& cmd, const UniformRing::Allocation& frame, rhi::TextureHandle hdr,

@@ -2369,7 +2369,7 @@ void Renderer::update_pass_timings() {
         ms[kTimingSsr],                 sum(ms[kTimingCull1], ms[kTimingCull2]), ms[kTimingContact],
         ms[kTimingParticleSim],         sum(sum(ms[kTimingParticleDraw], ms[kTimingParticleProbe]), ms[kTimingParticleRest]),
         ms[kTimingSkinning], ms[kTimingTerrainCull],
-        ms[kTimingOceanSim],            ms[kTimingOcean], ms[kTimingVegetationCull],
+        sum(ms[kTimingOceanSim], ms[kTimingOceanLocal]), ms[kTimingOcean], ms[kTimingVegetationCull],
         sum(sum(ms[kTimingClouds], ms[kTimingCloudShadow]), ms[kTimingCloudTemporal]), ms[kTimingFluidSim],
         ms[kTimingFluid],               ms[kTimingProbeTrace], ms[kTimingProbes], ms[kTimingProbeCapture],
         ms[kTimingProbeGather],         ms[kTimingExposure], ms[kTimingLocalShadows]};

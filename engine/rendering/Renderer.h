@@ -1045,6 +1045,7 @@ private:
     // the particle draws after them (each its own render pass).
     static constexpr std::uint32_t kTimingParticleProbe = kShadowCascades + 30;
     static constexpr std::uint32_t kTimingParticleRest = kShadowCascades + 31;
+    static constexpr std::uint32_t kTimingOceanLocal = kShadowCascades + 32;  // wakes, depth, caustics (in "ocean_sim")
     // shadows, depth, SSAO, forward, resolve, bloom, output, volumetrics (sky-view LUT + fog), SSR,
     // culling (GPU culling + Hi-Z), contact shadows, particle simulation, particle draws, skinning,
     // terrain culling, ocean simulation, ocean, vegetation culling, clouds, fluid sim, fluid, probe

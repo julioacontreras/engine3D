@@ -275,7 +275,7 @@ bool Renderer::build_frame_graph() {
     if (key.ocean) {
         // Waves of this frame: FFT (or Gerstner), foam, mips (writes the ocean's own textures,
         // which it transitions itself: side effect).
-        g.add_pass("Ocean simulation", [this](rhi::CommandList& cmd) { ocean_.record_simulation(cmd, kTimingOceanSim); },
+        g.add_pass("Ocean simulation", [this](rhi::CommandList& cmd) { ocean_.record_simulation(cmd, kTimingOceanSim, kTimingOceanLocal); },
                    true);
     }
     if (key.fluid) {

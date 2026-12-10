@@ -105,11 +105,11 @@ float waterShadow(float3 world, float viewDepth, out uint cascade)
 // The light the waves focus on a floor `depth` metres under the surface at world xz (the point
 // where the sun's refracted ray entered the water): 1 = no caustics. Deeper floors see a softer,
 // weaker pattern (blurrier mips, then it fades out).
-float causticsAt(float2 entryXz, float depth)
+float causticsAt(float2 entryXz, float depth, float lodBias = 0.0)
 {
     if (ocean.caustics.y <= 0.0 || depth <= 0.0) return 1.0;
     float2 uv = oceanUv(entryXz - ocean.anchor.xy, 2u);
-    float lod = log2(1.0 + depth * 0.2);
+    float lod = log2(1.0 + depth * 0.2) + lodBias;
     float4 c = oceanCaustics.SampleLevel(oceanSampler, uv, lod);
     float focus = lerp(c.r, c.g, saturate((depth - ocean.caustics.z) / max(ocean.caustics.w - ocean.caustics.z, 0.1)));
     float fade = saturate(depth / 0.3) * exp(-depth / 14.0);
@@ -457,7 +457,7 @@ float3 lightShafts(float3 dir, float forward, float distance, float2 pixel)
         if (depth <= 0.0) continue;
         uint cascade;
         float shadow = waterShadow(p, t * forward, cascade);
-        float focus = causticsAt(sunEntry(p, T), depth);
+        float focus = causticsAt(sunEntry(p, T), depth, 1.0);
         float3 down = exp(-ocean.absorption.rgb * (depth / max(-T.y, 0.05) + t));
         sum += down * (shadow * focus);
     }

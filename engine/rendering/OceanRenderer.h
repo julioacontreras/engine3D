@@ -93,7 +93,8 @@ public:
     // Node selection, culling and this frame's uniforms. Call after the frame's UniformRing
     // begin_frame (and after set()).
     void prepare(UniformRing& uniforms, const FrameInputs& in);
-    void record_simulation(rhi::CommandList& cmd, std::uint32_t timing_slot);
+    // The waves timed with `timing_slot`; the local detail after them with `local_slot`.
+    void record_simulation(rhi::CommandList& cmd, std::uint32_t timing_slot, std::uint32_t local_slot = rhi::kNoTiming);
     // A render pass of its own into `color_out` / `depth_out` (half resolution).
     void record_refraction(rhi::CommandList& cmd, const UniformRing::Allocation& frame, rhi::TextureHandle hdr,
                            rhi::TextureHandle depth, rhi::TextureHandle color_out, rhi::TextureHandle depth_out,
@@ -131,7 +132,7 @@ private:
         glm::vec4 wake{0.0f}, shore_frame{0.0f}, shore_wave{0.0f}, caustics{0.0f}, shafts{0.0f};
     };
     LocalUniforms prepare_local(UniformRing& uniforms, const FrameInputs& in);
-    void record_local(rhi::CommandList& cmd);
+    void record_local(rhi::CommandList& cmd, std::uint32_t timing_slot);
 
     rhi::Device* device_ = nullptr;
     rhi::GraphicsPipelineHandle draw_pipeline_, draw_ssr_pipeline_, refraction_pipeline_;

@@ -219,29 +219,35 @@ OceanRenderer::LocalUniforms OceanRenderer::prepare_local(UniformRing& uniforms,
                                  kShoreWaveStart, 1.0f);
     }
     u.caustics = glm::vec4(1.0f / tile, 0.8f * std::clamp(look.caustics, 0.0f, 2.0f), kCausticsDepthA, kCausticsDepthB);
-    u.shafts = glm::vec4(std::clamp(look.light_shafts, 0.0f, 2.0f), 24.0f, 40.0f, 0.0f);
+    u.shafts = glm::vec4(std::clamp(look.light_shafts, 0.0f, 2.0f), 8.0f, 30.0f, 0.0f);
     return u;
 }
 
-void OceanRenderer::record_local(rhi::CommandList& cmd) {
+void OceanRenderer::record_local(rhi::CommandList& cmd, std::uint32_t timing_slot) {
     if (!local_alloc_) return;
     ENGINE_PROFILE_SCOPE("Record ocean local detail");
     using S = rhi::ResourceState;
-    const std::uint32_t dprev = static_cast<std::uint32_t>((sim_frame_ + 1) % 2);  // last frame's derivatives
+    const std::uint32_t dcur = static_cast<std::uint32_t>(sim_frame_ % 2);  // this frame's derivatives
+    // The last local pass carries the timing slot (charged from the end of the waves' pass, so
+    // it covers every local pass).
+    const bool wakes = ocean_.desc.look.wakes > 0.0f;
+    const bool caustics = ocean_.desc.look.caustics > 0.0f || ocean_.desc.look.light_shafts > 0.0f;
+    const std::uint32_t wake_slot = !shore_due_ && !caustics ? timing_slot : rhi::kNoTiming;
+    const std::uint32_t shore_slot = !caustics ? timing_slot : rhi::kNoTiming;
     auto bind = [&](rhi::ComputePipelineHandle p, rhi::TextureHandle wake_in, rhi::TextureHandle out) {
         cmd.set_compute_pipeline(p);
         cmd.set_uniform_buffer(0, local_alloc_.buffer, local_alloc_.offset);
         cmd.set_texture(0, wake_in);
         cmd.set_texture(1, terrain_heights_);
-        cmd.set_texture(2, derivatives_[dprev]);
+        cmd.set_texture(2, derivatives_[dcur]);
         cmd.set_sampler(0, local_clamp_);
         cmd.set_storage_texture(3, out);
     };
-    if (ocean_.desc.look.wakes > 0.0f) {
+    if (wakes) {
         const std::uint32_t prev = wake_current_;
         wake_current_ ^= 1u;
         cmd.barrier(wake_[wake_current_], S::ShaderRead, S::ShaderWrite);
-        cmd.begin_compute_pass("Ocean wakes");
+        cmd.begin_compute_pass("Ocean wakes", wake_slot);
         bind(wake_pipeline_, wake_[prev], wake_[wake_current_]);
         cmd.dispatch(kGroups, kGroups);
         cmd.end_compute_pass();
@@ -250,15 +256,15 @@ void OceanRenderer::record_local(rhi::CommandList& cmd) {
     if (shore_due_) {
         shore_due_ = false;
         cmd.barrier(shore_, S::ShaderRead, S::ShaderWrite);
-        cmd.begin_compute_pass("Ocean water depth");
+        cmd.begin_compute_pass("Ocean water depth", shore_slot);
         bind(shore_pipeline_, wake_[wake_current_], shore_);
         cmd.dispatch(kGroups, kGroups);
         cmd.end_compute_pass();
         cmd.barrier(shore_, S::ShaderWrite, S::ShaderRead);
     }
-    if (ocean_.desc.look.caustics > 0.0f || ocean_.desc.look.light_shafts > 0.0f) {
+    if (caustics) {
         cmd.barrier(caustics_, S::ShaderRead, S::ShaderWrite);
-        cmd.begin_compute_pass("Ocean caustics");
+        cmd.begin_compute_pass("Ocean caustics", timing_slot);
         bind(caustics_pipeline_, wake_[wake_current_], caustics_mip0_);
         cmd.dispatch(kGroups, kGroups);
         cmd.end_compute_pass();
