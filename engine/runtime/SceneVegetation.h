@@ -41,6 +41,15 @@ public:
         float beach_height = 0.0f;
         friend bool operator==(const Ground&, const Ground&) = default;
     };
+    // Static layers (README "Impostors", "mesh_renderer entities"): mesh_renderer entities with an
+    // impostor, grouped by model and settings, drawn as vegetation layers after the scattered
+    // ones (no terrain needed). Instances come from the entities' poses at load.
+    struct StaticLayer {
+        vegetation::ModelLayer layer;
+        std::vector<vegetation::Instance> instances;
+        std::vector<std::uint32_t> entities;  // entt ids, same order as `instances`
+        friend bool operator==(const StaticLayer&, const StaticLayer&) = default;
+    };
     struct Build {
         // Inputs (the key).
         std::vector<vegetation::ModelLayer> layers;
@@ -54,10 +63,11 @@ public:
         // scattered on, with the same rules (instances of every terrain in one list per layer).
         std::vector<Ground> more;
         vegetation::TrunkPool trunks;  // pooled near the player instead of static tiles
+        std::vector<StaticLayer> statics;  // after `layers` in `instances`
         // Outputs.
         std::uint64_t version = 0;
         std::atomic<bool> done{false};
-        std::vector<std::shared_ptr<const std::vector<vegetation::Instance>>> instances;  // per layer
+        std::vector<std::shared_ptr<const std::vector<vegetation::Instance>>> instances;  // per layer, then per static layer
         std::uint64_t total = 0;
         // Trunk colliders of the layers that have one: upright capsules grouped by square
         // tiles of kColliderTile metres, one static compound shape per tile placed at `origin`.
@@ -85,11 +95,12 @@ public:
     SceneVegetation(const SceneVegetation&) = delete;
     SceneVegetation& operator=(const SceneVegetation&) = delete;
 
-    // `heights`: the pending scene's terrain heights (null: no terrain, so no model layers),
+    // `heights`: the pending scene's terrain heights (null: no terrain, so no scattered layers),
     // `terrain_version` their build, `origin` their world placement; `water` the sea and beach.
     bool prepare(const Scene& scene, std::shared_ptr<const terrain::TerrainHeightfield> heights,
                  std::uint64_t terrain_version, const terrain::TerrainMaterial& material, const glm::vec3& origin,
-                 const vegetation::WaterLine& water, JobSystem* jobs, std::vector<Ground> more = {});
+                 const vegetation::WaterLine& water, JobSystem* jobs, std::vector<Ground> more = {},
+                 std::vector<StaticLayer> statics = {});
     void wait();
     void activate();
     void clear();

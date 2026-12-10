@@ -3,7 +3,7 @@
 // TerrainHeightfield::sample_normal, which Lua's terrain.normal uses) and a large-scale
 // occlusion term in alpha: the horizon in 8 directions up to 64 texels away, so valleys,
 // gullies and the foot of cliffs get darker sky light than ridges (SSAO covers only about a
-// metre). Bindings: b0 TerrainGenParams (band = rows), t0 heights, u1 normal map (RGBA8:
+// metre). Bindings: b0 TerrainGenParams (band = rows, columns), t0 heights, u1 normal map (RGBA8:
 // xyz normal * 0.5 + 0.5, a occlusion).
 
 #include "include/terrain_noise.slang"
@@ -17,6 +17,12 @@ struct TerrainSunShadowParams
 {
     float4 sun;   // xyz direction toward the sun, w penumbra slope (soft edge per metre of distance)
     float4 grid;  // x height samples per side, y spacing (m), z mask size (texels), w march distance (m)
+    // Run-time edits (README "Run-time erosion"): z > 0 marches only the window of z x w texels
+    // at (x, y), and there only the texels whose ray passes over `edit` (heights texels x0, y0,
+    // x1, y1) within `reach` heights texels; the others keep their value.
+    uint4 window;
+    float4 edit;
+    float4 reach;  // x reach (heights texels)
 };
 [[vk::binding(1)]] ConstantBuffer<TerrainSunShadowParams> sunParams : register(b1);
 [[vk::binding(50)]] RWTexture2D<float> sunShadowOut : register(u2);
@@ -32,10 +38,13 @@ float h(int2 t)
 void generateNormals(uint3 id : SV_DispatchThreadID)
 {
     uint samples = params.counts.w;
-    if (id.x >= samples || id.y >= params.band.y) return;
-    int i = int(id.x);
+    // band: x first row, y rows, z first column, w columns (0 = every column; run-time edits
+    // patch a rectangle, README "Run-time erosion").
+    uint columns = params.band.w != 0u ? params.band.w : samples;
+    if (id.x >= columns || id.y >= params.band.y) return;
+    int i = int(params.band.z + id.x);
     int j = int(params.band.x + id.y);
-    if (j >= int(samples)) return;
+    if (j >= int(samples) || i >= int(samples)) return;
     int last = int(samples) - 1;
     float spacing = params.grid.x;
     int i0 = max(i - 1, 0), i1 = min(i + 1, last);
@@ -88,15 +97,29 @@ float sunHeight(float2 t)
 void generateSunShadow(uint3 id : SV_DispatchThreadID)
 {
     uint size = uint(sunParams.grid.z);
-    if (id.x >= size || id.y >= size) return;
+    bool windowed = sunParams.window.z != 0u;
+    if (windowed && (id.x >= sunParams.window.z || id.y >= sunParams.window.w)) return;
+    uint2 texel = id.xy + (windowed ? sunParams.window.xy : uint2(0u, 0u));
+    if (texel.x >= size || texel.y >= size) return;
     float last = sunParams.grid.x - 1.0;
     float spacing = sunParams.grid.y;
-    float2 t = (float2(id.xy) + 0.5) / float(size) * last;  // heights texel coordinates
+    float2 t = (float2(texel) + 0.5) / float(size) * last;  // heights texel coordinates
     float3 L = sunParams.sun.xyz;
     float horizontal = length(L.xz);
-    if (L.y <= 0.0) { sunShadowOut[id.xy] = 0.0; return; }
-    if (horizontal < 1e-4) { sunShadowOut[id.xy] = 1.0; return; }
+    if (L.y <= 0.0) { sunShadowOut[texel] = 0.0; return; }
+    if (horizontal < 1e-4) { sunShadowOut[texel] = 1.0; return; }
     float2 dir = L.xz / horizontal;
+    if (windowed)
+    {
+        // Slab test of the segment t .. t + dir * reach against the edited rectangle.
+        float2 safe = float2(abs(dir.x) < 1e-6 ? 1e-6 : dir.x, abs(dir.y) < 1e-6 ? 1e-6 : dir.y);
+        float2 inv = 1.0 / safe;
+        float2 a = (sunParams.edit.xy - t) * inv;
+        float2 b = (sunParams.edit.zw - t) * inv;
+        float enter = max(max(min(a.x, b.x), min(a.y, b.y)), 0.0);
+        float leave = min(min(max(a.x, b.x), max(a.y, b.y)), sunParams.reach.x);
+        if (enter > leave) return;  // its ray never passes over the edit: unchanged
+    }
     float rise = L.y / horizontal;               // metres up per metre along the ground
     float start = sunHeight(t) + spacing * 0.5;  // off the ground by half a texel
     float visibility = 1.0;
@@ -110,5 +133,5 @@ void generateSunShadow(uint3 id : SV_DispatchThreadID)
         if (visibility <= 0.0) break;
         d += max(spacing, d * 0.04);
     }
-    sunShadowOut[id.xy] = visibility;
+    sunShadowOut[texel] = visibility;
 }

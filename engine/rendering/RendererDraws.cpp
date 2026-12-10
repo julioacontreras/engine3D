@@ -680,6 +680,7 @@ void Renderer::record_depth_prepass2(rhi::CommandList& cmd) {
     pass.depth = {depth_, rhi::LoadOp::Load, rhi::StoreOp::Store, 0.0f};
     cmd.begin_render_pass(pass);
     record_batches(cmd, kSetPrepass2, BatchPass::Depth, 0);
+    if (graph_built_.vegetation) vegetation_.record_depth_late(cmd, frame_alloc_);  // README "Vegetation", "Hi-Z occlusion"
     cmd.end_render_pass();
 }
 

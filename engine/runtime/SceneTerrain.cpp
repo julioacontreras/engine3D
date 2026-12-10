@@ -177,6 +177,15 @@ SceneTerrain::BuildList SceneTerrain::prepared_all() const {
     return out;
 }
 
+bool SceneTerrain::replace_heights(std::size_t k, std::shared_ptr<const terrain::TerrainHeightfield> heights) {
+    if (k >= slots_.size() || !heights) return false;
+    const std::shared_ptr<Build>& b = slots_[k].active;
+    if (!b || !b->heights || b->heights->samples != heights->samples) return false;
+    b->heights = std::move(heights);
+    b->version = next_version_++;
+    return true;
+}
+
 const SceneTerrain::Build* SceneTerrain::active_of(std::string_view entity_id) const {
     for (const Slot& slot : slots_) {
         if (const Build* b = usable(slot.active); b != nullptr && b->entity == entity_id) return b;

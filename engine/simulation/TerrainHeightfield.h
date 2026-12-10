@@ -75,6 +75,10 @@ struct TerrainHeightfield {
     bool hole_at(float x, float z) const;
 };
 
+// After a run-time edit of the samples [x0, x1] x [y0, y1] (inclusive): recomputes the LOD node
+// bounds that cover them and the whole terrain's min / max height (README "Run-time erosion").
+void refresh_bounds(TerrainHeightfield& t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std::uint32_t y1);
+
 // Checks the shape's values (resolution a power of two in range, positive sizes). False + a
 // message naming what is wrong.
 bool validate_shape(const TerrainShape& shape, std::string& error);

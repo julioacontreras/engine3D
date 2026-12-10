@@ -43,5 +43,18 @@ struct ErosionStats {
 ErosionStats erode(std::vector<float>& heights, std::uint32_t samples, float spacing, const TerrainErosion& e,
                    std::uint32_t terrain_seed, JobSystem* jobs);
 
+// Run-time erosion of a disc (README "Run-time erosion"; Lua terrain.erode): erodes the square of
+// samples around the disc with erode() (the same tiles, so the result is identical on any number
+// of workers), then blends the change in with a weight that is 1 inside 70% of the radius and
+// falls smoothly to 0 at the radius, so the eroded ground meets the untouched ground without a
+// step. `centre` and `radius` are in samples; `e.droplets_per_km2` counts for the square. The
+// changed square is returned in `x0`, `y0`, `size` (samples; size 0 = nothing changed).
+struct ErosionRect {
+    std::uint32_t x0 = 0, y0 = 0, size = 0;
+};
+ErosionStats erode_disc(std::vector<float>& heights, std::uint32_t samples, float spacing, const TerrainErosion& e,
+                        std::uint32_t seed, float centre_x, float centre_y, float radius, JobSystem* jobs,
+                        ErosionRect& changed);
+
 }  // namespace terrain
 }  // namespace engine

@@ -112,6 +112,19 @@ struct ScriptContext {
         std::string id;
     };
     std::array<TerrainRef, terrain::kMaxTerrains> terrains{};
+    // terrain.erode (README "Run-time erosion"): queues an erosion of a disc of terrain `index`
+    // (in `terrains`); returns the request id, or 0 and `error`. terrain.erosion_pending: requests
+    // not finished. Null = unavailable.
+    struct TerrainErode {
+        std::size_t index = 0;
+        glm::vec2 center{0.0f};  // world x, z
+        float radius = 32.0f;    // m
+        std::uint32_t droplets = 0;
+        terrain::TerrainErosion params;  // thermal_iterations = passes; droplets_per_km2 unused
+        std::uint32_t seed = 0;
+    };
+    std::function<std::uint64_t(const TerrainErode&, std::string&)> terrain_erode;
+    std::function<std::size_t()> terrain_erosion_pending;
     // ocean.* (Phase 9b): the scene's ocean waves on the CPU (ocean.height, ocean.set_wind).
     // Null = the scene has no ocean (ocean.height returns nil).
     ocean::OceanWaves* ocean = nullptr;
@@ -194,6 +207,8 @@ public:
     void on_entity_destroyed(entt::entity e);
     // Queues an entity's Script component for start (after it was added from C++).
     void queue_start(entt::entity e);
+    // Run-time terrain edits: terrain `index` (ScriptContext::terrains) has new heights.
+    void set_terrain_heights(std::size_t index, const terrain::TerrainHeightfield* heights);
 
     // Hot reload: re-reads `game_path` (for example "scripts/rotate.lua"), rebuilds every
     // instance that uses it (or every instance, if it is a module loaded by require) and

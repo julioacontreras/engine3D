@@ -52,6 +52,10 @@ void SceneVegetation::run(Build& b) {
         b.total += r.instances.size();
         b.instances[i] = std::make_shared<const std::vector<vegetation::Instance>>(std::move(r.instances));
     }
+    for (const StaticLayer& sl : b.statics) {  // mesh_renderer entities with an impostor
+        b.total += sl.instances.size();
+        b.instances.push_back(std::make_shared<const std::vector<vegetation::Instance>>(sl.instances));
+    }
     build_colliders(b);
     b.build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     b.done.store(true, std::memory_order_release);
@@ -132,7 +136,7 @@ void SceneVegetation::build_colliders(Build& b) {
 bool SceneVegetation::prepare(const Scene& scene, std::shared_ptr<const terrain::TerrainHeightfield> heights,
                               std::uint64_t terrain_version, const terrain::TerrainMaterial& material,
                               const glm::vec3& origin, const vegetation::WaterLine& water, JobSystem* jobs,
-                              std::vector<Ground> more) {
+                              std::vector<Ground> more, std::vector<StaticLayer> statics) {
     const Vegetation* found = nullptr;
     std::uint64_t first = ~0ull;
     for (auto [e, v, id] : scene.registry().view<const Vegetation, const EntityId>().each()) {
@@ -142,16 +146,20 @@ bool SceneVegetation::prepare(const Scene& scene, std::shared_ptr<const terrain:
             found = &v;
         }
     }
-    if (found == nullptr || !heights || found->desc.layers.empty()) {
+    // Scattered layers need a terrain; static layers (mesh_renderer impostors) do not.
+    static const std::vector<vegetation::ModelLayer> kNoLayers;
+    const std::vector<vegetation::ModelLayer>& layers = found != nullptr && heights ? found->desc.layers : kNoLayers;
+    if (layers.empty() && statics.empty()) {
         prepared_.reset();
         return true;
     }
+    const std::uint32_t seed = found != nullptr ? found->desc.seed : 1u;
+    const vegetation::TrunkPool trunks = found != nullptr ? found->desc.trunks : vegetation::TrunkPool{};
     auto matches = [&](const std::shared_ptr<Build>& b) {
-        return b && b->layers == found->desc.layers && b->seed == found->desc.seed && b->terrain_version == terrain_version &&
+        return b && b->layers == layers && b->seed == seed && b->terrain_version == terrain_version && b->statics == statics &&
                b->heights == heights && b->material == material && b->origin == origin &&
                b->water.has_sea == water.has_sea && b->water.sea_level == water.sea_level &&
-               b->water.beach_height == water.beach_height && b->more == more &&
-               b->trunks == found->desc.trunks;
+               b->water.beach_height == water.beach_height && b->more == more && b->trunks == trunks;
     };
     auto settle = [&](const std::shared_ptr<Build>& b) {
         if (!b->done.load(std::memory_order_acquire)) return false;
@@ -159,6 +167,10 @@ bool SceneVegetation::prepare(const Scene& scene, std::shared_ptr<const terrain:
             b->logged = true;
             ENGINE_LOG_INFO("Vegetation: {} layers, {} instances scattered in {:.0f} ms; {} trunk colliders in {} tiles",
                             b->layers.size(), b->total, b->build_ms, b->collider_capsules, b->colliders.size());
+            for (const StaticLayer& sl : b->statics) {
+                ENGINE_LOG_INFO("  static layer \"{}\" ({}): {} mesh_renderer entities with an impostor", sl.layer.name,
+                                sl.layer.model, sl.instances.size());
+            }
             for (std::size_t i = 0; i < b->layers.size(); ++i) {
                 ENGINE_LOG_INFO("  layer \"{}\" ({}): {} instances", b->layers[i].name, b->layers[i].model,
                                 b->instances[i] ? b->instances[i]->size() : 0u);
@@ -176,15 +188,16 @@ bool SceneVegetation::prepare(const Scene& scene, std::shared_ptr<const terrain:
         return settle(prepared_);
     }
     auto b = std::make_shared<Build>();
-    b->layers = found->desc.layers;
-    b->seed = found->desc.seed;
+    b->layers = layers;
+    b->seed = seed;
+    b->statics = std::move(statics);
     b->terrain_version = terrain_version;
     b->material = material;
     b->origin = origin;
     b->water = water;
     b->heights = std::move(heights);
     b->more = std::move(more);
-    b->trunks = found->desc.trunks;
+    b->trunks = trunks;
     b->version = next_version_++;
     building_ = prepared_ = b;
     if (jobs != nullptr && jobs->worker_count() > 0) {

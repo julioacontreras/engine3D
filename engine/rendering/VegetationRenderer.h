@@ -105,6 +105,12 @@ public:
         // Grass into the shadow cascades: scales the grass's shadow_distance (0 = none).
         float grass_shadow_scale = 1.0f;
         std::array<float, 4> cascade_split_far{};  // view distance where each cascade ends
+        // Hi-Z occlusion culling of the main view (README "Vegetation", "Hi-Z occlusion"): the
+        // main view is culled by record_cull_late after the Hi-Z of the phase-1 depth and drawn
+        // by record_depth_late in the depth prepass phase 2.
+        bool occlusion = false;
+        glm::mat4 view_proj{1.0f};  // unjittered
+        glm::vec4 hiz{0.0f};        // xy depth size (pixels), z Hi-Z levels
     };
 
     VegetationRenderer() = default;
@@ -148,6 +154,12 @@ public:
     // Grass interaction (GrassTrail.h): the push texture the grass draws read (t3) this frame.
     void set_grass_trail(rhi::TextureHandle texture) { grass_trail_ = texture; }
     void record_depth(rhi::CommandList& cmd, const UniformRing::Allocation& frame, const TerrainRenderer& terrain);
+    // With occlusion (FrameInputs::occlusion): the main view's culling against `hiz` (after the
+    // Hi-Z of the phase-1 depth) and its depth draws in the depth prepass phase 2. Nothing
+    // otherwise (record_cull and record_depth then do the main view).
+    void record_cull_late(rhi::CommandList& cmd, rhi::TextureHandle hiz, std::uint32_t timing_slot);
+    void record_depth_late(rhi::CommandList& cmd, const UniformRing::Allocation& frame);
+    bool occlusion_culled() const { return static_cast<bool>(late_cull_alloc_); }
     void record_forward(rhi::CommandList& cmd, const UniformRing::Allocation& frame, const LightingBindings& lighting,
                         bool ssr, const TerrainRenderer& terrain);
     // `frame` and `terrain`: grass blades (generated from the terrain) in the nearest cascades.
@@ -242,6 +254,7 @@ private:
 
     // This frame.
     UniformRing::Allocation args_alloc_, counters_alloc_, entries_alloc_, uniforms_alloc_, cull_alloc_;
+    UniformRing::Allocation late_cull_alloc_;  // main view after the Hi-Z (none: main view in record_cull)
     std::vector<UniformRing::Allocation> layer_allocs_;  // [layer * (kLevels + 1) + level]; level kLevels = culling
     UniformRing::Allocation grass_args_alloc_, grass_entries_alloc_, grass_cull_alloc_;
     std::uint32_t grass_tiles_side_ = 0, grass_max_tiles_ = 0;

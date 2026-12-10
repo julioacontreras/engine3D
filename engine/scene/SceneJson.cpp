@@ -143,11 +143,13 @@ void read_transform(const Value& v, std::string_view path, Diagnostics& diag, Tr
     t.set_local(position, rotation, scale);
 }
 
+void read_impostor(const Value& v, std::string_view path, Diagnostics& diag, vegetation::ImpostorDesc& im);
+
 void read_mesh_renderer(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
     if (!expect_object(v, path, diag)) return;
     MeshRenderer m;
     bool have_model = false;
-    each_field(v, path, {"model", "mesh", "casts_shadows", "visible"}, diag,
+    each_field(v, path, {"model", "mesh", "casts_shadows", "visible", "impostor"}, diag,
                [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "model") {
                        have_model = read_game_path(f, p, diag, m.model, "assets/Model/Model.gltf");
@@ -165,6 +167,11 @@ void read_mesh_renderer(const Value& v, std::string_view path, Diagnostics& diag
                        read_bool(f, p, diag, m.casts_shadows);
                    } else if (key == "visible") {
                        read_bool(f, p, diag, m.visible);
+                   } else if (key == "impostor") {
+                       // Drawn as a static vegetation instance with an octahedral impostor far away
+                       // (README "Impostors", "mesh_renderer entities"). An object turns it on.
+                       if (f.is_object()) m.impostor.enabled = true;
+                       read_impostor(f, p, diag, m.impostor);
                    }
                });
     if (!have_model) {
@@ -2231,6 +2238,20 @@ Value write_entity(const Scene& scene, entt::entity e) {
         if (!m->mesh_name.empty()) mj["mesh"] = m->mesh_name;
         if (!m->casts_shadows) mj["casts_shadows"] = false;
         if (!m->visible) mj["visible"] = false;
+        if (m->impostor.enabled) {
+            const vegetation::ImpostorDesc& im = m->impostor;
+            const vegetation::ImpostorDesc imd;
+            if (im == imd) {
+                mj["impostor"] = true;
+            } else {
+                Value ij = Value::object();
+                if (im.distance != imd.distance) ij["distance"] = json::tidy(im.distance);
+                if (im.frames != imd.frames) ij["frames"] = im.frames;
+                if (im.resolution != imd.resolution) ij["resolution"] = im.resolution;
+                if (im.hemisphere != imd.hemisphere) ij["hemisphere"] = im.hemisphere;
+                mj["impostor"] = std::move(ij);
+            }
+        }
         out["mesh_renderer"] = std::move(mj);
     }
     if (const Camera* c = reg.try_get<Camera>(e)) {

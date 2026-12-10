@@ -6,6 +6,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -109,6 +110,59 @@ TEST_CASE("terrain erosion: carves and deposits, mass roughly kept, GPU heights 
         return m;
     };
     CHECK(max_step(*relaxed) < max_step(*before));
+}
+
+TEST_CASE("run-time erosion of a disc: deterministic, inside the disc, bounds refreshed", "[terrain][erosion]") {
+    TerrainShape plain = eroded_shape();
+    plain.erosion_sim = TerrainErosion{};
+    std::string error;
+    auto base = build_heightfield(plain, nullptr, error);
+    REQUIRE(base != nullptr);
+    TerrainErosion e;
+    e.droplets_per_km2 = 3.0e6f;
+    e.thermal_iterations = 6;
+    const float cx = 100.0f, cy = 140.0f, radius = 40.0f;
+    auto run = [&](JobSystem* jobs, ErosionRect& rect) {
+        TerrainHeightfield h = *base;
+        erode_disc(h.heights, h.samples, h.spacing, e, 7u, cx, cy, radius, jobs, rect);
+        refresh_bounds(h, rect.x0, rect.y0, rect.x0 + rect.size - 1, rect.y0 + rect.size - 1);
+        return h;
+    };
+    JobSystem jobs3;
+    jobs3.init({.worker_count = 3});
+    ErosionRect a, b;
+    const TerrainHeightfield single = run(nullptr, a);
+    const TerrainHeightfield three = run(&jobs3, b);
+    CHECK(same_bits(single.heights, three.heights));
+    CHECK(a.x0 == b.x0);
+    CHECK(a.size == 81);
+    CHECK(a.x0 == 60);
+    CHECK(a.y0 == 100);
+    float changed_inside = 0.0f, changed_outside = 0.0f;
+    for (std::uint32_t j = 0; j < single.samples; ++j) {
+        for (std::uint32_t i = 0; i < single.samples; ++i) {
+            const float d = std::abs(single.sample(i, j) - base->sample(i, j));
+            const float r = std::hypot(static_cast<float>(i) - cx, static_cast<float>(j) - cy);
+            (r < radius ? changed_inside : changed_outside) = std::max(r < radius ? changed_inside : changed_outside, d);
+        }
+    }
+    CHECK(changed_inside > 0.05f);
+    CHECK(changed_outside == 0.0f);
+    // The LOD bounds still hold every sample after the edit.
+    const TerrainHeightfield::NodeLevel& level0 = single.node_levels.front();
+    for (std::uint32_t b0 = 0; b0 < level0.nodes; ++b0) {
+        for (std::uint32_t a0 = 0; a0 < level0.nodes; ++a0) {
+            const glm::vec2 m = level0.min_max[std::size_t{b0} * level0.nodes + a0];
+            for (std::uint32_t j = b0 * kNodeCells; j <= (b0 + 1) * kNodeCells; ++j)
+                for (std::uint32_t i = a0 * kNodeCells; i <= (a0 + 1) * kNodeCells; ++i) {
+                    REQUIRE(single.sample(i, j) >= m.x);
+                    REQUIRE(single.sample(i, j) <= m.y);
+                }
+        }
+    }
+    const auto [lo, hi] = std::minmax_element(single.heights.begin(), single.heights.end());
+    CHECK(single.min_height == *lo);
+    CHECK(single.max_height == *hi);
 }
 
 TEST_CASE("terrain holes: mask from shapes, triangle rule, physics data", "[terrain][holes]") {

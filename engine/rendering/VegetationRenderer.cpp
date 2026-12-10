@@ -36,6 +36,8 @@ struct CullGpu {
     glm::mat4 cascade_view_proj[4];
     glm::vec4 camera, cascade_texel;
     glm::uvec4 flags;
+    glm::mat4 view_proj;
+    glm::vec4 hiz;
 };
 // grass_cull.slang GrassCullData.
 struct GrassCullGpu {
@@ -307,6 +309,12 @@ void VegetationRenderer::destroy(rhi::Device& device, Impostor& im) {
 
 void VegetationRenderer::shutdown(rhi::Device& device) {
     if (device_ == nullptr) return;
+    if (enabled_) {
+        ENGINE_LOG_INFO("Vegetation, last counted frame: {} meshes and {} impostors in the main view ({}), {} shadow "
+                        "casters, {} grass tiles",
+                        stats_.meshes, stats_.impostors, late_cull_alloc_ ? "Hi-Z occlusion" : "frustum only",
+                        stats_.shadow_casters, stats_.grass_tiles);
+    }
     cancel_bakes(device);
     for (auto& im : impostors_) destroy(device, *im);
     impostors_.clear();
@@ -750,7 +758,7 @@ std::uint64_t VegetationRenderer::gpu_bytes() const {
 bool VegetationRenderer::frame_ready() const { return active() && uniforms_alloc_; }
 
 void VegetationRenderer::prepare(UniformRing& uniforms, const FrameInputs& in, const TerrainRenderer& terrain) {
-    args_alloc_ = counters_alloc_ = entries_alloc_ = uniforms_alloc_ = cull_alloc_ = {};
+    args_alloc_ = counters_alloc_ = entries_alloc_ = uniforms_alloc_ = cull_alloc_ = late_cull_alloc_ = {};
     grass_args_alloc_ = grass_entries_alloc_ = grass_cull_alloc_ = {};
     grass_shadow_allocs_ = {};
     grass_shadow_bands_ = {};
@@ -829,9 +837,16 @@ void VegetationRenderer::prepare(UniformRing& uniforms, const FrameInputs& in, c
             for (std::size_t i = 0; i < 4; ++i) c.cascade_view_proj[i] = in.cascade_view_proj[i];
             c.camera = glm::vec4(in.camera, in.pixels_per_unit);
             c.cascade_texel = glm::vec4(in.cascade_texel[0], in.cascade_texel[1], in.cascade_texel[2], in.cascade_texel[3]);
-            c.flags = glm::uvec4(in.cascade_mask, (in.frustum_culling ? 1u : 0u) | (in.shadows ? 2u : 0u),
+            c.view_proj = in.view_proj;
+            c.hiz = in.hiz;
+            const bool late = in.occlusion && in.frustum_culling;
+            c.flags = glm::uvec4(in.cascade_mask, (in.frustum_culling ? 1u : 0u) | (in.shadows ? 2u : 0u) | (late ? 4u : 0u),
                                  static_cast<std::uint32_t>(draws_.size()), 0u);
             cull_alloc_ = uniforms.push(c);
+            if (late) {  // the main view, after the Hi-Z
+                c.flags.y = 1u | 8u;
+                late_cull_alloc_ = uniforms.push(c);
+            }
             for (std::uint32_t li = 0; li < layers_.size(); ++li) {
                 const Layer& L = layers_[li];
                 LayerGpu g{};
@@ -952,6 +967,48 @@ void VegetationRenderer::record_cull(rhi::CommandList& cmd, std::uint32_t timing
         cmd.buffer_barrier(grass_args_alloc_.buffer, S::ShaderWrite, S::IndirectArgument);
         cmd.buffer_barrier(grass_entries_alloc_.buffer, S::ShaderWrite, S::ShaderRead);
     }
+}
+
+void VegetationRenderer::record_cull_late(rhi::CommandList& cmd, rhi::TextureHandle hiz, std::uint32_t timing_slot) {
+    if (!frame_ready() || !late_cull_alloc_ || !args_alloc_ || !counters_alloc_ || !entries_alloc_ || !hiz.valid()) return;
+    ENGINE_PROFILE_SCOPE("Record vegetation culling (phase 2)");
+    using S = rhi::ResourceState;
+    cmd.buffer_barrier(counters_alloc_.buffer, S::ShaderRead, S::ShaderWrite);
+    cmd.buffer_barrier(entries_alloc_.buffer, S::ShaderRead, S::ShaderWrite);
+    cmd.begin_compute_pass("Vegetation culling (phase 2)", rhi::kNoTiming);
+    cmd.set_compute_pipeline(cull_pipeline_);
+    cmd.set_texture(0, hiz);
+    cmd.set_storage_buffer(8, instances_, 0);
+    cmd.set_storage_buffer(10, counters_alloc_.buffer, counters_alloc_.offset);
+    cmd.set_storage_buffer(11, entries_alloc_.buffer, entries_alloc_.offset);
+    cmd.set_uniform_buffer(0, late_cull_alloc_.buffer, late_cull_alloc_.offset);
+    for (std::uint32_t li = 0; li < layers_.size(); ++li) {
+        const UniformRing::Allocation& la = layer_allocs_[li * (kLevels + 1) + kLevels];
+        if (!la) continue;
+        cmd.set_uniform_buffer(1, la.buffer, la.offset);
+        cmd.dispatch(groups_for(layers_[li].count, 64));
+    }
+    cmd.end_compute_pass();
+    // The draw arguments again (the shadow views' counts are unchanged).
+    cmd.buffer_barrier(counters_alloc_.buffer, S::ShaderWrite, S::ShaderRead);
+    cmd.buffer_barrier(args_alloc_.buffer, S::IndirectArgument, S::ShaderWrite);
+    cmd.begin_compute_pass("Vegetation draw arguments (phase 2)", timing_slot);
+    cmd.set_compute_pipeline(args_pipeline_);
+    cmd.set_uniform_buffer(0, late_cull_alloc_.buffer, late_cull_alloc_.offset);
+    cmd.set_storage_buffer(9, draw_lists_, 0);
+    cmd.set_storage_buffer(10, counters_alloc_.buffer, counters_alloc_.offset);
+    cmd.set_storage_buffer(12, args_alloc_.buffer, args_alloc_.offset);
+    cmd.dispatch(groups_for(static_cast<std::uint32_t>(draws_.size()), 64));
+    cmd.end_compute_pass();
+    cmd.buffer_barrier(args_alloc_.buffer, S::ShaderWrite, S::IndirectArgument);
+    cmd.buffer_barrier(entries_alloc_.buffer, S::ShaderWrite, S::ShaderRead);
+}
+
+void VegetationRenderer::record_depth_late(rhi::CommandList& cmd, const UniformRing::Allocation& frame) {
+    if (!frame_ready() || !frame || !late_cull_alloc_) return;
+    cmd.push_debug_group("Vegetation");
+    record_draws(cmd, 0, 0, frame, nullptr, false, glm::vec2(0.0f));
+    cmd.pop_debug_group();
 }
 
 void VegetationRenderer::bind_layer(rhi::CommandList& cmd, std::uint32_t layer, std::uint32_t level) const {
@@ -1102,9 +1159,11 @@ void VegetationRenderer::record_grass(rhi::CommandList& cmd, bool forward, bool 
 void VegetationRenderer::record_depth(rhi::CommandList& cmd, const UniformRing::Allocation& frame,
                                       const TerrainRenderer& terrain) {
     if (!frame_ready() || !frame) return;
-    cmd.push_debug_group("Vegetation");
-    record_draws(cmd, 0, 0, frame, nullptr, false, glm::vec2(0.0f));
-    cmd.pop_debug_group();
+    if (!late_cull_alloc_) {  // with occlusion the main view is drawn in phase 2 (record_depth_late)
+        cmd.push_debug_group("Vegetation");
+        record_draws(cmd, 0, 0, frame, nullptr, false, glm::vec2(0.0f));
+        cmd.pop_debug_group();
+    }
     record_grass(cmd, false, false, frame, nullptr, terrain);
 }
 

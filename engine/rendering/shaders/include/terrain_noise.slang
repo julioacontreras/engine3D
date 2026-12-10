@@ -11,7 +11,7 @@ struct TerrainGenParams
     float4 shape1;  // x warp, y erosion, z valley shape, w height (m)
     float4 grid;    // x spacing (m), y size (m), z border (fraction of the size), w island (fraction of the half size)
     uint4 counts;   // x octaves, y ridge octaves, z seed, w samples per side
-    uint4 band;     // x first row of this dispatch, y rows, zw unused
+    uint4 band;     // x first row of this dispatch, y rows, z first column, w columns (0 = all; normals, patches)
 };
 
 uint latticeHash(int x, int y, uint seed)

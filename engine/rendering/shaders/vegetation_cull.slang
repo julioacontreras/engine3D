@@ -25,8 +25,22 @@ struct VegetationCullData
     float4x4 cascadeViewProj[4];
     float4 camera;                // xyz camera position, w pixels per metre at distance 1
     float4 cascadeTexel;          // world size of a shadow texel per cascade
-    uint4 flags;                  // x cascade mask, y 1 frustum culling, 2 shadows; z draws, w unused
+    uint4 flags;                  // x cascade mask, y 1 frustum culling, 2 shadows, 4 no main view, 8 main view
+                                  // only, against the Hi-Z; z draws, w unused
+    float4x4 viewProj;            // unjittered (Hi-Z test)
+    float4 hiz;                   // xy depth buffer size (pixels), z Hi-Z level count
 };
+
+// Occlusion culling (README "Vegetation", "Hi-Z occlusion"): with the renderer's two-phase
+// occlusion culling, the early dispatch (before the shadows) culls the shadow views only (flag 4)
+// and a late dispatch after the Hi-Z of the phase-1 depth (models and terrain) culls the main
+// view (flag 8): frustum, then the sphere's screen rectangle against the Hi-Z (the same test as
+// gpu_cull.slang occluded()). The main view's draws then go to the depth prepass phase 2.
+static const uint kVegCullFrustum = 1u;
+static const uint kVegCullShadows = 2u;
+static const uint kVegCullNoMain = 4u;
+static const uint kVegCullLate = 8u;
+[[vk::binding(16)]] Texture2D<float> hiz : register(t0);
 
 [[vk::binding(0)]] ConstantBuffer<VegetationCullData> cull : register(b0);
 [[vk::binding(1)]] ConstantBuffer<VegetationLayerData> layer : register(b1);
@@ -70,6 +84,43 @@ bool sphereInCascade(uint c, float3 center, float r)
     return abs(q.x) <= 1.0 + rx && abs(q.y) <= 1.0 + ry;
 }
 
+// True when the sphere is certainly hidden behind the Hi-Z depth (reverse Z: larger = nearer).
+bool sphereOccluded(float3 c, float r)
+{
+    float2 uvMin = float2(1e30, 1e30);
+    float2 uvMax = float2(-1e30, -1e30);
+    float nearest = 0.0;
+    [unroll]
+    for (uint i = 0u; i < 8u; ++i)
+    {
+        float3 p = c + float3((i & 1u) != 0u ? r : -r, (i & 2u) != 0u ? r : -r, (i & 4u) != 0u ? r : -r);
+        float4 clip = mul(cull.viewProj, float4(p, 1.0));
+        if (clip.w <= 1e-4) return false;  // crosses the camera plane: visible
+        float3 ndc = clip.xyz / clip.w;
+        float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        uvMin = min(uvMin, uv);
+        uvMax = max(uvMax, uv);
+        nearest = max(nearest, ndc.z);
+    }
+    float2 size = cull.hiz.xy;
+    int2 p0 = clamp(int2(floor(uvMin * size)) - 1, int2(0, 0), int2(size) - 1);
+    int2 p1 = clamp(int2(floor(uvMax * size)) + 1, int2(0, 0), int2(size) - 1);
+    uint2 q0 = uint2(p0);
+    uint2 q1 = uint2(p1);
+    uint level = 0u;
+    while (((q1.x >> (level + 1u)) - (q0.x >> (level + 1u))) > 1u || ((q1.y >> (level + 1u)) - (q0.y >> (level + 1u))) > 1u)
+        ++level;
+    if (level >= uint(cull.hiz.z)) return false;  // too large to test
+    uint2 levelSize = max(uint2(size) >> (level + 1u), uint2(1u, 1u));
+    uint2 t0 = min(q0 >> (level + 1u), levelSize - 1u);
+    uint2 t1 = min(q1 >> (level + 1u), levelSize - 1u);
+    float farthest = hiz.Load(int3(int2(t0), int(level)));
+    farthest = min(farthest, hiz.Load(int3(int2(t1.x, t0.y), int(level))));
+    farthest = min(farthest, hiz.Load(int3(int2(t0.x, t1.y), int(level))));
+    farthest = min(farthest, hiz.Load(int3(int2(t1), int(level))));
+    return nearest < farthest;
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void vegetationCull(uint3 id : SV_DispatchThreadID)
@@ -92,7 +143,9 @@ void vegetationCull(uint3 id : SV_DispatchThreadID)
     {
         if (layer.lodErrors[l] * ppu <= layer.fade.w) level = l;
     }
-    if ((cull.flags.y & 1u) == 0u || sphereInFrustum(center, r))
+    bool late = (cull.flags.y & kVegCullLate) != 0u;
+    if ((cull.flags.y & kVegCullNoMain) == 0u && ((cull.flags.y & kVegCullFrustum) == 0u || sphereInFrustum(center, r)) &&
+        (!late || !sphereOccluded(center, r)))
     {
         if (!impostor || d < layer.fade.x)
         {
@@ -108,7 +161,7 @@ void vegetationCull(uint3 id : SV_DispatchThreadID)
             appendInstance(kVegImpostorLevel, 0u, index);
         }
     }
-    if ((cull.flags.y & 2u) == 0u || (layer.info.z & kVegFlagShadows) == 0u) return;
+    if (late || (cull.flags.y & kVegCullShadows) == 0u || (layer.info.z & kVegFlagShadows) == 0u) return;
     // Shadows switch to the impostor well before the view does: at 40% of the impostor
     // distance the far cascades' texels are larger than the mesh's detail.
     bool shadowImpostor = impostor && d >= 0.4 * layer.fade.y;

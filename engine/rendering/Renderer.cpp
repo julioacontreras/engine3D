@@ -2369,6 +2369,11 @@ void Renderer::apply_world(const RenderWorld& world, const Input& input, float d
     world_clouds_ = world.clouds;
     weather_ = world.weather;
     grass_benders_.assign(world.grass_benders.begin(), world.grass_benders.end());
+    // Run-time terrain edits (README "Run-time erosion").
+    terrain_.apply_live(world.terrain_live[0]);
+    for (std::size_t k = 0; k < more_terrains_.size() && k + 1 < world.terrain_live.size(); ++k) {
+        more_terrains_[k].apply_live(world.terrain_live[k + 1]);
+    }
     if (force_clouds_ && !world.clouds.enabled) {
         // ENGINE_CLOUDS=1: the default layer, drifting with the wind at the camera.
         world_clouds_ = {};
@@ -2781,6 +2786,21 @@ void Renderer::update_frame_data(float aspect) {
         for (std::uint32_t c = 0; c < kShadowCascades && c < vi.cascade_split_far.size(); ++c) {
             vi.cascade_split_far[c] = cascades_.split_far[c];
         }
+        // Hi-Z occlusion of the main view (README "Vegetation", "Hi-Z occlusion"): culled after
+        // the Hi-Z of the phase-1 depth, drawn in the depth prepass phase 2.
+        // Off by default: measured as a small loss in examples/vegetation (README "Vegetation",
+        // "Hi-Z occlusion"). ENGINE_VEGETATION_OCCLUSION=1 (development override) turns it on.
+        static const bool veg_occlusion_on = [] {
+            const char* v = std::getenv("ENGINE_VEGETATION_OCCLUSION");
+            const bool on = v != nullptr && v[0] == '1';
+            if (on) ENGINE_LOG_INFO("ENGINE_VEGETATION_OCCLUSION=1 (development override)");
+            return on;
+        }();
+        vi.occlusion = graph_built_.gpu_cull && graph_built_.occlusion && settings_.occlusion_culling && !warming_up_ &&
+                       veg_occlusion_on;
+        vi.view_proj = unjittered_view_proj;
+        vi.hiz = glm::vec4(static_cast<float>(render_width_), static_cast<float>(render_height_),
+                           static_cast<float>(cull_hiz_level_count_), 0.0f);
         vegetation_.prepare(uniforms_, vi, terrain_);
     }
     {

@@ -256,4 +256,56 @@ ErosionStats erode(std::vector<float>& heights, std::uint32_t samples, float spa
     return stats;
 }
 
+ErosionStats erode_disc(std::vector<float>& heights, std::uint32_t samples, float spacing, const TerrainErosion& e,
+                        std::uint32_t seed, float centre_x, float centre_y, float radius, JobSystem* jobs,
+                        ErosionRect& changed) {
+    ENGINE_PROFILE_FUNCTION();
+    changed = {};
+    ErosionStats stats;
+    if (!e.active() || samples < 8 || heights.size() != std::size_t{samples} * samples || !(radius > 0.0f) ||
+        !std::isfinite(centre_x) || !std::isfinite(centre_y)) {
+        return stats;
+    }
+    // The square around the disc, at least 8 samples, inside the grid (moved in at the edges).
+    const auto size = static_cast<std::uint32_t>(
+        std::clamp(2.0f * std::ceil(radius) + 1.0f, 8.0f, static_cast<float>(samples)));
+    const float max_origin = static_cast<float>(samples - size);
+    const auto x0 = static_cast<std::uint32_t>(std::clamp(std::floor(centre_x - std::ceil(radius)), 0.0f, max_origin));
+    const auto y0 = static_cast<std::uint32_t>(std::clamp(std::floor(centre_y - std::ceil(radius)), 0.0f, max_origin));
+    std::vector<float> square(std::size_t{size} * size);
+    for (std::uint32_t j = 0; j < size; ++j) {
+        const float* src = heights.data() + std::size_t{y0 + j} * samples + x0;
+        std::copy(src, src + size, square.data() + std::size_t{j} * size);
+    }
+    const std::vector<float> before = square;
+    const ErosionStats inner = erode(square, size, spacing, e, seed, jobs);
+    stats.droplets = inner.droplets;
+    stats.hydraulic_ms = inner.hydraulic_ms;
+    stats.thermal_ms = inner.thermal_ms;
+    double sum = 0.0;
+    const float inner_radius = 0.7f * radius;
+    for (std::uint32_t j = 0; j < size; ++j) {
+        for (std::uint32_t i = 0; i < size; ++i) {
+            const float dx = static_cast<float>(x0 + i) - centre_x, dy = static_cast<float>(y0 + j) - centre_y;
+            const float d = std::sqrt(dx * dx + dy * dy);
+            float w = 1.0f;
+            if (d >= radius) {
+                w = 0.0f;
+            } else if (d > inner_radius) {
+                const float t = (radius - d) / (radius - inner_radius);
+                w = t * t * (3.0f - 2.0f * t);
+            }
+            const std::size_t k = std::size_t{j} * size + i;
+            const float delta = (square[k] - before[k]) * w;
+            heights[std::size_t{y0 + j} * samples + x0 + i] = before[k] + delta;
+            stats.max_lowered = std::max(stats.max_lowered, -delta);
+            stats.max_raised = std::max(stats.max_raised, delta);
+            sum += std::abs(delta);
+        }
+    }
+    stats.mean_change = sum / static_cast<double>(square.size());
+    changed = {x0, y0, size};
+    return stats;
+}
+
 }  // namespace engine::terrain
