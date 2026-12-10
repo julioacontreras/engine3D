@@ -307,6 +307,13 @@ bool ScenePhysics::set_body_enabled(entt::entity e, bool enabled) {
     return true;
 }
 
+bool ScenePhysics::set_body_shape(entt::entity e, const CookedShapeRef& shape, float mass) {
+    if (scene_ == nullptr || !scene_->valid(e)) return false;
+    const PhysicsBody* pb = scene_->registry().try_get<PhysicsBody>(e);
+    if (pb == nullptr || !pb->body.valid()) return false;
+    return world_.set_body_shape(pb->body, shape, mass);
+}
+
 void ScenePhysics::add_entity(entt::entity e) {
     if (scene_ != nullptr && scene_->valid(e)) create(e);
 }

@@ -7,6 +7,7 @@
 
 #include "animation/AnimationGraphJson.h"
 #include "assets/EffectFile.h"
+#include "audio/AudioJson.h"
 #include "ecs/TransformSystem.h"
 #include "rendering/ParticleLibrary.h"
 #include "simulation/VegetationScatter.h"
@@ -754,7 +755,7 @@ void read_destructible(const Value& v, std::string_view path, Diagnostics& diag,
         if (!expect_object(v, path, diag)) return;
         each_field(v, path,
                    {"chunks", "seed", "strength", "debris_lifetime", "debris_mass", "interior_material", "effect",
-                    "fracture_children"},
+                    "fracture_children", "impact_fracture", "impact_radius", "impact_share"},
                    diag, [&](const std::string& key, const Value& f, const std::string& p) {
                        if (key == "chunks") read_uint(f, p, diag, d.chunks, fracture::kMinChunks, fracture::kMaxChunks);
                        if (key == "seed") read_uint(f, p, diag, d.seed, 0u, 4294967295u);
@@ -770,6 +771,9 @@ void read_destructible(const Value& v, std::string_view path, Diagnostics& diag,
                            }
                        }
                        if (key == "fracture_children") read_bool(f, p, diag, d.fracture_children);
+                       if (key == "impact_fracture") read_bool(f, p, diag, d.impact_fracture);
+                       if (key == "impact_radius") read_number(f, p, diag, d.impact_radius, 0.0f, 1.0e4f, " of metres (0 = automatic)");
+                       if (key == "impact_share") read_number(f, p, diag, d.impact_share, 0.0f, 1.0f, "");
                    });
     }
     scene.registry().emplace<Destructible>(e, std::move(c));
@@ -1657,7 +1661,7 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
                {"id", "name", "parent", "parent_bone", "transform", "mesh_renderer", "camera", "light", "environment",
                 "script", "tags", "rigid_body", "collider", "character", "particles", "animator", "terrain", "ocean",
                 "buoyancy", "wind", "vegetation", "clouds", "weather", "fluid", "light_probes", "reflection_probe",
-                "lightmaps", "destructible"},
+                "lightmaps", "destructible", "audio_source", "audio_listener"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "tags") {
                        read_tags(f, p, diag, scene, e);
@@ -1711,6 +1715,10 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
                        read_lightmaps(f, p, diag, scene, e);
                    } else if (key == "destructible") {
                        read_destructible(f, p, diag, scene, e);
+                   } else if (key == "audio_source") {
+                       audio_json::read_audio_source(f, p, diag, scene, e);
+                   } else if (key == "audio_listener") {
+                       audio_json::read_audio_listener(f, p, diag, scene, e);
                    } else if (key == "parent_bone") {
                        std::string bone;
                        if (!read_string(f, p, diag, bone, "b_Head_05")) return;
@@ -2331,6 +2339,9 @@ Value write_entity(const Scene& scene, entt::entity e) {
         if (d.interior_material != def.interior_material) j["interior_material"] = d.interior_material;
         if (d.effect != def.effect) j["effect"] = d.effect;
         if (d.fracture_children != def.fracture_children) j["fracture_children"] = d.fracture_children;
+        if (d.impact_fracture != def.impact_fracture) j["impact_fracture"] = d.impact_fracture;
+        if (d.impact_radius != def.impact_radius) j["impact_radius"] = json::tidy(d.impact_radius);
+        if (d.impact_share != def.impact_share) j["impact_share"] = json::tidy(d.impact_share);
         if (j.empty()) {
             out["destructible"] = true;
         } else {
@@ -2366,6 +2377,7 @@ Value write_entity(const Scene& scene, entt::entity e) {
         out["script"] = std::move(sj);
     }
     write_physics(reg, e, out);
+    audio_json::write_audio(reg, e, out);
     return out;
 }
 

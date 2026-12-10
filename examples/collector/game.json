@@ -2,5 +2,6 @@
   "name": "Collector",
   "start_scene": "scenes/main.json",
   "window": { "title": "Collector (Sponza)", "width": 1280, "height": 720 },
-  "render": { "anti_aliasing": "taa", "vsync": true, "show_debug_overlay": false }
+  "render": { "anti_aliasing": "taa", "vsync": true, "show_debug_overlay": false },
+  "audio": { "music": 0.7, "ambient": 1, "sfx": 1 }
 }

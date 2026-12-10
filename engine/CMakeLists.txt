@@ -15,6 +15,10 @@ add_library(engine STATIC
     assets/Image.cpp
     assets/MeshLod.cpp
     assets/TextureLoader.cpp
+    audio/AudioEngine.cpp
+    audio/AudioJson.cpp
+    audio/AudioTypes.cpp
+    audio/SceneAudio.cpp
     core/Application.cpp
     core/CommandLine.cpp
     core/GameConfig.cpp
@@ -27,6 +31,7 @@ add_library(engine STATIC
     platform/FileSystem.cpp
     platform/FileWatcher.cpp
     platform/Input.cpp
+    platform/Process.cpp
     platform/InputTypes.cpp
     platform/Platform.cpp
     physics/CollisionMeshCache.cpp
@@ -92,6 +97,7 @@ add_library(engine STATIC
     simulation/Weather.cpp
     scripting/ScriptHost.cpp
     scripting/bindings/Animation.cpp
+    scripting/bindings/Audio.cpp
     scripting/bindings/Components.cpp
     scripting/bindings/Effects.cpp
     scripting/bindings/Entity.cpp
@@ -284,6 +290,19 @@ elseif(_jolt_build_type STREQUAL "Debug")
                     "conan install . -s build_type=Debug -s \"joltphysics/*:build_type=Release\" ...")
 endif()
 
+# ---- Audio (plan 3.9) -------------------------------------------------------------------
+# miniaudio (MIT-0 / public domain, header-only on ConanCenter) is PRIVATE and used only inside
+# audio/ (AudioEngine.cpp includes it). Its implementation is compiled once, in its own library
+# without the engine's warning flags (third-party code). The MA_NO_* options change miniaudio's
+# struct layouts, so they are PUBLIC on that library: every file that includes miniaudio.h sees
+# the same ones. No resource manager (the engine decodes on its own job system), no encoders.
+find_package(miniaudio REQUIRED CONFIG)
+add_library(miniaudio_impl STATIC audio/MiniaudioImpl.cpp)
+target_link_libraries(miniaudio_impl PUBLIC miniaudio::miniaudio)
+target_compile_definitions(miniaudio_impl PUBLIC MA_NO_RESOURCE_MANAGER MA_NO_ENCODING)
+target_compile_options(miniaudio_impl PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/w,-w>)
+target_link_libraries(engine PRIVATE miniaudio_impl)
+
 # ---- Phase 9a: terrain ------------------------------------------------------------------
 # The CPU terrain height function evaluates ~370M noise lattice cells for a 4097^2 terrain at
 # scene load (simulation/TerrainNoise.h): optimized in every build type, or a Debug build
@@ -421,3 +440,11 @@ target_compile_definitions(engine PRIVATE
     $<$<CONFIG:Debug>:ENGINE_SHADER_HOT_RELOAD>
     $<$<CONFIG:Debug>:ENGINE_SHADER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders">
     $<$<CONFIG:Debug>:ENGINE_SLANGC_PATH="${ENGINE_SLANGC}">)
+
+# ---- Editor (Phase 12) ----------------------------------------------------------------
+# Its own library, linked into the executable only (engine/editor/CMakeLists.txt).
+add_subdirectory(editor)
+# Inter (SIL OFL 1.1, see THIRD_PARTY_NOTICES.md) next to the executable.
+add_custom_command(TARGET engine_runtime POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/editor/fonts $<TARGET_FILE_DIR:engine_runtime>/fonts
+    COMMENT "Copying the editor fonts")

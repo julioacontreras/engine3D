@@ -14,6 +14,10 @@ function on_trigger_enter(self, other)
   self.shrink = 0.25
   self.entity:remove_tag("collectible")
   effects.spawn("effects/pickup_burst.json", self.entity:world_position())
+  -- A chime at the bottle (spatial), slightly different every time.
+  if audio.available() then
+    audio.play("assets/sounds/pickup.wav", { position = self.entity:world_position(), pitch = random.range(0.95, 1.08) })
+  end
   scene.send("game", "collected", { id = self.id })
 end
 

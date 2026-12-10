@@ -16,7 +16,13 @@ add_executable(engine_tests
     assets/MeshLodTests.cpp
     assets/Ktx2TranscodeTests.cpp
     assets/TangentTests.cpp
+    audio/AudioEngineTests.cpp
     core/CommandLineTests.cpp
+    editor/ChatModelTests.cpp
+    editor/ClaudeProcessTests.cpp
+    editor/ClaudeProtocolTests.cpp
+    editor/MarkdownTests.cpp
+    editor/SessionStoreTests.cpp
     core/EventDispatcherTests.cpp
     core/GameConfigTests.cpp
     core/JobSystemTests.cpp
@@ -43,6 +49,7 @@ add_executable(engine_tests
     rendering/StagingRingTests.cpp
     rendering/TemporalJitterTests.cpp
     runtime/AnimationSessionTests.cpp
+    runtime/AudioSessionTests.cpp
     runtime/DestructionSessionTests.cpp
     runtime/EffectsSessionTests.cpp
     runtime/FluidSessionTests.cpp
@@ -52,6 +59,7 @@ add_executable(engine_tests
     runtime/TerrainSessionTests.cpp
     runtime/VegetationSessionTests.cpp
     runtime/WeatherSessionTests.cpp
+    scene/AudioComponentTests.cpp
     scene/ExposureComponentTests.cpp
     scene/FluidComponentTests.cpp
     scene/DestructibleComponentTests.cpp
@@ -87,7 +95,7 @@ add_executable(engine_tests
     simulation/WindTests.cpp
 )
 target_include_directories(engine_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(engine_tests PRIVATE engine::engine Catch2::Catch2WithMain)
+target_link_libraries(engine_tests PRIVATE engine::engine engine_editor nlohmann_json::nlohmann_json Catch2::Catch2WithMain)
 engine_set_warnings(engine_tests)
 # The KTX2 transcode test encodes a small KTX2 file with libktx (Apache-2.0).
 find_package(Ktx REQUIRED CONFIG)

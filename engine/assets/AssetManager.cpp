@@ -602,6 +602,17 @@ void AssetManager::release_cpu_data(std::uint32_t slot_index) {
     retire_cpu_data(slots_[slot_index]);
 }
 
+void AssetManager::mark_uploaded(std::uint32_t slot_index, std::uint64_t version) {
+    if (slot_index >= slots_.size() || version == 0) return;
+    AssetSlot& s = slots_[slot_index];
+    if (s.version == version && version > s.uploaded_version) s.uploaded_version = version;
+}
+
+bool AssetManager::model_uploaded(ModelHandle h) const {
+    const AssetSlot* s = model(h);
+    return s != nullptr && s->version > 0 && s->task == nullptr && s->uploaded_version == s->version;
+}
+
 void AssetManager::retire_cpu_data(AssetSlot& s) {
     retire(std::move(s.model), std::move(s.environment));
     s.model.reset();

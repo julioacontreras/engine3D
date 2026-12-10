@@ -21,7 +21,9 @@ and common errors.
   (a solid level mesh; Space jumps) and collect 12 floating water bottles (triggers) against the
   clock, then a win scene. Only JSON scenes and Lua scripts. **Needs
   `python3 -I tools/fetch_test_assets.py` first** (it copies Sponza, the sky and the bottle into
-  the gitignored `collector/assets/`; run it after `--ktx` to get the KTX2 Sponza).
+  the gitignored `collector/assets/`; run it after `--ktx` to get the KTX2 Sponza). Sound: a wind
+  ambience and streamed music (`audio_source` entities in the scenes), a spatial chime at each
+  bottle (`scripts/bottle.lua`) and a fanfare on the win (`scripts/game.lua`).
 - `effects/`: the particle effects showcase (Phase 6c): Sponza with a campfire, torches, chimney
   smoke, forge sparks, a magic bolt with trail and impact bursts, and rain or snow and wind on
   keys (R, T, G, F). Effect files in `effects/`, scripts in `scripts/`. **Needs
@@ -62,7 +64,9 @@ and common errors.
   everything that is still whole by script (the back wall has `strength: 0`: only scripts break
   it) and R restores the courtyard. The script property `demo` runs it on a timeline. Without the
   destruction system (a build before Phase 11 is merged) the scene still loads and the script
-  logs a warning. **Needs `python3 -I tools/fetch_test_assets.py` first** (generates the ground,
+  logs a warning. Sound: cannonballs thud louder the harder they hit (`scripts/ball.lua`, from
+  `on_collision`'s `info.speed`), every break plays a debris clatter at its position
+  (`scripts/main.lua`), and wind plays in the background. **Needs `python3 -I tools/fetch_test_assets.py` first** (generates the ground,
   wall, pillar and cannonball with their textures into the gitignored `destruction/assets/`).
 
 ## Test assets (not in the repository)
@@ -79,6 +83,9 @@ distributed with the engine; their folders are gitignored (`sponza/assets/`,
 uses. Without it, change the scene's `mesh_renderer.model` to `assets/Sponza/Sponza.gltf`
 (PNG/JPEG textures). The
 script's header lists each asset's source URL and license and how to get the `ktx` CLI.
+
+The script also generates the example sounds (`tools/generate_sounds.py`: synthesized WAV files,
+no downloads) into `collector/assets/sounds/` and `destruction/assets/sounds/`.
 
 Without the downloads the examples still run: a missing environment map falls back to the
 built-in sky (with a warning), and a missing model falls back to the test triangle.

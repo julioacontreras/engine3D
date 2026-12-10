@@ -1075,6 +1075,12 @@ Phase 10a: `ENGINE_LIGHT_PROBES=0|1` (the volume), `ENGINE_REFLECTION_PROBES=0|1
 reflection probes continuously, for measurements); see "Light probes".
 Vulkan backend: `ENGINE_BACKEND=metal|vulkan` (as `--backend`), `ENGINE_GPU_VALIDATION=1`
 (validation layers); see "Vulkan backend".
+2026-12-05: `ENGINE_FRAME_LOG=<file.csv>`: one row per rendered frame (up to 36000, in a list
+reserved at init) written at shutdown: frame, interval, main-thread time outside `render()`,
+`render()` time, recording time without waits, GPU time and the 26 pass groups of the most recent
+completed frame (about frames-in-flight earlier), instances, batches, models, upload in progress,
+commit this frame. Used for the destruction hitch measurements ("Destruction", "Hitch around the
+detonation").
 
 ## Reference measurements (Phase 3a)
 
@@ -2317,6 +2323,117 @@ draws are nearly free on the GPU) and the CPU about +0.5-1 ms of recording. Wors
 (8.4 ms) are the benchmark's own restart, where all 256 chunks jump back into the wall at once.
 Uploading the 256-chunk model (one model, one vertex buffer, one BLAS) is part of the scene
 upload; its textures are the source's.
+
+### Draw buffers sized at the scene upload (2026-12-05)
+
+The per-batch and per-object buffers are sized in `begin_scene_upload()`
+(`reserve_scene_capacity()`), not on the first frame: the draw-argument ring for every batch of
+the request (models x draw items x LODs, generated models included) plus
+`SceneRenderAssets::reserve_batches` plus a quarter more (at least 256 batches); the instance,
+cull-object and draw-entry rings for last frame's objects or the request's items (whichever is
+larger), every chunk of every generated model visible at once, `reserve_objects` and 256 more;
+and the commit's tables (batch info and order, `BatchTable`, CPU counts, occlusion tables, draw
+statistics, level-of-detail state, `models_`, `model_slot_`). The commit and the frames after it
+then allocate nothing for a scene that was just uploaded. Growth in the frame loop is still
+logged ("... grows ... (allocates in the frame loop)") and counted by
+`Renderer::frame_loop_growths()` (tests). examples/destruction (904 batches) used to log the
+draw-argument ring growing to 128 KB on its first frame; now it is sized to 160 KB at the upload
+(info line). Checked headless (2026-12-07): destruction (480 frames) and hello, collector,
+effects, animation, terrain, ocean, vegetation, fluid (120 frames each) log no growth, warning or
+error.
+
+### Models added while a scene runs (run-time fracture)
+
+For pieces computed on impact (engine-systems registers a generated model with
+`AssetManager::add_generated_model` while the scene runs) the scene request carries
+`SceneRenderAssets::models_only = true`: the committed scene with only its model list changed.
+The same calls as a scene upload (`begin_scene_upload` / `update_scene_upload` /
+`commit_scene_upload`; the Application already makes them), but:
+
+- **Upload**: only the new models are staged (buffers through the staging ring on the background
+  queue, within the per-frame budgets); no environment, terrain, vegetation, lightmap or sky-IBL
+  work, no impostor bakes, no bottom-level build (see below). The frame keeps rendering the
+  current models.
+- **Commit** (`commit_models_only`): held models keep their index in `models_`; models the request
+  no longer lists are released (`unload_model`; Metal command buffers retain what frames in flight
+  read, so the memory goes when those finish) and leave an empty slot; new models fill empty slots
+  or are appended (capacity reserved at the upload). Batches are rebuilt, the shadow cascade
+  cache is kept; nothing else is reset (temporal histories, exposure, calibration, probes,
+  particles, fluid, IBL), so the swap is invisible.
+- **Residency**: `Renderer::has_model(RenderModelId id, std::uint64_t version)` is true from the
+  frame of the commit (the same frame the Application calls `GameSession::render_assets_uploaded()`)
+  while the renderer holds that model at that version; its instances are drawn in that frame.
+  Measured in `tests/rendering/ChunkRenderGpuTests.cpp` (a 256-chunk, 3072-triangle model, frames
+  paced at 60 Hz, 25 runs): resident after 1 frame (17.5-20.4 ms after `begin_scene_upload`).
+  With the bottom-level build it took 2-8 frames (the build on the background queue competes with
+  the frames), so models-only uploads skip it.
+- **Ray tracing**: models swapped in this way are not in the traced scene (probes, lightmap bake)
+  until the next full commit (`GpuModel::rt_committed`); fracture pieces never are anyway (they
+  select a mesh). A released model that the traced scene's top level still lists keeps its bottom
+  level until the next `commit_probes()`.
+- **Fallback**: if the environment or the lightmaps differ from the committed ones, or the request
+  replaces a full upload in progress, it is uploaded as a full scene request (logged).
+- **Headroom**: `SceneRenderAssets::reserve_batches` / `reserve_objects` (what run-time fractures
+  may add: pieces x 2 parts x LODs, pieces visible at once) are reserved at the scene's upload, so a
+  model added mid-scene grows nothing in the frame loop; the default headroom (256 batches, 256
+  objects) covers four 32-piece fractures.
+
+The GPU test adds the model after the first frames, checks residency within 3 paced frames, that
+the pieces are drawn with the source's shared texture, releases it mid-scene, adds it again (new
+version, into the freed slot) and checks `frame_loop_growths()` did not change.
+
+### Hitch around the detonation (2026-12-07)
+
+Reported: a ~30 ms frame (a missed vsync) 2-5 s after start in a windowed run of
+examples/destruction. Measured headless only, 2560x1440, TAA, with `ENGINE_FRAME_LOG` on a copy of
+the example with `demo` true (fire at 1 s, the ball breaks a wall at frame ~84, 7 objects / 256
+pieces detonate at frame 121, restore at frame 361), 480 frames. "Unpaced": frames as fast as the
+GPU allows (interval = throughput); "60 Hz": `ENGINE_HEADLESS_HZ=60` (the GPU idles between frames
+as with a display, so its clock governor lowers clocks). Record = `render()` without its waits;
+outside = main thread between two `render()` calls (scene, scripts, physics). Before = ee494a3
+(with the frame log added); after = this branch. Runs were taken only while no other engine
+process ran.
+
+| Run | Frames 121-123 (detonation): interval / record / outside / GPU | Worst frame of the run (frame: interval, GPU, top pass) |
+| --- | --- | --- |
+| Before, unpaced (2026-12-05) | 6.0-7.2 / 2.5-3.2 / 1.0-2.6 / 8.1-8.3 ms | f179: 62.9 ms interval, outside 62 ms (main thread descheduled; load average 36) |
+| After, unpaced, 5 runs | 5.2-5.7 / 0.8-1.7 / 0.3-1.5 / 7.4-7.5 ms (quiet run) | quiet run: 5.7 ms interval, 7.9 ms GPU median, nothing above 7.5 ms near the detonation |
+| Before, 60 Hz (battery, Low Power Mode) | 16.67 / 0.6-0.8 / 16.0-16.4 / 13.1-13.5 ms (TAA 3.5 at low clock) | f49: 19.1 ms (outside 18.7, before any event); GPU f400 49.8 ms (forward 26 ms, after the restore: another GPU client) |
+| After, 60 Hz, 2 runs | 16.67 / 1.5-2.2 / 14.8-17.3 / 8.2-9.6 ms | f236: 16.7 / 17.1 ms interval; GPU worst 11.8 / 14.9 ms (TAA 2.2 / 5.6) |
+| After, unpaced, + light probe volume and reflection probe | 5.8-6.2 / 0.9-1.1 / 0.5-1.1 / 8.1-8.2 ms | 7.5 ms interval, 9.9 ms GPU; the recapture after the break is spread over frames 127-128 (probe capture 1.1-1.4 ms each) |
+
+Per-second worst GPU time at 60 Hz, interleaved A/B with the same binary pairs: before 9-13 ms,
+after 11-13 ms; no hitch line (frame > 25 ms) in either. Screenshots of the example (120 frames)
+and of the demo (300 frames, pieces on the ground) are identical before and after (largest
+difference 8 levels in one pixel, the same as between two runs of one binary).
+
+What this shows:
+
+- **Nothing in the renderer makes a frame miss the budget at the fracture or the detonation**,
+  before or after: no upload, no acceleration-structure rebuild (pieces never enter the traced
+  scene, the top level is rebuilt every frame anyway), no buffer growth (the draw buffers are sized
+  at the upload now, "Draw buffers sized at the scene upload"), and the probe recapture is already
+  spread over frames. The detonation adds ~0.1 ms GPU (shadow draws of 256 pieces) and ~0.5-1 ms
+  CPU for 2-3 frames (recording ~1450 shadow and ~500 forward indirect draws, physics of 256 new
+  bodies). Recording on those frames took 0.6-3.2 ms across all runs, before and after; the
+  spread follows the machine's state (the steady record time moves with it), not the code, so no
+  improvement is claimed there.
+- **Slow frames measured headless come from other GPU work on the machine.** In runs taken while
+  the GPU was shared (other sessions' tests and a virtual machine), every pass took 2-3x longer
+  (shadows, the frame's first pass, 8-11 ms instead of 2.3; GPU 24-36 ms instead of 7.5-9) for
+  whole seconds regardless of what the scene did, with the same binary that ran at 7.5 ms minutes
+  later. In a window, the window server and other apps compete for the GPU the same way.
+- **Not reproducible headless, so most likely presentation**: the automatic present rate ("Present
+  rate") starts at 60 Hz and, 1.5 s grace + 2 s dwell after the scene swap, raises to 120 Hz when a
+  full second fits 6.25 ms of GPU time (the destruction scene costs ~5.5-6 ms before the
+  detonation), or probes 120 Hz after 5 s. A detonation shortly after a raise adds ~1 ms and may
+  push frames over the 8.33 ms budget until the pacer drops back. Both fall in the reported 2-5 s
+  window. The play-session checks below decide it.
+
+Play-session checks (windowed, AC power, 120 Hz display): run with `ENGINE_FRAME_LOG=out.csv` and
+`--log-level debug`; note whether "Present rate: ..." lines appear around the hitch; repeat with
+`ENGINE_PRESENT_RATE=60` (fixed 60 Hz) and see if the hitch goes; check the frame's
+`outside_ms` / `record_ms` / `gpu_ms` in the log to tell main thread, recording and GPU apart.
 
 ## Reference measurements (Phase 6a)
 

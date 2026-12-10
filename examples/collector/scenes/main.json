@@ -4,6 +4,10 @@
   "preload_effects": [
     "effects/pickup_burst.json"
   ],
+  "preload_sounds": [
+    "assets/sounds/pickup.wav",
+    "assets/sounds/win.wav"
+  ],
   "entities": [
     {
       "id": "sky",
@@ -59,6 +63,31 @@
       "camera": {
         "fov": 70,
         "near": 0.05
+      }
+    },
+    {
+      "id": "ambience",
+      "name": "Wind",
+      "audio_source": {
+        "clip": "assets/sounds/wind_loop.wav",
+        "volume": 0.35,
+        "loop": true,
+        "autoplay": true,
+        "spatial": false,
+        "bus": "ambient"
+      }
+    },
+    {
+      "id": "music",
+      "name": "Music",
+      "audio_source": {
+        "clip": "assets/sounds/music_loop.wav",
+        "volume": 0.5,
+        "loop": true,
+        "autoplay": true,
+        "spatial": false,
+        "stream": true,
+        "bus": "music"
       }
     },
     {

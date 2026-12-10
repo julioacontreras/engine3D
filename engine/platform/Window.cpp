@@ -107,6 +107,10 @@ bool Window::is_visible() const {
     return handle_ != nullptr && (SDL_GetWindowFlags(sdl(handle_)) & SDL_WINDOW_HIDDEN) == 0;
 }
 
+void Window::raise() {
+    if (handle_ != nullptr && !quiet_) SDL_RaiseWindow(sdl(handle_));
+}
+
 void Window::show() {
     if (handle_ == nullptr) return;
     SDL_ShowWindow(sdl(handle_));
@@ -143,6 +147,15 @@ bool Window::set_relative_mouse_mode(bool enabled) {
         return false;
     }
     return true;
+}
+
+void Window::set_text_input(bool enabled) {
+    if (handle_ == nullptr) return;
+    if (enabled) {
+        SDL_StartTextInput(sdl(handle_));
+    } else {
+        SDL_StopTextInput(sdl(handle_));
+    }
 }
 
 void* Window::metal_layer() {

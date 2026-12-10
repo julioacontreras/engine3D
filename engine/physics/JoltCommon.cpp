@@ -193,6 +193,24 @@ CookedShapeRef cook_convex_hull(std::span<const glm::vec3> points, std::string& 
     return out;
 }
 
+CookedShapeRef scale_cooked_shape(const CookedShapeRef& shape, const glm::vec3& scale, std::string& error) {
+    if (!shape || shape->shape == nullptr) {
+        error = "the cooked shape is missing";
+        return nullptr;
+    }
+    if (glm::all(glm::lessThan(glm::abs(scale - glm::vec3(1.0f)), glm::vec3(1e-6f)))) return shape;
+    ShapeDesc d;
+    d.type = ShapeType::Cooked;
+    d.cooked = shape;
+    d.scale = scale;
+    JPH::RefConst<JPH::Shape> s = jolt::build_shape(d, error);
+    if (s == nullptr) return nullptr;
+    auto out = std::make_shared<CookedShape>();
+    out->shape = s;
+    out->triangles = shape->triangles;
+    return out;
+}
+
 CookedShapeRef cook_heightfield(std::span<const float> heights, std::uint32_t samples, float spacing, float max_error,
                                 std::string& error) {
     jolt::ensure_initialized();

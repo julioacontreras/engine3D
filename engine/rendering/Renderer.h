@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -105,6 +106,10 @@ struct RendererDesc {
     std::uint32_t offscreen_width = 2560;
     std::uint32_t offscreen_height = 1440;
     float offscreen_scale = 2.0f;
+    // Editor (engine/editor): extra fonts for its UI (DebugOverlay::init), and keyboard and
+    // text input for ImGui text fields.
+    std::vector<UiFont> ui_fonts;
+    bool ui_keyboard = false;
     // Compiled shaders; empty = "shaders" next to the executable (tests pass the build's folder).
     std::filesystem::path shader_dir;
     // Rendering backend; Default = ENGINE_BACKEND or the platform's (rhi::resolve_backend). A
@@ -182,6 +187,27 @@ public:
     // wall-clock time, shown in the overlay.
     void render(const RenderWorld& world, const Input& input, float dt_seconds, float cpu_frame_ms);
 
+    // ---- Editor hooks (engine/editor; the runtime without --editor never sets them) ----------
+    // Called once per frame while the ImGui frame is open (the UI is built here). It may call
+    // set_game_viewport() for this same frame. No ImGui type appears in this header.
+    void set_ui_callback(std::function<void()> callback) { ui_callback_ = std::move(callback); }
+    // The game is drawn into this rectangle of the window (points) instead of the whole
+    // window: the render targets take its size, the tone mapper draws into it, the camera
+    // aspect follows it, and the game HUD is placed inside it. w <= 0 = the whole window.
+    // Everything outside the rectangle is cleared to the background colour (set_background,
+    // sRGB), and the UI draws over it. A change of size recreates the render targets.
+    void set_game_viewport(float x, float y, float w, float h) { game_viewport_ = {x, y, w, h}; }
+    // Editor: the game is not shown (another tab): the output pass draws no game image and no HUD.
+    void set_game_hidden(bool hidden) { game_hidden_ = hidden; }
+    void set_background(float r, float g, float b) { background_ = {r, g, b}; }
+    // The input the game's orbit camera and F-keys read; render()'s `input` (raw: the UI)
+    // otherwise. The editor passes a copy that is empty while the game panel has no focus.
+    void set_game_input(const Input* input) { game_input_ = input; }
+    RenderSettings& settings() { return settings_; }
+    const OverlayInfo& overlay_info() const { return overlay_info_; }
+    const FrameHistory& frame_history() const { return history_; }
+    void set_debug_overlay_visible(bool on) { show_debug_overlay_ = on; }
+
     // Saves the next rendered frame (including the debug overlay) as a PNG. The file is
     // written before render() returns.
     void request_screenshot(const std::filesystem::path& path);
@@ -195,6 +221,9 @@ public:
     // Instances in the last frame's ray tracing scene (static geometry: RenderMeshInstance::
     // static_geometry, whole models, unskinned); 0 without ray tracing. Tests.
     std::size_t traced_instance_count() const { return probe_instances_.size(); }
+    // Buffers and lists grown in the frame loop since init (each logged "allocates in the frame
+    // loop"); sizing at a scene upload does not count. Tests.
+    std::uint32_t frame_loop_growths() const { return frame_loop_growths_; }
 
     // ---- Lightmap bake (Phase 10b; README "Baked lightmaps", runtime/LightBake.h) -------------
     // Path traces `texels` (world positions and normals of lightmap texels) against the committed
@@ -631,6 +660,24 @@ private:
     bool orbit_framed_ = false;          // the orbit camera was placed for this scene
     RenderCamera last_scene_camera_;
     bool show_debug_overlay_ = true;     // F1
+    std::function<void()> ui_callback_;  // editor
+    struct ViewportPoints {
+        float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+    };
+    bool game_hidden_ = false;           // editor: the game's tab is not shown
+    ViewportPoints game_viewport_;       // editor: points; w <= 0 = the whole window
+    struct Rgb {
+        float r = 0.0f, g = 0.0f, b = 0.0f;
+    };
+    Rgb background_{0.93f, 0.93f, 0.94f};
+    const Input* game_input_ = nullptr;
+    // The viewport in output pixels, from game_viewport_ (the swapchain when inactive).
+    struct PixelRect {
+        std::uint32_t x = 0, y = 0, w = 0, h = 0;
+        bool active = false;
+    };
+    PixelRect viewport_pixels() const;
+    PixelRect applied_viewport_;         // what the render targets and the output pass use
 
     // Per-frame lists (capacity kept; growth is logged).
     std::vector<FrameInstance> instances_;
@@ -734,6 +781,7 @@ private:
     std::vector<rhi::AccelerationStructureHandle> rt_retired_blas_;
     SceneUpload upload_;
     double last_cpu_record_ms_ = 0.0;
+    std::uint32_t frame_loop_growths_ = 0;  // frame_loop_growths()
     std::uint32_t next_owner_ = 1;
     double smoothed_interval_ms_ = 16.7;  // frame interval and GPU frame time (EMA, ~10 frames)
     double smoothed_gpu_ms_ = 16.7;       // pessimistic until measured

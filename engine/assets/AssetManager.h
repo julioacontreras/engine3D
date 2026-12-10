@@ -112,6 +112,9 @@ struct AssetSlot {
     bool generated = false;
     ModelHandle texture_model;
     double last_load_ms = 0.0;
+    // The version the renderer holds on the GPU (0 = none), reported by the session after each
+    // upload (AssetManager::mark_uploaded; GameSession::render_assets_uploaded).
+    std::uint64_t uploaded_version = 0;
 
     bool loading() const { return task != nullptr; }
     // Usable by a scene: loaded (or failed for good), not waiting for its first load.
@@ -219,6 +222,13 @@ public:
     // upload). Data of assets still waiting for their upload (a pending scene) stays.
     // The memory is freed on a worker when a job system is set (see retire()).
     void release_cpu_data(std::uint32_t slot_index);
+    // GPU residency, as the session reports it: the renderer finished uploading `version` of
+    // the slot (GameSession::render_assets_uploaded, for every model of the request).
+    // model_uploaded(h): the model's current version is on the GPU, so an entity can be pointed
+    // at it mid-scene without a frame where it draws nothing (destruction's run-time fracture
+    // waits for this). Main thread, no allocation.
+    void mark_uploaded(std::uint32_t slot_index, std::uint64_t version);
+    bool model_uploaded(ModelHandle h) const;
 
     // Slots by handle index (models and environments share the table).
     std::span<const AssetSlot> slots() const { return slots_; }

@@ -23,13 +23,14 @@ constexpr std::uint32_t kCullFrustum = 1, kCullOcclusion = 2, kCullShadows = 4;
 constexpr float kShadowLodTexelFraction = 0.5f;
 
 // Grows a per-frame ring so `bytes` fit (x2 steps, logged: allocates in the frame loop).
-void grow_ring(rhi::Device& device, UniformRing& ring, std::size_t bytes, const char* what) {
-    if (bytes <= ring.capacity_per_frame()) return;
+bool grow_ring(rhi::Device& device, UniformRing& ring, std::size_t bytes, const char* what) {
+    if (bytes <= ring.capacity_per_frame()) return false;
     std::size_t size = std::max<std::size_t>(ring.capacity_per_frame(), 4096);
     while (size < bytes) size *= 2;
     ENGINE_LOG_WARN("Renderer: {} ring grows to {} KB per frame in flight (allocates in the frame loop)", what,
                     size / 1024);
     if (!ring.resize(device, size)) ENGINE_LOG_ERROR("Renderer: {} ring growth failed", what);
+    return true;
 }
 
 // Sizes a per-frame ring for `bytes` at scene upload time (not the frame loop): no warning.
@@ -154,7 +155,7 @@ void Renderer::rebuild_batches(bool keep_shadow_cache) {
         s.active.reserve(next);
     }
     // Sized at the upload (reserve_scene_capacity); growing here means it was not (logged).
-    grow_ring(*device_, args_ring_, std::size_t{kDrawSets} * std::max(next, 1u) * kArgsBytes + 256, "draw argument");
+    frame_loop_growths_ += grow_ring(*device_, args_ring_, std::size_t{kDrawSets} * std::max(next, 1u) * kArgsBytes + 256, "draw argument");
     args_ring_.begin_frame(device_->frame_index());
     ENGINE_LOG_INFO("Renderer: {} batches (model x draw item x LOD) for {} models", next, models_.size());
 }
@@ -162,17 +163,18 @@ void Renderer::rebuild_batches(bool keep_shadow_cache) {
 // Object count of this frame's instances (before LOD selection), for capacity checks.
 void Renderer::ensure_draw_capacity(std::size_t objects) {
     const std::size_t n = std::max<std::size_t>(objects, 1);
-    grow_ring(*device_, instance_ring_, std::max<std::size_t>(instances_.size(), 1) * sizeof(gpu::InstanceData) + 256,
+    frame_loop_growths_ += grow_ring(*device_, instance_ring_, std::max<std::size_t>(instances_.size(), 1) * sizeof(gpu::InstanceData) + 256,
               "instance");
-    grow_ring(*device_, object_ring_, n * sizeof(gpu::CullObject) + 256, "cull object");
+    frame_loop_growths_ += grow_ring(*device_, object_ring_, n * sizeof(gpu::CullObject) + 256, "cull object");
     // Entry slots: each object reserves one slot in every batch (level) it may be drawn with:
     // the camera's level and its cascades' levels, at most kMaxDrawLods distinct ones.
-    grow_ring(*device_, entry_ring_, std::size_t{kDrawSets} * n * kMaxDrawLods * sizeof(std::uint32_t) + 256,
+    frame_loop_growths_ += grow_ring(*device_, entry_ring_, std::size_t{kDrawSets} * n * kMaxDrawLods * sizeof(std::uint32_t) + 256,
               "draw entry");
     if (n > visibility_capacity_ || !visibility_buffer_.valid()) {
         std::size_t capacity = std::max<std::size_t>(visibility_capacity_, 4096);
         while (capacity < n) capacity *= 2;
         if (visibility_buffer_.valid()) {
+            ++frame_loop_growths_;
             ENGINE_LOG_WARN("Renderer: occlusion visibility buffer grows to {} objects (allocates in the frame loop)",
                             capacity);
             device_->destroy(visibility_buffer_);
@@ -698,6 +700,7 @@ void Renderer::ensure_skinning_capacity() {
     if (skinned_vertices_used_ > skinned_vertex_capacity_) {
         std::size_t capacity = std::max<std::size_t>(skinned_vertex_capacity_, 4096);
         while (capacity < skinned_vertices_used_) capacity *= 2;
+        ++frame_loop_growths_;
         ENGINE_LOG_WARN("Renderer: skinned vertex buffers grow to {} vertices per frame (allocates in the frame loop)",
                         capacity);
         if (!resize_skinned_vertices(static_cast<std::uint32_t>(capacity))) {
@@ -707,6 +710,7 @@ void Renderer::ensure_skinning_capacity() {
     }
     const std::size_t matrices = skin_frame_->matrices.size();
     if (2 * matrices * sizeof(glm::mat4) + 256 > skin_palette_ring_.capacity_per_frame()) {
+        ++frame_loop_growths_;
         ENGINE_LOG_WARN("Renderer: skinning palette ring grows for {} matrices (allocates in the frame loop)", matrices);
         reserve_skinning(0, matrices);
     }

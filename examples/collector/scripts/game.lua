@@ -17,6 +17,7 @@ function on_message(self, name, payload)
       self.won = true
       self.final_time = time.elapsed()
       log.info("all collected, final time", self.final_time)
+      if audio.available() then audio.play("assets/sounds/win.wav", { volume = 0.9 }) end
       -- The win scene shows the result: scene.load hands it a copy of this table (scene.data()).
       local result = { final_time = self.final_time, bottles = self.total }
       timer.after(self.win_message_seconds, function() scene.load("scenes/win.json", result) end)
@@ -24,7 +25,10 @@ function on_message(self, name, payload)
   end
 end
 
-local function clock(t) return string.format("%d:%04.1f", math.floor(t / 60), t % 60) end
+local function clock(t)
+  local tenths = math.floor(t * 10 + 0.5)  -- round first, so 59.97 s reads 1:00.0, not 0:60.0
+  return string.format("%d:%04.1f", math.floor(tenths / 600), (tenths % 600) / 10)
+end
 
 function on_update(self, dt)
   if self.won then

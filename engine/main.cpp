@@ -1,11 +1,13 @@
 #include <cstdio>
+#include <memory>
 
 #include "core/Application.h"
 #include "core/CommandLine.h"
 #include "core/Log.h"
+#include "editor/Editor.h"
 
 // The engine runtime: `engine [game-folder] [--frames N] [--screenshot PATH] [--headless [--size WxH]]
-// [--background | --foreground] [--fixed-dt DT] [--log-level LEVEL] [--no-frame-limit]`.
+// [--background | --foreground] [--editor] [--fixed-dt DT] [--log-level LEVEL] [--no-frame-limit] [--mute]`.
 // Exit codes: 0 success, 1 startup failure, 2 bad command line.
 int main(int argc, char** argv) {
     engine::log::init();
@@ -41,6 +43,15 @@ int main(int argc, char** argv) {
     config.bake_lighting = cl.options.bake_lighting;
     config.bake_quality = cl.options.quality;
     config.backend = cl.options.backend;
+    config.audio_device = cl.options.audio_device();
+
+    // --editor: the chat + game window (engine/editor). The Application only sees the hooks.
+    std::unique_ptr<engine::EditorHooks> editor;
+    if (cl.options.editor) {
+        editor = engine::editor::create_editor();
+        config.editor = editor.get();
+        config.editor_font_dir = engine::editor::find_font_dir().string();
+    }
 
     int exit_code = 1;
     {

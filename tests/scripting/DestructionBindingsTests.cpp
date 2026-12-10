@@ -33,7 +33,9 @@ struct FakeControl : fracture::DestructionControl {
         broken = true;
         return true;
     }
+    bool pending = false;
     bool is_fractured(entt::entity) const override { return broken; }
+    bool is_pending(entt::entity) const override { return pending; }
     std::uint32_t chunk_count(entt::entity) const override { return broken ? 12u : 0u; }
     bool restore(entt::entity) override {
         ++restore_calls;
@@ -174,4 +176,16 @@ TEST_CASE("destructible: a failing binding under pcall prints nothing from sol2"
     INFO(error);
     REQUIRE(ok);
     CHECK_THAT(captured, !ContainsSubstring("exception occurred"));
+}
+
+TEST_CASE("destructible.is_pending reports a pending impact fracture", "[scripting][destruction]") {
+    Fixture f(true);
+    std::string error;
+    INFO(error);
+    REQUIRE(f.host.run_string("assert(destructible.is_pending(scene.find('wall')) == false)", "=test", &error));
+    f.control.pending = true;
+    REQUIRE(f.host.run_string("assert(destructible.is_pending(scene.find('wall')) == true)", "=test", &error));
+    Fixture none(false);
+    REQUIRE_FALSE(none.host.run_string("destructible.is_pending(scene.find('wall'))", "=test", &error));
+    CHECK_THAT(error, ContainsSubstring("the scene has no destruction system"));
 }

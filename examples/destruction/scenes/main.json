@@ -1,7 +1,23 @@
 {
   "format_version": 1,
   "name": "Destruction courtyard",
+  "preload_sounds": [
+    "assets/sounds/impact.wav",
+    "assets/sounds/debris.wav"
+  ],
   "entities": [
+    {
+      "id": "ambience",
+      "name": "Wind",
+      "audio_source": {
+        "clip": "assets/sounds/wind_loop.wav",
+        "volume": 0.3,
+        "loop": true,
+        "autoplay": true,
+        "spatial": false,
+        "bus": "ambient"
+      }
+    },
     {
       "id": "sky",
       "environment": {
@@ -89,7 +105,8 @@
         "strength": 120,
         "debris_mass": 600,
         "debris_lifetime": 12,
-        "interior_material": "bricks"
+        "interior_material": "bricks",
+        "impact_fracture": true
       }
     },
     {
@@ -130,7 +147,8 @@
         "strength": 120,
         "debris_mass": 600,
         "debris_lifetime": 12,
-        "interior_material": "bricks"
+        "interior_material": "bricks",
+        "impact_fracture": true
       }
     },
     {
@@ -339,6 +357,9 @@
         "shape": "sphere",
         "radius": 0.2,
         "layer": "projectile"
+      },
+      "script": {
+        "path": "scripts/ball.lua"
       }
     },
     {
@@ -367,6 +388,9 @@
         "shape": "sphere",
         "radius": 0.2,
         "layer": "projectile"
+      },
+      "script": {
+        "path": "scripts/ball.lua"
       }
     },
     {
@@ -395,6 +419,9 @@
         "shape": "sphere",
         "radius": 0.2,
         "layer": "projectile"
+      },
+      "script": {
+        "path": "scripts/ball.lua"
       }
     },
     {
@@ -423,6 +450,9 @@
         "shape": "sphere",
         "radius": 0.2,
         "layer": "projectile"
+      },
+      "script": {
+        "path": "scripts/ball.lua"
       }
     },
     {
@@ -451,6 +481,9 @@
         "shape": "sphere",
         "radius": 0.2,
         "layer": "projectile"
+      },
+      "script": {
+        "path": "scripts/ball.lua"
       }
     },
     {
@@ -479,6 +512,9 @@
         "shape": "sphere",
         "radius": 0.2,
         "layer": "projectile"
+      },
+      "script": {
+        "path": "scripts/ball.lua"
       }
     },
     {

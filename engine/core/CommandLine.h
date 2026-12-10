@@ -14,8 +14,11 @@ namespace engine {
 //
 //   engine [game-folder] [--frames N] [--screenshot PATH.png] [--headless [--size WxH]]
 //          [--background | --foreground] [--fixed-dt DT] [--log-level LEVEL] [--no-frame-limit]
-//          [--scene PATH] [--bake-lighting [--quality low|medium|high]] [--backend metal|vulkan]
-//          [--help]
+//          [--scene PATH] [--editor] [--bake-lighting [--quality low|medium|high]] [--mute]
+//          [--backend metal|vulkan] [--help]
+//
+// Sound: interactive and --foreground runs open the audio device; --headless and quiet-window
+// runs (and --mute) do not: their sounds play silently (audio/AudioEngine.h, "No device").
 //
 // --bake-lighting (Phase 10b): bake the start scene's (or --scene's) lightmaps and light probes
 // headless, write them into the game folder and exit (engine/rendering/README.md "Baked lightmaps").
@@ -45,13 +48,17 @@ struct CommandLineOptions {
     std::uint32_t height = 0;
     double fixed_dt = 0.0;              // --fixed-dt in seconds; 0 = not given
     std::string scene;                  // --scene: start with this scene instead of game.json's
+    bool editor = false;                // --editor: the chat + game window (engine/editor)
     bool bake_lighting = false;         // --bake-lighting: bake and exit (implies --headless)
     std::string quality = "medium";     // --quality for the bake: low, medium, high
     std::string backend;                // --backend: "metal" or "vulkan"; empty = ENGINE_BACKEND or the platform's
+    bool mute = false;                  // --mute: no audio device
     bool show_help = false;
 
     // The resolved run mode (after the defaults above are applied).
     bool quiet_window() const { return !headless && !foreground && (background || max_frames > 0); }
+    // Whether the run opens the audio device.
+    bool audio_device() const { return !mute && !headless && !bake_lighting && !quiet_window(); }
     std::uint32_t headless_width() const { return width != 0 ? width : kDefaultHeadlessWidth; }
     std::uint32_t headless_height() const { return height != 0 ? height : kDefaultHeadlessHeight; }
     // Seconds of game time per frame; 0 = measured wall-clock time (the default with a window).

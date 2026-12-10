@@ -4,9 +4,11 @@ An open-source 3D game engine in C++20. Metal is the first rendering backend (ma
 for Windows and Linux. Games are folders of JSON scenes and Lua scripts that the engine opens:
 `engine my-game/`. The full specification is in [docs/plan.md](docs/plan.md).
 
-Status: Phases 1 to 10 are done (core, Metal renderer, ECS and scenes, Lua scripting, physics,
-effects, animation, terrain, ocean, vegetation, fluid, light probes and baked lightmaps);
-Phase 11 (destruction) is in progress. The per-phase status is in [docs/plan.md](docs/plan.md).
+Status: Phases 1 to 12 are done (core, Metal renderer, ECS and scenes, Lua scripting, physics,
+effects, animation, terrain, ocean, vegetation, fluid, light probes, baked lightmaps,
+destruction, audio and the editor: `engine my-game --editor` opens a chat with Claude Code next
+to the live game, see [docs/editor.md](docs/editor.md)). In progress: the Vulkan backend. The
+per-phase status is in [docs/plan.md](docs/plan.md).
 
 ## Build on macOS
 

@@ -57,6 +57,8 @@
 #include "animation/SceneAnimation.h"
 #include "animation/SkinningFrame.h"
 #include "assets/AssetManager.h"
+#include "audio/AudioEngine.h"
+#include "audio/SceneAudio.h"
 #include "ecs/PropertyValue.h"
 #include "physics/CollisionMeshCache.h"
 #include "physics/DebugLines.h"
@@ -92,6 +94,10 @@ struct GameSessionDesc {
     // The swap of a loaded scene waits for render_assets_uploaded() (asynchronous GPU
     // upload). False: it happens in apply_pending() (tests, tools without a renderer).
     bool swap_after_upload = false;
+    // Audio (plan 3.9): bus volumes and voice count (game.json "audio"); whether to open the
+    // output device (false: sounds run silently, as in headless runs and tests).
+    audio::AudioSettings audio;
+    bool audio_device = false;
 };
 
 class GameSession {
@@ -131,8 +137,12 @@ public:
     // under an older serial is stale and must not be reported.
     std::uint64_t render_assets_serial() const { return serial_; }
     // The renderer has uploaded render_assets(): swaps in the pending scene that waited
-    // for it (swap_after_upload), then drops the CPU copies of the uploaded data.
-    void render_assets_uploaded();
+    // for it (swap_after_upload), records which models are now on the GPU
+    // (AssetManager::mark_uploaded) and drops the CPU copies of the uploaded data.
+    // `resident(id, version)`: whether the renderer holds that model (Renderer::has_model; a
+    // failed upload is not resident). Empty (tests, tools without a renderer): every model of
+    // the request counts as uploaded.
+    void render_assets_uploaded(const std::function<bool(std::uint32_t, std::uint64_t)>& resident = {});
 
     // Loads `path` (relative to the game folder) and waits for its assets (tests and
     // tools; blocks). Returns false (and keeps the current scene) if it cannot be parsed.
@@ -157,6 +167,10 @@ public:
     const PropertyValue& scene_data() const { return scene_data_; }
     ScenePhysics* physics() { return physics_.get(); }  // null before the first scene starts
     SceneAnimation& animation() { return animation_; }
+    // Audio (plan 3.9): the engine (device, clip cache, voices; lives as long as the session) and
+    // the running scene's sources and listener (audio/SceneAudio.h).
+    audio::AudioEngine& audio() { return audio_; }
+    audio::SceneAudio& scene_audio() { return scene_audio_; }
     // The running scene's terrain (heights, physics shape); null when it has none.
     const SceneTerrain::Build* terrain() const { return terrain_.active(); }
     // The running scene's ocean waves on the CPU (buoyancy, Lua); null when it has no ocean.
@@ -210,6 +224,7 @@ private:
         std::unique_ptr<Scene> scene;
         EnvironmentHandle environment;
         std::vector<EffectHandle> preload_effects;  // Scene::preload_effects, resolved
+        std::vector<audio::ClipHandle> preload_sounds;  // Scene::preload_sounds, resolved
         PropertyValue data;
         std::int64_t start_ns = 0;
         std::size_t error_count = 0;
@@ -221,6 +236,7 @@ private:
     void activate_pending();
     void drop_pending();
     std::vector<ModelHandle> pending_models() const;
+    bool pending_sounds_settled() const;
     std::vector<AnimationGraphHandle> pending_graphs() const;
     void dispatch_animation_events();
     // Acquires the asset handles of every MeshRenderer of `scene` (errors are logged).
@@ -256,7 +272,9 @@ private:
     void dispatch_physics_events();
     void update_physics_debug_lines();
     void handle_file_changes();
-    bool current_assets_changed();
+    // An asset of the current scene has a new version (hot reload, or a run-time model that
+    // finished). `models_only`: every change is a generated model (destruction's run-time pieces).
+    bool current_assets_changed(bool& models_only);
     std::vector<std::pair<std::uint32_t, std::uint64_t>> asset_versions(const Scene& scene,
                                                                         EnvironmentHandle environment,
                                                                         const std::vector<EffectHandle>& preload) const;
@@ -298,6 +316,8 @@ private:
     };
     mutable std::vector<EffectVariant> effect_variants_;
     AssetManager assets_;
+    audio::AudioEngine audio_;        // shared across scenes (clip cache)
+    audio::SceneAudio scene_audio_;   // the running scene's sources
     ScriptHost scripts_;
     ScriptTime time_;
     std::string requested_scene_;
@@ -308,6 +328,8 @@ private:
     // Versions of the current scene's assets last handed to the renderer (asset hot reload).
     std::vector<std::pair<std::uint32_t, std::uint64_t>> requested_versions_;
     std::uint64_t serial_ = 0;
+    // The last request only changed the current scene's model list (SceneRenderAssets::models_only).
+    bool models_only_request_ = false;
 
     FileWatcher watcher_;
     FileWatcher asset_watcher_;

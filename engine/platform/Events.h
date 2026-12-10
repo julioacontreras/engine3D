@@ -70,6 +70,12 @@ struct MouseWheelEvent {
     float dy = 0.0f;
 };
 
+// Typed text (UTF-8), delivered only while Window::set_text_input(true) is on (the editor's
+// chat). One event carries a few characters (an IME commit can carry a whole word).
+struct TextInputEvent {
+    char text[32] = {};  // NUL-terminated, truncated at a character boundary
+};
+
 struct GamepadConnectedEvent {
     std::uint32_t slot = 0;
 };

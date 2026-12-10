@@ -11,12 +11,17 @@
 //   destructible.fracture(e, point[, impulse]) -> bool
 //       Breaks `e` now. `point` (vec3, world) is where the force applies; `impulse` (vec3, world,
 //       N*s; default vec3(0, 0, 0)) is the push the pieces receive, spread by distance from the
-//       point. Returns false when `e` is not destructible or is already fractured.
+//       point. Returns false when `e` is not destructible, is already fractured or has an impact
+//       fracture pending. With `impact_fracture` (scene file) true means accepted: `e` breaks
+//       around the point a few frames later (see is_pending).
 //   destructible.is_fractured(e) -> bool
+//   destructible.is_pending(e) -> bool         an impact fracture of `e` waits for its pieces (e is
+//                                              still whole; restore cancels it)
 //   destructible.chunk_count(e) -> integer     pieces alive from e's fracture (0 before it, or once
 //                                              they all expired)
 //   destructible.restore(e) -> bool            removes every piece of `e` and restores its intact
-//                                              model (a level reset); false if e is not destructible
+//                                              model (a level reset), or cancels a pending impact
+//                                              fracture; false if e is not destructible or is whole
 // Entity method:
 //   e:fracture([point[, impulse]]) -> bool     like destructible.fracture; point defaults to the
 //                                              entity's world position, impulse to vec3(0, 0, 0)
@@ -64,6 +69,10 @@ void bind_destruction(ScriptHost::Impl& host) {
     t["is_fractured"] = [h](const LuaEntity& e) {
         e.require_alive("is_fractured");
         return control(h, "destructible.is_fractured(e)").is_fractured(e.e);
+    };
+    t["is_pending"] = [h](const LuaEntity& e) {
+        e.require_alive("is_pending");
+        return control(h, "destructible.is_pending(e)").is_pending(e.e);
     };
     t["chunk_count"] = [h](const LuaEntity& e) -> std::uint32_t {
         e.require_alive("chunk_count");

@@ -65,6 +65,13 @@ public:
     // active. Does not allocate (debris pools, Phase 11).
     void set_body_in_world(BodyId id, bool in_world);
     bool body_in_world(BodyId id) const;
+    // Replaces a body's shape (destruction pieces: a new scale, or the hulls of a run-time
+    // fracture; scale_cooked_shape bakes the scale in). Dynamic bodies get `mass` (kg; > 0) with
+    // the inertia of the new shape, as at creation. Does not allocate while the body is out of
+    // the world (in the world Jolt also records the body to refresh its contacts, which may grow
+    // an internal list once). False for an invalid body, a missing shape, or a triangle mesh on
+    // a dynamic body.
+    bool set_body_shape(BodyId id, const CookedShapeRef& shape, float mass);
     bool valid(BodyId id) const;
 
     RigidBodyType body_type(BodyId id) const;

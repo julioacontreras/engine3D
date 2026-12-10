@@ -916,6 +916,25 @@ void PhysicsWorld::set_body_in_world(BodyId id, bool in_world) {
     if (is_static) ++impl_->static_generation;
 }
 
+bool PhysicsWorld::set_body_shape(BodyId id, const CookedShapeRef& shape, float mass) {
+    if (!valid(id) || !shape || shape->shape == nullptr) return false;
+    const JPH::BodyID bid(id.value);
+    const bool dynamic = impl_->bodies().GetMotionType(bid) == JPH::EMotionType::Dynamic;
+    if (dynamic && (shape->triangles > 0 || !(mass > 0.0f))) return false;
+    impl_->bodies().SetShape(bid, shape->shape, false, JPH::EActivation::DontActivate);
+    if (dynamic) {
+        JPH::BodyLockWrite lock(impl_->system.GetBodyLockInterface(), bid);
+        if (!lock.Succeeded()) return false;
+        JPH::MotionProperties* mp = lock.GetBody().GetMotionProperties();
+        // As BodyCreationSettings with EOverrideMassProperties::CalculateInertia (create_body).
+        JPH::MassProperties props = shape->shape->GetMassProperties();
+        props.ScaleToMass(mass);
+        props.mInertia(3, 3) = 1.0f;
+        mp->SetMassProperties(mp->GetAllowedDOFs(), props);
+    }
+    return true;
+}
+
 bool PhysicsWorld::body_in_world(BodyId id) const {
     return valid(id) && impl_->bodies().IsAdded(JPH::BodyID(id.value));
 }

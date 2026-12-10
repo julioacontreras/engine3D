@@ -44,7 +44,7 @@ bool same_key(const SceneDestruction::Template& t, const AssetSlot& slot, const 
               const fracture::DestructibleDesc& d) {
     return t.model == slot.path && t.model_version == slot.version && t.mesh_index == m.mesh_index &&
            t.mesh_name == m.mesh_name && t.chunks == d.chunks && t.seed == d.seed &&
-           t.interior_material == d.interior_material;
+           t.interior_material == d.interior_material && t.keep_source == d.impact_fracture;
 }
 
 }  // namespace
@@ -63,8 +63,16 @@ void SceneDestruction::build(Template& t) {
         t.build_ms = ns_to_ms(Clock::now_ns() - start);
         t.done.store(true, std::memory_order_release);
     };
+    // A run-time Template is reused: its previous output goes (freed here, on the worker).
+    t.pieces.clear();
+    t.triangles = 0;
+    t.warning.clear();
+    t.generated = ModelData{};
+    // A run-time fracture cuts the mesh the load-time build kept (Template::source_mesh).
+    const bool runtime = t.has_impact && t.source_mesh && t.materials;
+    std::shared_ptr<const fracture::SourceMesh> source_mesh = runtime ? t.source_mesh : nullptr;
     std::shared_ptr<const ModelData> model = t.source;
-    if (!model) {
+    if (!source_mesh && !model) {
         // The decoded data was released after an upload: read the geometry again (the pieces
         // share the source's GPU textures).
         auto loaded = std::make_shared<ModelData>();
@@ -76,50 +84,70 @@ void SceneDestruction::build(Template& t) {
         if (!load_gltf_model(t.file, options, *loaded, error)) return finish("reading the model failed: " + error);
         model = std::move(loaded);
     }
-    const std::int32_t mesh = resolve_mesh(*model, t.mesh_index, t.mesh_name);
-    if (mesh == -2) {
-        return finish(t.mesh_name.empty() ? std::format("the model has no mesh {}", t.mesh_index)
-                                          : std::format("the model has no mesh named \"{}\"", t.mesh_name));
-    }
-    // One mesh sits at the entity's origin (as the renderer draws it): undo its node transform.
-    const glm::mat4 to_local =
-        mesh >= 0 ? glm::inverse(model->meshes[static_cast<std::size_t>(mesh)].node_world) : glm::mat4(1.0f);
-    const glm::mat3 normal_matrix = glm::transpose(glm::inverse(glm::mat3(to_local)));
-    fracture::SourceMesh src;
-    std::vector<std::uint32_t> remap(model->vertices.size(), ~0u);
-    for (const ModelPrimitive& p : model->primitives) {
-        if (mesh >= 0 && p.mesh != static_cast<std::uint32_t>(mesh)) continue;
-        if (mesh >= 0 && p.node != model->meshes[static_cast<std::size_t>(mesh)].first_node) continue;
-        remap.assign(remap.size(), ~0u);  // primitives keep their own vertices (their own material)
-        for (std::uint32_t i = p.first_index; i + 2 < p.first_index + p.index_count && i + 2 < model->indices.size();
-             i += 3) {
-            for (std::uint32_t k = 0; k < 3; ++k) {
-                const std::uint32_t v = model->indices[i + k];
-                if (v >= model->vertices.size()) return finish("the model has an index out of range");
-                if (remap[v] == ~0u) {
-                    const MeshVertex& mv = model->vertices[v];
-                    fracture::Vertex fv;
-                    fv.position = glm::vec3(to_local * glm::vec4(mv.position, 1.0f));
-                    fv.normal = glm::normalize(normal_matrix * mv.normal);
-                    const glm::vec3 tangent = glm::mat3(to_local) * glm::vec3(mv.tangent);
-                    // (0, 0, 0, 0) stays: "generate it" (assets/GeneratedModel.h).
-                    fv.tangent = glm::length(tangent) > 1e-12f ? glm::vec4(glm::normalize(tangent), mv.tangent.w)
-                                                               : glm::vec4(0.0f);
-                    fv.uv = mv.uv;
-                    remap[v] = static_cast<std::uint32_t>(src.vertices.size());
-                    src.vertices.push_back(fv);
-                }
-                src.indices.push_back(remap[v]);
-            }
-            src.materials.push_back(p.material);
+    if (!source_mesh) {
+        const std::int32_t mesh = resolve_mesh(*model, t.mesh_index, t.mesh_name);
+        if (mesh == -2) {
+            return finish(t.mesh_name.empty() ? std::format("the model has no mesh {}", t.mesh_index)
+                                              : std::format("the model has no mesh named \"{}\"", t.mesh_name));
         }
+        // One mesh sits at the entity's origin (as the renderer draws it): undo its node transform.
+        const glm::mat4 to_local =
+            mesh >= 0 ? glm::inverse(model->meshes[static_cast<std::size_t>(mesh)].node_world) : glm::mat4(1.0f);
+        const glm::mat3 normal_matrix = glm::transpose(glm::inverse(glm::mat3(to_local)));
+        auto extracted = std::make_shared<fracture::SourceMesh>();
+        fracture::SourceMesh& src = *extracted;
+        std::vector<std::uint32_t> remap(model->vertices.size(), ~0u);
+        for (const ModelPrimitive& p : model->primitives) {
+            if (mesh >= 0 && p.mesh != static_cast<std::uint32_t>(mesh)) continue;
+            if (mesh >= 0 && p.node != model->meshes[static_cast<std::size_t>(mesh)].first_node) continue;
+            remap.assign(remap.size(), ~0u);  // primitives keep their own vertices (their own material)
+            for (std::uint32_t i = p.first_index;
+                 i + 2 < p.first_index + p.index_count && i + 2 < model->indices.size(); i += 3) {
+                for (std::uint32_t k = 0; k < 3; ++k) {
+                    const std::uint32_t v = model->indices[i + k];
+                    if (v >= model->vertices.size()) return finish("the model has an index out of range");
+                    if (remap[v] == ~0u) {
+                        const MeshVertex& mv = model->vertices[v];
+                        fracture::Vertex fv;
+                        fv.position = glm::vec3(to_local * glm::vec4(mv.position, 1.0f));
+                        fv.normal = glm::normalize(normal_matrix * mv.normal);
+                        const glm::vec3 tangent = glm::mat3(to_local) * glm::vec3(mv.tangent);
+                        // (0, 0, 0, 0) stays: "generate it" (assets/GeneratedModel.h).
+                        fv.tangent = glm::length(tangent) > 1e-12f ? glm::vec4(glm::normalize(tangent), mv.tangent.w)
+                                                                   : glm::vec4(0.0f);
+                        fv.uv = mv.uv;
+                        remap[v] = static_cast<std::uint32_t>(src.vertices.size());
+                        src.vertices.push_back(fv);
+                    }
+                    src.indices.push_back(remap[v]);
+                }
+                src.materials.push_back(p.material);
+            }
+        }
+        source_mesh = std::move(extracted);
+        if (t.keep_source) t.source_mesh = source_mesh;
     }
+    const fracture::SourceMesh& src = *source_mesh;
     t.source_triangles = static_cast<std::uint32_t>(src.materials.size());
 
     fracture::VoronoiParams params;
     params.chunks = t.chunks;
     params.seed = t.seed;
-    params.interior_material = kInteriorMaterial;  // resolved by build_fracture_model
+    // Load time: resolved by build_fracture_model. Run time: the interior is the last material.
+    params.interior_material =
+        runtime ? static_cast<std::uint32_t>(t.materials->empty() ? 0 : t.materials->size() - 1) : kInteriorMaterial;
+    params.has_impact = t.has_impact;
+    params.impact_point = t.impact_point;
+    params.impact_radius = t.impact_radius;
+    params.impact_share = t.impact_share;
+    if (runtime && t.jobs != nullptr && t.jobs->running()) {
+        // Latency matters at run time (the hit waits for it): the cells on every worker. The
+        // result does not depend on how the cells are spread (Fracture.h).
+        JobSystem* js = t.jobs;
+        params.parallel_for = [js](std::uint32_t count, const std::function<void(std::uint32_t)>& body) {
+            js->parallel_for(count, [&body](std::uint32_t i) { body(i); }, JobPriority::High);
+        };
+    }
     fracture::Result result;
     std::string error;
     const std::int64_t fracture_start = Clock::now_ns();
@@ -128,10 +156,12 @@ void SceneDestruction::build(Template& t) {
 
     // One generated model, one mesh per piece centred on its pivot (the centroid: where the body
     // sits); the materials are the source's plus the interior (assets/GeneratedModel.h).
+    const bool scaled = glm::any(glm::greaterThan(glm::abs(t.hull_scale - glm::vec3(1.0f)), glm::vec3(1e-6f)));
     std::vector<GeneratedMesh> meshes(result.chunks.size());
     t.bounds_min = glm::vec3(std::numeric_limits<float>::max());
     t.bounds_max = glm::vec3(-std::numeric_limits<float>::max());
     t.volume = 0.0f;
+    t.pieces.reserve(result.chunks.size());
     for (std::size_t i = 0; i < result.chunks.size(); ++i) {
         fracture::Chunk& c = result.chunks[i];
         GeneratedMesh& gm = meshes[i];
@@ -165,19 +195,34 @@ void SceneDestruction::build(Template& t) {
             piece.shape = cook_convex_hull(box, error);
             if (!piece.shape) return finish(std::format("piece {}: convex hull: {}", i, error));
         }
+        // Run time: the hull at the owner's scale of the fracture, so the swap does not allocate.
+        if (scaled) {
+            piece.shape = scale_cooked_shape(piece.shape, t.hull_scale, error);
+            if (!piece.shape) return finish(std::format("piece {}: scaled hull: {}", i, error));
+        }
         t.volume += c.volume;
         t.pieces.push_back(std::move(piece));
+    }
+    if (runtime) {
+        // The load-time model's materials (same interior colour as the precomputed pieces).
+        if (!build_generated_model(std::move(meshes), *t.materials, t.source_handle, t.generated, error)) {
+            return finish(error);
+        }
+        return finish({});
     }
     std::string warning;
     if (!build_fracture_model(*model, t.source_handle, t.interior_material, std::move(meshes), t.generated, error,
                               &warning)) {
         return finish(error);
     }
+    if (t.keep_source) t.materials = std::make_shared<const std::vector<ModelMaterial>>(t.generated.materials);
     t.warning = std::move(warning);
     finish({});
 }
 
 bool SceneDestruction::prepare(Scene& pending, AssetManager& assets, JobSystem* jobs) {
+    assets_ = &assets;
+    jobs_ = jobs;
     if (prepared_.scene != &pending) {
         release(prepared_, assets, &active_);
         prepared_ = Pools{};
@@ -212,6 +257,7 @@ bool SceneDestruction::prepare(Scene& pending, AssetManager& assets, JobSystem* 
             found->chunks = d.desc.chunks;
             found->seed = d.desc.seed;
             found->interior_material = d.desc.interior_material;
+            found->keep_source = d.desc.impact_fracture;
             found->source = slot->model;
             found->source_handle = m.handle;
             found->file = slot->absolute;
@@ -236,6 +282,13 @@ bool SceneDestruction::prepare(Scene& pending, AssetManager& assets, JobSystem* 
 void SceneDestruction::wait() {
     for (const auto& t : building_) {
         while (!t->done.load(std::memory_order_acquire)) std::this_thread::yield();
+    }
+    // Run-time impact fractures in flight (pending or cancelled).
+    for (const Pools* pools : {&prepared_, &active_}) {
+        for (const Instance& inst : pools->instances) {
+            if (!inst.runtime) continue;
+            while (!inst.runtime->done.load(std::memory_order_acquire)) std::this_thread::yield();
+        }
     }
 }
 
@@ -321,7 +374,7 @@ void SceneDestruction::materialize(Pools& pools, AssetManager& assets) {
             reg.emplace<MeshRenderer>(p, std::move(pm));
             RigidBody prb;
             prb.type = RigidBodyType::Dynamic;
-            prb.mass = std::max(1e-3f, inst.mass * tmpl->pieces[i].volume / std::max(1e-12f, tmpl->volume));
+            prb.mass = load_mass(inst, i);
             reg.emplace<RigidBody>(p, prb);
             Piece piece;
             piece.entity = p;
@@ -348,12 +401,43 @@ void SceneDestruction::materialize(Pools& pools, AssetManager& assets) {
                 ENGINE_LOG_WARN("Destruction: effect \"{}\": {}; fractures play no effect", desc.effect, error);
             }
         }
+        // Non-destructible descendants disappear with it (counted now: fracture() does not allocate).
+        inst.first_hidden = static_cast<std::uint32_t>(pools.hidden.size());
+        collect_hidden(pools, e);
+        inst.hidden_count = static_cast<std::uint32_t>(pools.hidden.size()) - inst.first_hidden;
+        // Impact fracture: this instance's run-time Template, the job's slot (same piece count).
+        if (desc.impact_fracture) {
+            if (tmpl->source_mesh && tmpl->materials) {
+                auto rt = std::make_shared<Template>();
+                rt->model = tmpl->model;
+                rt->model_version = tmpl->model_version;
+                rt->mesh_index = tmpl->mesh_index;
+                rt->mesh_name = tmpl->mesh_name;
+                rt->chunks = tmpl->chunks;
+                rt->seed = tmpl->seed;
+                rt->interior_material = tmpl->interior_material;
+                rt->source_handle = tmpl->source_handle;
+                rt->source_mesh = tmpl->source_mesh;
+                rt->materials = tmpl->materials;
+                rt->pieces.reserve(tmpl->chunks);
+                rt->done.store(true, std::memory_order_release);  // no job yet
+                inst.runtime = std::move(rt);
+            } else {
+                ENGINE_LOG_WARN("Destruction: entity \"{}\": impact_fracture without the source mesh; it breaks into "
+                                "its load-time pieces",
+                                owner_id);
+            }
+        }
         most = std::max(most, inst.piece_count);
         pools.by_owner[e] = static_cast<std::uint32_t>(pools.instances.size());
         pools.instances.push_back(std::move(inst));
         place_pooled(pools, pools.instances.back(), world);
     }
     if (weights_.size() < most) weights_.resize(most);
+    // A run-time fracture's job joins building_ (wait()) without growing it in the frame loop.
+    std::size_t runtime = 0;
+    for (const Instance& inst : pools.instances) runtime += inst.runtime ? 1 : 0;
+    building_.reserve(building_.size() + runtime);
 }
 
 void SceneDestruction::release(Pools& pools, AssetManager& assets, const Pools* keep) {
@@ -366,6 +450,12 @@ void SceneDestruction::release(Pools& pools, AssetManager& assets, const Pools* 
             t->handle = {};
         }
     }
+    // Run-time impact models (the pieces' own references go with the scene's assets).
+    for (Instance& inst : pools.instances) {
+        if (inst.runtime_model.valid()) assets.release_model(inst.runtime_model);
+        inst.runtime_model = {};
+        inst.impact = Impact::None;
+    }
 }
 
 void SceneDestruction::activate(AssetManager& assets) {
@@ -373,6 +463,8 @@ void SceneDestruction::activate(AssetManager& assets) {
     active_ = std::move(prepared_);
     prepared_ = Pools{};
     physics_ = nullptr;
+    assets_ = &assets;
+    upload_request_ = false;
 }
 
 void SceneDestruction::clear_prepared(AssetManager& assets) {
@@ -387,6 +479,8 @@ void SceneDestruction::shutdown(AssetManager& assets) {
     prepared_ = Pools{};
     active_ = Pools{};
     physics_ = nullptr;
+    assets_ = nullptr;
+    jobs_ = nullptr;
 }
 
 void SceneDestruction::start(Scene& scene, ScenePhysics& physics) {
@@ -402,10 +496,19 @@ void SceneDestruction::start(Scene& scene, ScenePhysics& physics) {
         glm::quat q;
         decompose_transform(world_of(scene, inst.owner), p, q, scale);
         scale = glm::abs(scale);
+        inst.body_scale = scale;
         for (std::uint32_t i = 0; i < inst.piece_count; ++i) {
-            const Piece& piece = active_.pieces[inst.first_piece + i];
+            Piece& piece = active_.pieces[inst.first_piece + i];
             const float mass = reg.get<const RigidBody>(piece.entity).mass;
-            physics.add_pooled_body(piece.entity, inst.tmpl->pieces[i].shape, scale, mass, material, kDebrisLayer);
+            // The scale is baked into the hull (Piece::shape), so a later scale change or a
+            // run-time fracture swaps the shape without allocating in the frame loop.
+            std::string error;
+            piece.shape = scale_cooked_shape(inst.tmpl->pieces[i].shape, scale, error);
+            if (!piece.shape) {
+                ENGINE_LOG_ERROR("Destruction: entity \"{}\": piece {}: {}", scene.id_of(inst.owner), i, error);
+                continue;
+            }
+            physics.add_pooled_body(piece.entity, piece.shape, glm::vec3(1.0f), mass, material, kDebrisLayer);
         }
     }
 }
@@ -422,6 +525,11 @@ const SceneDestruction::Instance* SceneDestruction::find(entt::entity e) const {
     return it == active_.by_owner.end() ? nullptr : &active_.instances[it->second];
 }
 
+float SceneDestruction::load_mass(const Instance& inst, std::uint32_t i) const {
+    const Template& t = *inst.tmpl;
+    return std::max(1e-3f, inst.mass * t.pieces[i].volume / std::max(1e-12f, t.volume));
+}
+
 void SceneDestruction::place_pooled(Pools& pools, Instance& inst, const glm::mat4& world) {
     auto& reg = pools.scene->registry();
     glm::vec3 p, scale;
@@ -429,9 +537,10 @@ void SceneDestruction::place_pooled(Pools& pools, Instance& inst, const glm::mat
     decompose_transform(world, p, q, scale);
     for (std::uint32_t i = 0; i < inst.piece_count; ++i) {
         Piece& piece = pools.pieces[inst.first_piece + i];
-        piece.scale = scale;
+        // Live pieces keep the scale they broke with (Piece::scale, set by fracture_one).
         if (piece.state != PieceState::Pooled || !pools.scene->valid(piece.entity)) continue;
-        reg.get<Transform>(piece.entity).set_local(glm::vec3(world * glm::vec4(inst.tmpl->pieces[i].centroid, 1.0f)), q,
+        piece.scale = scale;
+        reg.get<Transform>(piece.entity).set_local(glm::vec3(world * glm::vec4(piece_data(inst, i).centroid, 1.0f)), q,
                                                     scale);
     }
     inst.rest_world = world;
@@ -443,26 +552,32 @@ bool SceneDestruction::fracture(entt::entity e, const glm::vec3& point, const gl
     const std::int64_t start = Clock::now_ns();
     const bool ok = fracture_one(e, point, impulse);
     if (ok) {
-        if (reg_has_children(e)) fracture_descendants(e, point, impulse);
+        // An impact fracture breaks the children when its pieces come (swap or fallback).
+        if (!impact_pending(e) && reg_has_children(e)) fracture_descendants(e, point, impulse);
         stats_.last_fracture_ms = ns_to_ms(Clock::now_ns() - start);
         stats_.max_fracture_ms = std::max(stats_.max_fracture_ms, stats_.last_fracture_ms);
     }
     return ok;
 }
 
-bool SceneDestruction::fracture_one(entt::entity e, const glm::vec3& point, const glm::vec3& impulse) {
+bool SceneDestruction::fracture_one(entt::entity e, const glm::vec3& point, const glm::vec3& impulse, bool play) {
     Instance* inst = find(e);
     Scene* scene = active_.scene;
     if (inst == nullptr || physics_ == nullptr || scene == nullptr || !scene->alive(e)) return false;
+    if (inst->impact != Impact::None) return false;  // an impact fracture is waiting for its pieces
     auto& reg = scene->registry();
     Destructible* d = reg.try_get<Destructible>(e);
     if (d == nullptr || d->fractured) return false;
+    // Opt-in run-time fracture around the point: the pieces come a few frames later (update()).
+    if (play && d->desc.impact_fracture && start_impact(*inst, point, impulse)) return true;
     PhysicsWorld& world = physics_->world();
 
     const glm::mat4 w = world_of(*scene, e);
     glm::vec3 origin, scale;
     glm::quat rotation;
     decompose_transform(w, origin, rotation, scale);
+    // The load-time hulls at the owner's scale now (run-time hulls were cut at it).
+    if (!inst->runtime_pieces) rescale_pooled(*inst, glm::abs(scale));
     // A moving entity's pieces keep its motion.
     glm::vec3 v0(0.0f), w0(0.0f);
     const PhysicsBody* owner_body = physics_->find(e);
@@ -477,23 +592,26 @@ bool SceneDestruction::fracture_one(entt::entity e, const glm::vec3& point, cons
     }
     inst->owner_had_body = owner_body != nullptr && owner_body->enabled && owner_body->body.valid();
     if (inst->owner_had_body) physics_->set_body_enabled(e, false);
+    hide_descendants(*inst);
 
     // The impulse goes mostly to the pieces near the point.
-    const Template& t = *inst->tmpl;
+    const Template& t = pieces_template(*inst);
+    const std::uint32_t count = live_count(*inst);
     const float radius = std::max(1e-3f, 0.35f * glm::length((t.bounds_max - t.bounds_min) * glm::abs(scale)));
     float sum = 0.0f;
-    for (std::uint32_t i = 0; i < inst->piece_count; ++i) {
-        const glm::vec3 c(w * glm::vec4(t.pieces[i].centroid, 1.0f));
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const glm::vec3 c(w * glm::vec4(piece_data(*inst, i).centroid, 1.0f));
         const float r = glm::length(c - point) / radius;
         weights_[i] = 1.0f / (1.0f + r * r);
         sum += weights_[i];
     }
     const float strength = glm::length(impulse);
     inst->alive = 0;
-    for (std::uint32_t i = 0; i < inst->piece_count; ++i) {
+    for (std::uint32_t i = 0; i < count; ++i) {
         Piece& p = active_.pieces[inst->first_piece + i];
         if (!scene->alive(p.entity)) continue;
-        const glm::vec3 c(w * glm::vec4(t.pieces[i].centroid, 1.0f));
+        const glm::vec3 c(w * glm::vec4(piece_data(*inst, i).centroid, 1.0f));
+        p.scale = scale;
         reg.get<Transform>(p.entity).set_local(c, rotation, p.scale);
         reg.get<MeshRenderer>(p.entity).visible = true;
         if (!physics_->set_body_enabled(p.entity, true)) continue;
@@ -513,14 +631,7 @@ bool SceneDestruction::fracture_one(entt::entity e, const glm::vec3& point, cons
         p.rest_time = p.live_time = p.shrink_time = 0.0f;
         ++inst->alive;
     }
-    if (inst->effect != entt::null && scene->alive(inst->effect)) {
-        reg.get<Transform>(inst->effect).set_position(point);
-        Particles& pc = reg.get<Particles>(inst->effect);
-        pc.playing = true;
-        ++pc.play_generation;
-        pc.age = 0.0f;
-        pc.idle_time = 0.0f;
-    }
+    if (play) play_effect(*inst, point);
     // A static model left the scene: reflection probes and the irradiance volume around it refresh.
     if (probes_ != nullptr && (owner_body == nullptr || owner_body->type == RigidBodyType::Static)) {
         glm::vec3 lo(std::numeric_limits<float>::max()), hi(-std::numeric_limits<float>::max());
@@ -542,6 +653,294 @@ bool SceneDestruction::fracture_one(entt::entity e, const glm::vec3& point, cons
     // it also leaves the ray-traced scene); generation() changes for any other cache.
     return true;
 }
+
+void SceneDestruction::play_effect(Instance& inst, const glm::vec3& point) {
+    Scene* scene = active_.scene;
+    if (inst.effect == entt::null || scene == nullptr || !scene->alive(inst.effect)) return;
+    auto& reg = scene->registry();
+    reg.get<Transform>(inst.effect).set_position(point);
+    Particles& pc = reg.get<Particles>(inst.effect);
+    pc.playing = true;
+    ++pc.play_generation;
+    pc.age = 0.0f;
+    pc.idle_time = 0.0f;
+}
+
+void SceneDestruction::collect_hidden(Pools& pools, entt::entity e) {
+    auto& reg = pools.scene->registry();
+    const Hierarchy* h = reg.try_get<Hierarchy>(e);
+    if (h == nullptr) return;
+    for (entt::entity c = h->first_child; c != entt::null; c = reg.get<Hierarchy>(c).next_sibling) {
+        if (reg.all_of<Destructible>(c)) continue;  // its own behaviour, subtree included
+        Hidden hidden;
+        hidden.entity = c;
+        pools.hidden.push_back(hidden);
+        collect_hidden(pools, c);
+    }
+}
+
+void SceneDestruction::hide_descendants(Instance& inst) {
+    Scene& scene = *active_.scene;
+    auto& reg = scene.registry();
+    for (std::uint32_t i = 0; i < inst.hidden_count; ++i) {
+        Hidden& h = active_.hidden[inst.first_hidden + i];
+        h.had_mesh = h.had_body = false;
+        if (!scene.alive(h.entity)) continue;
+        if (MeshRenderer* m = reg.try_get<MeshRenderer>(h.entity)) {
+            h.had_mesh = true;
+            h.mesh_visible = m->visible;
+            m->visible = false;
+        }
+        const PhysicsBody* pb = physics_ != nullptr ? physics_->find(h.entity) : nullptr;
+        if (pb != nullptr && pb->enabled && pb->body.valid()) {
+            h.had_body = true;
+            physics_->set_body_enabled(h.entity, false);
+        }
+    }
+}
+
+void SceneDestruction::show_descendants(Instance& inst) {
+    Scene& scene = *active_.scene;
+    auto& reg = scene.registry();
+    for (std::uint32_t i = 0; i < inst.hidden_count; ++i) {
+        Hidden& h = active_.hidden[inst.first_hidden + i];
+        if (!scene.alive(h.entity)) continue;
+        if (h.had_mesh) {
+            if (MeshRenderer* m = reg.try_get<MeshRenderer>(h.entity)) m->visible = h.mesh_visible;
+        }
+        if (h.had_body && physics_ != nullptr) physics_->set_body_enabled(h.entity, true);
+        h.had_mesh = h.had_body = false;
+    }
+}
+
+void SceneDestruction::rescale_pooled(Instance& inst, const glm::vec3& scale) {
+    if (physics_ == nullptr || glm::all(glm::lessThanEqual(glm::abs(scale - inst.body_scale), glm::vec3(1e-4f)))) return;
+    inst.body_scale = scale;
+    for (std::uint32_t i = 0; i < inst.piece_count; ++i) {
+        Piece& p = active_.pieces[inst.first_piece + i];
+        std::string error;
+        CookedShapeRef shape = scale_cooked_shape(inst.tmpl->pieces[i].shape, scale, error);
+        if (!shape) {
+            ENGINE_LOG_ERROR("Destruction: entity \"{}\": piece {}: {}", active_.scene->id_of(inst.owner), i, error);
+            continue;
+        }
+        if (physics_->set_body_shape(p.entity, shape, load_mass(inst, i))) p.shape = std::move(shape);
+    }
+}
+
+// ---- Impact fracture ----------------------------------------------------------------------------------
+
+bool SceneDestruction::start_impact(Instance& inst, const glm::vec3& point, const glm::vec3& impulse) {
+    // Needs the instance's job slot free (a cancelled job may still run) and workers: the cut
+    // never runs on the main thread.
+    if (!inst.runtime || !inst.runtime->done.load(std::memory_order_acquire) || jobs_ == nullptr || !jobs_->running() ||
+        assets_ == nullptr) {
+        return false;
+    }
+    const Scene& scene = *active_.scene;
+    const fracture::DestructibleDesc& desc = scene.registry().get<const Destructible>(inst.owner).desc;
+    const glm::mat4 w = world_of(scene, inst.owner);
+    glm::vec3 origin, scale;
+    glm::quat rotation;
+    decompose_transform(w, origin, rotation, scale);
+    scale = glm::abs(scale);
+    const float largest = std::max(1e-6f, std::max(scale.x, std::max(scale.y, scale.z)));
+    Template& t = *inst.runtime;
+    t.has_impact = true;
+    t.impact_point = glm::vec3(glm::inverse(w) * glm::vec4(point, 1.0f));
+    t.impact_radius = desc.impact_radius > 0.0f ? desc.impact_radius / largest : 0.0f;
+    t.impact_share = desc.impact_share;
+    t.hull_scale = scale;
+    t.jobs = jobs_;
+    t.ok = false;
+    t.done.store(false, std::memory_order_release);
+    std::erase_if(building_, [](const std::shared_ptr<Template>& b) { return b->done.load(std::memory_order_acquire); });
+    building_.push_back(inst.runtime);  // capacity reserved at materialize
+    jobs_->submit([rt = inst.runtime] { build(*rt); }, JobPriority::High);
+
+    inst.impact = Impact::Building;
+    inst.upload_requested = false;
+    inst.impact_steps = 0;
+    inst.impact_frames = 0;
+    inst.impact_start_ns = Clock::now_ns();
+    inst.impact_point = point;
+    inst.impact_impulse = impulse;
+    // The effect hides the wait for the pieces.
+    play_effect(inst, point);
+    return true;
+}
+
+bool SceneDestruction::impact_pending(entt::entity e) const {
+    const Instance* inst = find(e);
+    return inst != nullptr && inst->impact != Impact::None;
+}
+
+bool SceneDestruction::take_upload_request() {
+    // A registered run-time model that finished on the job system: upload it now (one frame
+    // earlier than waiting for update()).
+    if (assets_ != nullptr) {
+        for (Instance& inst : active_.instances) {
+            if (inst.impact != Impact::Registered || inst.upload_requested) continue;
+            const AssetSlot* s = assets_->model(inst.runtime_model);
+            if (s != nullptr && s->settled() && s->version > 0) {
+                inst.upload_requested = true;
+                upload_request_ = true;
+            }
+        }
+    }
+    const bool r = upload_request_;
+    upload_request_ = false;
+    return r;
+}
+
+void SceneDestruction::load_time_models(bool prepared, std::vector<ModelHandle>& out) const {
+    for (const auto& t : (prepared ? prepared_ : active_).templates) {
+        if (t->handle.valid()) out.push_back(t->handle);
+    }
+}
+
+void SceneDestruction::render_reserve(bool prepared, std::uint32_t& batches, std::uint32_t& objects) const {
+    const Pools& pools = prepared ? prepared_ : active_;
+    for (const Instance& inst : pools.instances) {
+        if (!inst.runtime || !inst.tmpl->materials) continue;
+        // One run-time model per instance at a time: every chunk x part (the source's materials and
+        // the interior) x level of detail, and every chunk drawn at once.
+        const auto parts = static_cast<std::uint32_t>(inst.tmpl->materials->size());
+        batches += inst.piece_count * std::max(1u, parts) * 4u;
+        objects += inst.piece_count;
+    }
+}
+
+void SceneDestruction::point_pieces(Instance& inst, ModelHandle model, const std::string& name, std::uint32_t count) {
+    auto& reg = active_.scene->registry();
+    for (std::uint32_t i = 0; i < count && i < inst.piece_count; ++i) {
+        const entt::entity e = active_.pieces[inst.first_piece + i].entity;
+        if (!active_.scene->valid(e)) continue;
+        MeshRenderer& m = reg.get<MeshRenderer>(e);
+        if (m.handle == model) continue;
+        // Each piece holds a reference to the model it shows (released with the scene's assets).
+        assets_->add_reference(model);
+        assets_->release_model(m.handle);
+        m.handle = model;
+        m.model = name;
+    }
+}
+
+void SceneDestruction::register_impact(Instance& inst) {
+    const std::int64_t start = Clock::now_ns();
+    Template& t = *inst.runtime;
+    if (t.pieces.empty() || t.pieces.size() > inst.piece_count) {
+        fallback_impact(inst, "the run-time cut made a different number of pieces");
+        return;
+    }
+    t.name = std::format("impact:{}#{}", inst.tmpl->model, next_name_++);
+    std::string error;
+    const ModelHandle h = assets_->add_generated_model(t.name, std::move(t.generated), error);
+    t.generated = ModelData{};
+    if (!h.valid()) {
+        ENGINE_LOG_ERROR("Destruction: {}: {}", t.name, error);
+        fallback_impact(inst, "registering the run-time model failed");
+        return;
+    }
+    inst.runtime_model = h;
+    inst.runtime_count = static_cast<std::uint32_t>(t.pieces.size());
+    // Still hidden: the pieces show the run-time model once they break (swap_impact).
+    point_pieces(inst, h, t.name, inst.runtime_count);
+    inst.impact = Impact::Registered;
+    stats_.last_impact_job_ms = t.build_ms;
+    stats_.last_impact_register_ms = ns_to_ms(Clock::now_ns() - start);
+}
+
+void SceneDestruction::swap_impact(Instance& inst) {
+    const std::int64_t start = Clock::now_ns();
+    const Template& t = *inst.runtime;
+    // The pooled bodies are out of the world: swapping their shapes allocates nothing.
+    for (std::uint32_t i = 0; i < inst.runtime_count; ++i) {
+        const Piece& p = active_.pieces[inst.first_piece + i];
+        const float mass = std::max(1e-3f, inst.mass * t.pieces[i].volume / std::max(1e-12f, t.volume));
+        physics_->set_body_shape(p.entity, t.pieces[i].shape, mass);
+    }
+    inst.runtime_pieces = true;
+    inst.impact = Impact::None;
+    if (!inst.upload_requested) upload_request_ = true;  // settled without the session asking (no renderer)
+    if (!fracture_one(inst.owner, inst.impact_point, inst.impact_impulse, false)) {
+        drop_runtime(inst);  // the owner went away meanwhile
+        return;
+    }
+    if (reg_has_children(inst.owner)) fracture_descendants(inst.owner, inst.impact_point, inst.impact_impulse);
+    ++stats_.impact_fractures;
+    stats_.last_impact_swap_ms = ns_to_ms(Clock::now_ns() - start);
+    stats_.last_impact_wait_ms = ns_to_ms(Clock::now_ns() - inst.impact_start_ns);
+    stats_.last_impact_steps = inst.impact_steps;
+    stats_.last_impact_frames = inst.impact_frames;
+    ENGINE_LOG_INFO("Destruction: entity \"{}\" broke around the impact into {} pieces: {:.1f} ms after the hit "
+                    "({} steps, {} frames; {:.1f} ms cut on a worker, {:.2f} ms register, {:.2f} ms swap)",
+                    active_.scene->id_of(inst.owner), inst.runtime_count, stats_.last_impact_wait_ms, inst.impact_steps,
+                    inst.impact_frames, t.build_ms, stats_.last_impact_register_ms, stats_.last_impact_swap_ms);
+}
+
+void SceneDestruction::fallback_impact(Instance& inst, const char* why) {
+    if (inst.impact == Impact::Registered) drop_runtime(inst);
+    inst.impact = Impact::None;
+    ++stats_.impact_fallbacks;
+    const Template& rt = *inst.runtime;
+    const bool cut = rt.done.load(std::memory_order_acquire) && rt.ok;
+    ENGINE_LOG_INFO("Destruction: entity \"{}\": {} ({} steps, {} frames after the hit; run-time cut {}); it breaks into "
+                    "its load-time pieces",
+                    active_.scene->id_of(inst.owner), why, inst.impact_steps, inst.impact_frames,
+                    cut ? std::format("{:.1f} ms on a worker", rt.build_ms) : std::string("not finished"));
+    if (fracture_one(inst.owner, inst.impact_point, inst.impact_impulse, false) && reg_has_children(inst.owner)) {
+        fracture_descendants(inst.owner, inst.impact_point, inst.impact_impulse);
+    }
+}
+
+void SceneDestruction::drop_runtime(Instance& inst) {
+    if (inst.runtime_pieces && physics_ != nullptr) {
+        // The pieces are back in the pool (out of the world): no allocation.
+        for (std::uint32_t i = 0; i < inst.runtime_count; ++i) {
+            const Piece& p = active_.pieces[inst.first_piece + i];
+            if (p.shape) physics_->set_body_shape(p.entity, p.shape, load_mass(inst, i));
+        }
+    }
+    inst.runtime_pieces = false;
+    if (inst.runtime_model.valid()) {
+        point_pieces(inst, inst.tmpl->handle, inst.tmpl->name, inst.runtime_count);
+        assets_->release_cpu_data(inst.runtime_model.index);  // on a worker with a job system
+        assets_->release_model(inst.runtime_model);
+        inst.runtime_model = {};
+        upload_request_ = true;  // the renderer releases its GPU copy (models-only request)
+    }
+    inst.runtime_count = 0;
+    if (inst.has_rest) place_pooled(active_, inst, inst.rest_world);
+}
+
+void SceneDestruction::poll_impact(Instance& inst) {
+    ++inst.impact_frames;
+    if (inst.impact == Impact::Building) {
+        if (!inst.runtime->done.load(std::memory_order_acquire)) return;
+        if (!inst.runtime->ok) {
+            if (!inst.failure_logged) {
+                inst.failure_logged = true;
+                ENGINE_LOG_ERROR("Destruction: entity \"{}\": run-time fracture: {}", active_.scene->id_of(inst.owner),
+                                 inst.runtime->error);
+            }
+            fallback_impact(inst, "the run-time fracture failed");
+            return;
+        }
+        register_impact(inst);
+        if (inst.impact != Impact::Registered) return;
+    }
+    if (inst.impact != Impact::Registered) return;
+    const AssetSlot* s = assets_->model(inst.runtime_model);
+    if (s == nullptr || (s->settled() && s->version == 0)) {
+        fallback_impact(inst, "the run-time model did not load");
+        return;
+    }
+    const bool ready = wait_for_upload_ ? assets_->model_uploaded(inst.runtime_model) : s->settled();
+    if (ready) swap_impact(inst);
+}
+
+// ---- Restore, queries ------------------------------------------------------------------------------------
 
 bool SceneDestruction::reg_has_children(entt::entity e) const {
     const Scene* scene = active_.scene;
@@ -569,8 +968,9 @@ void SceneDestruction::return_to_pool(Instance& inst, Piece& p) {
     glm::vec3 pos, scale;
     glm::quat q;
     decompose_transform(inst.rest_world, pos, q, scale);
-    reg.get<Transform>(p.entity).set_local(glm::vec3(inst.rest_world * glm::vec4(inst.tmpl->pieces[p.chunk].centroid, 1.0f)),
-                                           q, p.scale);
+    p.scale = scale;
+    reg.get<Transform>(p.entity).set_local(
+        glm::vec3(inst.rest_world * glm::vec4(piece_data(inst, p.chunk).centroid, 1.0f)), q, p.scale);
 }
 
 bool SceneDestruction::restore(entt::entity e) {
@@ -583,13 +983,22 @@ bool SceneDestruction::restore_one(entt::entity e) {
     Instance* inst = find(e);
     Scene* scene = active_.scene;
     if (inst == nullptr || scene == nullptr || !scene->alive(e)) return false;
+    if (inst->impact != Impact::None) {
+        // Cancelled before the pieces came: nothing of the entity changed yet (a job still
+        // running finishes and is ignored).
+        if (inst->impact == Impact::Registered) drop_runtime(*inst);
+        inst->impact = Impact::None;
+        return true;
+    }
     auto& reg = scene->registry();
     Destructible* d = reg.try_get<Destructible>(e);
     if (d == nullptr || !d->fractured) return false;
     for (std::uint32_t i = 0; i < inst->piece_count; ++i) return_to_pool(*inst, active_.pieces[inst->first_piece + i]);
     inst->alive = 0;
+    if (inst->runtime_pieces || inst->runtime_model.valid()) drop_runtime(*inst);
     if (MeshRenderer* m = reg.try_get<MeshRenderer>(e)) m->visible = inst->owner_visible;
     if (inst->owner_had_body && physics_ != nullptr) physics_->set_body_enabled(e, true);
+    show_descendants(*inst);
     d->fractured = false;
     ++generation_;
     return true;
@@ -628,6 +1037,12 @@ void SceneDestruction::fixed_step(float dt) {
     ENGINE_PROFILE_SCOPE("Destruction step");
     auto& reg = active_.scene->registry();
     PhysicsWorld& world = physics_->world();
+    // Impact fractures still waiting for their pieces: past the deadline the load-time pieces
+    // break the entity (before this step's contacts, so a hit counts from the next step).
+    for (Instance& inst : active_.instances) {
+        if (inst.impact == Impact::None) continue;
+        if (++inst.impact_steps > impact_deadline_) fallback_impact(inst, "its run-time pieces missed the deadline");
+    }
     // Hard enough contacts break destructible entities.
     for (const SceneContactEvent& ev : physics_->events()) {
         if (ev.type != PhysicsEventType::CollisionBegin || ev.impulse <= 0.0f) continue;
@@ -637,6 +1052,7 @@ void SceneDestruction::fixed_step(float dt) {
             if (d == nullptr || d->fractured || d->desc.strength <= 0.0f || ev.impulse < d->desc.strength) continue;
             const glm::vec3 push = first ? -ev.normal : ev.normal;  // on the target, away from the other body
             if (!fracture(target, ev.point, push * ev.impulse)) continue;
+            if (impact_pending(target)) continue;  // still whole: the other body bounces off it
             // The other body was stopped by something that is no longer there: it keeps most of
             // its approach speed and flies on through the pieces.
             const PhysicsBody* ob = physics_->find(other);
@@ -678,6 +1094,7 @@ void SceneDestruction::update(float dt) {
         // Hidden pieces follow their entity (no stale previous transform when they appear).
         const glm::mat4 w = world_of(scene, inst.owner);
         if (!inst.has_rest || w != inst.rest_world) place_pooled(active_, inst, w);
+        if (inst.impact != Impact::None) poll_impact(inst);
         if (inst.alive == 0) continue;
         for (std::uint32_t i = 0; i < inst.piece_count; ++i) {
             Piece& p = active_.pieces[inst.first_piece + i];

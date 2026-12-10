@@ -9,6 +9,7 @@
 #include <new>
 #include <vector>
 
+#include "AllocationCounter.h"
 #include "TempGameFolder.h"
 #include "animation/SceneAnimation.h"
 #include "animation/TestRig.h"
@@ -19,6 +20,8 @@
 namespace {
 std::atomic<std::uint64_t> g_allocations{0};
 }
+
+std::uint64_t engine::test::allocation_count() { return g_allocations.load(std::memory_order_relaxed); }
 
 void* operator new(std::size_t size) {
     g_allocations.fetch_add(1, std::memory_order_relaxed);

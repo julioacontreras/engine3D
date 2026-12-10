@@ -106,6 +106,36 @@ void read_render(const json::Value& render, GameConfig& cfg, json::Diagnostics& 
     }
 }
 
+void read_audio(const json::Value& a, GameConfig& cfg, json::Diagnostics& diag) {
+    if (!a.is_object()) {
+        diag.warn("audio", std::format("expected an object, got {}; using the defaults", json::describe(a)));
+        return;
+    }
+    json::warn_unknown_keys(a, "audio", {"master", "music", "sfx", "ambient", "voices"}, diag);
+    for (std::size_t b = 0; b < audio::kBusCount; ++b) {
+        const std::string key(audio::kBusNames[b]);
+        const auto it = a.find(key);
+        if (it == a.end()) continue;
+        const double v = it->is_number() ? it->get<double>() : -1.0;
+        if (v >= 0.0 && v <= 4.0) {
+            cfg.audio.volumes.gain[b] = static_cast<float>(v);
+        } else {
+            diag.warn("audio." + key, std::format("expected a volume in [0, 4], got {}; using 1",
+                                                  it->is_number() ? it->dump() : json::describe(*it)));
+        }
+    }
+    if (const auto it = a.find("voices"); it != a.end()) {
+        const std::int64_t n = it->is_number_integer() ? it->get<std::int64_t>() : -1;
+        if (n >= audio::AudioSettings::kMinVoices && n <= audio::AudioSettings::kMaxVoices) {
+            cfg.audio.voices = static_cast<std::uint32_t>(n);
+        } else {
+            diag.warn("audio.voices", std::format("expected a whole number in [{}, {}], got {}; using {}",
+                                                  audio::AudioSettings::kMinVoices, audio::AudioSettings::kMaxVoices,
+                                                  it->is_number() ? it->dump() : json::describe(*it), cfg.audio.voices));
+        }
+    }
+}
+
 }  // namespace
 
 GameConfigResult parse_game_config(std::string_view text) {
@@ -123,7 +153,7 @@ GameConfigResult parse_game_config(std::string_view text) {
 
     json::Diagnostics diag;
     json::warn_unknown_keys(root, "",
-                            {"name", "start_scene", "window", "render", "preview_model", "environment",
+                            {"name", "start_scene", "window", "render", "audio", "preview_model", "environment",
                              "environment_rotation", "camera"},
                             diag);
     for (std::string_view removed : {"preview_model", "environment", "environment_rotation", "camera"}) {
@@ -181,6 +211,7 @@ GameConfigResult parse_game_config(std::string_view text) {
         }
     }
     if (const auto it = root.find("render"); it != root.end()) read_render(*it, cfg, diag);
+    if (const auto it = root.find("audio"); it != root.end()) read_audio(*it, cfg, diag);
 
     if (!title_set && result.name_from_file) cfg.window_title = cfg.name;
     result.title_from_file = title_set || result.name_from_file;
