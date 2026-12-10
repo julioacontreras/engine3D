@@ -296,7 +296,7 @@ struct ProbeVolume {
     glm::uvec4 atlas;      // x tile columns, y first distance-tile row, z first data row, w atlas width
     glm::vec4 atlas_size;  // xy 1 / atlas size, z intensity, w volume edge fade (m)
     glm::vec4 params;      // x self-shadow bias, y max distance (moments), z hysteresis, w unused
-    glm::uvec4 base;       // x first probe of this volume in the shared atlas
+    glm::uvec4 base;       // x first probe of this volume in the shared atlas, yzw scroll (a volume that follows)
 };
 
 struct ReflectionProbe {
@@ -325,6 +325,7 @@ struct ProbeTraceParams {
     glm::vec4 params;     // x max ray distance, y sky scale, z sky mip for probe rays, w bounce
     glm::uvec4 flags;     // x punctual lights, y frame, z albedo mip, w capture: first face; blend: bits relocate, classify, relearn
     glm::vec4 capture;    // xyz capture position, w face size
+    glm::uvec4 slab;      // x axis + 1 of a slab of entering layers (0 = round robin from range.x), y its first logical layer
 };
 
 struct ProbeMaterialBuild {

@@ -2,6 +2,7 @@
 // ray tracing scene sees them, and this frame's probe inputs.
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -66,8 +67,11 @@ void Renderer::commit_probes(const RenderLightProbes& probes, const lightmap::Ba
             const auto box = [&](const glm::vec3& c, const glm::vec3& size) {
                 if (size.x > 0.0f && size.y > 0.0f && size.z > 0.0f) focus.push_back({c - 0.5f * size, c + 0.5f * size});
             };
-            if (probes.volume) box(probes.center, probes.desc.size);
-            for (const RenderProbeVolume& v : probes.more_volumes) box(v.center, v.desc.size);
+            // Volumes that follow focus the choice as they move (prepare_probes: refocus).
+            if (probes.volume && probes.desc.follow.empty()) box(probes.center, probes.desc.size);
+            for (const RenderProbeVolume& v : probes.more_volumes) {
+                if (v.desc.follow.empty()) box(v.center, v.desc.size);
+            }
             for (const RenderReflectionProbe& r : probes.reflection_probes) box(r.position, r.desc.size);
             const auto model_index = [&](RenderModelId id) {
                 if (id >= model_slot_.size() || model_slot_[id] == ~0u) return ~0u;
@@ -113,6 +117,15 @@ void Renderer::prepare_probes(const glm::vec3& sun_direction) {
     // Terrain and vegetation (not part of the automatic volume's bounds: the probes stay where
     // the scene's own geometry is).
     if (probes_.supported() && !warming_up_) {
+        // Volumes that follow (README "Light probes", "Volumes that follow"): the traced vegetation is
+        // chosen again around them once they have moved far enough (last frame's boxes).
+        if (probes_.follow_serial() != 0) {
+            std::array<glm::vec3, probes::kMaxProbeVolumes> mins{}, maxs{};
+            std::array<RayTracedOutdoor::Box, probes::kMaxProbeVolumes> boxes{};
+            const std::uint32_t n = probes_.following_boxes(mins, maxs);
+            for (std::uint32_t i = 0; i < n; ++i) boxes[i] = {mins[i], maxs[i]};
+            rt_outdoor_.refocus(std::span(boxes.data(), n));
+        }
         if (rt_terrain_model_ != ~0u && probe_instances_.size() < RayTracedScene::kMaxInstances) {
             probe_instances_.push_back({rt_terrain_model_, rt_outdoor_.terrain_world()});
         }
@@ -139,6 +152,8 @@ void Renderer::prepare_probes(const glm::vec3& sun_direction) {
     in.static_min = bmin;
     in.static_max = bmax;
     in.control = &probe_control_;
+    in.has_camera = !warming_up_;
+    in.camera = view_.position;
     in.settings.enabled = settings_.light_probes;
     in.settings.reflections = settings_.reflection_probes;
     in.settings.show_probes = settings_.show_probes;

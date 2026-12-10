@@ -33,6 +33,7 @@ struct ProbeTraceParams
     float4 params;     // x max ray distance (m), y sky scale, z sky mip for probe rays, w bounce (multi-bounce strength)
     uint4 flags;       // x punctual light count, y frame index, z albedo mip for probe rays, w first capture face
     float4 capture;    // xyz capture position, w face size (texels)
+    uint4 slab;        // probe updates of entering layers (a volume that follows): x axis + 1 (0 = range.x is a round-robin start), y first logical layer
 };
 
 [[vk::binding(0)]] ConstantBuffer<FrameData> frame : register(b0);
@@ -274,9 +275,9 @@ void traceProbes(uint3 id : SV_DispatchThreadID)
     uint ray = id.x % rays;
     if (slot >= trace.range.y) return;
     ProbeVolume v = lighting.volume;
-    uint probe = (trace.range.x + slot) % trace.range.w;
+    uint probe = updatedProbeSlot(v, trace.range, trace.slab, slot);
     float4 data = probeData(probeAtlas, v, probe);
-    float3 origin = probeGridPosition(v, probeCoord(v, probe)) + data.xyz;
+    float3 origin = probeSlotPosition(v, probe) + data.xyz;
     float3 dir = rayDirection(ray, rays);
     Hit h;
     float4 result;

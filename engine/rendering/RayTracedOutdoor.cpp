@@ -88,6 +88,12 @@ void RayTracedOutdoor::clear(rhi::Device& device) {
     albedo_ = {};
     vertex_count_ = index_count_ = 0;
     vegetation_.clear();
+    sources_.clear();
+    candidates_.clear();
+    order_.clear();
+    focus_.clear();
+    static_focus_ = 0;
+    moving_count_ = 0;
     gpu_bytes_ = 0;
 }
 
@@ -223,13 +229,14 @@ void RayTracedOutdoor::select_vegetation(const RenderVegetation& veg,
                                          std::span<const Box> focus, std::uint32_t budget) {
     ENGINE_PROFILE_FUNCTION();
     vegetation_.clear();
+    sources_.clear();
+    candidates_.clear();
+    order_.clear();
+    focus_.clear();
+    static_focus_ = 0;
+    moving_count_ = 0;
+    budget_ = budget;
     if (!veg.enabled || budget == 0) return;
-    struct Candidate {
-        float distance;
-        std::uint32_t model;
-        const vegetation::Instance* instance;
-    };
-    std::vector<Candidate> candidates;
     glm::vec3 centre(0.0f);
     std::size_t total = 0;
     for (const RenderVegetationLayer& layer : veg.layers) {
@@ -238,31 +245,75 @@ void RayTracedOutdoor::select_vegetation(const RenderVegetation& veg,
         total += layer.instances->size();
     }
     if (total == 0) return;
-    centre /= static_cast<float>(total);
-    // Distance to the nearest focus box (0 inside one); without boxes, to the instances' centre.
-    const auto distance = [&](const glm::vec3& p) {
-        if (focus.empty()) return glm::length(p - centre);
-        float best = 3.4e38f;
-        for (const Box& b : focus) best = std::min(best, glm::length(glm::max(glm::max(b.min - p, p - b.max), glm::vec3(0.0f))));
-        return best;
-    };
-    candidates.reserve(total);
+    centre_ = centre / static_cast<float>(total);
+    candidates_.reserve(total);
     for (const RenderVegetationLayer& layer : veg.layers) {
         if (!layer.instances) continue;
         const std::uint32_t model = model_index(layer.model);
         if (model == ~0u) continue;
-        for (const vegetation::Instance& i : *layer.instances) candidates.push_back({distance(i.position), model, &i});
+        sources_.push_back(layer.instances);
+        for (const vegetation::Instance& i : *layer.instances) candidates_.push_back({i.position, model, &i});
     }
-    const std::size_t keep = std::min<std::size_t>(budget, candidates.size());
-    std::partial_sort(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(keep), candidates.end(),
-                      [](const Candidate& a, const Candidate& b) { return a.distance < b.distance; });
-    vegetation_.reserve(keep);
+    // Storage for refocus (no allocation while the scene runs).
+    order_.reserve(candidates_.size());
+    focus_.reserve(focus.size() + kMaxMoving);
+    focus_.assign(focus.begin(), focus.end());
+    static_focus_ = focus_.size();
+    vegetation_.reserve(std::min<std::size_t>(budget, candidates_.size()));
+    choose(focus_, true);
+}
+
+void RayTracedOutdoor::choose(std::span<const Box> focus, bool log) {
+    // Distance to the nearest focus box (0 inside one); without boxes, to the instances' centre.
+    const auto distance = [&](const glm::vec3& p) {
+        if (focus.empty()) return glm::length(p - centre_);
+        float best = 3.4e38f;
+        for (const Box& b : focus) best = std::min(best, glm::length(glm::max(glm::max(b.min - p, p - b.max), glm::vec3(0.0f))));
+        return best;
+    };
+    order_.resize(candidates_.size());  // within the capacity reserved at the commit
+    for (std::size_t i = 0; i < candidates_.size(); ++i) {
+        order_[i] = {distance(candidates_[i].position), static_cast<std::uint32_t>(i)};
+    }
+    const std::size_t keep = std::min<std::size_t>(budget_, order_.size());
+    if (keep < order_.size()) {
+        std::nth_element(order_.begin(), order_.begin() + static_cast<std::ptrdiff_t>(keep), order_.end(),
+                         [](const auto& a, const auto& b) { return a.first < b.first; });
+    }
+    vegetation_.clear();
+    float farthest = 0.0f;
     for (std::size_t k = 0; k < keep; ++k) {
-        vegetation_.push_back({candidates[k].model, vegetation_instance_world(*candidates[k].instance)});
+        const Candidate& c = candidates_[order_[k].second];
+        vegetation_.push_back({c.model, vegetation_instance_world(*c.instance)});
+        farthest = std::max(farthest, order_[k].first);
     }
-    ENGINE_LOG_INFO("Ray tracing scene: {} of {} vegetation instances traced (nearest to the probes first{})", keep,
-                    candidates.size(),
-                    keep > 0 ? std::format(", out to {:.0f} m", candidates[keep - 1].distance) : std::string());
+    if (log) {
+        ENGINE_LOG_INFO("Ray tracing scene: {} of {} vegetation instances traced (nearest to the probes first{})", keep,
+                        candidates_.size(), keep > 0 ? std::format(", out to {:.0f} m", farthest) : std::string());
+    }
+}
+
+bool RayTracedOutdoor::refocus(std::span<const Box> moving, float min_move) {
+    if (candidates_.empty() || budget_ == 0) return false;
+    const std::size_t n = std::min(moving.size(), kMaxMoving);
+    bool moved = n != moving_count_;
+    for (std::size_t i = 0; i < n && !moved; ++i) {
+        const glm::vec3 size = moving[i].max - moving[i].min;
+        const float threshold = std::max(min_move, 0.25f * std::min(size.x, size.z));
+        const glm::vec3 c = 0.5f * (moving[i].min + moving[i].max);
+        moved = glm::length(c - moving_centres_[i]) > threshold;
+    }
+    if (!moved) return false;
+    ENGINE_PROFILE_SCOPE("Ray tracing scene: vegetation refocus");
+    focus_.resize(static_focus_);
+    for (std::size_t i = 0; i < n; ++i) {
+        focus_.push_back(moving[i]);
+        moving_centres_[i] = 0.5f * (moving[i].min + moving[i].max);
+    }
+    moving_count_ = n;
+    choose(focus_, false);
+    ++refocus_count_;
+    return true;
 }
 
 }  // namespace engine

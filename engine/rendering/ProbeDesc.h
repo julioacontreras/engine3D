@@ -6,6 +6,7 @@
 // "Light probes".
 
 #include <cstdint>
+#include <string>
 
 #include <glm/glm.hpp>
 
@@ -36,8 +37,17 @@ struct LightProbeVolumeDesc {
     // Where volumes overlap the higher priority wins, then the smaller volume (README "Light probes",
     // "Several volumes").
     std::int32_t priority = 0;
+    // A volume that moves (README "Light probes", "Volumes that follow"): "" stays where the entity
+    // is at the commit; "camera" follows the camera; any other value is the name of the entity it
+    // follows. The grid keeps its size and spacing and scrolls over the world in whole cells: probes
+    // that stay inside keep what they learned, the layers that enter are traced first. A following
+    // volume needs a size (zero = kFollowDefaultSize) and is never baked.
+    std::string follow;
     friend bool operator==(const LightProbeVolumeDesc&, const LightProbeVolumeDesc&) = default;
 };
+
+inline constexpr float kFollowDefaultSize[3] = {48.0f, 16.0f, 48.0f};  // metres, a following volume without a size
+inline bool follows_camera(const LightProbeVolumeDesc& d) { return d.follow == "camera"; }
 
 // A local reflection probe: a cubemap captured at the entity's position, projected onto its
 // box (parallax correction) for surfaces inside the box.
@@ -70,6 +80,10 @@ struct ProbeControl {
     std::uint32_t changed_serial = 0;
     glm::vec3 changed_min{0.0f};
     glm::vec3 changed_max{0.0f};
+    // Volumes that follow an entity (LightProbeVolumeDesc::follow): its world position this frame,
+    // by the volume's place among the scene's volumes (file order); w 1 = set. The session writes it
+    // every frame; a volume without one stays where it is.
+    glm::vec4 follow_target[kMaxProbeVolumes] = {};
 };
 
 }  // namespace engine::probes

@@ -16,8 +16,10 @@
 // Built at the scene commit (an immediate bottom-level build of the terrain, a few milliseconds);
 // per frame only the instances are appended to the ray tracing scene's list.
 
+#include <array>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -58,6 +60,14 @@ public:
     // ModelView in the ray tracing commit (~0u: not traced).
     void select_vegetation(const RenderVegetation& vegetation, const std::function<std::uint32_t(RenderModelId)>& model_index,
                            std::span<const Box> focus, std::uint32_t budget);
+    // Volumes that follow the camera or an entity (README "Light probes", "Volumes that follow"):
+    // the vegetation is chosen again, nearest first to the commit's focus boxes and `moving` (the
+    // following volumes' current boxes), when one of them has moved by more than a quarter of its
+    // smaller horizontal size (at least `min_move` metres) since the last choice, or their number
+    // changed. From the commit's candidates (kept alive with the commit), into storage reserved at
+    // the commit: no allocation. True when the instances changed.
+    bool refocus(std::span<const Box> moving, float min_move = 2.0f);
+    std::uint32_t refocus_count() const { return refocus_count_; }
     void clear(rhi::Device& device);
 
     bool has_terrain() const { return blas_.valid(); }
@@ -79,6 +89,25 @@ private:
     RayTracedScene::Material material_;
     std::vector<RayTracedScene::Instance> vegetation_;
     std::uint64_t gpu_bytes_ = 0;
+
+    // The commit's vegetation candidates and what choosing among them needs (refocus).
+    struct Candidate {
+        glm::vec3 position{0.0f};
+        std::uint32_t model = 0;
+        const vegetation::Instance* instance = nullptr;
+    };
+    static constexpr std::size_t kMaxMoving = 8;
+    void choose(std::span<const Box> focus, bool log);
+    std::vector<std::shared_ptr<const std::vector<vegetation::Instance>>> sources_;  // keeps the candidates alive
+    std::vector<Candidate> candidates_;
+    std::vector<std::pair<float, std::uint32_t>> order_;  // distance, candidate
+    std::vector<Box> focus_;                              // the commit's boxes, then the moving ones
+    std::size_t static_focus_ = 0;
+    std::array<glm::vec3, kMaxMoving> moving_centres_{};
+    std::size_t moving_count_ = 0;
+    glm::vec3 centre_{0.0f};
+    std::uint32_t budget_ = 0;
+    std::uint32_t refocus_count_ = 0;
 };
 
 // Instance transform of a vegetation instance (VegetationRenderer's vegRotate: yaw about +Y, then

@@ -154,4 +154,42 @@ void volume_blend_order(std::span<const BlendVolume> volumes, std::span<std::uin
 float volume_blend_weights(std::span<const BlendVolume> volumes, std::span<const std::uint32_t> order,
                            const glm::vec3& p, std::span<float> weights);
 
+// ---- Volumes that follow a point (README "Light probes", "Volumes that follow") ----------------
+// A following volume keeps its counts and spacing and sits on the world lattice of its spacing:
+// its probe (0, 0, 0) is at lattice cell `anchor` (origin = anchor x spacing). Lattice cell w is
+// always stored in atlas slot (w mod counts), whatever the anchor: a probe that stays inside the
+// moving grid keeps its slot and what it learned (a toroidal grid, no copies). The shaders get the
+// scroll (anchor mod counts) and map logical probe coordinates to slots with it (probe_common.slang
+// probeSlot / probeLogicalCoord).
+
+// The anchor that centres the grid on `target`. With a previous anchor (`have_previous`), an axis
+// moves only when the target is more than (0.5 + hysteresis) cells from the grid's centre on it, so
+// a target that hovers on a cell boundary does not move the grid back and forth.
+glm::ivec3 follow_anchor(const glm::vec3& target, const glm::vec3& spacing, const glm::uvec3& counts,
+                         const glm::ivec3& previous, bool have_previous, float hysteresis = 0.25f);
+glm::uvec3 scroll_of(const glm::ivec3& anchor, const glm::uvec3& counts);  // anchor mod counts, per axis
+glm::uvec3 storage_coord(const glm::uvec3& scroll, const glm::uvec3& counts, const glm::uvec3& logical);
+glm::uvec3 logical_coord(const glm::uvec3& scroll, const glm::uvec3& counts, const glm::uvec3& storage);
+
+// Lattice layers that entered the grid along one axis: lattice coordinates [first, first + layers)
+// on `axis`, the whole grid on the two others.
+struct Slab {
+    std::uint32_t axis = 0;
+    std::int32_t first = 0;
+    std::uint32_t layers = 0;
+};
+// The layers that enter when the anchor moves from `from` to `to`: one slab per axis that moved (0 to
+// 3), or `everything` when some axis moved by its count or more (no probe stays).
+struct EnteringLayers {
+    std::array<Slab, 3> slabs{};
+    std::uint32_t count = 0;
+    bool everything = false;
+};
+EnteringLayers entering_layers(const glm::ivec3& from, const glm::ivec3& to, const glm::uvec3& counts);
+// Probes of a slab still inside the grid at `anchor` (0 when it has left), and the logical coordinate
+// of its i-th probe (i < slab_probes; layer-major, then the lower and the higher of the two other axes).
+// Mirrors slabProbe in probe_common.slang.
+std::uint32_t slab_probes(const Slab& s, const glm::ivec3& anchor, const glm::uvec3& counts);
+glm::uvec3 slab_probe(const Slab& s, const glm::ivec3& anchor, const glm::uvec3& counts, std::uint32_t i);
+
 }  // namespace engine::probes
