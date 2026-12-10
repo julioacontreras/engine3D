@@ -16,6 +16,7 @@
 #include "editor/ToolPanels.h"
 #include "platform/FileSystem.h"
 #include "rendering/Renderer.h"
+#include "runtime/GameSession.h"
 
 #ifndef ENGINE_EDITOR_SOURCE_ROOT
 #define ENGINE_EDITOR_SOURCE_ROOT ""
@@ -42,6 +43,7 @@ public:
             const ui::Theme& t = ui::theme();
             const ImVec4 bg = ImGui::ColorConvertU32ToFloat4(t.background);
             r->set_background(bg.x, bg.y, bg.z);
+            r->set_test_triangle(false);  // an empty project shows nothing, not the renderer's test triangle
         }
         ChatControllerConfig cfg;
         cfg.game_folder = app.game_folder();
@@ -104,6 +106,7 @@ public:
         const ImVec2 game_pos(kMargin * 2.0f + chat_w, kMargin);
         const ImVec2 game_size(W - game_pos.x - kMargin, H - 2.0f * kMargin);
 
+        if (GameSession* session = app_->session()) game_->set_empty_scene(session->scene().entity_count() == 0);
         chat_->draw(chat_pos, chat_size, now);
         const GamePanel::Result g = game_->draw(game_pos, game_size, now, tool_flags_);
         tools_->draw(tool_flags_, game_pos, game_size);

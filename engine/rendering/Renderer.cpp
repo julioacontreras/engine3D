@@ -1625,7 +1625,7 @@ void Renderer::begin_models(const SceneRenderAssets& assets, bool replacing) {
     // (and room for models added while it runs), so the commit and the frames after it do not
     // grow them.
     reserve_scene_capacity(assets, u.staged);
-    if (assets.models.empty() && !create_triangle()) ENGINE_LOG_ERROR("Test triangle creation failed");
+    if (assets.models.empty() && test_triangle_ && !create_triangle()) ENGINE_LOG_ERROR("Test triangle creation failed");
 
     std::size_t new_textures = 0;
     for (const StagedModel& m : u.staged) new_textures += m.model.textures.size();

@@ -100,7 +100,15 @@ GamePanel::Result GamePanel::draw(ImVec2 pos, ImVec2 size, double now, ToolPanel
     ImGui::PopStyleVar();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 end(pos.x + size.x, pos.y + size.y);
-    if (tab_ == Tab::Game) {
+    if (tab_ == Tab::Game && empty_scene_) {
+        // An empty project: a blank canvas until the scene has something in it.
+        dl->AddRectFilled(pos, end, t.panel, 16.0f);
+        const std::string title = "Empty project";
+        const std::string hint = "Describe your game in the chat; it appears here as Claude builds it.";
+        const float cy = pos.y + kTabBarHeight + (size.y - kTabBarHeight) * 0.5f;
+        draw_label(dl, ImVec2(pos.x + (size.x - label_width(title, 18.0f, true)) * 0.5f, cy - 26.0f), t.text, title, 18.0f, true);
+        draw_label(dl, ImVec2(pos.x + (size.x - label_width(hint, 14.0f)) * 0.5f, cy + 4.0f), t.muted, hint, 14.0f);
+    } else if (tab_ == Tab::Game) {
         // The header is painted; the game shows through below it, with rounded bottom corners.
         dl->AddRectFilled(pos, ImVec2(end.x, pos.y + kTabBarHeight + 1.0f), t.panel, 16.0f, ImDrawFlags_RoundCornersTop);
         result.game_visible = true;

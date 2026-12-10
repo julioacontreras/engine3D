@@ -99,6 +99,55 @@ bool ensure_claude_md(const EngineDocs& docs, const fs::path& game_folder) {
     return static_cast<bool>(out);
 }
 
+namespace {
+
+// Writes `text` to `file` unless the file exists.
+bool write_new_file(const fs::path& file, const std::string& text, std::string* error) {
+    if (file_exists(file)) return true;
+    std::ofstream out(file);
+    if (out) out << text;
+    if (!out) {
+        if (error) *error = "could not write " + file.string();
+        return false;
+    }
+    return true;
+}
+
+std::string json_string(const std::string& s) {
+    std::string out = "\"";
+    for (const char c : s) {
+        if (c == '"' || c == '\\') out += '\\';
+        if (static_cast<unsigned char>(c) < 0x20) continue;
+        out += c;
+    }
+    return out + "\"";
+}
+
+}  // namespace
+
+bool ensure_empty_project(const fs::path& game_folder, std::string* error) {
+    if (game_folder.empty()) return false;
+    if (file_exists(game_folder / "game.json")) return false;
+    std::error_code ec;
+    for (const char* dir : {"", "scenes", "scripts", "assets"}) {
+        fs::create_directories(game_folder / dir, ec);
+        if (ec) {
+            if (error) *error = "could not create " + (game_folder / dir).string() + ": " + ec.message();
+            return false;
+        }
+    }
+    fs::path abs = fs::weakly_canonical(fs::absolute(game_folder, ec), ec);
+    std::string name = abs.filename().string();
+    if (name.empty()) name = "New Game";
+    const std::string game_json = "{\n  \"name\": " + json_string(name) +
+                                  ",\n  \"start_scene\": \"scenes/main.json\",\n  \"window\": { \"title\": " + json_string(name) +
+                                  " }\n}\n";
+    const std::string scene_json = "{\n  \"format_version\": 1,\n  \"name\": \"Main\",\n  \"entities\": []\n}\n";
+    // The scene first: game.json is what marks the folder as a project.
+    return write_new_file(game_folder / "scenes" / "main.json", scene_json, error) &&
+           write_new_file(game_folder / "game.json", game_json, error);
+}
+
 std::string system_prompt_addition(const EngineDocs& docs) {
     std::string t =
         "You are the game maker inside the engine's editor. The current folder is a game; the person "

@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <thread>
 
 #include <sys/stat.h>
@@ -241,4 +243,32 @@ TEST_CASE("ProjectContext: CLAUDE.md names the engine documents", "[editor][cont
     CHECK_FALSE(none.found());
     CHECK(claude_md_text(none, "/games/g").find("not found") != std::string::npos);
     CHECK(docs_allowed_tools(none).empty());
+}
+
+TEST_CASE("ProjectContext: the editor turns a folder that is not a game into an empty project", "[editor][context]") {
+    namespace fs = std::filesystem;
+    engine::test::TempGameFolder root;
+    const fs::path game = root.path() / "my game";  // does not exist yet
+    REQUIRE(ensure_empty_project(game));
+    CHECK(fs::is_regular_file(game / "game.json"));
+    CHECK(fs::is_regular_file(game / "scenes" / "main.json"));
+    CHECK(fs::is_directory(game / "scripts"));
+    CHECK(fs::is_directory(game / "assets"));
+    std::ifstream in(game / "scenes" / "main.json");
+    const std::string scene((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(scene.find("\"entities\": []") != std::string::npos);
+    CHECK_FALSE(ensure_empty_project(game));  // a project already: nothing to do
+
+    // A folder with other files but no game.json keeps them; an existing game is never touched.
+    engine::test::TempGameFolder notes;
+    notes.write("plan.md", "# plan");
+    REQUIRE(ensure_empty_project(notes.path()));
+    CHECK(fs::is_regular_file(notes.path() / "plan.md"));
+    engine::test::TempGameFolder existing;
+    existing.write("game.json", "{\"name\": \"X\"}");
+    std::string error;
+    CHECK_FALSE(ensure_empty_project(existing.path(), &error));
+    CHECK(error.empty());
+    CHECK_FALSE(fs::exists(existing.path() / "scenes"));
+    CHECK_FALSE(ensure_empty_project(""));
 }

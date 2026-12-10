@@ -28,6 +28,12 @@ std::string claude_md_text(const EngineDocs& docs, const std::filesystem::path& 
 // Writes <game_folder>/CLAUDE.md unless it exists. Returns true if it wrote the file.
 bool ensure_claude_md(const EngineDocs& docs, const std::filesystem::path& game_folder);
 
+// Makes `game_folder` an empty project ready to be built on, if it is not a project yet (no
+// game.json): creates the folder, game.json (start scene scenes/main.json), an empty
+// scenes/main.json and the scripts/ and assets/ folders. Never overwrites a file. Returns true
+// if it created the project; false if game.json already existed or on error (`error` set).
+bool ensure_empty_project(const std::filesystem::path& game_folder, std::string* error = nullptr);
+
 // The text added to Claude Code's system prompt for every conversation.
 std::string system_prompt_addition(const EngineDocs& docs);
 // --allowedTools entries that let Claude Code read the engine docs outside the game folder.

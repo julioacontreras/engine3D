@@ -959,7 +959,7 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
     cmd.draw(3);
     cmd.pop_debug_group();
 
-    if (models_.empty() && !graph_built_.terrain && !graph_built_.ocean && triangle_buffer_.valid() && !ssr_targets) {
+    if (test_triangle_ && models_.empty() && !graph_built_.terrain && !graph_built_.ocean && triangle_buffer_.valid() && !ssr_targets) {
         cmd.set_pipeline(triangle_pipeline_);
         cmd.set_vertex_buffer(0, triangle_buffer_);
         cmd.draw(3);

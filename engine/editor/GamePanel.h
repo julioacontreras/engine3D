@@ -40,6 +40,8 @@ public:
     Result draw(ImVec2 pos, ImVec2 size, double now_seconds, ToolPanelFlags& tools);
     Tab tab() const { return tab_; }
     void set_tab(Tab t) { tab_ = t; }
+    // The scene has nothing in it yet: the Game tab shows a blank canvas instead of the game.
+    void set_empty_scene(bool empty) { empty_scene_ = empty; }
 
 private:
     void draw_tabs(ImVec2 pos, float width, ToolPanelFlags& tools);
@@ -51,6 +53,7 @@ private:
 
     ChatController& controller_;
     Tab tab_ = Tab::Game;
+    bool empty_scene_ = false;
 
     // Design tab.
     std::filesystem::path design_file_;

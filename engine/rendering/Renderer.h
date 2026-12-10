@@ -205,6 +205,8 @@ public:
     // Editor: the game is not shown (another tab): the output pass draws no game image and no HUD.
     void set_game_hidden(bool hidden) { game_hidden_ = hidden; }
     void set_background(float r, float g, float b) { background_ = {r, g, b}; }
+    // The test triangle drawn when the scene has no model (on by default; the editor turns it off).
+    void set_test_triangle(bool on) { test_triangle_ = on; }
     // The input the game's orbit camera and F-keys read; render()'s `input` (raw: the UI)
     // otherwise. The editor passes a copy that is empty while the game panel has no focus.
     void set_game_input(const Input* input) { game_input_ = input; }
@@ -705,6 +707,7 @@ private:
         float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
     };
     bool game_hidden_ = false;           // editor: the game's tab is not shown
+    bool test_triangle_ = true;          // draw the test triangle in a scene without models
     ViewportPoints game_viewport_;       // editor: points; w <= 0 = the whole window
     struct Rgb {
         float r = 0.0f, g = 0.0f, b = 0.0f;
