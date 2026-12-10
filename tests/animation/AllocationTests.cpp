@@ -98,8 +98,12 @@ TEST_CASE("Animation evaluation does not allocate in steady state", "[animation]
     REQUIRE(before > 0);  // the counter is live: setting up the scene allocated
     {
         const std::uint64_t probe = g_allocations.load();
-        auto* p = new std::vector<int>(4);
-        delete p;
+        // Direct operator new calls: a new-expression may be elided by the optimizer (GCC -O3
+        // removes `delete new std::vector<int>(4)`), these may not.
+        void* p = ::operator new(16);
+        void* q = ::operator new(32);
+        ::operator delete(q);
+        ::operator delete(p);
         REQUIRE(g_allocations.load() - probe >= 2);
     }
     const std::uint64_t before_serial = g_allocations.load();

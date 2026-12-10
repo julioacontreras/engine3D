@@ -5,6 +5,7 @@
 #include "rendering/vulkan/VulkanDevice.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string_view>
@@ -411,10 +412,27 @@ bool VulkanDevice::create_logical_device() {
         ENGINE_LOG_ERROR("Vulkan: {} lacks dynamic rendering, synchronization2 or timeline semaphores", device_name_);
         return false;
     }
-    f2.features.robustBufferAccess = VK_FALSE;
-    f13.robustImageAccess = VK_FALSE;
+    // CPU implementations (Mesa's llvmpipe in CI) execute shaders as native code, where an
+    // out-of-bounds access is a segfault instead of the harmless read of a GPU (or Metal); keep
+    // robustness there. GPUs run without it.
+    if (properties_.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) {
+        f2.features.robustBufferAccess = VK_FALSE;
+        f13.robustImageAccess = VK_FALSE;
+    }
     features_ = f2.features;
-    if (rt_extensions && fas.accelerationStructure && frq.rayQuery && f12.bufferDeviceAddress) {
+    // CPU implementations: Mesa's llvmpipe exposes ray queries, but the probe passes crash inside
+    // its JIT code (2026-12-10, Mesa 25 on Ubuntu 24.04; cause not found: see README "Vulkan
+    // backend"). Ray tracing stays off there unless ENGINE_VULKAN_RAY_TRACING=1.
+    bool allow_rt = properties_.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU;
+    if (const char* v = std::getenv("ENGINE_VULKAN_RAY_TRACING"); v != nullptr && v[0] != '\0') {
+        allow_rt = v[0] != '0';
+    }
+    if (rt_extensions && !allow_rt) {
+        ENGINE_LOG_INFO("Vulkan: {} supports ray queries; not used ({}ENGINE_VULKAN_RAY_TRACING=1 enables them)",
+                        device_name_,
+                        properties_.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? "CPU implementation; " : "");
+    }
+    if (allow_rt && rt_extensions && fas.accelerationStructure && frq.rayQuery && f12.bufferDeviceAddress) {
         ray_tracing_ = true;
         enabled.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
         enabled.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);

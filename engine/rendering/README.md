@@ -671,8 +671,33 @@ when the device has them: BLAS/TLAS builds with their barriers, and the TLAS as 
 `ACCELERATION_STRUCTURE_KHR` push descriptor. Shader modules that need `RayQueryKHR` are
 skipped when ray tracing is unsupported. MoltenVK has neither extension, so there
 `supports_ray_tracing()` is false and the renderer's fallbacks run: light probes and
-reflection probes are off, and the scene is lit by the sky and its baked lightmaps. **The ray
-tracing path compiles but has never run**: no GPU with these extensions was available.
+reflection probes are off, and the scene is lit by the sky and its baked lightmaps.
+
+**The ray tracing path is not working yet.** No GPU with these extensions was available.
+Mesa's llvmpipe (lavapipe, Ubuntu 24.04) does expose ray queries, and there the probe warm-up
+(`ProbeLighting::warm_up`, a one-triangle non-opaque BLAS) crashes inside llvmpipe's JIT code,
+and so do the probe and lightmap GPU tests. The cause was not found: gdb cannot read registers
+in the container, and validation reports nothing before the crash. It is either this backend's
+structures or llvmpipe's ray queries. Ray tracing is therefore off on CPU implementations
+(`VK_PHYSICAL_DEVICE_TYPE_CPU`) unless `ENGINE_VULKAN_RAY_TRACING=1`;
+`ENGINE_VULKAN_RAY_TRACING=0` turns it off anywhere.
+
+**CPU implementations.** llvmpipe runs shaders as native code, where an out-of-bounds access
+is a segfault instead of a GPU's harmless read. So `robustBufferAccess` and `robustImageAccess`
+stay on there (GPUs run without them, as Metal does).
+
+**Linux (lavapipe, Ubuntu 24.04 container running the CI job, GCC 13, `ci` preset).**
+- The build is clean.
+- ctest passes (the three ray tracing tests are skipped; the docs/ test needs the gitignored
+  `docs/`).
+- `examples/hello` renders headless with clean validation, at about 54 ms per frame on the
+  CPU.
+- lavapipe reports process memory as heap usage, so the overlay's "GPU memory" is large there.
+
+**Editor and ImGui.** `--backend vulkan --editor` runs: headless editor screenshots match
+Metal at 70 dB. The debug overlay and the editor UI draw ImGui through the RHI with an engine
+shader (`DebugOverlay`), so neither `imgui_impl_metal` nor `imgui_impl_vulkan` is used. The
+`imgui_backends` library still compiles `imgui_impl_metal.mm` on Apple, but nothing calls it.
 
 **Results on MoltenVK (Apple M4 Pro, Debug build, 2026-12-09).** Every example renders headless
 (`--backend vulkan --headless --frames 120 --screenshot ...`, 2560x1440) with no validation
@@ -725,8 +750,9 @@ So compare frames per second, not "GPU time".
 - A pipeline cache saved to disk.
 - The windowed path (surface, swapchain, acquire/present, resize, `swapchain_visible`) is
   written but untested, because test runs never open a window.
-- The ray tracing path is untested (above).
-- Lavapipe (Linux CI) builds the backend and runs a headless smoke test only.
+- Ray tracing: never ran on a GPU, and crashes on llvmpipe (above).
+- Linux CI runs only `examples/hello` headless on lavapipe (the other examples need the
+  downloaded assets).
 
 ## Materials
 
@@ -1074,7 +1100,8 @@ Phase 10a: `ENGINE_LIGHT_PROBES=0|1` (the volume), `ENGINE_REFLECTION_PROBES=0|1
 `ENGINE_PROBE_BUDGET=x` (update budget scale, 0..4), `ENGINE_PROBE_RECAPTURE=1` (capture the
 reflection probes continuously, for measurements); see "Light probes".
 Vulkan backend: `ENGINE_BACKEND=metal|vulkan` (as `--backend`), `ENGINE_GPU_VALIDATION=1`
-(validation layers); see "Vulkan backend".
+(validation layers), `ENGINE_VULKAN_RAY_TRACING=0|1` (ray queries; off by default on CPU
+implementations); see "Vulkan backend".
 2026-12-05: `ENGINE_FRAME_LOG=<file.csv>`: one row per rendered frame (up to 36000, in a list
 reserved at init) written at shutdown: frame, interval, main-thread time outside `render()`,
 `render()` time, recording time without waits, GPU time and the 26 pass groups of the most recent

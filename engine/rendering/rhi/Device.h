@@ -301,7 +301,8 @@ public:
     // ---- Ray tracing (Phase 10a; load time) -----------------------------------------------
     // Inline ray queries in compute shaders and acceleration structures. Metal:
     // MTLDevice.supportsRaytracing (Apple silicon; hardware-accelerated from M3). Vulkan:
-    // VK_KHR_acceleration_structure + VK_KHR_ray_query. When false the create functions
+    // VK_KHR_acceleration_structure + VK_KHR_ray_query (not on CPU implementations unless
+    // ENGINE_VULKAN_RAY_TRACING=1: README "Vulkan backend"). When false the create functions
     // return invalid handles and renderers fall back (light probes are off).
     virtual bool supports_ray_tracing() const = 0;
     // Sizes and allocates a bottom-level structure (and its build scratch) for `desc`'s
