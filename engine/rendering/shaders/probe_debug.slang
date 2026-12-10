@@ -37,7 +37,7 @@ VSOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID
     ProbeVolume v = lighting.volume;
     VSOutput o;
     float4 data = probeData(probeAtlas, v, instanceId);
-    float3 centre = probeGridPosition(v, probeCoord(v, instanceId)) + data.xyz;
+    float3 centre = probeSlotPosition(v, instanceId) + data.xyz;
     float2 c = kCorners[vertexId];
     float3 right = float3(frame.view[0][0], frame.view[0][1], frame.view[0][2]);
     float3 up = float3(frame.view[1][0], frame.view[1][1], frame.view[1][2]);

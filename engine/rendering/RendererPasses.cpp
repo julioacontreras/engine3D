@@ -289,7 +289,7 @@ bool Renderer::build_frame_graph() {
     }
     if (key.fluid) {
         // Spawns, the substeps' solver passes, statistics (writes the fluid's own buffers: side effect).
-        g.add_pass("Fluid simulation", [this](rhi::CommandList& cmd) { fluid_.record_simulation(cmd, kTimingFluidSim); },
+        g.add_pass("Fluid simulation", [this](rhi::CommandList& cmd) { fluid_.record_simulation(cmd, kTimingFluidSim, kTimingFluidSimStart); },
                    true);
     }
     if (key.probes) {
@@ -907,6 +907,8 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
         lb.probe_atlas = probe_irradiance_texture();
         lb.local_shadows = local_shadow_alloc_;
         lb.local_shadow_map = local_shadow_map_;
+        lb.lightmap_irradiance = lightmap_pages_.valid() ? lightmap_pages_.irradiance : dummy_lightmap_;
+        lb.lightmap_direction = lightmap_pages_.valid() ? lightmap_pages_.direction : dummy_lightmap_;
         terrain_.record_forward(cmd, frame_alloc_, lb, ssr_targets);
         for (TerrainRenderer& t : more_terrains_) t.record_forward(cmd, frame_alloc_, lb, ssr_targets);
     }
@@ -931,6 +933,8 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
         lb.probe_atlas = probe_irradiance_texture();
         lb.local_shadows = local_shadow_alloc_;
         lb.local_shadow_map = local_shadow_map_;
+        lb.lightmap_irradiance = lightmap_pages_.valid() ? lightmap_pages_.irradiance : dummy_lightmap_;
+        lb.lightmap_direction = lightmap_pages_.valid() ? lightmap_pages_.direction : dummy_lightmap_;
         vegetation_.record_forward(cmd, frame_alloc_, lb, ssr_targets, terrain_);
     }
 
@@ -975,6 +979,8 @@ void Renderer::record_fluid(rhi::CommandList& cmd) {
     lb.cloud_shadow = cloud_shadow_texture();
     lb.linear_clamp = linear_clamp_;
     lb.shadow = shadow_sampler_;
+    lb.probes = probe_lighting();
+    lb.probe_atlas = probes_.atlas();
     const bool ssr = graph_built_.ssr;
     fluid_.record_composite(cmd, frame_alloc_, lb, hdr_color_, motion_, depth_, ssr ? ssr_normals_ : rhi::TextureHandle{},
                             ssr ? ssr_reflection_ : rhi::TextureHandle{}, fluid_smoothed_, fluid_thickness_,

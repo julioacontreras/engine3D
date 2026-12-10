@@ -16,6 +16,8 @@
 //                 fluid_composite)
 
 #include <array>
+#include <functional>
+#include <string_view>
 #include <cstdint>
 
 #include <glm/glm.hpp>
@@ -41,6 +43,10 @@ public:
     struct LightingBindings {
         rhi::TextureHandle irradiance, prefiltered, shadow_map, fog, cloud_shadow;
         rhi::SamplerHandle linear_clamp, shadow;
+        // Light probes (README "Light probes", "Probe-lit fluid"): b2 the probe lighting data, t10 the
+        // volumes' atlas. Without them (invalid) the water keeps the sky's light.
+        UniformRing::Allocation probes;
+        rhi::TextureHandle probe_atlas;
     };
     struct FrameInputs {
         std::uint32_t frame_index = 0;     // frame slot (readback and rings)
@@ -88,9 +94,16 @@ public:
     // Something to draw this frame (particles exist and the domain is on screen).
     bool visible() const { return committed_ && visible_; }
     // The committed scene asks for the half-resolution surface (FluidLook::half_resolution).
-    bool half_resolution_requested() const { return committed_ && desc_.look.half_resolution; }
+    // Pools of kHalfSurfaceParticles and more get it by default (overlay "full" or
+    // ENGINE_FLUID_HALF_RES=0 still force the full resolution).
+    static constexpr std::uint32_t kHalfSurfaceParticles = 98304;
+    bool half_resolution_requested() const {
+        return committed_ && (desc_.look.half_resolution || capacity_ >= kHalfSurfaceParticles);
+    }
 
-    void record_simulation(rhi::CommandList& cmd, std::uint32_t timing_slot);
+    // `start_slot`: a timing slot for the first pass, so `timing_slot` (the last pass) measures
+    // the simulation alone (Metal's pass times are exclusive: from the previous timed pass's end).
+    void record_simulation(rhi::CommandList& cmd, std::uint32_t timing_slot, std::uint32_t start_slot = rhi::kNoTiming);
     // Inside shadow cascade `cascade`'s render pass: the water particles (not the spray) as
     // discs facing the sun, covering a share kShadowOpacity of the texels (a lighter shadow
     // than a solid's once filtered).
@@ -128,6 +141,9 @@ public:
     // Outside the frame loop (tests).
     void record_export(rhi::CommandList& cmd, rhi::BufferHandle readback);
     std::size_t export_bytes() const { return 16u + std::size_t{capacity_} * 32u; }
+    // Benchmarks (tests/simulation/FluidGpuTests.cpp "[fluid-bench]"): called after each compute
+    // pass of the simulation with its label, to submit and time the passes one by one.
+    std::function<void(std::string_view)> pass_hook;
 
 private:
     struct SimParams;
@@ -147,7 +163,7 @@ private:
     // Pipelines (owned by the registry).
     rhi::ComputePipelineHandle begin_, spawn_args_, spawn_, predict_, scan_blocks_, scan_sums_, scan_add_, reorder_,
         count_, neighbours_, lambda_, delta_, vorticity_, finish_, stats_pipeline_, columns_pipeline_, export_, smooth_,
-        aniso_, occupancy_pipeline_;
+        occupancy_pipeline_;
     rhi::GraphicsPipelineHandle depth_pipeline_, thickness_pipeline_, copy_pipeline_, shadow_pipeline_;
     std::array<UniformRing::Allocation, 4> shadow_allocs_{};  // this frame, per cascade (none = no shadow)
     std::array<rhi::GraphicsPipelineHandle, 2> composite_pipeline_{}, spray_pipeline_{};  // [ssr]
@@ -190,6 +206,7 @@ private:
     float proj_y_ = 1.0f;
     UniformRing::Allocation input_alloc_, draw_alloc_;
     std::uint32_t shapes_ = 0, impulses_ = 0, drains_ = 0;
+    std::array<std::uint8_t, fluid::kMaxShapes> shape_index_{};  // the frame's shapes that reach the domain
     std::uint32_t shape_offset_ = 0, impulse_offset_ = 0, drain_offset_ = 0;
     // Spawns grouped per step: batch offset (float4 index) and counts.
     std::array<std::uint32_t, fluid::kMaxStepsPerFrame> step_batch_offset_{}, step_batches_{}, step_particles_{};

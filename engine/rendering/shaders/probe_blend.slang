@@ -26,6 +26,7 @@ struct ProbeTraceParams
     float4 params;     // x max ray distance, y sky scale, z sky mip, w bounce
     uint4 flags;       // x lights, y frame, z albedo mip, w (blend) bit 0 relocate, bit 1 classify, bit 2 relearn
     float4 capture;
+    uint4 slab;        // x axis + 1 of a slab of entering layers (0 = round robin), y its first logical layer (probe_common updatedProbeSlot)
 };
 
 [[vk::binding(1)]] ConstantBuffer<ProbeTraceParams> trace : register(b1);
@@ -86,7 +87,7 @@ void blendProbes(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
     ProbeVolume v = lighting.volume;
     uint slot = group.x;
-    uint probe = (trace.range.x + slot) % trace.range.w;
+    uint probe = updatedProbeSlot(v, trace.range, trace.slab, slot);
     uint rays = trace.range.z;
     uint t = thread.x;
     if (t < rays)
@@ -197,6 +198,27 @@ void blendProbes(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         if ((trace.flags.w & 2u) != 0u && backRatio > 0.25) state = kProbeInactive;
         atlas[dataTexel(v, probe)] = float4(offset, state);
     }
+}
+
+// Layers that entered a volume that follows (README "Light probes", "Volumes that follow"): their
+// slots held probes that left the grid; zero them (fresh: not sampled until their first update,
+// which is not blended, no relocation offset). One group per probe of the slab (range.x first,
+// range.y count; slab as in updatedProbeSlot); 256 threads cover the distance tile, 64 the
+// irradiance tile, thread 0 the data texel.
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void resetProbes(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    ProbeVolume v = lighting.volume;
+    if (group.x >= trace.range.y) return;
+    uint probe = updatedProbeSlot(v, trace.range, trace.slab, group.x);
+    uint t = thread.x;
+    atlas[depthTile(v, probe) + uint2(t % kDepthTile, t / kDepthTile)] = 0.0;
+    if (t < kIrradianceTile * kIrradianceTile)
+    {
+        atlas[irradianceTile(v, probe) + uint2(t % kIrradianceTile, t / kIrradianceTile)] = 0.0;
+    }
+    if (t == 0) atlas[dataTexel(v, probe)] = 0.0;
 }
 
 // A new atlas: zero (every probe "fresh": no light, not sampled, its first update not blended).

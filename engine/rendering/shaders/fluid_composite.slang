@@ -19,13 +19,14 @@
 // Bindings: b0 FrameData, b1 FluidDraw; t0 smoothed depth, t1 thickness (half res), t2 motion of
 // the nearest particle, t3 scene color copy, t4 scene depth (copy of the opaque scene's, for the
 // refraction test), t5 irradiance, t6 prefiltered environment, t7 cascaded shadow map, t8 fog
-// volume, t9 cloud shadow map; s0 linear clamp, s1 shadow comparison; storage 8 work (spray).
+// volume, t9 cloud shadow map, t10 light probe atlas (b2 its ProbeLightingData); s0 linear clamp, s1 shadow comparison; storage 8 work (spray).
 
 #include "include/common.slang"
 #include "include/fog_apply.slang"
 #include "include/cloud_shadow.slang"
 #include "include/fluid_common.slang"
 #include "include/fluid_draw.slang"
+#include "include/probe_common.slang"
 
 [[vk::binding(0)]] ConstantBuffer<FrameData> frame : register(b0);
 [[vk::binding(1)]] ConstantBuffer<FluidDraw> draw : register(b1);
@@ -39,6 +40,10 @@
 [[vk::binding(23)]] Texture2DArray<float> shadowMap : register(t7);
 [[vk::binding(24)]] Texture3D<float4> fogVolume : register(t8);
 [[vk::binding(25)]] Texture2D<float> cloudShadowMap : register(t9);
+// Light probes (README "Light probes", "Probe-lit fluid"): water inside a probe volume takes its irradiance
+// (the diffuse part: scattering in the body of water, foam, spray) instead of the open sky's.
+[[vk::binding(2)]] ConstantBuffer<ProbeLightingData> fluidProbes : register(b2);
+[[vk::binding(26)]] Texture2D<float4> fluidProbeAtlas : register(t10);
 [[vk::binding(32)]] SamplerState linearClamp : register(s0);
 [[vk::binding(33)]] SamplerComparisonState shadowSampler : register(s1);
 [[vk::binding(72)]] StructuredBuffer<float4> work : register(t8, space1);
@@ -88,6 +93,16 @@ float2 octEncodeFluid(float3 n)
     float2 p = n.xy;
     if (n.z < 0.0) p = (1.0 - abs(n.yx)) * select(n.xy >= 0.0, 1.0, -1.0);
     return p * 0.5 + 0.5;
+}
+
+// The sky's irradiance `sky` (already scaled) where no probe volume covers `world`, the volumes'
+// where they do (blended like the ocean's waterSkyIrradiance; 8 probes per volume, skipped outside).
+float3 probeLitIrradiance(float3 world, float3 N, float3 V, float3 sky)
+{
+    if (fluidProbes.volumeInfo.x == 0u) return sky;
+    float covered;
+    float4 e = sampleProbeVolumes(fluidProbes, fluidProbeAtlas, linearClamp, world, N, V, covered);
+    return sky * (1.0 - e.a) + e.rgb * frame.iblParams.x;
 }
 
 struct FluidSurface
@@ -191,8 +206,9 @@ FluidSurface shadeFluid(FullscreenOutput input)
     float3 L = -frame.sunDirection.xyz;
     float shadow = L.y > 0.0 ? sunShadowTap(world, d) * cloudShadow(frame, cloudShadowMap, linearClamp, world) : 1.0;
     float3 sun = frame.sunColor.rgb * shadow;
-    float3 skyIrradiance = irradianceMap.SampleLevel(linearClamp, N, 0).rgb * frame.iblParams.x;
-    float3 skyUp = irradianceMap.SampleLevel(linearClamp, float3(0.0, 1.0, 0.0), 0).rgb * frame.iblParams.x;
+    float3 skyIrradiance = probeLitIrradiance(world, N, V, irradianceMap.SampleLevel(linearClamp, N, 0).rgb * frame.iblParams.x);
+    float3 skyUp = probeLitIrradiance(world, float3(0.0, 1.0, 0.0), V,
+                                      irradianceMap.SampleLevel(linearClamp, float3(0.0, 1.0, 0.0), 0).rgb * frame.iblParams.x);
 
     float fresnel = 0.02 + 0.98 * pow(1.0 - NoV, 5.0);
     float roughness = 0.08;
@@ -290,6 +306,7 @@ struct SprayVSOutput
     float  fade     : TEXCOORD1;
     float3 world    : TEXCOORD2;
     float  viewDepth : TEXCOORD3;
+    float3 ambient  : TEXCOORD4;  // sky or probe irradiance from above, per droplet
 };
 
 [shader("vertex")]
@@ -299,6 +316,7 @@ SprayVSOutput fluidSprayVertex(uint vertexId : SV_VertexID, uint instanceId : SV
     SprayVSOutput o;
     o.corner = float2((vertexId & 1u) != 0u ? 1.0 : -1.0, (vertexId & 2u) != 0u ? 1.0 : -1.0);
     o.world = p.position;
+    o.ambient = 0.0;
     o.fade = 1.0 - saturate(p.density / max(draw.spray.x, 1e-3));
     float3 center = mul(frame.view, float4(p.position, 1.0)).xyz;
     o.viewDepth = -center.z;
@@ -307,6 +325,8 @@ SprayVSOutput fluidSprayVertex(uint vertexId : SV_VertexID, uint instanceId : SV
         o.position = float4(2.0, 2.0, 2.0, 1.0);
         return o;
     }
+    float3 skyUp = irradianceMap.SampleLevel(linearClamp, float3(0.0, 1.0, 0.0), 0).rgb * frame.iblParams.x;
+    o.ambient = probeLitIrradiance(p.position, float3(0.0, 1.0, 0.0), normalize(frame.cameraPosition.xyz - p.position), skyUp);
     // Stretched a little along the motion so fast droplets read as streaks under TAA.
     float r = draw.particle.x * draw.spray.y;
     o.position = mul(frame.proj, float4(center + float3(o.corner * r, 0.0), 1.0));
@@ -323,7 +343,7 @@ float4 fluidSprayFragment(SprayVSOutput input) : SV_Target0
     float bell = 1.0 - r2;
     float a = bell * bell * (0.25 + 0.4 * input.fade);
     float3 L = -frame.sunDirection.xyz;
-    float3 sky = irradianceMap.SampleLevel(linearClamp, float3(0.0, 1.0, 0.0), 0).rgb * frame.iblParams.x;
+    float3 sky = input.ambient;
     float sh = L.y > 0.0 ? sunShadowTap(input.world, input.viewDepth) : 1.0;
     float3 c = float3(0.85, 0.9, 0.95) * (frame.sunColor.rgb * sh * 0.5 + sky) / PI;
     if (frame.debug.x == 0) c = applyFog(frame, fogVolume, linearClamp, input.position.xy, input.viewDepth, c);

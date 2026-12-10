@@ -1085,6 +1085,8 @@ void VegetationRenderer::record_grass(rhi::CommandList& cmd, bool forward, bool 
         cmd.set_texture(13, l->probe_cubes);
         cmd.set_texture(15, l->probe_atlas);
         if (l->probes) cmd.set_uniform_buffer(5, l->probes.buffer, l->probes.offset);
+        // The terrain's baked lightmap (README "Baked lightmaps", terrain): the ground's light under the blades.
+        if (forward && l->lightmap_irradiance.valid()) cmd.set_texture(16, l->lightmap_irradiance);
         cmd.set_sampler(1, l->linear_clamp);
         cmd.set_sampler(2, l->shadow);
         cmd.set_sampler(3, l->data);

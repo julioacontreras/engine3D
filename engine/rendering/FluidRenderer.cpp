@@ -102,7 +102,6 @@ bool FluidRenderer::init(rhi::Device& device, PipelineRegistry& r, const Formats
     compute("fluidStats", 64, stats_pipeline_);
     compute("fluidColumns", 64, columns_pipeline_);
     compute("fluidExport", kGroup, export_);
-    compute("fluidAnisotropy", kGroup, aniso_);
     compute("fluidOccupancy", 64, occupancy_pipeline_);
     {
         rhi::ComputePipelineDesc c;
@@ -249,7 +248,8 @@ void FluidRenderer::commit(const RenderFluidAsset& asset) {
     grid_rank_ = grid_sums_ + kScanBlock;
     grid_nbr_count_ = grid_rank_ + 2u * capacity_;
     grid_nbr_ = grid_nbr_count_ + capacity_;
-    grid_columns_ = grid_nbr_ + fluid::kMaxNeighbours * capacity_;
+    // The neighbour lists are in blocks of 32 particles (fluid_simulate.slang neighbourBase).
+    grid_columns_ = grid_nbr_ + fluid::kMaxNeighbours * ((capacity_ + 31u) & ~31u);
     columns_ = grid_.dims.x * grid_.dims.z;
     const std::size_t grid_uints = std::size_t{grid_columns_} + std::size_t{columns_} * kColumnStride;
     // The occupancy for buoyancy: blocks of occupancy_k_^3 cells, at most kMaxOccupancy of them.
@@ -419,7 +419,31 @@ void FluidRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
     // ---- This frame's input: shapes, drains, impulses, spawns per step ---------------------------
     const fluid::FluidFrame& fr = fluid_.frame;
     const fluid::FluidDesc& live = *fluid_.desc;
-    shapes_ = desc_.collide_bodies ? static_cast<std::uint32_t>(std::min<std::size_t>(fluid_.shapes.size(), fluid::kMaxShapes)) : 0u;
+    // Only the shapes whose bounds reach into the domain (a particle is inside it, so it can only
+    // touch a shape that comes within a radius of it): the session exports by bounding sphere,
+    // which keeps long ground and wall boxes beside the domain that no particle can reach, and
+    // every shape costs each particle a signed distance at the prediction and in every iteration.
+    shapes_ = 0;
+    if (desc_.collide_bodies) {
+        const float r = desc_.particle_radius;
+        const glm::vec3 dlo = origin_ + desc_.bounds_min - r, dhi = origin_ + desc_.bounds_max + r;
+        const std::size_t n = std::min<std::size_t>(fluid_.shapes.size(), fluid::kMaxShapes);
+        for (std::size_t i = 0; i < n; ++i) {
+            const fluid::CollisionShape& s = fluid_.shapes[i];
+            const glm::mat3 m = glm::mat3_cast(s.rotation);
+            glm::vec3 extent;
+            if (s.type == fluid::ShapeType::Sphere) {
+                extent = glm::vec3(s.size.x);
+            } else if (s.type == fluid::ShapeType::Capsule) {
+                extent = glm::abs(m[1]) * s.size.y + s.size.x;
+            } else {
+                extent = glm::abs(m[0]) * s.size.x + glm::abs(m[1]) * s.size.y + glm::abs(m[2]) * s.size.z;
+            }
+            const glm::vec3 lo = s.position - extent, hi = s.position + extent;
+            if (glm::any(glm::greaterThan(lo, dhi)) || glm::any(glm::lessThan(hi, dlo))) continue;
+            shape_index_[shapes_++] = static_cast<std::uint8_t>(i);
+        }
+    }
     stats_.shapes = shapes_;
     drains_ = static_cast<std::uint32_t>(std::min<std::size_t>(live.drains.size(), fluid::kMaxDrains));
     impulses_ = static_cast<std::uint32_t>(std::min<std::size_t>(fr.impulses.size(), fluid::kMaxImpulses));
@@ -448,8 +472,13 @@ void FluidRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
     auto* data = static_cast<glm::vec4*>(input_alloc_.cpu);
     slot.bodies = 0;
     for (std::uint32_t i = 0; i < shapes_; ++i) {
-        const fluid::CollisionShape& s = fluid_.shapes[i];
+        const fluid::CollisionShape& s = fluid_.shapes[shape_index_[i]];
         std::memcpy(data + shape_offset_ + i * 5u, &s, sizeof(s));
+        // The last word (CollisionShape::friction, unused by the solver) carries the shape's
+        // bounding radius, so particles far from it skip its signed distance (fluid_simulate.slang).
+        data[shape_offset_ + i * 5u + 4u].w = s.type == fluid::ShapeType::Sphere    ? s.size.x
+                                              : s.type == fluid::ShapeType::Capsule ? s.size.x + s.size.y
+                                                                                    : glm::length(s.size);
         if (s.dynamic != 0u && desc_.coupling > 0.0f) {
             slot.ids[slot.bodies] = s.id;
             slot.slot[slot.bodies] = static_cast<std::uint8_t>(i);
@@ -608,9 +637,10 @@ void FluidRenderer::compute_pass(rhi::CommandList& cmd, std::string_view label, 
     cmd.end_compute_pass();
     if (indirect) cmd.buffer_barrier(grid_buffer_, S::IndirectArgument, S::ShaderWrite);
     ++stats_.passes;
+    if (pass_hook) pass_hook(label);
 }
 
-void FluidRenderer::record_simulation(rhi::CommandList& cmd, std::uint32_t timing_slot) {
+void FluidRenderer::record_simulation(rhi::CommandList& cmd, std::uint32_t timing_slot, std::uint32_t start_slot) {
     if (!have_frame_ || !simulate_ || !input_alloc_ || !sim_enabled_) return;
     const fluid::FluidFrame& fr = fluid_.frame;
     if (fr.steps == 0 && !clear_pending_) return;
@@ -627,7 +657,7 @@ void FluidRenderer::record_simulation(rhi::CommandList& cmd, std::uint32_t timin
         cmd.pop_debug_group();
         return;
     }
-    compute_pass(cmd, "Fluid begin", begin_, a, 1, false);
+    compute_pass(cmd, "Fluid begin", begin_, a, 1, false, start_slot);
     clear_pending_ = false;
 
     const std::uint32_t substeps = std::max(desc_.substeps, 1u);
@@ -680,17 +710,20 @@ void FluidRenderer::record_simulation(rhi::CommandList& cmd, std::uint32_t timin
             p.work = glm::uvec4(array_offset(cur), 0u, pin, pout);
             ++last_timed;
             const bool last = last_timed == total;
-            p.counts.w = last ? 2u : 0u;  // the last substep of the frame fills the water columns
+            // The last substep of the frame fills the water columns (2) and computes the surface's
+            // ellipsoids and the interior particles from its neighbours (4).
+            p.counts.w = last ? 6u : 0u;
             if (!(a = push(p))) break;
             compute_pass(cmd, "Fluid vorticity", vorticity_, a, 0, true);
             compute_pass(cmd, "Fluid velocity", finish_, a, 0, true, last ? timing_slot : rhi::kNoTiming);
         }
     }
     current_ = cur;
-    // The surface's ellipsoids and the interior particles, from the last substep's neighbours.
     p = base;
-    p.work = glm::uvec4(array_offset(cur), 0u, 0u, 0u);
-    if ((a = push(p))) compute_pass(cmd, "Fluid anisotropy", aniso_, a, 0, true);
+    if (!(a = push(p))) {
+        cmd.pop_debug_group();
+        return;
+    }
     compute_pass(cmd, "Fluid statistics", stats_pipeline_, a, 1, false);
     compute_pass(cmd, "Fluid water columns", columns_pipeline_, a, groups_for(columns_ * kColumnStride, 64), false);
     p = base;
@@ -872,6 +905,8 @@ void FluidRenderer::record_composite(rhi::CommandList& cmd, const UniformRing::A
         cmd.set_texture(7, l.shadow_map);
         cmd.set_texture(8, l.fog);
         cmd.set_texture(9, l.cloud_shadow);
+        cmd.set_texture(10, l.probe_atlas.valid() ? l.probe_atlas : l.cloud_shadow);
+        if (l.probes) cmd.set_uniform_buffer(2, l.probes.buffer, l.probes.offset);
         cmd.set_sampler(0, l.linear_clamp);
         cmd.set_sampler(1, l.shadow);
         cmd.set_storage_buffer(8, work_, 0);

@@ -2,6 +2,7 @@
 // ray tracing scene sees them, and this frame's probe inputs.
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -48,10 +49,23 @@ void Renderer::commit_probes(const RenderLightProbes& probes, const lightmap::Ba
             v.blas = m.rt_materials.empty() ? rhi::AccelerationStructureHandle{} : m.rt_blas;
             v.geometries = m.rt_geometries;
             v.materials = m.rt_materials;
+            // Meshes drawn on their own (mesh_renderer.mesh): part k = mesh k.
+            m.rt_parts.assign(m.rt_mesh_blas.size(), RayTracedScene::Part{});
+            for (std::size_t k = 0; k < m.rt_mesh_blas.size() && k < m.rt_mesh_geometries.size(); ++k) {
+                m.rt_parts[k] = {m.rt_mesh_blas[k], m.rt_mesh_geometries[k]};
+            }
+            v.parts = m.rt_parts;
         }
         // Terrain and vegetation (RayTracedOutdoor.h): the terrain as one more model, the trees as
         // instances of their own models nearest the probes.
-        const RayTracedOutdoor::Budget budget = RayTracedOutdoor::budget_from_environment();
+        RayTracedOutdoor::Budget budget = RayTracedOutdoor::budget_from_environment();
+        if (bake_mode_) {
+            // A lightmap bake (README "Baked lightmaps"): the terrain at a finer resolution (its
+            // lightmap texels lie on this surface) and as many trees as the scene can trace, so
+            // the ground under them is shaded. Bake time only.
+            if (budget.terrain_cells > 0) budget.terrain_cells = std::max(budget.terrain_cells, RayTracedOutdoor::kBakeTerrainCells);
+            if (budget.vegetation_instances > 0) budget.vegetation_instances = probes_.instance_capacity();
+        }
         rt_terrain_model_ = ~0u;
         if (terrain_.active() && terrain_.heights() != nullptr && budget.terrain_cells > 0 &&
             rt_outdoor_.build_terrain(*device_, *terrain_.heights(), terrain_.origin(), terrain_.desc().material,
@@ -66,8 +80,11 @@ void Renderer::commit_probes(const RenderLightProbes& probes, const lightmap::Ba
             const auto box = [&](const glm::vec3& c, const glm::vec3& size) {
                 if (size.x > 0.0f && size.y > 0.0f && size.z > 0.0f) focus.push_back({c - 0.5f * size, c + 0.5f * size});
             };
-            if (probes.volume) box(probes.center, probes.desc.size);
-            for (const RenderProbeVolume& v : probes.more_volumes) box(v.center, v.desc.size);
+            // Volumes that follow focus the choice as they move (prepare_probes: refocus).
+            if (probes.volume && probes.desc.follow.empty()) box(probes.center, probes.desc.size);
+            for (const RenderProbeVolume& v : probes.more_volumes) {
+                if (v.desc.follow.empty()) box(v.center, v.desc.size);
+            }
             for (const RenderReflectionProbe& r : probes.reflection_probes) box(r.position, r.desc.size);
             const auto model_index = [&](RenderModelId id) {
                 if (id >= model_slot_.size() || model_slot_[id] == ~0u) return ~0u;
@@ -98,13 +115,26 @@ void Renderer::prepare_probes(const glm::vec3& sun_direction) {
     glm::vec3 bmin(0.0f), bmax(0.0f);
     if (probes_.supported()) {
         for (const FrameInstance& fi : instances_) {
-            if (!(fi.static_geometry || warming_up_) || fi.mesh >= 0 || fi.skinned) continue;
+            if (!(fi.static_geometry || warming_up_) || fi.skinned) continue;
             // Models swapped in by a models-only commit are not in the traced scene until the next commit.
             if (fi.model >= models_.size() || !models_[fi.model].rt_blas.valid() || !models_[fi.model].rt_committed) {
                 continue;
             }
-            if (probe_instances_.size() >= RayTracedScene::kMaxInstances) break;  // reserved: no growth
-            probe_instances_.push_back({fi.model, fi.world});
+            // A mesh drawn on its own (mesh_renderer.mesh; fi.world has the node transform removed,
+            // the vertices are in model space): its own structure, or the whole model's when the
+            // mesh is all of it.
+            std::uint32_t part = ~0u;
+            if (fi.mesh >= 0) {
+                const GpuModel& m = models_[fi.model];
+                const auto k = static_cast<std::size_t>(fi.mesh);
+                if (k >= m.rt_mesh_geometries.size() || m.rt_mesh_geometries[k].empty()) continue;
+                if (m.rt_mesh_geometries[k].size() != m.rt_geometries.size()) {
+                    if (k >= m.rt_mesh_blas.size() || !m.rt_mesh_blas[k].valid()) continue;
+                    part = static_cast<std::uint32_t>(k);
+                }
+            }
+            if (probe_instances_.size() >= probes_.instance_capacity()) break;  // reserved: no growth
+            probe_instances_.push_back({fi.model, fi.world, part});
             bmin = have_bounds ? glm::min(bmin, fi.bounds_min) : fi.bounds_min;
             bmax = have_bounds ? glm::max(bmax, fi.bounds_max) : fi.bounds_max;
             have_bounds = true;
@@ -113,11 +143,20 @@ void Renderer::prepare_probes(const glm::vec3& sun_direction) {
     // Terrain and vegetation (not part of the automatic volume's bounds: the probes stay where
     // the scene's own geometry is).
     if (probes_.supported() && !warming_up_) {
-        if (rt_terrain_model_ != ~0u && probe_instances_.size() < RayTracedScene::kMaxInstances) {
+        // Volumes that follow (README "Light probes", "Volumes that follow"): the traced vegetation is
+        // chosen again around them once they have moved far enough (last frame's boxes).
+        if (probes_.follow_serial() != 0) {
+            std::array<glm::vec3, probes::kMaxProbeVolumes> mins{}, maxs{};
+            std::array<RayTracedOutdoor::Box, probes::kMaxProbeVolumes> boxes{};
+            const std::uint32_t n = probes_.following_boxes(mins, maxs);
+            for (std::uint32_t i = 0; i < n; ++i) boxes[i] = {mins[i], maxs[i]};
+            rt_outdoor_.refocus(std::span(boxes.data(), n));
+        }
+        if (rt_terrain_model_ != ~0u && probe_instances_.size() < probes_.instance_capacity()) {
             probe_instances_.push_back({rt_terrain_model_, rt_outdoor_.terrain_world()});
         }
         for (const RayTracedScene::Instance& v : rt_outdoor_.vegetation()) {
-            if (probe_instances_.size() >= RayTracedScene::kMaxInstances) break;
+            if (probe_instances_.size() >= probes_.instance_capacity()) break;
             if (v.model >= models_.size() || !models_[v.model].rt_committed) continue;
             probe_instances_.push_back(v);
         }
@@ -139,6 +178,8 @@ void Renderer::prepare_probes(const glm::vec3& sun_direction) {
     in.static_min = bmin;
     in.static_max = bmax;
     in.control = &probe_control_;
+    in.has_camera = !warming_up_;
+    in.camera = view_.position;
     in.settings.enabled = settings_.light_probes;
     in.settings.reflections = settings_.reflection_probes;
     in.settings.show_probes = settings_.show_probes;

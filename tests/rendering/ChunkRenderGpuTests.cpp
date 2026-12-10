@@ -414,3 +414,68 @@ TEST_CASE("A generated model added and released while the scene runs", "[renderi
     run_frames(h, 2, 10);
     CHECK(h.renderer.frame_loop_growths() == growths);
 }
+
+TEST_CASE("mesh_renderer.mesh parts are in the ray tracing scene", "[rendering][probes][gpu]") {
+    // A kit: one model file with two glTF meshes (a wall and a pillar, each its own node), placed
+    // part by part like a level kit, next to the floor drawn whole.
+    Harness h(320, 180);
+    if (!h.ok) SKIP("no GPU device");
+    const auto floor = make_floor();
+    auto kit = std::make_shared<ModelData>();
+    ModelMaterial mat;
+    mat.metallic_factor = 0.0f;
+    kit->materials.push_back(mat);
+    for (std::uint32_t k = 0; k < 2; ++k) {
+        std::vector<std::uint32_t> side, cut;
+        const auto first = static_cast<std::uint32_t>(kit->indices.size());
+        add_box(kit->vertices, side, cut, glm::vec3(3.0f * static_cast<float>(k), 1.0f, 0.0f),
+                k == 0 ? glm::vec3(1.5f, 1.0f, 0.2f) : glm::vec3(0.3f, 1.0f, 0.3f));
+        side.insert(side.end(), cut.begin(), cut.end());
+        kit->indices.insert(kit->indices.end(), side.begin(), side.end());
+        ModelPrimitive p;
+        p.first_index = first;
+        p.index_count = static_cast<std::uint32_t>(side.size());
+        p.mesh = k;
+        p.node = k;
+        kit->primitives.push_back(p);
+        kit->meshes.push_back(ModelMesh{k == 0 ? "Wall" : "Pillar", k,
+                                        glm::translate(glm::mat4(1.0f), glm::vec3(3.0f * static_cast<float>(k), 0, 0))});
+    }
+    std::string error;
+    REQUIRE(finish_generated_model(*kit, false, nullptr, error));
+    SceneRenderAssets a;
+    a.models.push_back({kFloorId, "test:floor", 1, floor});
+    a.models.push_back({kSourceId, "test:kit", 1, kit});
+    REQUIRE(h.renderer.load_scene_assets(a));
+    const auto place = [&](bool with_parts, bool dynamic_part) {
+        h.world.meshes.clear();
+        RenderMeshInstance f;
+        f.model = kFloorId;
+        f.static_geometry = true;
+        f.entity = 1;
+        h.world.meshes.push_back(f);
+        if (!with_parts) return;
+        for (std::uint32_t i = 0; i < 4; ++i) {
+            RenderMeshInstance m;
+            m.model = kSourceId;
+            m.mesh_index = i < 3 ? static_cast<std::int32_t>(i % 2) : -1;
+            if (i == 3) m.mesh_name = "Pillar";
+            m.world = glm::translate(glm::mat4(1.0f), glm::vec3(-4.0f + 2.5f * static_cast<float>(i), 0, -2));
+            m.previous_world = m.world;
+            m.static_geometry = !(dynamic_part && i == 2);
+            m.entity = 10 + i;
+            h.world.meshes.push_back(m);
+        }
+    };
+    place(false, false);
+    for (int f = 0; f < 3; ++f) h.renderer.render(h.world, h.input, 1.0f / 60.0f, 16.6f);
+    const std::size_t floor_only = h.renderer.traced_instance_count();
+    if (floor_only == 0) SKIP("no ray tracing on this GPU");
+    CHECK(floor_only == 1);
+    place(true, false);
+    for (int f = 0; f < 3; ++f) h.renderer.render(h.world, h.input, 1.0f / 60.0f, 16.6f);
+    CHECK(h.renderer.traced_instance_count() == 5);  // the floor and the four parts (by index and by name)
+    place(true, true);
+    for (int f = 0; f < 3; ++f) h.renderer.render(h.world, h.input, 1.0f / 60.0f, 16.6f);
+    CHECK(h.renderer.traced_instance_count() == 4);  // a moving part is not traced
+}

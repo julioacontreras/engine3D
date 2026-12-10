@@ -224,7 +224,8 @@ public:
     // drawable): what the frame costs the CPU (tests, benchmarks).
     double last_cpu_record_ms() const { return last_cpu_record_ms_; }
     // Instances in the last frame's ray tracing scene (static geometry: RenderMeshInstance::
-    // static_geometry, whole models, unskinned); 0 without ray tracing. Tests.
+    // static_geometry, whole models and mesh_renderer.mesh parts, unskinned; terrain and trees);
+    // 0 without ray tracing. Tests.
     std::size_t traced_instance_count() const { return probe_instances_.size(); }
     // Buffers and lists grown in the frame loop since init (each logged "allocates in the frame
     // loop"); sizing at a scene upload does not count. Tests.
@@ -238,6 +239,9 @@ public:
     // logs progress. Needs RendererDesc::bake_lighting and a GPU with ray tracing.
     bool bake_lightmap_texels(std::span<const lightmap::Texel> texels, const lightmap::BakeSettings& settings,
                               bool full, std::vector<lightmap::Accumulated>& sums);
+    // Cells per side of the main terrain's copy in the ray tracing scene (0: not traced). The
+    // terrain's lightmap texels are placed on that surface (lightmap::rasterize_terrain).
+    std::uint32_t ray_traced_terrain_cells() const { return rt_terrain_model_ != ~0u ? rt_outdoor_.terrain_cells() : 0u; }
     // The probe volume's current state (bake); false without a volume.
     bool read_probe_volume(lightmap::BakedProbes& out) { return probes_.read_volume(out); }
     std::uint64_t probe_volume_sweeps() const { return probes_.volume_sweeps(); }
@@ -360,6 +364,13 @@ private:
         rhi::AccelerationStructureHandle rt_blas;
         std::vector<RayTracedScene::Geometry> rt_geometries;
         std::vector<RayTracedScene::Material> rt_materials;  // filled at the commit (resolved textures)
+        // mesh_renderer.mesh in the ray tracing scene: per MeshInfo, the indices of its unskinned
+        // items in rt_geometries (empty: nothing to trace; all of them: the whole model's structure
+        // serves) and its own bottom-level structure otherwise (built with rt_blas; README "Ray
+        // tracing scene"). rt_parts: the commit's views of them (RayTracedScene::Part, by mesh).
+        std::vector<std::vector<std::uint32_t>> rt_mesh_geometries;
+        std::vector<rhi::AccelerationStructureHandle> rt_mesh_blas;
+        std::vector<RayTracedScene::Part> rt_parts;
         std::uint32_t vertex_count = 0, index_count = 0;
         std::uint32_t triangles = 0;
         std::uint64_t texture_bytes = 0;
@@ -994,6 +1005,9 @@ private:
     rhi::TextureHandle dummy_lightmap_;    // 1x1 array bound when there is no bake
     rhi::BufferHandle dummy_uv2_;          // bound for models without lightmap UVs
     std::uint32_t lightmapped_instances_ = 0;  // this frame
+    // The bake's record of the main terrain (LightmapBundle::terrains), matched at the commit by
+    // placement and heights; -1 = the terrain is not lightmapped.
+    std::int32_t terrain_lightmap_ = -1;
     bool warned_lightmap_hash_ = false;
     bool create_lightmap_defaults();
     void shutdown_lightmap_denoiser();
@@ -1077,6 +1091,9 @@ private:
     static constexpr std::uint32_t kTimingParticleProbe = kShadowCascades + 30;
     static constexpr std::uint32_t kTimingParticleRest = kShadowCascades + 31;
     static constexpr std::uint32_t kTimingOceanLocal = kShadowCascades + 32;  // wakes, depth, caustics (in "ocean_sim")
+    // Not reported: the fluid's first pass ends this slot, so the untimed work before the fluid
+    // simulation (about 2 ms in the 126k dam break) is not counted as "fluid sim".
+    static constexpr std::uint32_t kTimingFluidSimStart = kShadowCascades + 33;
     // shadows, depth, SSAO, forward, resolve, bloom, output, volumetrics (sky-view LUT + fog), SSR,
     // culling (GPU culling + Hi-Z), contact shadows, particle simulation, particle draws, skinning,
     // terrain culling, ocean simulation, ocean, vegetation culling, clouds, fluid sim, fluid, probe

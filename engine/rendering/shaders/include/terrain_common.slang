@@ -32,6 +32,9 @@ struct TerrainUniforms
     float4 rockTint;
     float4 snowTint;
     float4 sunShadow;   // x 1 = the sun shadow mask is valid (terrain.slang, beyond the cascades), y 1 = t19 holes bound
+    // Baked lightmap (README "Baked lightmaps", terrain): page UV = local xz / size * xy + zw.
+    float4 lightmap;
+    uint4 lightmapInfo;  // x page + 1 (0 = none), y flags (1 full, 2 directional), z intensity bits, w page size
 };
 
 struct TerrainNode

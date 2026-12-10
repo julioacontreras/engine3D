@@ -53,6 +53,9 @@ public:
         // Point and spot light shadows (README "Local light shadows"): b6 uniforms, t18 layers.
         UniformRing::Allocation local_shadows;
         rhi::TextureHandle local_shadow_map;
+        // Baked lightmap pages (README "Baked lightmaps", terrain): t16 irradiance, t17 direction
+        // (the scene's pages, or the renderer's empty array).
+        rhi::TextureHandle lightmap_irradiance, lightmap_direction;
     };
     struct FrameInputs {
         std::uint32_t frame_index = 0;   // ring region (frame in flight)
@@ -120,6 +123,12 @@ public:
     const UniformRing::Allocation& frame_uniforms() const { return uniforms_alloc_; }
 
     // ---- Per frame -------------------------------------------------------------------------
+    // This terrain's rect in the baked lightmap pages for the next prepare() (README "Baked
+    // lightmaps", terrain): TerrainUniforms::lightmap and lightmapInfo; info.x 0 = not lightmapped.
+    void set_lightmap(const glm::vec4& scale_offset, const glm::uvec4& info) {
+        lightmap_ = scale_offset;
+        lightmap_info_ = info;
+    }
     // Node selection and this frame's uniforms. Call after the frame's UniformRing begin_frame.
     void prepare(UniformRing& uniforms, const FrameInputs& in);
     void record_cull(rhi::CommandList& cmd, std::uint32_t timing_slot);
@@ -180,6 +189,8 @@ private:
     std::uint32_t visible_estimate_ = 0;
     glm::vec4 previous_camera_{0.0f};
     bool have_previous_ = false;
+    glm::vec4 lightmap_{0.0f};
+    glm::uvec4 lightmap_info_{0u};
 };
 
 }  // namespace engine

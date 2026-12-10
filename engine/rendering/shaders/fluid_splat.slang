@@ -46,11 +46,23 @@ struct SplatVSOutput
 // a string of beads.
 SplatVSOutput splatVertex(uint vertexId, uint instanceId, float scale, bool depthPass)
 {
-    FluidParticle p = loadParticle(work, draw, instanceId);
     SplatVSOutput o;
     o.viewPos = 0.0;
     o.row0 = o.row1 = o.row2 = 0.0;
     o.ellipsoid = 0u;
+    if (depthPass && isInterior(work, draw, instanceId))
+    {
+        o.center = 0.0;
+        o.corner = 0.0;
+        o.radius = 0.0;
+        o.motion = 0.0;
+        o.foam = 0.0;
+        o.stretch = 0.0;
+        o.axis = 0.0;
+        o.position = float4(2.0, 2.0, 2.0, 1.0);  // inside the water: its neighbours hide it
+        return o;
+    }
+    FluidParticle p = loadParticle(work, draw, instanceId);
     o.radius = draw.particle.x * scale;
     o.foam = p.foam;
     o.motion = 0.0;
@@ -70,12 +82,7 @@ SplatVSOutput splatVertex(uint vertexId, uint instanceId, float scale, bool dept
     }
     if (depthPass)
     {
-        FluidAniso an = loadAniso(work, draw, instanceId);
-        if (an.interior)
-        {
-            o.position = float4(2.0, 2.0, 2.0, 1.0);  // inside the water: its neighbours hide it
-            return o;
-        }
+        FluidAniso an = loadAniso(work, draw, instanceId);  // interior particles ended above
         if (an.ellipsoid)
         {
             // An ellipsoid about the smoothed centre (README "Fluid", "Anisotropic splats"): a
@@ -140,7 +147,10 @@ struct DepthOutput
 {
     float viewDepth : SV_Target0;
     float2 motion   : SV_Target1;
-    float depth     : SV_Depth;
+    // Conservative depth: the sphere or ellipsoid is never nearer than its quad (moved toward the
+    // camera by its radius), so with reverse Z the written depth is at most the quad's and the
+    // depth test can still reject fragments before the shader runs.
+    float depth     : SV_DepthLessEqual;
 };
 
 [shader("fragment")]
@@ -201,10 +211,15 @@ struct FluidShadowVSOutput
 [shader("vertex")]
 FluidShadowVSOutput fluidShadowVertex(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
 {
-    FluidParticle p = loadParticle(work, draw, instanceId);
     FluidShadowVSOutput o;
     o.corner = float2((vertexId & 1u) != 0u ? 1.0 : -1.0, (vertexId & 2u) != 0u ? 1.0 : -1.0);
-    if (p.density < draw.spray.x || loadAniso(work, draw, instanceId).interior)
+    if (isInterior(work, draw, instanceId))
+    {
+        o.position = float4(2.0, 2.0, 2.0, 1.0);  // the water's inside is covered
+        return o;
+    }
+    FluidParticle p = loadParticle(work, draw, instanceId);
+    if (p.density < draw.spray.x)
     {
         o.position = float4(2.0, 2.0, 2.0, 1.0);  // spray casts no shadow; the water's inside is covered
         return o;
@@ -229,15 +244,50 @@ void fluidShadowFragment(FluidShadowVSOutput input)
     if ((kBayer[t.y * 4u + t.x] + 0.5) / 16.0 >= shadowPass.right.w) discard;
 }
 
-[shader("vertex")]
-SplatVSOutput fluidThicknessVertex(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
+// The thickness pass's vertex output: only what its fragment reads (no motion, no ellipsoid). On
+// a tile-based GPU every vertex's outputs are written out and read back per tile, and the
+// thickness pass draws every particle.
+struct ThicknessVSOutput
 {
-    return splatVertex(vertexId, instanceId, 2.0, false);
+    float4 position : SV_Position;
+    float3 center   : TEXCOORD0;
+    float2 corner   : TEXCOORD1;
+    float  radius   : TEXCOORD2;
+    float  foam     : TEXCOORD4;
+    float  stretch  : TEXCOORD5;
+    float2 axis     : TEXCOORD6;
+};
+
+[shader("vertex")]
+ThicknessVSOutput fluidThicknessVertex(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
+{
+    SplatVSOutput s = splatVertex(vertexId, instanceId, 2.0, false);
+    ThicknessVSOutput o;
+    o.position = s.position;
+    o.center = s.center;
+    o.corner = s.corner;
+    o.radius = s.radius;
+    o.foam = s.foam;
+    o.stretch = s.stretch;
+    o.axis = s.axis;
+    return o;
 }
 
 [shader("fragment")]
-float2 fluidThicknessFragment(SplatVSOutput input) : SV_Target0
+float2 fluidThicknessFragment(ThicknessVSOutput t) : SV_Target0
 {
+    SplatVSOutput input;
+    input.position = t.position;
+    input.center = t.center;
+    input.corner = t.corner;
+    input.radius = t.radius;
+    input.foam = t.foam;
+    input.stretch = t.stretch;
+    input.axis = t.axis;
+    input.motion = 0.0;
+    input.viewPos = 0.0;
+    input.row0 = input.row1 = input.row2 = 0.0;
+    input.ellipsoid = 0u;
     float2 offset;
     float r2 = capsule(input, offset);
     if (r2 > 1.0) discard;

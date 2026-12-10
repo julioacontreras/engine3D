@@ -39,6 +39,33 @@ glm::vec3 spiky_gradient(const glm::vec3& r, float len, float h) {
     return r * (-45.0f / (kPi * std::pow(h, 6.0f)) * d * d / len);
 }
 
+namespace {
+
+std::uint32_t mix_bits(std::uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+// The constraint gradient between particles i and j (r = x_i - x_j); particles at one point get an
+// arbitrary fixed direction, opposite for the two (fluid_common.slang pairGradient: without it,
+// particles clamped to the same corner of a box never separate again).
+constexpr float kCoincident = 1e-3f;
+glm::vec3 pair_gradient(const glm::vec3& r, float r2, std::uint32_t i, std::uint32_t j, float h) {
+    const float e = kCoincident * h;
+    if (r2 >= e * e) return spiky_gradient(r, std::sqrt(r2), h);
+    const std::uint32_t k = mix_bits(std::min(i, j) * 9781u + std::max(i, j) * 6271u);
+    glm::vec3 d = glm::vec3(static_cast<float>(k & 1023u), static_cast<float>((k >> 10) & 1023u),
+                            static_cast<float>((k >> 20) & 1023u)) / 1023.0f - 0.5f;
+    d *= e / std::max(glm::length(d), 1e-3f);
+    return spiky_gradient(i < j ? d : -d, e, h);
+}
+
+}  // namespace
+
 RestLattice rest_lattice(float spacing, float h) {
     RestLattice out;
     float density = 0.0f;
@@ -303,7 +330,7 @@ void Solver::substep(float dt, std::span<const CollisionShape> shapes, const Gro
                 const float r2 = glm::dot(r, r);
                 if (r2 >= h2) return;
                 rho += poly6(r2, h);
-                const glm::vec3 g = spiky_gradient(r, std::sqrt(r2), h) * inv_w0;
+                const glm::vec3 g = pair_gradient(r, r2, static_cast<std::uint32_t>(i), j, h) * inv_w0;
                 gi += g;
                 g2 += glm::dot(g, g);
             });
@@ -321,7 +348,7 @@ void Solver::substep(float dt, std::span<const CollisionShape> shapes, const Gro
                 if (r2 >= h2) return;
                 const float w = poly6(r2, h) / w_dq;
                 const float scorr = -scorr_k * (w * w) * (w * w);
-                d += (lambda_[i] + lambda_[j] + scorr) * spiky_gradient(r, std::sqrt(r2), h);
+                d += (lambda_[i] + lambda_[j] + scorr) * pair_gradient(r, r2, static_cast<std::uint32_t>(i), j, h);
             });
             delta_[i] = d * inv_w0;
         }

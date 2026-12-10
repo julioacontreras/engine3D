@@ -262,9 +262,26 @@ bool write_bundle(const std::filesystem::path& folder, const LightmapBundle& b, 
         j["layer"] = r.layer;
         j["scale_offset"] = vec_json(&r.scale_offset.x, 4);
         j["world"] = vec_json(&r.world[0][0], 16);
+        if (r.mesh_index >= 0) j["mesh_index"] = r.mesh_index;
+        if (!r.mesh_name.empty()) j["mesh_name"] = r.mesh_name;
         list.push_back(std::move(j));
     }
     m["instances"] = std::move(list);
+    if (!b.terrains.empty()) {
+        json::Value terrains = json::Value::array();
+        for (const TerrainRecord& t : b.terrains) {
+            json::Value j = json::Value::object();
+            j["entity"] = t.entity;
+            j["origin"] = vec_json(&t.origin.x, 3);
+            j["size"] = t.size;
+            j["samples"] = t.samples;
+            j["signature"] = std::format("{:016x}", t.signature);
+            j["layer"] = t.layer;
+            j["scale_offset"] = vec_json(&t.scale_offset.x, 4);
+            terrains.push_back(std::move(j));
+        }
+        m["terrains"] = std::move(terrains);
+    }
     if (b.probes.valid) {
         if (!write_ktx2(folder / "probes.ktx2", kVkRgba16f, b.probes.width, b.probes.height, 1, b.probes.texels.data(),
                         std::size_t{b.probes.width} * b.probes.height * 8, error)) {
@@ -376,12 +393,30 @@ bool read_bundle(const std::filesystem::path& folder, LightmapBundle& out, std::
             r.model = j.value("model", std::string());
             r.geometry_hash = std::strtoull(j.value("geometry_hash", std::string("0")).c_str(), nullptr, 16);
             r.layer = j.value("layer", 0u);
+            r.mesh_index = j.value("mesh_index", -1);
+            r.mesh_name = j.value("mesh_name", std::string());
             if (!j.contains("scale_offset") || !read_floats(j["scale_offset"], &r.scale_offset.x, 4) ||
                 !j.contains("world") || !read_floats(j["world"], &r.world[0][0], 16) || r.layer >= layers) {
                 error = std::format("instance '{}' in lightmap.json is incomplete", r.entity);
                 return false;
             }
             out.instances.push_back(std::move(r));
+        }
+    }
+    if (const auto it = m.find("terrains"); it != m.end() && it->is_array()) {
+        for (const json::Value& j : *it) {
+            TerrainRecord t;
+            t.entity = j.value("entity", std::string());
+            t.size = j.value("size", 0.0f);
+            t.samples = j.value("samples", 0u);
+            t.signature = std::strtoull(j.value("signature", std::string("0")).c_str(), nullptr, 16);
+            t.layer = j.value("layer", 0u);
+            if (!j.contains("origin") || !read_floats(j["origin"], &t.origin.x, 3) || !j.contains("scale_offset") ||
+                !read_floats(j["scale_offset"], &t.scale_offset.x, 4) || t.layer >= layers || t.size <= 0.0f) {
+                error = std::format("terrain '{}' in lightmap.json is incomplete", t.entity);
+                return false;
+            }
+            out.terrains.push_back(std::move(t));
         }
     }
     if (const auto it = m.find("probes"); it != m.end() && it->is_object()) {

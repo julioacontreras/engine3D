@@ -8,8 +8,10 @@
 #include "assets/LightmapFile.h"
 #include "core/Log.h"
 #include "core/Profiler.h"
+#include "rendering/LightmapBake.h"
 #include "rendering/LightmapDenoiser.h"
 #include "rendering/Renderer.h"
+#include "simulation/TerrainHeightfield.h"
 
 namespace engine {
 
@@ -119,6 +121,26 @@ void Renderer::commit_lightmaps(const RenderLightmaps& lm) {
     }
     warned_lightmap_hash_ = false;
     const lightmap::LightmapBundle* b = lightmap_pages_.bundle.get();
+    // The main terrain (README "Baked lightmaps", terrain): the record whose placement and heights
+    // are the committed terrain's (it was moved or edited since the bake otherwise).
+    terrain_lightmap_ = -1;
+    if (b != nullptr && lightmap_pages_.valid() && terrain_.heights() != nullptr) {
+        const terrain::TerrainHeightfield& h = *terrain_.heights();
+        const std::uint64_t signature = lightmap::terrain_signature(h);
+        for (std::size_t i = 0; i < b->terrains.size(); ++i) {
+            const lightmap::TerrainRecord& t = b->terrains[i];
+            const bool placed = glm::all(glm::lessThan(glm::abs(t.origin - terrain_.origin()), glm::vec3(1e-3f))) &&
+                                std::abs(t.size - h.size) < 1e-3f && t.samples == h.samples;
+            if (placed && t.signature == signature) {
+                terrain_lightmap_ = static_cast<std::int32_t>(i);
+                ENGINE_LOG_INFO("Lightmaps: the terrain '{}' is lightmapped (page {})", t.entity, t.layer + 1);
+                break;
+            }
+            ENGINE_LOG_WARN("Lightmaps: the bake's terrain '{}' does not match the scene's terrain ({}); the terrain "
+                            "is lit by the probes and the sky. Bake the lighting again.",
+                            t.entity, placed ? "its heights changed" : "it moved or was resized");
+        }
+    }
     settings_.lightmap_pages = lightmap_pages_.valid() ? lightmap_pages_.layers : 0;
     settings_.lightmap_size = lightmap_pages_.size;
     settings_.lightmap_records = b != nullptr ? static_cast<std::uint32_t>(b->instances.size()) : 0;
@@ -133,7 +155,7 @@ void Renderer::pack_lightmap(const FrameInstance& fi, gpu::InstanceData& out) {
     out.lightmap_info = glm::uvec4(0u);
     if (fi.lightmap < 0 || !lightmap_pages_.valid() || !settings_.lightmaps || !lightmap_control_.enabled || warming_up_) return;
     const lightmap::LightmapBundle& b = *lightmap_pages_.bundle;
-    if (static_cast<std::size_t>(fi.lightmap) >= b.instances.size() || fi.mesh >= 0 || fi.skinned) return;
+    if (static_cast<std::size_t>(fi.lightmap) >= b.instances.size() || fi.skinned) return;
     const GpuModel& model = models_[fi.model];
     const lightmap::InstanceRecord& r = b.instances[static_cast<std::size_t>(fi.lightmap)];
     if (!model.uv2_buffer.valid() || model.geometry_hash != r.geometry_hash) {

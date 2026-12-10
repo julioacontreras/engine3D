@@ -8,10 +8,12 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -314,8 +316,11 @@ TEST_CASE("fluid: a light body floats on the GPU water at its waterline and a he
 
 // Not run by default (hidden tag): the simulation's GPU time per fixed step at 126k particles,
 // the 2.9 m^3 dam break of the README's measurements (box 3 x 1.6 x 2.4 m, radius 1.4 cm).
-// Wall time of each step's submission and wait, median over steps 240-480 (the wave still
-// running). `engine_tests "[fluid-bench]"`.
+// `engine_tests "[fluid-bench]"`; FLUID_WARM=N sets the steps before measuring (default 240, the
+// wave still running). Even steps: the GPU time of the whole step's submission; odd steps: every
+// pass submitted on its own (FluidRenderer::pass_hook), summed per pass label. Also the
+// neighbour search's load: candidates per particle (the particles of the 27 cells around it) and
+// the densest cell, on the CPU from the exported state.
 TEST_CASE("fluid: simulation time at 126k particles", "[.][fluid-bench]") {
     rhi::DeviceDesc dd;
     dd.shader_dir = ENGINE_SHADER_DIR;
@@ -330,16 +335,160 @@ TEST_CASE("fluid: simulation time at 126k particles", "[.][fluid-bench]") {
     desc.blocks.push_back({glm::vec3(0.0f), glm::vec3(1.5f, 0.8f, 2.4f), glm::vec3(0.0f)});
     GpuFluid gpu(*device);
     REQUIRE(gpu.start(desc));
-    std::vector<double> ms;
-    for (int frame = 0; frame < 960; ++frame) {
-        const auto t0 = std::chrono::steady_clock::now();
-        gpu.step(1.0f / 60.0f);
-        const double t = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        if (frame >= 240) ms.push_back(t);
+    const int warm = std::getenv("FLUID_WARM") ? std::atoi(std::getenv("FLUID_WARM")) : 240;
+    for (int frame = 0; frame < warm; ++frame) gpu.step(1.0f / 60.0f);
+
+    const std::vector<GpuParticle> g = gpu.particles();
+    const fluid::GridLayout gl = fluid::grid_layout(desc);
+    std::vector<std::uint32_t> count(gl.cells, 0);
+    auto cell_of = [&](const glm::vec3& x) {
+        return glm::clamp(glm::ivec3(glm::floor((x - gl.origin) / gl.cell)), glm::ivec3(0), glm::ivec3(gl.dims) - 1);
+    };
+    std::uint32_t densest = 0;
+    for (const GpuParticle& p : g) {
+        const glm::ivec3 c = cell_of(p.x);
+        densest = std::max(densest, ++count[(c.z * gl.dims.y + c.y) * gl.dims.x + c.x]);
     }
-    std::sort(ms.begin(), ms.end());
-    const std::size_t n = gpu.particles().size();
-    WARN("126k dam break: " << n << " particles, step median " << ms[ms.size() / 2] << " ms, p10 " << ms[ms.size() / 10]
-                            << " ms, p90 " << ms[ms.size() * 9 / 10] << " ms");
-    CHECK(n > 120000u);
+    double candidates = 0.0;
+    for (const GpuParticle& p : g) {
+        const glm::ivec3 c = cell_of(p.x);
+        for (int dz = -1; dz <= 1; ++dz)
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const glm::ivec3 q = c + glm::ivec3(dx, dy, dz);
+                    if (glm::any(glm::lessThan(q, glm::ivec3(0))) || glm::any(glm::greaterThanEqual(q, glm::ivec3(gl.dims)))) continue;
+                    candidates += count[(q.z * gl.dims.y + q.y) * gl.dims.x + q.x];
+                }
+    }
+
+    std::vector<double> whole;
+    std::map<std::string, std::vector<double>> per_pass;
+    std::map<std::string, double> sums;
+    for (int step = 0; step < 240; ++step) {
+        const bool split = (step & 1) != 0;
+        gpu.controller.fixed_step(1.0f / 60.0f);
+        RenderFluid f;
+        f.enabled = true;
+        f.generation = 1;
+        f.desc = &gpu.controller.desc();
+        f.frame = gpu.controller.take_frame();
+        f.feedback = &gpu.controller.feedback();
+        gpu.renderer.set(f);
+        gpu.ring.begin_frame(0);
+        FluidRenderer::FrameInputs in;
+        gpu.renderer.prepare(gpu.ring, in);
+        sums.clear();
+        if (split) {
+            gpu.renderer.pass_hook = [&](std::string_view label) {
+                double ms = 0.0;
+                device->submit_immediate(&ms);
+                sums[std::string(label)] += ms;
+                device->begin_immediate();
+            };
+        }
+        rhi::CommandList& cmd = device->begin_immediate();
+        gpu.renderer.record_simulation(cmd, rhi::kNoTiming);
+        double ms = 0.0;
+        device->submit_immediate(&ms);
+        gpu.renderer.pass_hook = nullptr;
+        if (split) {
+            for (const auto& [label, t] : sums) per_pass[label].push_back(t);
+        } else {
+            whole.push_back(ms);
+        }
+    }
+    auto median = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    std::string text;
+    for (const auto& [label, t] : per_pass) {
+        if (median(t) >= 0.01) text += "  " + label + " " + std::to_string(median(t)) + " ms\n";
+    }
+    WARN("126k dam break: " << g.size() << " particles, step GPU median " << median(whole) << " ms; candidates per particle "
+                            << candidates / static_cast<double>(std::max<std::size_t>(g.size(), 1)) << ", densest cell "
+                            << densest << "\nper pass (each submitted alone):\n"
+                            << text);
+    CHECK(g.size() > 120000u);
+}
+
+// The GPU side of FluidTests' corner case (fluid_common.slang pairGradient): a dam break
+// (0.4 x 0.4 x 0.64 m of water, 12800 particles, in a 0.8 x 0.8 x 0.64 m box) after its wave has
+// run into the far corners. Before, 24000 pairs of particles sat on the same points there, up to
+// 197 particles in one spacing cube (the 126k dam break: a quarter of its particles on one point,
+// and a neighbour search of several milliseconds per step).
+TEST_CASE("fluid: GPU particles thrown into a corner do not collapse onto one point", "[fluid][gpu]") {
+    rhi::DeviceDesc dd;
+    dd.shader_dir = ENGINE_SHADER_DIR;
+    dd.frames_in_flight = 1;
+    std::unique_ptr<rhi::Device> device = rhi::create_device(dd);
+    if (!device) SKIP("no GPU device");
+    fluid::FluidDesc desc;
+    desc.bounds_min = glm::vec3(0.0f);
+    desc.bounds_max = glm::vec3(0.8f, 0.8f, 0.64f);
+    desc.particle_radius = 0.01f;
+    desc.max_particles = 16384;
+    desc.blocks.push_back({glm::vec3(0.0f), glm::vec3(0.4f, 0.4f, 0.64f), glm::vec3(0.0f)});
+    GpuFluid gpu(*device);
+    REQUIRE(gpu.start(desc));
+    for (int frame = 0; frame < 400; ++frame) gpu.step(1.0f / 60.0f);
+    const std::vector<GpuParticle> g = gpu.particles();
+    REQUIRE(!g.empty());
+    // Pairs at (nearly) the same point, over a grid of spacing-sized cells.
+    const float sp = 2.0f * desc.particle_radius;
+    std::vector<std::pair<std::uint64_t, std::size_t>> keyed;
+    keyed.reserve(g.size());
+    for (std::size_t i = 0; i < g.size(); ++i) {
+        const glm::uvec3 c = glm::uvec3(glm::clamp(g[i].x / sp, glm::vec3(0.0f), glm::vec3(1023.0f)));
+        keyed.push_back({(std::uint64_t{c.z} << 20) | (std::uint64_t{c.y} << 10) | c.x, i});
+    }
+    std::sort(keyed.begin(), keyed.end());
+    std::size_t coincident = 0, densest = 0;
+    for (std::size_t a = 0; a < keyed.size();) {
+        std::size_t b = a;
+        while (b < keyed.size() && keyed[b].first == keyed[a].first) ++b;
+        densest = std::max(densest, b - a);
+        for (std::size_t i = a; i < b; ++i) {
+            for (std::size_t j = i + 1; j < b; ++j) {
+                if (glm::length(g[keyed[i].second].x - g[keyed[j].second].x) < 1e-3f * sp) ++coincident;
+            }
+        }
+        a = b;
+    }
+    INFO(g.size() << " particles, " << coincident << " coincident pairs, at most " << densest << " in a spacing cube");
+    CHECK(coincident < 50u);
+    CHECK(densest < 16u);
+}
+
+// FluidRenderer::prepare passes the solver only the shapes that reach into the domain (the
+// session exports by bounding sphere, which keeps long boxes beside it).
+TEST_CASE("fluid: shapes that cannot reach the domain are left out of the simulation", "[fluid][gpu]") {
+    rhi::DeviceDesc dd;
+    dd.shader_dir = ENGINE_SHADER_DIR;
+    dd.frames_in_flight = 1;
+    std::unique_ptr<rhi::Device> device = rhi::create_device(dd);
+    if (!device) SKIP("no GPU device");
+    const fluid::FluidDesc desc = tank();  // 0.8 x 0.8 x 0.4 m from the origin
+    GpuFluid gpu(*device);
+    REQUIRE(gpu.start(desc));
+    std::vector<fluid::CollisionShape> shapes(3);
+    shapes[0].position = glm::vec3(0.4f, 0.2f, 0.2f);  // inside
+    shapes[0].size = glm::vec3(0.05f);
+    shapes[1].position = glm::vec3(0.4f, -0.1f, 4.0f);  // a long ground box beside the tank: its bounding sphere
+    shapes[1].size = glm::vec3(8.0f, 0.1f, 3.5f);       // reaches the domain, its box does not
+    shapes[2].type = fluid::ShapeType::Sphere;           // touching the wall from outside, within a radius
+    shapes[2].position = glm::vec3(1.0f, 0.2f, 0.2f);
+    shapes[2].size = glm::vec3(0.21f);
+    gpu.controller.fixed_step(1.0f / 60.0f);
+    RenderFluid f;
+    f.enabled = true;
+    f.generation = 1;
+    f.desc = &gpu.controller.desc();
+    f.frame = gpu.controller.take_frame();
+    f.shapes = shapes;
+    gpu.renderer.set(f);
+    gpu.ring.begin_frame(0);
+    FluidRenderer::FrameInputs in;
+    gpu.renderer.prepare(gpu.ring, in);
+    CHECK(gpu.renderer.stats().shapes == 2u);
 }
