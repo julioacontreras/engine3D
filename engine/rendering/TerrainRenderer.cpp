@@ -67,7 +67,9 @@ bool TerrainRenderer::init(rhi::Device& device, PipelineRegistry& r, const Forma
     const rhi::ShaderLibraryHandle gen = r.load(device, "terrain_generate");
     const rhi::ShaderLibraryHandle normals = r.load(device, "terrain_normals");
     const rhi::ShaderLibraryHandle layers = r.load(device, "terrain_textures", false);
-    if (!draw.valid() || !shadow.valid() || !cull.valid() || !gen.valid() || !normals.valid() || !layers.valid()) {
+    const rhi::ShaderLibraryHandle patch = r.load(device, "terrain_patch");
+    if (!draw.valid() || !shadow.valid() || !cull.valid() || !gen.valid() || !normals.valid() || !layers.valid() ||
+        !patch.valid()) {
         return false;
     }
     bool ok = true;
@@ -113,6 +115,9 @@ bool TerrainRenderer::init(rhi::Device& device, PipelineRegistry& r, const Forma
     c.compute = {normals, "generateNormals"};
     c.debug_name = "Terrain normals";
     ok = r.add(device, c, normals_pipeline_) && ok;
+    c.compute = {patch, "patchHeights"};
+    c.debug_name = "Terrain height patch";
+    ok = r.add(device, c, patch_pipeline_) && ok;
     c.compute = {normals, "generateSunShadow"};
     c.debug_name = "Terrain sun shadow";
     ok = r.add(device, c, sun_shadow_pipeline_) && ok;
@@ -165,7 +170,8 @@ bool TerrainRenderer::init(rhi::Device& device, PipelineRegistry& r, const Forma
         !node_ring_.init(device, kMaxNodes * sizeof(NodeGpu) + 256, "Terrain nodes", storage) ||
         !args_ring_.init(device, kSets * kArgsBytes + 256, "Terrain draw arguments", storage | rhi::BufferUsage::Indirect) ||
         !entry_ring_.init(device, std::size_t{kSets} * kMaxNodes * sizeof(std::uint32_t) + 256, "Terrain visible nodes",
-                          storage)) {
+                          storage) ||
+        !patch_ring_.init(device, kPatchBytes + 256, "Terrain height patches", storage)) {
         return false;
     }
     return generate_layers(device);
@@ -178,7 +184,40 @@ bool TerrainRenderer::init_secondary(rhi::Device& device, const TerrainRenderer&
     return node_ring_.init(device, kMaxNodes * sizeof(NodeGpu) + 256, "Terrain nodes", storage) &&
            args_ring_.init(device, kSets * kArgsBytes + 256, "Terrain draw arguments", storage | rhi::BufferUsage::Indirect) &&
            entry_ring_.init(device, std::size_t{kSets} * kMaxNodes * sizeof(std::uint32_t) + 256, "Terrain visible nodes",
-                            storage);
+                            storage) &&
+           patch_ring_.init(device, kPatchBytes + 256, "Terrain height patches", storage);
+}
+
+void TerrainRenderer::apply_live(const RenderTerrainLive& live) {
+    if (!active() || live.version == 0 || live.version == active_.version || !live.data ||
+        live.data->samples != active_.samples) {
+        return;
+    }
+    // The samples that changed since the version on the GPU: the edits back to it, or everything
+    // when one was missed.
+    const std::uint32_t n = active_.samples;
+    glm::uvec4 r(n, n, 0u, 0u);
+    bool complete = false;
+    for (std::uint32_t i = live.edit_count; i-- > 0;) {
+        const RenderTerrainEdit& e = live.edits[i];
+        r = glm::uvec4(glm::min(glm::uvec2(r), glm::uvec2(e.rect)), glm::max(glm::uvec2(r.z, r.w), glm::uvec2(e.rect.z, e.rect.w)));
+        if (e.previous == active_.version) {
+            complete = true;
+            break;
+        }
+    }
+    if (!complete) r = glm::uvec4(0u, 0u, n, n);
+    r = glm::uvec4(glm::min(glm::uvec2(r), glm::uvec2(n)), glm::min(glm::uvec2(r.z, r.w), glm::uvec2(n)));
+    if (patch_pending_) {
+        r = glm::uvec4(glm::min(glm::uvec2(r), glm::uvec2(patch_rect_)),
+                       glm::max(glm::uvec2(r.z, r.w), glm::uvec2(patch_rect_.z, patch_rect_.w)));
+    }
+    active_.data = live.data;  // the LOD bounds and the grass see the new heights from now on
+    active_.version = live.version;
+    if (r.z <= r.x || r.w <= r.y) return;
+    patch_rect_ = r;
+    patch_row_ = 0;
+    patch_pending_ = true;
 }
 
 bool TerrainRenderer::generate_layers(rhi::Device& device) {
@@ -495,6 +534,40 @@ void TerrainRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
     nodes_alloc_ = args_alloc_ = entries_alloc_ = cull_alloc_ = uniforms_alloc_ = {};
     node_count_ = 0;
     if (!active()) return;
+    patch_data_ = patch_params_ = patch_normals_ = {};
+    if (patch_pending_) {
+        // This frame's band of new heights (written in record_cull), and the normals once the
+        // last band is in: the rectangle widened by the horizon's reach (64 texels) + 1.
+        const terrain::TerrainHeightfield& d = *active_.data;
+        const std::uint32_t n = active_.samples;
+        patch_ring_.begin_frame(in.frame_index);
+        patch_columns_ = patch_rect_.z - patch_rect_.x;
+        const std::uint32_t left = patch_rect_.w - patch_rect_.y - patch_row_;
+        patch_rows_ = std::min<std::uint32_t>(left, static_cast<std::uint32_t>(kPatchBytes / (patch_columns_ * 4u)));
+        patch_data_ = patch_ring_.allocate(std::size_t{patch_columns_} * patch_rows_ * sizeof(float));
+        if (patch_data_) {
+            auto* dst = static_cast<float*>(patch_data_.cpu);
+            for (std::uint32_t j = 0; j < patch_rows_; ++j) {
+                const float* src = d.heights.data() + std::size_t{patch_rect_.y + patch_row_ + j} * n + patch_rect_.x;
+                std::memcpy(dst + std::size_t{j} * patch_columns_, src, patch_columns_ * sizeof(float));
+            }
+            GenParamsGpu g{};
+            g.grid = glm::vec4(d.spacing, d.size, 0.0f, 0.0f);
+            g.counts = glm::uvec4(0u, 0u, 0u, n);
+            g.band = glm::uvec4(patch_rect_.y + patch_row_, patch_rows_, patch_rect_.x, patch_columns_);
+            patch_params_ = uniforms.push(g);
+            if (patch_rows_ == left) {
+                const std::uint32_t reach = 65;
+                const std::uint32_t x0 = patch_rect_.x > reach ? patch_rect_.x - reach : 0u;
+                const std::uint32_t y0 = patch_rect_.y > reach ? patch_rect_.y - reach : 0u;
+                const std::uint32_t x1 = std::min(patch_rect_.z + reach, n), y1 = std::min(patch_rect_.w + reach, n);
+                patch_normal_columns_ = x1 - x0;
+                patch_normal_rows_ = y1 - y0;
+                g.band = glm::uvec4(y0, patch_normal_rows_, x0, patch_normal_columns_);
+                patch_normals_ = uniforms.push(g);
+            }
+        }
+    }
     ENGINE_PROFILE_SCOPE("Terrain node selection");
     node_ring_.begin_frame(in.frame_index);
     args_ring_.begin_frame(in.frame_index);
@@ -575,9 +648,39 @@ void TerrainRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
 }
 
 void TerrainRenderer::record_cull(rhi::CommandList& cmd, std::uint32_t timing_slot) {
+    using S = rhi::ResourceState;
+    if (patch_pending_ && patch_data_ && patch_params_ && active_.heights.valid()) {
+        // Run-time edit (README "Run-time erosion"): a band of new heights, then the normals.
+        cmd.barrier(active_.heights, S::ShaderRead, S::ShaderWrite);
+        cmd.begin_compute_pass("Terrain height patch", rhi::kNoTiming);
+        cmd.set_compute_pipeline(base().patch_pipeline_);
+        cmd.set_uniform_buffer(0, patch_params_.buffer, patch_params_.offset);
+        cmd.set_storage_buffer(8, patch_data_.buffer, patch_data_.offset);
+        cmd.set_storage_texture(0, active_.heights);
+        cmd.dispatch(groups_for(patch_columns_, 8), groups_for(patch_rows_, 8));
+        cmd.end_compute_pass();
+        cmd.barrier(active_.heights, S::ShaderWrite, S::ShaderRead);
+        patch_row_ += patch_rows_;
+        if (patch_normals_) {
+            cmd.barrier(active_.normals, S::ShaderRead, S::ShaderWrite);
+            cmd.begin_compute_pass("Terrain normals patch", rhi::kNoTiming);
+            cmd.set_compute_pipeline(base().normals_pipeline_);
+            cmd.set_uniform_buffer(0, patch_normals_.buffer, patch_normals_.offset);
+            cmd.set_texture(0, active_.heights);
+            cmd.set_storage_texture(1, active_.normals_mip0);
+            cmd.dispatch(groups_for(patch_normal_columns_, 8), groups_for(patch_normal_rows_, 8));
+            cmd.end_compute_pass();
+            cmd.barrier(active_.normals, S::ShaderWrite, S::CopyDst);
+            cmd.generate_mips(active_.normals);
+            cmd.barrier(active_.normals, S::CopyDst, S::ShaderRead);
+            patch_pending_ = false;
+            sun_shadow_ready_ = false;  // march the far shadows again
+            ++patches_;
+        }
+        patch_data_ = patch_params_ = patch_normals_ = {};
+    }
     if (!frame_ready()) return;
     ENGINE_PROFILE_SCOPE("Record terrain culling");
-    using S = rhi::ResourceState;
     cmd.buffer_barrier(args_alloc_.buffer, S::IndirectArgument, S::ShaderWrite);
     cmd.buffer_barrier(entries_alloc_.buffer, S::ShaderRead, S::ShaderWrite);
     cmd.begin_compute_pass("Terrain culling", timing_slot);

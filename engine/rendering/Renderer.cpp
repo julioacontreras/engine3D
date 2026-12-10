@@ -2369,6 +2369,11 @@ void Renderer::apply_world(const RenderWorld& world, const Input& input, float d
     world_clouds_ = world.clouds;
     weather_ = world.weather;
     grass_benders_.assign(world.grass_benders.begin(), world.grass_benders.end());
+    // Run-time terrain edits (README "Run-time erosion").
+    terrain_.apply_live(world.terrain_live[0]);
+    for (std::size_t k = 0; k < more_terrains_.size() && k + 1 < world.terrain_live.size(); ++k) {
+        more_terrains_[k].apply_live(world.terrain_live[k + 1]);
+    }
     if (force_clouds_ && !world.clouds.enabled) {
         // ENGINE_CLOUDS=1: the default layer, drifting with the wind at the camera.
         world_clouds_ = {};

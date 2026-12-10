@@ -5,11 +5,15 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
+#include <chrono>
+#include <cstring>
+#include <thread>
 #include <format>
 #include <string>
 #include <vector>
 
 #include "TempGameFolder.h"
+#include "core/JobSystem.h"
 #include "physics/ScenePhysics.h"
 #include "runtime/GameSession.h"
 #include "simulation/TerrainHeightfield.h"
@@ -195,4 +199,77 @@ TEST_CASE("several terrains: Lua queries and physics agree on each, holes includ
         REQUIRE(session.scripts().run_string(code, "=test", &error));
         lua(session, std::format("assert(math.abs(h - {}) < 0.05, 'height ' .. h)", hit.point.y).c_str());
     }
+}
+
+TEST_CASE("run-time erosion: terrain.erode changes Lua heights, physics and the render world, deterministically",
+          "[terrain][session][erosion]") {
+    test::TempGameFolder game;
+    game.write("scenes/main.json", R"({ "format_version": 1, "entities": [
+        { "id": "land", "transform": { "position": [0, 0, 0] },
+          "terrain": { "size": 512, "resolution": 256, "height": 80, "seed": 4, "feature_size": 250 } }
+    ] })");
+    auto erode_in = [&](JobSystem* jobs, std::vector<float>& out, GameSession& s) {
+        GameSessionDesc d = desc_for(game, "scenes/main.json");
+        d.jobs = jobs;
+        REQUIRE(s.init(d));
+        // With workers the scene loads in the background: wait until it runs.
+        for (int i = 0; i < 5000 && (!s.has_started() || s.terrain() == nullptr); ++i) {
+            if (jobs != nullptr) jobs->run_main_thread_tasks();
+            s.apply_pending();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        REQUIRE(s.terrain() != nullptr);
+        const std::uint64_t v0 = s.terrain()->version;
+        const auto before = s.terrain()->heights;
+        lua(s, R"(
+            h0 = terrain.height(20, -30)
+            local id = terrain.erode(20, -30, 60, { droplets = 20000, thermal = 10, seed = 3 })
+            assert(id > 0)
+            assert(terrain.erosion_pending() == 1)
+            assert(terrain.erode(5000, 0, 10) == 0, "off the terrain: nothing")
+        )");
+        for (int i = 0; i < 20000 && s.terrain_erosion().pending() > 0; ++i) {  // batches run on the workers
+            frames(s, 1);
+            if (jobs != nullptr) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        REQUIRE(s.terrain_erosion().pending() == 0);
+        CHECK(s.terrain_erosion().batches() == 5);  // 3 hydraulic (8192 each) + 2 thermal (8 each)
+        CHECK(s.terrain()->version != v0);
+        CHECK(s.terrain()->heights != before);
+        out = s.terrain()->heights->heights;
+    };
+    std::vector<float> single, workers;
+    GameSession a;
+    erode_in(nullptr, single, a);
+    {
+        JobSystem jobs;
+        jobs.init({.worker_count = 4});
+        GameSession b;
+        erode_in(&jobs, workers, b);
+        b.shutdown();
+    }
+    CHECK(single.size() == workers.size());
+    CHECK(std::memcmp(single.data(), workers.data(), single.size() * sizeof(float)) == 0);
+
+    // Lua, physics and the renderer see the new ground.
+    lua(a, R"(
+        local h = terrain.height(20, -30)
+        assert(h ~= h0, "the ground changed under the disc")
+        for _, q in ipairs({ {20, -30}, {40, -10}, {0, -60}, {-20, -30} }) do
+          local g = terrain.height(q[1], q[2])
+          local hit = physics.raycast(vec3(q[1], 500, q[2]), vec3(0, -1, 0), 1000)
+          assert(hit and math.abs(hit.point.y - g) < 0.05, "ray " .. hit.point.y .. " vs height " .. g)
+        end
+    )");
+    RenderWorld w;
+    a.build_render_world(w);
+    CHECK(w.terrain_live[0].version == a.terrain()->version);
+    CHECK(w.terrain_live[0].data == a.terrain()->heights);
+    REQUIRE(w.terrain_live[0].edit_count == 5);
+    const glm::uvec4 r = w.terrain_live[0].edits[0].rect;
+    // Centre (20, -30) m = sample (138, 113) at 2 m spacing, radius 30 samples.
+    CHECK(r.x == 108);
+    CHECK(r.y == 83);
+    CHECK(r.z == 108 + 61);
+    CHECK(w.terrain_live[0].edits[1].previous == w.terrain_live[0].edits[0].version);
 }

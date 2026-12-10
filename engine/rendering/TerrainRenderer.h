@@ -97,6 +97,13 @@ public:
     // Swaps the staged heights in (if any) and applies `t`'s material, origin and LOD
     // settings; a disabled `t` turns the terrain off.
     void commit(rhi::Device& device, const RenderTerrain& t);
+    // Run-time edits (README "Run-time erosion"): takes `live`'s heights when they are newer than
+    // the active ones and patches the GPU heights and normals in the rectangles that changed
+    // (bands of rows within kPatchBytes a frame, then the normals and their mips). Call before
+    // prepare().
+    void apply_live(const RenderTerrainLive& live);
+    std::uint64_t patches() const { return patches_; }  // edits applied on the GPU
+    bool patch_pending() const { return patch_pending_; }
 
     bool active() const { return enabled_ && active_.heights.valid(); }
     bool casts_shadows() const { return active() && desc_.casts_shadows; }
@@ -164,6 +171,16 @@ private:
     // Terrain shadows beyond the cascades: a mask of the heightfield's own shadow from the sun
     // (terrain_normals.slang generateSunShadow), marched again when the sun moves.
     rhi::ComputePipelineHandle sun_shadow_pipeline_;
+    // Run-time edits: terrain_patch.slang, the upload ring and the rectangle still to patch.
+    static constexpr std::size_t kPatchBytes = 1u << 20;
+    rhi::ComputePipelineHandle patch_pipeline_;
+    UniformRing patch_ring_;
+    glm::uvec4 patch_rect_{0u};  // x0, y0, x1, y1 (x1, y1 excluded)
+    std::uint32_t patch_row_ = 0;  // rows of patch_rect_ already written
+    bool patch_pending_ = false;
+    std::uint64_t patches_ = 0;
+    UniformRing::Allocation patch_data_, patch_params_, patch_normals_;  // this frame
+    std::uint32_t patch_rows_ = 0, patch_columns_ = 0, patch_normal_columns_ = 0, patch_normal_rows_ = 0;
     rhi::TextureHandle sun_shadow_;
     UniformRing::Allocation sun_shadow_alloc_;  // this frame: march (none = keep the mask)
     glm::vec3 sun_shadow_dir_{0.0f, 1.0f, 0.0f};

@@ -411,6 +411,7 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/terrain_cull.slang
     rendering/shaders/terrain_generate.slang
     rendering/shaders/terrain_normals.slang
+    rendering/shaders/terrain_patch.slang
     rendering/shaders/terrain_shadow.slang
     rendering/shaders/terrain_textures.slang
     rendering/shaders/tonemap.slang
