@@ -9,6 +9,7 @@
 #include "core/Log.h"
 #include "core/Profiler.h"
 #include "core/Time.h"
+#include "rendering/LightmapDenoiser.h"
 #include "rendering/Renderer.h"
 
 namespace engine {
@@ -48,7 +49,12 @@ void Renderer::commit_probes(const RenderLightProbes& probes, const lightmap::Ba
             v.materials = m.rt_materials;
         }
     }
-    probes_.commit(probes, views, baked, bake_mode_);
+    // Baked reflection cubes: used on GPUs without ray tracing (README "Light probes").
+    const lightmap::BakedReflections* reflections =
+        lightmap_pages_.bundle && lightmap_settings_.bake_probes && lightmap_pages_.bundle->reflections.valid
+            ? &lightmap_pages_.bundle->reflections
+            : nullptr;
+    probes_.commit(probes, views, baked, bake_mode_, reflections);
     for (rhi::AccelerationStructureHandle& b : rt_retired_blas_) device_->destroy(b);
     rt_retired_blas_.clear();
 }
@@ -186,5 +192,17 @@ bool Renderer::bake_lightmap_texels(std::span<const lightmap::Texel> texels, con
     return ok;
 }
 
-}  // namespace engine
+bool Renderer::read_reflection_probes(lightmap::BakedReflections& out) {
+    if (!lightmap_denoiser_) {
+        lightmap_denoiser_ = std::make_shared<LightmapDenoiser>();
+        if (!lightmap_denoiser_->init(*device_, pipelines_)) return false;
+    }
+    if (!lightmap_denoiser_->ready()) return false;
+    LightmapDenoiser& reader = *lightmap_denoiser_;
+    return probes_.read_reflections(out, [&reader](rhi::TextureHandle view, std::uint32_t size, std::uint32_t layer,
+                                                   std::vector<glm::vec4>& texels) {
+        return reader.read_page(view, size, layer, texels);
+    });
+}
 
+}  // namespace engine

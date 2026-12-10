@@ -18,8 +18,9 @@
 //     replaces them where it finds a reflection. A capture is spread over 5 frames; captures
 //     run at load (after the volume has converged), on request (Lua) and when the sun moves.
 //
-// Without hardware ray tracing (RHI supports_ray_tracing() false) nothing is created and the
-// lit passes keep the sky's light (the uniforms say "no volume, no probes").
+// Without hardware ray tracing (RHI supports_ray_tracing() false, e.g. MoltenVK) a baked volume
+// (lightmap bake files with probes) is loaded frozen on its baked grid and gathered and sampled as
+// usual; without a bake, and for reflection probes, the lit passes keep the sky's light.
 //
 // Frame-loop guarantees: everything is created at the scene commit (an automatic volume, sized
 // from the static geometry, at the first frame after it); per frame only uniform data and
@@ -27,6 +28,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -94,12 +96,17 @@ public:
     // `baked` (Phase 10b, optional, alive while committed): a bake's volume state; when its grid is
     // the volume's, the atlas starts from it and the volume is frozen (no probe rays: no cost).
     // `trace_always`: commit the ray tracing scene even without probes (lightmap bakes).
+    // `baked_reflections` (optional, alive while committed): a bake's reflection cubes, used instead of
+    // captures on GPUs without ray tracing when they were baked for these probes.
     void commit(const RenderLightProbes& probes, std::span<const RayTracedScene::ModelView> models,
-                const lightmap::BakedProbes* baked = nullptr, bool trace_always = false);
+                const lightmap::BakedProbes* baked = nullptr, bool trace_always = false,
+                const lightmap::BakedReflections* baked_reflections = nullptr);
     bool volume_frozen() const { return frozen_; }
     bool scene_has_probes() const { return volume_requested_ || !reflection_.empty(); }
     bool volume_requested() const { return volume_requested_; }
     bool supported() const { return supported_; }
+    // The frame graph needs the probe passes: ray tracing, or a baked volume without it.
+    bool usable() const { return supported_ || (frozen_ && volume_ready_) || !reflection_.empty(); }
 
     // Per frame, before recording: this frame's lighting uniforms (lighting()) and the work the
     // probe pass records.
@@ -146,6 +153,11 @@ public:
                      const BakeBatch& batch);
     // The volume's current state (its atlas, read back; blocks) for a bake.
     bool read_volume(lightmap::BakedProbes& out);
+    // The reflection probes' cubes (every probe captured; blocks) for a bake. `read` reads one layer
+    // of a 2D array view (a mip of the cube array) as float4 texels (LightmapDenoiser::read_page).
+    using ReadLayer = std::function<bool(rhi::TextureHandle view, std::uint32_t size, std::uint32_t layer,
+                                         std::vector<glm::vec4>& out)>;
+    bool read_reflections(lightmap::BakedReflections& out, const ReadLayer& read);
     bool volume_ready() const { return volume_ready_; }
     std::uint64_t volume_sweeps() const { return grid_.count() > 0 ? updates_done_ / grid_.count() : 0; }
     const Statistics& statistics() const { return stats_; }
@@ -161,6 +173,8 @@ private:
         std::array<rhi::TextureHandle, kReflectionMips> views{};  // 6 layers of mip m, 2D array
     };
     bool configure_volume(const glm::vec3& min, const glm::vec3& max);
+    bool configure_grid(const probes::GridLayout& grid);
+    bool create_reflections(const RenderLightProbes& probes, const lightmap::BakedReflections* baked);
     void warm_up();  // every probe pass once on a tiny scene (init)
     void destroy_volume();
     void destroy_reflections();
@@ -206,6 +220,10 @@ private:
     std::uint32_t capture_serial_ = 0;
     glm::vec3 captured_sun_dir_{0.0f};
     glm::vec3 captured_sun_color_{0.0f};
+    // Baked cubes to copy into cubes_ in the next probe pass (no ray tracing; Upload buffer, one
+    // 256-byte-aligned image per mip, probe and face).
+    rhi::BufferHandle reflection_upload_;
+    bool reflection_upload_pending_ = false;
 
     // This frame.
     UniformRing* uniforms_ = nullptr;

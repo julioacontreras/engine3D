@@ -300,6 +300,10 @@ bool bake_lighting(GameSession& session, Renderer& renderer, const std::filesyst
         } else {
             ENGINE_LOG_INFO("Lightmap bake: the scene has no light probe volume; none stored");
         }
+        if (renderer.read_reflection_probes(bundle.reflections)) {
+            ENGINE_LOG_INFO("Lightmap bake: {} reflection probe cube(s) stored (used by GPUs without ray tracing)",
+                            bundle.reflections.probes.size());
+        }
     }
 
     // 5. Files.

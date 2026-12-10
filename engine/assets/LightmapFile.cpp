@@ -95,6 +95,84 @@ bool read_ktx2(const std::filesystem::path& file, std::uint32_t vk_format, std::
     return ok;
 }
 
+// The reflection probes' cubes: a cube array (numFaces 6, numLayers = probes) with every mip.
+std::size_t reflection_offset(const BakedReflections& r, std::uint32_t mip, std::uint32_t probe, std::uint32_t face) {
+    std::size_t offset = 0;
+    const auto count = static_cast<std::uint32_t>(r.probes.size());
+    for (std::uint32_t m = 0; m < mip; ++m) {
+        const std::size_t w = std::max(1u, r.size >> m);
+        offset += w * w * 4 * 6 * count;
+    }
+    const std::size_t w = std::max(1u, r.size >> mip);
+    return offset + (std::size_t{probe} * 6 + face) * w * w * 4;
+}
+
+std::size_t reflection_texels(const BakedReflections& r) {
+    return reflection_offset(r, r.mips, 0, 0);
+}
+
+bool write_reflections(const std::filesystem::path& file, const BakedReflections& r, std::string& error) {
+    ktxTextureCreateInfo ci{};
+    ci.vkFormat = 97;  // VK_FORMAT_R16G16B16A16_SFLOAT
+    ci.baseWidth = ci.baseHeight = r.size;
+    ci.baseDepth = 1;
+    ci.numDimensions = 2;
+    ci.numLevels = r.mips;
+    ci.numLayers = static_cast<ktx_uint32_t>(r.probes.size());
+    ci.numFaces = 6;
+    ci.isArray = KTX_TRUE;
+    ci.generateMipmaps = KTX_FALSE;
+    ktxTexture2* tex = nullptr;
+    KTX_error_code rc = ktxTexture2_Create(&ci, KTX_TEXTURE_CREATE_ALLOC_STORAGE, &tex);
+    for (std::uint32_t m = 0; m < r.mips && rc == KTX_SUCCESS; ++m) {
+        const std::size_t w = std::max(1u, r.size >> m);
+        for (std::uint32_t p = 0; p < r.probes.size() && rc == KTX_SUCCESS; ++p) {
+            for (std::uint32_t f = 0; f < 6 && rc == KTX_SUCCESS; ++f) {
+                rc = ktxTexture_SetImageFromMemory(
+                    ktxTexture(tex), m, p, f, reinterpret_cast<const ktx_uint8_t*>(r.texels.data() + reflection_offset(r, m, p, f)),
+                    w * w * 8);
+            }
+        }
+    }
+    if (rc == KTX_SUCCESS) rc = ktxTexture2_DeflateZstd(tex, 10);
+    if (rc == KTX_SUCCESS) rc = ktxTexture_WriteToNamedFile(ktxTexture(tex), file.string().c_str());
+    if (tex != nullptr) ktxTexture_Destroy(ktxTexture(tex));
+    if (rc != KTX_SUCCESS) error = std::format("{}: {}", file.filename().string(), ktxErrorString(rc));
+    return rc == KTX_SUCCESS;
+}
+
+bool read_reflections(const std::filesystem::path& file, BakedReflections& r, std::string& error) {
+    ktxTexture2* tex = nullptr;
+    KTX_error_code rc = ktxTexture2_CreateFromNamedFile(file.string().c_str(), KTX_TEXTURE_CREATE_LOAD_IMAGE_DATA_BIT,
+                                                        &tex);
+    if (rc != KTX_SUCCESS) {
+        error = std::format("{}: {}", file.filename().string(), ktxErrorString(rc));
+        return false;
+    }
+    bool ok = tex->vkFormat == 97 && tex->numFaces == 6 && tex->baseWidth == r.size && tex->baseHeight == r.size &&
+              tex->numLevels == r.mips && tex->numLayers == r.probes.size();
+    if (ok) {
+        r.texels.resize(reflection_texels(r));
+        for (std::uint32_t m = 0; m < r.mips && ok; ++m) {
+            const std::size_t bytes = std::size_t{std::max(1u, r.size >> m)} * std::max(1u, r.size >> m) * 8;
+            for (std::uint32_t p = 0; p < r.probes.size() && ok; ++p) {
+                for (std::uint32_t f = 0; f < 6 && ok; ++f) {
+                    ktx_size_t offset = 0;
+                    ok = ktxTexture_GetImageOffset(ktxTexture(tex), m, p, f, &offset) == KTX_SUCCESS &&
+                         offset + bytes <= ktxTexture_GetDataSize(ktxTexture(tex));
+                    if (ok) {
+                        std::memcpy(r.texels.data() + reflection_offset(r, m, p, f), ktxTexture_GetData(ktxTexture(tex)) + offset,
+                                    bytes);
+                    }
+                }
+            }
+        }
+    }
+    ktxTexture_Destroy(ktxTexture(tex));
+    if (!ok) error = std::format("{}: not the expected format or size", file.filename().string());
+    return ok;
+}
+
 json::Value vec_json(const float* v, int n) {
     json::Value a = json::Value::array();
     for (int i = 0; i < n; ++i) a.push_back(v[i]);
@@ -202,6 +280,25 @@ bool write_bundle(const std::filesystem::path& folder, const LightmapBundle& b, 
     } else {
         std::filesystem::remove(folder / "probes.ktx2", ec);
     }
+    const BakedReflections& rf = b.reflections;
+    if (rf.valid && !rf.probes.empty() && rf.texels.size() == reflection_texels(rf)) {
+        if (!write_reflections(folder / "reflections.ktx2", rf, error)) return false;
+        json::Value r = json::Value::object();
+        r["file"] = "reflections.ktx2";
+        r["size"] = rf.size;
+        r["mips"] = rf.mips;
+        json::Value list = json::Value::array();
+        for (const BakedReflections::Probe& p : rf.probes) {
+            json::Value j = json::Value::object();
+            j["position"] = vec_json(&p.position.x, 3);
+            j["size"] = vec_json(&p.size.x, 3);
+            list.push_back(std::move(j));
+        }
+        r["probes"] = std::move(list);
+        m["reflections"] = std::move(r);
+    } else {
+        std::filesystem::remove(folder / "reflections.ktx2", ec);
+    }
     std::ofstream f(folder / "lightmap.json", std::ios::trunc);
     f << m.dump(2) << "\n";
     if (!f) {
@@ -289,6 +386,27 @@ bool read_bundle(const std::filesystem::path& folder, LightmapBundle& out, std::
             ENGINE_LOG_WARN("Lightmaps {}: the baked probes are not usable ({}); the volume updates as usual",
                             folder.string(), error);
             p = BakedProbes{};
+            error.clear();
+        }
+    }
+    if (const auto it = m.find("reflections"); it != m.end() && it->is_object()) {
+        BakedReflections& r = out.reflections;
+        r.size = it->value("size", 0u);
+        r.mips = it->value("mips", 0u);
+        bool ok = r.size > 0 && r.mips > 0 && it->contains("probes") && (*it)["probes"].is_array();
+        if (ok) {
+            for (const json::Value& j : (*it)["probes"]) {
+                BakedReflections::Probe p;
+                ok = ok && j.contains("position") && j.contains("size") && read_floats(j["position"], &p.position.x, 3) &&
+                     read_floats(j["size"], &p.size.x, 3);
+                r.probes.push_back(p);
+            }
+        }
+        ok = ok && read_reflections(folder / it->value("file", std::string("reflections.ktx2")), r, error);
+        r.valid = ok;
+        if (!ok) {
+            ENGINE_LOG_WARN("Lightmaps {}: the baked reflection probes are not usable ({})", folder.string(), error);
+            r = BakedReflections{};
             error.clear();
         }
     }

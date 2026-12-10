@@ -10,6 +10,8 @@
 //                     with ENGINE_LIGHTMAP_BC6H=0; Zstd
 //   direction.ktx2    texture array, VK_FORMAT_R8G8B8A8_UNORM (dominant direction), Zstd
 //   probes.ktx2       the probe volume's DDGI atlas, VK_FORMAT_R16G16B16A16_SFLOAT, Zstd (optional)
+//   reflections.ktx2  the reflection probes' prefiltered cubes, a cube array with mips, RGBA16F, Zstd
+//                     (optional; loaded on GPUs without ray tracing instead of capturing)
 // The lightmap UVs live next to the models' other derived data: <game>/baked/uv2/ (LightmapUv.h).
 // Read on a worker while the scene loads (runtime/SceneLightmaps); written by the bake.
 

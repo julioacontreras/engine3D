@@ -86,6 +86,21 @@ struct BakedProbes {
     std::vector<std::uint16_t> texels;  // RGBA16F, width x height
 };
 
+// The reflection probes' prefiltered cubes after a bake (RGBA16F, `mips` levels from `size`), in the
+// renderer's blend order, with each probe's box: GPUs without ray tracing load them instead of
+// capturing (README "Light probes", "Without ray tracing"). Texels: for each mip, for each probe,
+// for each face (+X, -X, +Y, -Y, +Z, -Z), (size >> mip)^2 RGBA16F texels.
+struct BakedReflections {
+    struct Probe {
+        glm::vec3 position{0.0f};
+        glm::vec3 size{0.0f};
+    };
+    bool valid = false;
+    std::uint32_t size = 0, mips = 0;
+    std::vector<Probe> probes;
+    std::vector<std::uint16_t> texels;
+};
+
 // A loaded bake: pages of irradiance (BC6H or RGB9E5, E / pi) and dominant direction (RGBA8:
 // direction x directionality, * 0.5 + 0.5), the instances and the probes.
 struct LightmapBundle {
@@ -101,6 +116,7 @@ struct LightmapBundle {
     std::vector<std::uint32_t> direction;   // size * size * layers RGBA8 texels
     std::vector<InstanceRecord> instances;
     BakedProbes probes;
+    BakedReflections reflections;
     std::string folder;        // game-relative, for messages
 };
 

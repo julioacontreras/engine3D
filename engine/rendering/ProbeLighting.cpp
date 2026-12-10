@@ -1,5 +1,7 @@
 #include "rendering/ProbeLighting.h"
 
+#include <glm/gtc/packing.hpp>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -59,16 +61,6 @@ bool ProbeLighting::init(rhi::Device& device, PipelineRegistry& pipelines, const
     sd.debug_name = "Probes (linear clamp)";
     linear_clamp_ = device.create_sampler(sd);
     if (!dummy_atlas_.valid() || !dummy_cubes_.valid() || !linear_clamp_.valid()) return false;
-    if (!supported_) {
-        ENGINE_LOG_INFO("Light probes: this GPU has no ray tracing; probe volumes and reflection probes are off");
-        return true;
-    }
-    if (!scene_.init(device, pipelines)) return false;
-    const rhi::ShaderLibraryHandle trace = pipelines.load(device, "probe_trace");
-    const rhi::ShaderLibraryHandle blend = pipelines.load(device, "probe_blend");
-    const rhi::ShaderLibraryHandle debug = pipelines.load(device, "probe_debug");
-    const rhi::ShaderLibraryHandle gather = pipelines.load(device, "probe_gather");
-    if (!trace.valid() || !blend.valid() || !debug.valid() || !gather.valid()) return false;
     auto compute = [](rhi::ShaderLibraryHandle lib, std::string_view entry, std::string_view name, std::uint32_t gx,
                       std::uint32_t gy) {
         rhi::ComputePipelineDesc d;
@@ -77,6 +69,37 @@ bool ProbeLighting::init(rhi::Device& device, PipelineRegistry& pipelines, const
         d.debug_name = name;
         return d;
     };
+    rhi::GraphicsPipelineDesc gd;
+    gd.debug_name = "Light probe spheres";
+    gd.cull_mode = rhi::CullMode::None;
+    gd.depth = {true, false, rhi::CompareOp::GreaterEqual};
+    gd.depth_format = depth_format;
+    gd.color_count = 1;
+    gd.color_formats[0] = hdr_format;
+    if (!supported_) {
+        // Without ray tracing a baked volume (Phase 10b bake files) still lights the scene: frozen,
+        // gathered and sampled like on a GPU that traces (README "Light probes", "Without ray
+        // tracing"). Nothing is traced: no updates, no reflection captures.
+        const rhi::ShaderLibraryHandle debug = pipelines.load(device, "probe_debug");
+        const rhi::ShaderLibraryHandle gather = pipelines.load(device, "probe_gather");
+        bool ok = debug.valid() && gather.valid();
+        if (ok) {
+            ok = pipelines.add(device, compute(gather, "gatherProbes", "Light probes (gather)", 8, 8), gather_pipeline_);
+            gd.vertex = {debug, "vertexMain"};
+            gd.fragment = {debug, "fragmentMain"};
+            ok = pipelines.add(device, gd, debug_pipeline_) && ok;
+        }
+        ENGINE_LOG_INFO("Light probes: this GPU has no ray tracing; baked probe volumes {}, dynamic volumes and "
+                        "reflection probes are off",
+                        ok ? "are used" : "are off too (pipelines missing)");
+        return true;
+    }
+    if (!scene_.init(device, pipelines)) return false;
+    const rhi::ShaderLibraryHandle trace = pipelines.load(device, "probe_trace");
+    const rhi::ShaderLibraryHandle blend = pipelines.load(device, "probe_blend");
+    const rhi::ShaderLibraryHandle debug = pipelines.load(device, "probe_debug");
+    const rhi::ShaderLibraryHandle gather = pipelines.load(device, "probe_gather");
+    if (!trace.valid() || !blend.valid() || !debug.valid() || !gather.valid()) return false;
     bool ok = pipelines.add(device, compute(trace, "traceProbes", "Light probes (trace)", 64, 1), trace_pipeline_);
     ok = pipelines.add(device, compute(trace, "captureReflection", "Reflection probe capture", 8, 8), capture_pipeline_) && ok;
     ok = pipelines.add(device, compute(blend, "blendProbes", "Light probes (blend)", 256, 1), blend_pipeline_) && ok;
@@ -85,15 +108,8 @@ bool ProbeLighting::init(rhi::Device& device, PipelineRegistry& pipelines, const
     // Lightmap bakes (Phase 10b): compiled at init like the rest (a bake is not the frame loop,
     // but the runtime never creates pipelines on first use).
     ok = pipelines.add(device, compute(trace, "bakeLightmap", "Lightmap bake", 64, 1), bake_pipeline_) && ok;
-    rhi::GraphicsPipelineDesc gd;
-    gd.debug_name = "Light probe spheres";
     gd.vertex = {debug, "vertexMain"};
     gd.fragment = {debug, "fragmentMain"};
-    gd.cull_mode = rhi::CullMode::None;
-    gd.depth = {true, false, rhi::CompareOp::GreaterEqual};
-    gd.depth_format = depth_format;
-    gd.color_count = 1;
-    gd.color_formats[0] = hdr_format;
     ok = pipelines.add(device, gd, debug_pipeline_) && ok;
     if (ok) warm_up();
     return ok;
@@ -242,6 +258,9 @@ void ProbeLighting::destroy_reflections() {
         }
     }
     reflection_.clear();
+    if (reflection_upload_.valid()) device_->destroy(reflection_upload_);
+    reflection_upload_ = {};
+    reflection_upload_pending_ = false;
     for (rhi::TextureHandle* t : {&capture_view_, &capture_cube_, &cubes_}) {
         if (t->valid()) device_->destroy(*t);
         *t = {};
@@ -258,16 +277,19 @@ void ProbeLighting::restart() {
         relearn_until_ = 0;
         schedule_.reset(grid_.count());
     }
-    for (ReflectionState& r : reflection_) {
-        r.captured = false;
-        r.pending = true;
+    if (supported_) {  // without ray tracing the cubes are a bake's: nothing to capture again
+        for (ReflectionState& r : reflection_) {
+            r.captured = false;
+            r.pending = true;
+        }
     }
     capture_probe_ = ~0u;
     capture_step_ = 0;
 }
 
 void ProbeLighting::commit(const RenderLightProbes& probes, std::span<const RayTracedScene::ModelView> models,
-                           const lightmap::BakedProbes* baked, bool trace_always) {
+                           const lightmap::BakedProbes* baked, bool trace_always,
+                           const lightmap::BakedReflections* baked_reflections) {
     ENGINE_PROFILE_FUNCTION();
     if (device_ == nullptr) return;
     destroy_volume();
@@ -284,8 +306,31 @@ void ProbeLighting::commit(const RenderLightProbes& probes, std::span<const RayT
         return;
     }
     if (!supported_) {
-        ENGINE_LOG_WARN("Light probes: the scene has probes but this GPU has no ray tracing; they are off (sky light only)");
-        volume_requested_ = false;
+        // The baked volume's own grid (it was baked for this scene; an automatic volume's bounds
+        // would need the traced scene's instances).
+        const bool baked_volume = probes.volume && baked_ != nullptr && gather_pipeline_.valid();
+        if (baked_volume) {
+            probes::GridLayout g;
+            g.origin = baked_->origin;
+            g.spacing = baked_->spacing;
+            g.counts = baked_->counts;
+            if (!configure_grid(g) || !frozen_) {
+                destroy_volume();
+                volume_requested_ = false;
+            }
+        } else {
+            volume_requested_ = false;
+        }
+        const bool reflections = !probes.reflection_probes.empty() && baked_reflections != nullptr &&
+                                 baked_reflections->valid && create_reflections(probes, baked_reflections);
+        ENGINE_LOG_WARN("Light probes: this GPU has no ray tracing: {}{}",
+                        volume_requested_ ? "the baked probe volume lights the scene (frozen)"
+                        : probes.volume   ? "the volume is off (no bake: engine <game> --bake-lighting on a GPU "
+                                            "that traces), sky light only"
+                                          : "no volume",
+                        probes.reflection_probes.empty() ? ""
+                        : reflections                    ? "; the baked reflection probes are used"
+                                                         : "; reflection probes are off (no bake for these probes)");
         return;
     }
     if (!scene_.commit(*device_, models)) {
@@ -299,13 +344,16 @@ void ProbeLighting::commit(const RenderLightProbes& probes, std::span<const RayT
         volume_auto_ = !(desc_.size.x > 0.0f && desc_.size.y > 0.0f && desc_.size.z > 0.0f);
         if (!volume_auto_) configure_volume(volume_center_ - desc_.size * 0.5f, volume_center_ + desc_.size * 0.5f);
     }
+    create_reflections(probes, nullptr);
+}
 
+bool ProbeLighting::create_reflections(const RenderLightProbes& probes, const lightmap::BakedReflections* baked) {
     // Reflection probes, in blend order (higher priority, then smaller boxes first).
     const std::size_t n = std::min<std::size_t>(probes.reflection_probes.size(), probes::kMaxReflectionProbes);
     if (probes.reflection_probes.size() > n) {
         ENGINE_LOG_WARN("Reflection probes: {} in the scene, the first {} are used", probes.reflection_probes.size(), n);
     }
-    if (n == 0) return;
+    if (n == 0) return false;
     std::array<probes::BlendProbe, probes::kMaxReflectionProbes> blend{};
     for (std::size_t i = 0; i < n; ++i) {
         const RenderReflectionProbe& p = probes.reflection_probes[i];
@@ -314,6 +362,18 @@ void ProbeLighting::commit(const RenderLightProbes& probes, std::span<const RayT
     std::array<std::uint32_t, probes::kMaxReflectionProbes> order{};
     probes::blend_order(std::span(blend.data(), n), std::span(order.data(), n));
     const auto count = static_cast<std::uint32_t>(n);
+    if (baked != nullptr) {
+        bool match = baked->probes.size() == n && baked->size == kCaptureSize && baked->mips == kReflectionMips;
+        for (std::uint32_t k = 0; match && k < count; ++k) {
+            const RenderReflectionProbe& p = probes.reflection_probes[order[k]];
+            match = glm::all(glm::lessThan(glm::abs(baked->probes[k].position - p.position), glm::vec3(1e-3f))) &&
+                    glm::all(glm::lessThan(glm::abs(baked->probes[k].size - p.desc.size), glm::vec3(1e-3f)));
+        }
+        if (!match) {
+            ENGINE_LOG_WARN("Reflection probes: the bake's cubes were made for other probes (bake the lighting again)");
+            return false;
+        }
+    }
     rhi::TextureDesc td;
     td.width = td.height = kCaptureSize;
     td.mip_levels = kReflectionMips;
@@ -323,23 +383,27 @@ void ProbeLighting::commit(const RenderLightProbes& probes, std::span<const RayT
     td.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
     td.debug_name = "Reflection probes";
     cubes_ = device_->create_texture(td);
-    td.mip_levels = kCaptureMips;
-    td.array_layers = 6;
-    td.type = rhi::TextureType::TextureCube;
-    td.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage | rhi::TextureUsage::RenderTarget;
-    td.debug_name = "Reflection probe capture";
-    capture_cube_ = device_->create_texture(td);
-    if (!cubes_.valid() || !capture_cube_.valid()) {
+    if (baked == nullptr) {
+        td.mip_levels = kCaptureMips;
+        td.array_layers = 6;
+        td.type = rhi::TextureType::TextureCube;
+        td.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage | rhi::TextureUsage::RenderTarget;
+        td.debug_name = "Reflection probe capture";
+        capture_cube_ = device_->create_texture(td);
+    }
+    if (!cubes_.valid() || (baked == nullptr && !capture_cube_.valid())) {
         ENGINE_LOG_ERROR("Reflection probes: texture creation failed; they are off");
         destroy_reflections();
-        return;
+        return false;
     }
-    rhi::TextureViewDesc vd;
-    vd.texture = capture_cube_;
-    vd.type = rhi::TextureType::Texture2DArray;
-    vd.layer_count = 6;
-    vd.debug_name = "Reflection probe capture (faces)";
-    capture_view_ = device_->create_texture_view(vd);
+    if (baked == nullptr) {
+        rhi::TextureViewDesc vd;
+        vd.texture = capture_cube_;
+        vd.type = rhi::TextureType::Texture2DArray;
+        vd.layer_count = 6;
+        vd.debug_name = "Reflection probe capture (faces)";
+        capture_view_ = device_->create_texture_view(vd);
+    }
     reflection_.resize(n);
     for (std::uint32_t k = 0; k < count; ++k) {
         ReflectionState& r = reflection_[k];
@@ -348,8 +412,8 @@ void ProbeLighting::commit(const RenderLightProbes& probes, std::span<const RayT
         r.position = src.position;
         r.source = order[k];
         r.serial = 0;
-        r.pending = true;
-        r.captured = false;
+        r.pending = baked == nullptr;
+        r.captured = baked != nullptr;
         for (std::uint32_t m = 0; m < kReflectionMips; ++m) {
             rhi::TextureViewDesc v;
             v.texture = cubes_;
@@ -362,13 +426,56 @@ void ProbeLighting::commit(const RenderLightProbes& probes, std::span<const RayT
         }
     }
     capture_serial_ = 0;
+    if (baked != nullptr) {
+        // The bake's cubes, copied in the first probe pass: one 256-byte-aligned image per mip,
+        // probe and face in an Upload buffer (destroyed after the copy; the RHI defers it).
+        std::size_t bytes = 0;
+        for (std::uint32_t m = 0; m < kReflectionMips; ++m) {
+            const std::size_t w = kCaptureSize >> m;
+            bytes += (w * w * 8 + 255) / 256 * 256 * 6 * count;
+        }
+        rhi::BufferDesc bd;
+        bd.size = bytes;
+        bd.usage = rhi::BufferUsage::CopySrc;
+        bd.memory = rhi::MemoryType::Upload;
+        bd.debug_name = "Reflection probes (baked upload)";
+        reflection_upload_ = device_->create_buffer(bd);
+        auto* dst = reflection_upload_.valid() ? static_cast<std::uint8_t*>(device_->mapped_data(reflection_upload_))
+                                               : nullptr;
+        if (dst == nullptr) {
+            ENGINE_LOG_ERROR("Reflection probes: the baked cubes could not be staged; they are off");
+            if (reflection_upload_.valid()) device_->destroy(reflection_upload_);
+            reflection_upload_ = {};
+            destroy_reflections();
+            return false;
+        }
+        std::size_t offset = 0, src = 0;
+        for (std::uint32_t m = 0; m < kReflectionMips; ++m) {
+            const std::size_t w = kCaptureSize >> m;
+            for (std::uint32_t i = 0; i < 6 * count; ++i) {
+                std::memcpy(dst + offset, baked->texels.data() + src, w * w * 8);
+                src += w * w * 4;
+                offset += (w * w * 8 + 255) / 256 * 256;
+            }
+        }
+        reflection_upload_pending_ = true;
+        ENGINE_LOG_INFO("Reflection probes: {} baked cubes ({}x{}, {} mips) loaded instead of captured", count,
+                        kCaptureSize, kCaptureSize, kReflectionMips);
+        return true;
+    }
     ENGINE_LOG_INFO("Reflection probes: {} ({}x{} cubes, {} mips), captured by ray tracing over 5 frames each", count,
                     kCaptureSize, kCaptureSize, kReflectionMips);
+    return true;
 }
 
 bool ProbeLighting::configure_volume(const glm::vec3& min, const glm::vec3& max) {
+    return configure_grid(probes::make_grid(min, max, desc_.spacing, desc_.max_probes));
+}
+
+bool ProbeLighting::configure_grid(const probes::GridLayout& grid) {
     destroy_volume();
-    grid_ = probes::make_grid(min, max, desc_.spacing, desc_.max_probes);
+    grid_ = grid;
+    const glm::vec3 min = grid_.extent_min(), max = grid_.extent_max();
     const std::uint32_t count = grid_.count();
     if (count == 0) {
         ENGINE_LOG_WARN("Light probes: the volume [{:.1f} {:.1f} {:.1f}] .. [{:.1f} {:.1f} {:.1f}] holds no probe; off",
@@ -389,12 +496,14 @@ bool ProbeLighting::configure_volume(const glm::vec3& min, const glm::vec3& max)
     td.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
     td.debug_name = "Light probe atlas";
     atlas_ = device_->create_texture(td);
-    rhi::BufferDesc bd;
-    bd.size = std::size_t{ray_capacity_probes_} * rays * 16;
-    bd.usage = rhi::BufferUsage::Storage;
-    bd.debug_name = "Light probe rays";
-    rays_ = device_->create_buffer(bd);
-    if (!atlas_.valid() || !rays_.valid()) {
+    if (supported_) {  // without ray tracing only a baked (frozen) volume exists: no rays
+        rhi::BufferDesc bd;
+        bd.size = std::size_t{ray_capacity_probes_} * rays * 16;
+        bd.usage = rhi::BufferUsage::Storage;
+        bd.debug_name = "Light probe rays";
+        rays_ = device_->create_buffer(bd);
+    }
+    if (!atlas_.valid() || (supported_ && !rays_.valid())) {
         ENGINE_LOG_ERROR("Light probes: atlas or ray buffer creation failed; the volume is off");
         destroy_volume();
         return false;
@@ -522,7 +631,8 @@ void ProbeLighting::prepare(const FrameInputs& in) {
         }
     }
 
-    // Reflection probes: captures pending (load, Lua, the sun moved) run one at a time.
+    // Reflection probes: captures pending (load, Lua, the sun moved) run one at a time. Without ray
+    // tracing the cubes are a bake's (never captured).
     if (!reflection_.empty() && scene_.active()) {
         const bool all = control.capture_serial != capture_serial_;
         capture_serial_ = control.capture_serial;
@@ -570,6 +680,8 @@ void ProbeLighting::prepare(const FrameInputs& in) {
             trace_params_.params = glm::vec4(1.0e4f, in.sky_scale, 0.0f, std::clamp(desc_.bounce, 0.0f, 1.0f));
             trace_params_.flags.x = in.light_count;
         }
+    }
+    if (!reflection_.empty() && (scene_.active() || !supported_)) {
         const auto n = static_cast<std::uint32_t>(reflection_.size());
         for (std::uint32_t i = 0; i < n; ++i) {
             const ReflectionState& r = reflection_[i];
@@ -606,6 +718,23 @@ void ProbeLighting::record_gather(rhi::CommandList& cmd, const UniformRing::Allo
 
 void ProbeLighting::record(rhi::CommandList& cmd, std::uint32_t trace_timing_slot, std::uint32_t timing_slot,
                            std::uint32_t capture_timing_slot) {
+    if (reflection_upload_pending_ && reflection_upload_.valid() && cubes_.valid()) {
+        // A bake's cubes (no ray tracing): copied once, then the staging buffer goes.
+        reflection_upload_pending_ = false;
+        const auto count = static_cast<std::uint32_t>(reflection_.size());
+        cmd.barrier(cubes_, S::Undefined, S::CopyDst);
+        std::size_t offset = 0;
+        for (std::uint32_t m = 0; m < kReflectionMips; ++m) {
+            const std::uint32_t w = kCaptureSize >> m;
+            for (std::uint32_t layer = 0; layer < 6 * count; ++layer) {
+                cmd.copy_buffer_to_texture(reflection_upload_, offset, std::size_t{w} * 8, cubes_, m, layer, 0, w);
+                offset += (std::size_t{w} * w * 8 + 255) / 256 * 256;
+            }
+        }
+        cmd.barrier(cubes_, S::CopyDst, S::ShaderRead);
+        device_->destroy(reflection_upload_);  // deferred by the RHI until this frame has finished
+        reflection_upload_ = {};
+    }
     if (!trace_this_frame_ && !capture_this_frame_) return;
     if (!lighting_alloc_ || !frame_alloc_) return;
     ENGINE_PROFILE_SCOPE("Record light probes");
@@ -773,6 +902,32 @@ bool ProbeLighting::record_bake(rhi::CommandList& cmd, UniformRing& uniforms, co
     cmd.set_storage_buffer(15, batch.texels, 0);
     cmd.dispatch(groups(batch.texel_count, 64), 1, 1);
     cmd.end_compute_pass();
+    return true;
+}
+
+bool ProbeLighting::read_reflections(lightmap::BakedReflections& out, const ReadLayer& read) {
+    out = lightmap::BakedReflections{};
+    if (reflection_.empty() || !cubes_.valid() || !read) return false;
+    for (const ReflectionState& r : reflection_) {
+        if (!r.captured) return false;
+    }
+    const auto count = static_cast<std::uint32_t>(reflection_.size());
+    out.size = kCaptureSize;
+    out.mips = kReflectionMips;
+    for (const ReflectionState& r : reflection_) out.probes.push_back({r.position, r.desc.size});
+    std::vector<glm::vec4> layer;
+    for (std::uint32_t m = 0; m < kReflectionMips; ++m) {
+        const std::uint32_t w = kCaptureSize >> m;
+        for (std::uint32_t k = 0; k < count; ++k) {
+            for (std::uint32_t f = 0; f < 6; ++f) {
+                if (!read(reflection_[k].views[m], w, f, layer) || layer.size() != std::size_t{w} * w) return false;
+                for (const glm::vec4& t : layer) {
+                    for (int c = 0; c < 4; ++c) out.texels.push_back(glm::packHalf1x16(t[c]));
+                }
+            }
+        }
+    }
+    out.valid = true;
     return true;
 }
 

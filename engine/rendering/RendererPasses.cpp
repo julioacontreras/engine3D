@@ -49,7 +49,7 @@ Renderer::GraphKey Renderer::graph_key() const {
     k.gpu_cull = settings_.gpu_culling && !models_.empty();
     k.occlusion = k.gpu_cull && settings_.occlusion_culling;
     k.contact = settings_.contact_shadows && settings_.shadows && (!models_.empty() || k.terrain || k.vegetation);
-    k.probes = probes_.supported() && probes_.scene_has_probes();
+    k.probes = probes_.usable() && probes_.scene_has_probes();
     k.probe_spheres = k.probes && settings_.show_probes;
     k.probe_gather = k.probes && probes_.volume_requested();
     k.auto_exposure = auto_exposure_on();

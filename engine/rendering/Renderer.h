@@ -237,6 +237,8 @@ public:
     // The probe volume's current state (bake); false without a volume.
     bool read_probe_volume(lightmap::BakedProbes& out) { return probes_.read_volume(out); }
     std::uint64_t probe_volume_sweeps() const { return probes_.volume_sweeps(); }
+    // The reflection probes' captured cubes (bake; for GPUs without ray tracing); false without probes.
+    bool read_reflection_probes(lightmap::BakedReflections& out);
     // The a-trous denoise of a page on the GPU (LightmapDenoiser; created at the first call). False
     // when unavailable: the caller filters on the CPU (lightmap::atrous_filter).
     bool denoise_lightmap_page(std::span<const lightmap::Texel> gbuffer, std::uint32_t size,
