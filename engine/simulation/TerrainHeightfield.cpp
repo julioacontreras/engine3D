@@ -10,6 +10,7 @@
 #include "assets/Image.h"
 #include "core/JobSystem.h"
 #include "core/Profiler.h"
+#include "simulation/TerrainErosion.h"
 #include "simulation/TerrainNoise.h"
 
 namespace engine::terrain {
@@ -196,6 +197,69 @@ glm::vec3 TerrainHeightfield::normal_at(float x, float z) const {
     return glm::normalize(n);
 }
 
+bool TerrainHeightfield::hole_at(float x, float z) const {
+    if (holes.empty() || !contains(x, z)) return false;
+    const float gx = x / spacing, gz = z / spacing;
+    const auto ci = std::min(static_cast<std::uint32_t>(gx), samples - 2);
+    const auto cj = std::min(static_cast<std::uint32_t>(gz), samples - 2);
+    const float fx = gx - static_cast<float>(ci), fz = gz - static_cast<float>(cj);
+    // Triangles split along (i, j) -> (i + 1, j + 1): lower (fx >= fz) uses (i+1, j), upper (i, j+1).
+    if (hole_sample(ci, cj) || hole_sample(ci + 1, cj + 1)) return true;
+    return fx >= fz ? hole_sample(ci + 1, cj) : hole_sample(ci, cj + 1);
+}
+
+bool build_hole_mask(const TerrainShape& shape, std::vector<std::uint8_t>& out, std::string& error) {
+    out.clear();
+    if (!shape.has_holes()) return true;
+    const std::uint32_t n = shape.samples();
+    const float spacing = shape.spacing();
+    out.assign(std::size_t{n} * n, 0);
+    if (!shape.hole_mask.empty()) {
+        std::vector<std::byte> bytes;
+        if (!read_file(shape.hole_mask_file, bytes, error)) return false;
+        ImageGray16 img;
+        if (!decode_image_gray16(bytes, img, error) || img.width < 1 || img.height < 1) {
+            error = std::format("hole mask {}: {}", shape.hole_mask, error.empty() ? "empty image" : error);
+            return false;
+        }
+        for (std::uint32_t j = 0; j < n; ++j) {
+            const auto y = std::min(static_cast<std::uint32_t>((static_cast<float>(j) + 0.5f) * img.height / n),
+                                    img.height - 1);
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const auto x = std::min(static_cast<std::uint32_t>((static_cast<float>(i) + 0.5f) * img.width / n),
+                                        img.width - 1);
+                if (img.pixels[std::size_t{y} * img.width + x] < 32768) out[std::size_t{j} * n + i] = 1;
+            }
+        }
+    }
+    const float half = 0.5f * shape.size;
+    for (const TerrainHole& h : shape.holes) {
+        // Bounding square in samples, then the exact test per sample (entity-relative x, z).
+        const float reach = h.shape == TerrainHole::Shape::Circle ? h.radius : 0.5f * glm::length(h.size);
+        const float c = std::cos(glm::radians(h.rotation)), s = std::sin(glm::radians(h.rotation));
+        const int i0 = std::max(0, static_cast<int>(std::floor((h.center.x - reach + half) / spacing)));
+        const int i1 = std::min(static_cast<int>(n) - 1, static_cast<int>(std::ceil((h.center.x + reach + half) / spacing)));
+        const int j0 = std::max(0, static_cast<int>(std::floor((h.center.y - reach + half) / spacing)));
+        const int j1 = std::min(static_cast<int>(n) - 1, static_cast<int>(std::ceil((h.center.y + reach + half) / spacing)));
+        for (int j = j0; j <= j1; ++j) {
+            for (int i = i0; i <= i1; ++i) {
+                const glm::vec2 d = glm::vec2(static_cast<float>(i) * spacing - half, static_cast<float>(j) * spacing - half) -
+                                    h.center;
+                bool inside = false;
+                if (h.shape == TerrainHole::Shape::Circle) {
+                    inside = glm::dot(d, d) <= h.radius * h.radius;
+                } else {
+                    // Rotation about +y by `rotation` degrees: local = R^-1 d.
+                    const glm::vec2 l(c * d.x - s * d.y, s * d.x + c * d.y);
+                    inside = std::abs(l.x) <= 0.5f * h.size.x && std::abs(l.y) <= 0.5f * h.size.y;
+                }
+                if (inside) out[std::size_t(j) * n + std::size_t(i)] = 1;
+            }
+        }
+    }
+    return true;
+}
+
 std::shared_ptr<const TerrainHeightfield> build_heightfield(const TerrainShape& shape, JobSystem* jobs,
                                                             std::string& error) {
     ENGINE_PROFILE_FUNCTION();
@@ -227,6 +291,39 @@ std::shared_ptr<const TerrainHeightfield> build_heightfield(const TerrainShape& 
         }
     } else if (!load_heightmap(shape, *out, error)) {
         return nullptr;
+    }
+    if (shape.erosion_sim.active()) {
+        const ErosionStats es = erode(out->heights, n, out->spacing, shape.erosion_sim, shape.seed, jobs);
+        out->erosion_ms = es.hydraulic_ms + es.thermal_ms;
+        out->erosion_droplets = es.droplets;
+        out->erosion_max_lowered = es.max_lowered;
+        out->erosion_max_raised = es.max_raised;
+        out->erosion_mean_change = es.mean_change;
+    }
+    if (!build_hole_mask(shape, out->holes, error)) return nullptr;
+    out->hole_samples = static_cast<std::uint32_t>(std::count_if(out->holes.begin(), out->holes.end(),
+                                                                 [](std::uint8_t v) { return v != 0; }));
+    if (!out->holes.empty()) {
+        std::vector<std::uint8_t> level0(out->holes.size());
+        for (std::size_t i = 0; i < level0.size(); ++i) level0[i] = out->holes[i] != 0 ? 255 : 0;
+        out->hole_levels.push_back(std::move(level0));
+        std::uint32_t w = n;
+        while (w > 1 && out->hole_levels.size() < 8) {
+            const std::uint32_t nw = std::max(1u, w / 2);
+            const std::vector<std::uint8_t>& src = out->hole_levels.back();
+            std::vector<std::uint8_t> dst(std::size_t{nw} * nw);
+            for (std::uint32_t y = 0; y < nw; ++y) {
+                for (std::uint32_t x = 0; x < nw; ++x) {
+                    const std::uint32_t x0 = std::min(2 * x, w - 1), x1 = std::min(2 * x + 1, w - 1);
+                    const std::uint32_t y0 = std::min(2 * y, w - 1), y1 = std::min(2 * y + 1, w - 1);
+                    const unsigned sum = src[std::size_t{y0} * w + x0] + src[std::size_t{y0} * w + x1] +
+                                         src[std::size_t{y1} * w + x0] + src[std::size_t{y1} * w + x1];
+                    dst[std::size_t{y} * nw + x] = static_cast<std::uint8_t>((sum + 2) / 4);
+                }
+            }
+            out->hole_levels.push_back(std::move(dst));
+            w = nw;
+        }
     }
 
     const auto [lo, hi] = std::minmax_element(out->heights.begin(), out->heights.end());

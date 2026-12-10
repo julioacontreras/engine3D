@@ -163,9 +163,10 @@ CookedShapeRef scale_cooked_shape(const CookedShapeRef& shape, const glm::vec3& 
 // A height field (terrain, Phase 9a): `samples` x `samples` heights, row-major (index
 // j * samples + i), sample (i, j) at local (i * spacing, height, j * spacing). Each cell is two
 // triangles split along the diagonal (i, j) -> (i + 1, j + 1). Heights are compressed to
-// within `max_error` metres. Static bodies only.
+// within `max_error` metres. Static bodies only. `holes` (optional, samples^2 bytes): a nonzero
+// sample removes every triangle that touches it (terrain holes).
 CookedShapeRef cook_heightfield(std::span<const float> heights, std::uint32_t samples, float spacing, float max_error,
-                                std::string& error);
+                                std::string& error, std::span<const std::uint8_t> holes = {});
 // Upright capsules in one static compound (trunks of scattered vegetation, Phase 9c):
 // `base` is each capsule's bottom point relative to the shape's origin, `radius` and
 // `height` (total, caps included) its size. Static bodies only. Null + `error` if empty.

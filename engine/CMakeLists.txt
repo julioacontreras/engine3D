@@ -98,6 +98,7 @@ add_library(engine STATIC
     simulation/Fracture.cpp
     simulation/OceanSpectrum.cpp
     simulation/OceanWaves.cpp
+    simulation/TerrainErosion.cpp
     simulation/TerrainHeightfield.cpp
     simulation/TerrainNoise.cpp
     simulation/VegetationScatter.cpp
@@ -315,7 +316,7 @@ target_link_libraries(engine PRIVATE miniaudio_impl)
 # The CPU terrain height function evaluates ~370M noise lattice cells for a 4097^2 terrain at
 # scene load (simulation/TerrainNoise.h): optimized in every build type, or a Debug build
 # would load a terrain for tens of seconds. (Not with MSVC: /O2 conflicts with Debug's /RTC1.)
-set_source_files_properties(simulation/TerrainNoise.cpp PROPERTIES COMPILE_OPTIONS
+set_source_files_properties(simulation/TerrainNoise.cpp simulation/TerrainErosion.cpp PROPERTIES COMPILE_OPTIONS
     "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O2>")
 
 # ---- Tracy ------------------------------------------------------------------------------

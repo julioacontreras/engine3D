@@ -212,7 +212,7 @@ CookedShapeRef scale_cooked_shape(const CookedShapeRef& shape, const glm::vec3& 
 }
 
 CookedShapeRef cook_heightfield(std::span<const float> heights, std::uint32_t samples, float spacing, float max_error,
-                                std::string& error) {
+                                std::string& error, std::span<const std::uint8_t> holes) {
     jolt::ensure_initialized();
     if (samples < 4 || std::size_t{samples} * samples != heights.size() || !(spacing > 0.0f)) {
         error = std::format("a height field needs samples^2 heights (samples >= 4) and a positive spacing; got {} "
@@ -220,8 +220,16 @@ CookedShapeRef cook_heightfield(std::span<const float> heights, std::uint32_t sa
                             heights.size(), samples, spacing);
         return nullptr;
     }
-    JPH::HeightFieldShapeSettings settings(heights.data(), JPH::Vec3::sZero(), JPH::Vec3(spacing, 1.0f, spacing),
-                                           samples);
+    std::vector<float> with_holes;
+    const float* source = heights.data();
+    if (holes.size() == heights.size()) {
+        with_holes.assign(heights.begin(), heights.end());
+        for (std::size_t i = 0; i < holes.size(); ++i) {
+            if (holes[i] != 0) with_holes[i] = JPH::HeightFieldShapeConstants::cNoCollisionValue;
+        }
+        source = with_holes.data();
+    }
+    JPH::HeightFieldShapeSettings settings(source, JPH::Vec3::sZero(), JPH::Vec3(spacing, 1.0f, spacing), samples);
     // 4 x 4 sample blocks: half the memory of the default 2 x 2 for a slightly coarser
     // acceleration structure; bits per sample chosen for the requested error.
     settings.mBlockSize = 4;

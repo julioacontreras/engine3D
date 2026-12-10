@@ -92,6 +92,7 @@ add_executable(engine_tests
     simulation/FractureTests.cpp
     simulation/OceanGpuTests.cpp
     simulation/OceanTests.cpp
+    simulation/TerrainErosionTests.cpp
     simulation/TerrainGpuTests.cpp
     simulation/TerrainTests.cpp
     simulation/VegetationTests.cpp
