@@ -165,10 +165,14 @@ float4 impostorShade(ImpVSOutput input)
     float ssao = sampleSsao(input.position.xy, input.viewDepth);
     float ao = min(canopyAO, ssao);
     float3 E = s.f0 * dfg.x + dfg.y;
+    float3 R = reflect(-V, N);
     float3 irradiance = irradianceMap.SampleLevel(linearClamp, N, 0).rgb;
-    float3 prefiltered = prefilteredMap.SampleLevel(linearClamp, reflect(-V, N), roughness * frame.iblParams.y).rgb;
-    color += (s.diffuseColor * irradiance * (1.0 - E) * multiBounceAO(ao, s.diffuseColor) + prefiltered * E * ao) *
-             frame.iblParams.x;
+    float3 prefiltered = prefilteredMap.SampleLevel(linearClamp, R, roughness * frame.iblParams.y).rgb;
+    // Light probes (README "Light probes"): the volume's gathered irradiance and the reflection
+    // probes where they cover the impostor, the sky elsewhere (as for model vegetation).
+    IndirectLight env = indirectLight(surface, N, V, R, roughness, irradiance * frame.iblParams.x,
+                                      prefiltered * frame.iblParams.x, input.position.xy, input.viewDepth);
+    color += s.diffuseColor * env.irradiance * (1.0 - E) * multiBounceAO(ao, s.diffuseColor) + env.specular * E * ao;
     switch (frame.debug.x)
     {
     case 1: color = m.albedo.rgb; break;

@@ -565,6 +565,10 @@ void OceanRenderer::record_draw(rhi::CommandList& cmd, const UniformRing::Alloca
     cmd.set_texture(15, wake_[wake_current_]);
     cmd.set_texture(16, shore_);
     cmd.set_texture(17, caustics_);
+    if (l.probes && l.probe_atlas.valid()) {
+        cmd.set_uniform_buffer(5, l.probes.buffer, l.probes.offset);
+        cmd.set_texture(19, l.probe_atlas);
+    }
     cmd.set_sampler(0, ocean_sampler_);
     cmd.set_sampler(1, l.linear_clamp);
     cmd.set_sampler(2, l.shadow);

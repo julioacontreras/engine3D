@@ -987,6 +987,8 @@ void Renderer::record_ocean(rhi::CommandList& cmd) {
     lb.linear_clamp = linear_clamp_;
     lb.shadow = shadow_sampler_;
     lb.data = data_sampler_;
+    lb.probes = probe_lighting();
+    lb.probe_atlas = probes_.atlas();
     ocean_.record_draw(cmd, frame_alloc_, lb, ocean_refraction_color_, ocean_refraction_depth_, ssr_targets);
     cmd.end_render_pass();
 }

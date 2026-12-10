@@ -255,10 +255,15 @@ float4 shadeGrass(GrassVSOutput input, bool frontFacing)
     float ssao = sampleSsao(input.position.xy, input.viewDepth);
     float ao = min(rootAO, ssao);
     float3 E = s.f0 * dfg.x + dfg.y;
+    float3 R = reflect(-V, N);
     float3 irradiance = irradianceMap.SampleLevel(linearClamp, N, 0).rgb;
-    float3 prefiltered = prefilteredMap.SampleLevel(linearClamp, reflect(-V, N), roughness * frame.iblParams.y).rgb;
+    float3 prefiltered = prefilteredMap.SampleLevel(linearClamp, R, roughness * frame.iblParams.y).rgb;
+    // Light probes (README "Light probes"): the volume's gathered irradiance and the reflection
+    // probes where they cover the blade, the sky elsewhere.
+    IndirectLight env = indirectLight(input.worldPosition, N, V, R, roughness, irradiance * frame.iblParams.x,
+                                      prefiltered * frame.iblParams.x, input.position.xy, input.viewDepth);
     // The sky's reflection is mostly hidden by the neighbouring blades (grazing angles in a field).
-    color += (albedo * irradiance * (1.0 - E) * multiBounceAO(ao, albedo) + prefiltered * E * ao * 0.35) * frame.iblParams.x;
+    color += albedo * env.irradiance * (1.0 - E) * multiBounceAO(ao, albedo) + env.specular * E * ao * 0.35;
 
     switch (frame.debug.x)
     {
