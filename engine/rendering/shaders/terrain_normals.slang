@@ -3,7 +3,7 @@
 // TerrainHeightfield::sample_normal, which Lua's terrain.normal uses) and a large-scale
 // occlusion term in alpha: the horizon in 8 directions up to 64 texels away, so valleys,
 // gullies and the foot of cliffs get darker sky light than ridges (SSAO covers only about a
-// metre). Bindings: b0 TerrainGenParams (band = rows), t0 heights, u1 normal map (RGBA8:
+// metre). Bindings: b0 TerrainGenParams (band = rows, columns), t0 heights, u1 normal map (RGBA8:
 // xyz normal * 0.5 + 0.5, a occlusion).
 
 #include "include/terrain_noise.slang"
@@ -32,10 +32,13 @@ float h(int2 t)
 void generateNormals(uint3 id : SV_DispatchThreadID)
 {
     uint samples = params.counts.w;
-    if (id.x >= samples || id.y >= params.band.y) return;
-    int i = int(id.x);
+    // band: x first row, y rows, z first column, w columns (0 = every column; run-time edits
+    // patch a rectangle, README "Run-time erosion").
+    uint columns = params.band.w != 0u ? params.band.w : samples;
+    if (id.x >= columns || id.y >= params.band.y) return;
+    int i = int(params.band.z + id.x);
     int j = int(params.band.x + id.y);
-    if (j >= int(samples)) return;
+    if (j >= int(samples) || i >= int(samples)) return;
     int last = int(samples) - 1;
     float spacing = params.grid.x;
     int i0 = max(i - 1, 0), i1 = min(i + 1, last);

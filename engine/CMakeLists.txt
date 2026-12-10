@@ -92,6 +92,7 @@ add_library(engine STATIC
     runtime/SceneFluid.cpp
     runtime/EffectColliders.cpp
     runtime/SceneTerrain.cpp
+    runtime/TerrainErosionRunner.cpp
     runtime/SceneVegetation.cpp
     runtime/RainOcclusion.cpp
     runtime/VegetationColliderPool.cpp

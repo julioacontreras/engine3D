@@ -28,6 +28,7 @@
 #include <Jolt/Physics/Collision/ShapeCast.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/ScaledShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
@@ -1003,6 +1004,46 @@ bool PhysicsWorld::shape_info(BodyId id, ShapeInfo& out) const {
     out.rotation = to_glm(body.GetRotation());
     const JPH::MotionProperties* mp = body.GetMotionPropertiesUnchecked();
     out.mass = body.IsDynamic() && mp != nullptr && mp->GetInverseMass() > 0.0f ? 1.0f / mp->GetInverseMass() : 0.0f;
+    return true;
+}
+
+bool PhysicsWorld::set_heightfield_heights(const CookedShapeRef& shape, const glm::vec3& origin, float spacing,
+                                           std::uint32_t samples, std::uint32_t x0, std::uint32_t y0, std::uint32_t w,
+                                           std::uint32_t h, std::span<const float> heights,
+                                           std::span<const std::uint8_t> holes) {
+    if (!impl_ || !shape || shape->shape == nullptr || shape->shape->GetSubType() != JPH::EShapeSubType::HeightField ||
+        heights.size() != std::size_t{samples} * samples || w == 0 || h == 0) {
+        return false;
+    }
+    // The shape is shared (const) by the body; Jolt edits height fields in place (class docs:
+    // no queries may run meanwhile, the caller's rule).
+    auto* field = const_cast<JPH::HeightFieldShape*>(static_cast<const JPH::HeightFieldShape*>(shape->shape.GetPtr()));
+    const std::uint32_t block = field->GetBlockSize();
+    const std::uint32_t count = field->GetSampleCount();  // rounded up to whole blocks
+    const std::uint32_t bx0 = std::min(x0, samples - 1) / block * block;
+    const std::uint32_t by0 = std::min(y0, samples - 1) / block * block;
+    const std::uint32_t bx1 = std::min((std::min(x0 + w, samples) + block - 1) / block * block, count);
+    const std::uint32_t by1 = std::min((std::min(y0 + h, samples) + block - 1) / block * block, count);
+    const std::uint32_t bw = bx1 - bx0, bh = by1 - by0;
+    std::vector<float> region(std::size_t{bw} * bh);
+    const float lo = field->GetMinHeightValue(), hi = field->GetMaxHeightValue();
+    const bool with_holes = holes.size() == heights.size();
+    for (std::uint32_t j = 0; j < bh; ++j) {
+        const std::uint32_t sj = std::min(by0 + j, samples - 1);  // padding: repeat the last row / column
+        for (std::uint32_t i = 0; i < bw; ++i) {
+            const std::uint32_t si = std::min(bx0 + i, samples - 1);
+            const std::size_t k = std::size_t{sj} * samples + si;
+            region[std::size_t{j} * bw + i] = with_holes && holes[k] != 0 ? JPH::HeightFieldShapeConstants::cNoCollisionValue
+                                                                         : std::clamp(heights[k], lo, hi);
+        }
+    }
+    field->SetHeights(bx0, by0, bw, bh, region.data(), static_cast<intptr_t>(bw), *impl_->temp);
+    // Bodies resting on the old ground sleep; wake those above the changed region.
+    const JPH::AABox box(JPH::Vec3(origin.x + static_cast<float>(bx0) * spacing, lo + origin.y - 1.0f,
+                                   origin.z + static_cast<float>(by0) * spacing),
+                         JPH::Vec3(origin.x + static_cast<float>(bx1) * spacing, hi + origin.y + 1.0f,
+                                   origin.z + static_cast<float>(by1) * spacing));
+    impl_->bodies().ActivateBodiesInAABox(box, {}, {});
     return true;
 }
 

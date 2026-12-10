@@ -160,10 +160,14 @@ void GameSession::start_scripts() {
         // Every terrain (several terrains): the first is also ctx.terrain.
         const SceneTerrain::BuildList all = terrain_.active_all();
         std::size_t k = 0;
-        for (const SceneTerrain::Build* t : all) {
+        terrain_index_.fill(~std::size_t{0});
+        terrain_live_ = {};
+        for (std::size_t slot = 0; slot < all.size(); ++slot) {
+            const SceneTerrain::Build* t = all[slot];
             if (t == nullptr) continue;
             const entt::entity e = scene_->find(t->entity);
-            if (e == entt::null) continue;
+            if (e == entt::null || !scene_->registry().all_of<Terrain>(e)) continue;
+            terrain_index_[slot] = k;
             ScriptContext::TerrainRef& ref = ctx.terrains[k++];
             ref.heights = t->heights.get();
             ref.origin = SceneTerrain::origin_of(*scene_, e, t->heights->size);
@@ -171,6 +175,29 @@ void GameSession::start_scripts() {
         }
         ctx.terrain = ctx.terrains[0].heights;
         ctx.terrain_origin = ctx.terrains[0].origin;
+        terrain_erosion_.clear();
+        ctx.terrain_erode = [this](const ScriptContext::TerrainErode& r, std::string& error) -> std::uint64_t {
+            const SceneTerrain::BuildList builds = terrain_.active_all();
+            for (std::size_t slot = 0; slot < builds.size(); ++slot) {
+                if (terrain_index_[slot] != r.index || builds[slot] == nullptr) continue;
+                const SceneTerrain::Build& b = *builds[slot];
+                const entt::entity e = scene_->find(b.entity);
+                if (e == entt::null) break;
+                const glm::vec3 origin = SceneTerrain::origin_of(*scene_, e, b.heights->size);
+                TerrainErosionRunner::Request q;
+                q.slot = slot;
+                q.x = (r.center.x - origin.x) / b.heights->spacing;
+                q.z = (r.center.y - origin.z) / b.heights->spacing;
+                q.radius = r.radius / b.heights->spacing;
+                q.droplets = r.droplets;
+                q.params = r.params;
+                q.seed = r.seed;
+                return terrain_erosion_.request(q, error);
+            }
+            error = "the terrain is not running";
+            return 0;
+        };
+        ctx.terrain_erosion_pending = [this] { return terrain_erosion_.pending(); };
     }
     read_scene_wind();
     read_scene_weather();
@@ -1243,6 +1270,7 @@ void GameSession::update(double dt, double alpha) {
     update_thunder(dt);                 // heard from where the listener is now
     update_rain_occlusion();
     update_trunk_pool();
+    update_terrain_erosion();
     audio_.update(dt);
     update_physics_debug_lines();
 }
@@ -1288,6 +1316,41 @@ void GameSession::update_rain_occlusion() {
         have_eye = true;
     }
     rain_occlusion_.update(*scene_, physics_.get(), eye, wet && have_eye);
+}
+
+void GameSession::update_terrain_erosion() {
+    TerrainErosionRunner::Published p;
+    const bool published = terrain_erosion_.update(desc_.jobs, [this](std::size_t slot) {
+        const SceneTerrain::Build* b = terrain_.active_all()[slot];
+        return b != nullptr ? b->heights : nullptr;
+    }, p);
+    if (!published) return;
+    const SceneTerrain::Build* before = terrain_.active_all()[p.slot];
+    if (before == nullptr) return;
+    const std::uint64_t previous = before->version;
+    if (!terrain_.replace_heights(p.slot, p.heights)) return;
+    const SceneTerrain::Build& b = *terrain_.active_all()[p.slot];
+    const terrain::TerrainHeightfield& h = *b.heights;
+    const entt::entity e = scene_->find(b.entity);
+    const glm::vec3 origin = e != entt::null ? SceneTerrain::origin_of(*scene_, e, h.size) : glm::vec3(0.0f);
+    // Physics: the height field body's samples in that square (bodies above it wake up).
+    if (physics_ && b.shape_ref) {
+        physics_->world().set_heightfield_heights(b.shape_ref, origin, h.spacing, h.samples, p.rect.x0, p.rect.y0,
+                                                  p.rect.size, p.rect.size, h.heights, h.holes);
+    }
+    const std::size_t index = terrain_index_[p.slot];
+    if (index < terrain_live_.size()) {
+        scripts_.set_terrain_heights(index, b.heights.get());
+        RenderTerrainLive& live = terrain_live_[index];
+        if (live.edit_count == live.edits.size()) {
+            std::move(live.edits.begin() + 1, live.edits.end(), live.edits.begin());
+            --live.edit_count;
+        }
+        live.edits[live.edit_count++] = RenderTerrainEdit{
+            previous, b.version, glm::uvec4(p.rect.x0, p.rect.y0, p.rect.x0 + p.rect.size, p.rect.y0 + p.rect.size)};
+        live.version = b.version;
+        live.data = b.heights;
+    }
 }
 
 void GameSession::update_thunder(double dt) {
@@ -1562,6 +1625,7 @@ void GameSession::build_render_world(RenderWorld& out) const {
             c.desc.darkness = std::max(clouds_desc_.darkness, weather_.value(weather::Param::CloudDarkness));
         }
     }
+    out.terrain_live = terrain_live_;  // run-time erosion (README "Run-time erosion")
     if (has_weather_) {
         RenderWeather& w = out.weather;
         w.active = true;

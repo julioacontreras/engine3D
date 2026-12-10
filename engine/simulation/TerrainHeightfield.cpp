@@ -137,6 +137,46 @@ void build_node_levels(TerrainHeightfield& t) {
 
 }  // namespace
 
+void refresh_bounds(TerrainHeightfield& t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std::uint32_t y1) {
+    if (t.node_levels.empty() || t.samples < 2) return;
+    TerrainHeightfield::NodeLevel& level0 = t.node_levels.front();
+    const std::uint32_t nodes = level0.nodes;
+    // Nodes share their border samples: a sample on a node edge belongs to both.
+    const std::uint32_t a0 = std::min(x0 > 0 ? (x0 - 1) / kNodeCells : 0u, nodes - 1);
+    const std::uint32_t b0 = std::min(y0 > 0 ? (y0 - 1) / kNodeCells : 0u, nodes - 1);
+    const std::uint32_t a1 = std::min(x1 / kNodeCells, nodes - 1), b1 = std::min(y1 / kNodeCells, nodes - 1);
+    for (std::uint32_t b = b0; b <= b1; ++b) {
+        for (std::uint32_t a = a0; a <= a1; ++a) {
+            float lo = std::numeric_limits<float>::max(), hi = -std::numeric_limits<float>::max();
+            for (std::uint32_t j = b * kNodeCells; j <= (b + 1) * kNodeCells; ++j) {
+                for (std::uint32_t i = a * kNodeCells; i <= (a + 1) * kNodeCells; ++i) {
+                    const float h = t.sample(i, j);
+                    lo = std::min(lo, h);
+                    hi = std::max(hi, h);
+                }
+            }
+            level0.min_max[std::size_t{b} * nodes + a] = glm::vec2(lo, hi);
+        }
+    }
+    for (std::size_t l = 1; l < t.node_levels.size(); ++l) {
+        const TerrainHeightfield::NodeLevel& fine = t.node_levels[l - 1];
+        TerrainHeightfield::NodeLevel& coarse = t.node_levels[l];
+        for (std::uint32_t b = 0; b < coarse.nodes; ++b) {
+            for (std::uint32_t a = 0; a < coarse.nodes; ++a) {
+                glm::vec2 m(std::numeric_limits<float>::max(), -std::numeric_limits<float>::max());
+                for (std::uint32_t k = 0; k < 4; ++k) {
+                    const glm::vec2 c = fine.min_max[std::size_t{2 * b + (k >> 1)} * fine.nodes + 2 * a + (k & 1)];
+                    m = glm::vec2(std::min(m.x, c.x), std::max(m.y, c.y));
+                }
+                coarse.min_max[std::size_t{b} * coarse.nodes + a] = m;
+            }
+        }
+    }
+    const glm::vec2 all = t.node_levels.back().min_max.front();
+    t.min_height = all.x;
+    t.max_height = all.y;
+}
+
 bool validate_shape(const TerrainShape& s, std::string& error) {
     if (!is_power_of_two(s.resolution) || s.resolution < kMinResolution || s.resolution > kMaxResolution) {
         error = std::format("resolution must be a power of two from {} to {} (grid cells per side), got {}",

@@ -70,6 +70,7 @@
 #include "runtime/EffectColliders.h"
 #include "runtime/SceneLightmaps.h"
 #include "runtime/SceneTerrain.h"
+#include "runtime/TerrainErosionRunner.h"
 #include "runtime/SceneVegetation.h"
 #include "runtime/VegetationColliderPool.h"
 #include "scene/Scene.h"
@@ -191,6 +192,8 @@ public:
     const weather::WeatherSystem* weather() const { return has_weather_ ? &weather_ : nullptr; }
     weather::WeatherSystem* weather() { return has_weather_ ? &weather_ : nullptr; }
     const RainOcclusion& rain_occlusion() const { return rain_occlusion_; }
+    // Run-time erosion (README "Run-time erosion"): terrain.erode requests.
+    const TerrainErosionRunner& terrain_erosion() const { return terrain_erosion_; }
     const VegetationColliderPool& trunk_pool() const { return trunk_pool_; }
     // How far the cloud field has drifted downwind (x, z metres, wrapped); clouds on/off.
     glm::dvec2 cloud_drift() const { return cloud_drift_; }
@@ -321,6 +324,13 @@ private:
     // Rain occlusion (README "Weather"): shelters around the camera, cast while it is wet.
     RainOcclusion rain_occlusion_;
     void update_rain_occlusion();
+    // Run-time erosion (README "Run-time erosion"): the requests, and per terrain slot the last
+    // edits for the renderer. terrain_index_: slot -> dense index (Lua's terrains, the renderer's
+    // terrain and more_terrains), ~0 = not used.
+    TerrainErosionRunner terrain_erosion_;
+    std::array<RenderTerrainLive, terrain::kMaxTerrains> terrain_live_{};
+    std::array<std::size_t, terrain::kMaxTerrains> terrain_index_{};
+    void update_terrain_erosion();
     // Pooled tree colliders (vegetation.trunks.pool): bodies that follow cameras and characters.
     VegetationColliderPool trunk_pool_;
     void update_trunk_pool();

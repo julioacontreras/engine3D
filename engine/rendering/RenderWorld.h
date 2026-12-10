@@ -125,6 +125,23 @@ struct RenderTerrain {
     std::shared_ptr<const terrain::TerrainHeightfield> data;
 };
 
+// Run-time terrain edits (README "Run-time erosion"): a terrain whose heights changed while the
+// scene runs (Lua terrain.erode). `data` is the current CPU copy (version `version`); `edits`
+// are the last ones, oldest first: each says which samples changed between `previous` and
+// `version` (x0, y0, x1, y1; x1 and y1 excluded). The renderer patches its GPU heights and
+// normals in the rectangles since the version it has (all of them if it missed one).
+struct RenderTerrainEdit {
+    std::uint64_t previous = 0, version = 0;
+    glm::uvec4 rect{0u};
+};
+inline constexpr std::uint32_t kRenderTerrainEdits = 16;
+struct RenderTerrainLive {
+    std::uint64_t version = 0;  // 0 = no run-time edit since the scene's upload
+    std::shared_ptr<const terrain::TerrainHeightfield> data;
+    std::array<RenderTerrainEdit, kRenderTerrainEdits> edits{};
+    std::uint32_t edit_count = 0;
+};
+
 // Something moving through the ocean's surface (a floating body, a wading character).
 struct RenderOceanWake {
     glm::vec3 position{0.0f};  // world, at the waterline
@@ -420,6 +437,8 @@ struct RenderWorld {
     RenderWeather weather;
     // The particle fluid (Phase 9d); disabled when the scene has none.
     RenderFluid fluid;
+    // Run-time terrain edits: [0] SceneRenderAssets::terrain, [k] more_terrains[k - 1].
+    std::array<RenderTerrainLive, terrain::kMaxTerrains> terrain_live{};
     // Light probes at run time (Phase 10a): Lua's light_probes.* and reflection_probe.*.
     probes::ProbeControl probe_control;
     // Exposure at run time: Lua's exposure.* (automatic exposure on or off, an offset), and

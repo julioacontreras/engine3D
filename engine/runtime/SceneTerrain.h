@@ -76,6 +76,10 @@ public:
     BuildList prepared_all() const;
     // The terrain of `entity_id` among the active ones (null if none).
     const Build* active_of(std::string_view entity_id) const;
+    // Run-time edits (README "Run-time erosion"): the active terrain of slot `k` (the index in
+    // active_all()) takes `heights` (same grid) and a new version. Main thread. False if the slot
+    // has no active terrain or the grid differs.
+    bool replace_heights(std::size_t k, std::shared_ptr<const terrain::TerrainHeightfield> heights);
 
     // World position of local (0, 0, 0) for a terrain entity: its world position minus half
     // the size in x and z.

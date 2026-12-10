@@ -153,6 +153,64 @@ void bind_terrain(ScriptHost::Impl& host) {
         if (t == nullptr) return std::nullopt;
         return t->origin + glm::vec3(0.5f * t->heights->size, 0.0f, 0.5f * t->heights->size);
     };
+    // Run-time erosion (README "Run-time erosion").
+    terrain["erode"] = [h](double x, double z, double radius, sol::optional<sol::table> options,
+                           sol::optional<std::string> id) -> std::uint64_t {
+        const char* fn = "terrain.erode(x, z, radius)";
+        if (!h->context.terrain_erode) throw sol::error(std::format("{}: run-time erosion is not available here", fn));
+        ScriptContext::TerrainErode r;
+        r.center = glm::vec2(finite_arg(x, fn, "x"), finite_arg(z, fn, "z"));
+        r.radius = finite_arg(radius, fn, "radius");
+        // The terrain: the named one, else the first whose square holds the centre.
+        bool found = false;
+        for (std::size_t k = 0; k < h->context.terrains.size() && !found; ++k) {
+            const TerrainRef& t = h->context.terrains[k];
+            if (t.heights == nullptr) continue;
+            if (id ? t.id == *id : t.heights->contains(r.center.x - t.origin.x, r.center.y - t.origin.z)) {
+                r.index = k;
+                found = true;
+            }
+        }
+        if (!found) {
+            if (id) throw sol::error(std::format("{}: no terrain with the entity id \"{}\"", fn, *id));
+            return 0;  // off every terrain: nothing to erode
+        }
+        r.droplets = 2000;
+        if (options) {
+            const sol::table& o = *options;
+            auto num = [&](const char* key, double lo, double hi, double fallback) {
+                const sol::object v = o[key];
+                if (!v.valid() || v.get_type() == sol::type::lua_nil) return fallback;
+                if (v.get_type() != sol::type::number) throw sol::error(std::format("{}: {} must be a number", fn, key));
+                const double d = v.as<double>();
+                if (!std::isfinite(d) || d < lo || d > hi) {
+                    throw sol::error(std::format("{}: {} must be between {} and {}", fn, key, lo, hi));
+                }
+                return d;
+            };
+            terrain::TerrainErosion& e = r.params;
+            r.droplets = static_cast<std::uint32_t>(num("droplets", 0, 1.0e6, r.droplets));
+            e.thermal_iterations = static_cast<std::uint32_t>(num("thermal", 0, 200, 0));
+            e.strength = static_cast<float>(num("strength", 0, 4, e.strength));
+            e.steps = static_cast<std::uint32_t>(num("steps", 8, 256, e.steps));
+            e.inertia = static_cast<float>(num("inertia", 0, 0.95, e.inertia));
+            e.capacity = static_cast<float>(num("capacity", 0, 64, e.capacity));
+            e.erode = static_cast<float>(num("erode", 0, 1, e.erode));
+            e.deposit = static_cast<float>(num("deposit", 0, 1, e.deposit));
+            e.evaporate = static_cast<float>(num("evaporate", 0, 0.5, e.evaporate));
+            e.radius = static_cast<float>(num("brush", 1, 8, e.radius));
+            e.talus = static_cast<float>(num("talus", 1, 89, e.talus));
+            e.thermal_rate = static_cast<float>(num("thermal_rate", 0, 1, e.thermal_rate));
+            r.seed = static_cast<std::uint32_t>(num("seed", 0, 4294967295.0, 0));
+        }
+        std::string error;
+        const std::uint64_t request = h->context.terrain_erode(r, error);
+        if (request == 0) throw sol::error(std::format("{}: {}", fn, error));
+        return request;
+    };
+    terrain["erosion_pending"] = [h]() -> std::size_t {
+        return h->context.terrain_erosion_pending ? h->context.terrain_erosion_pending() : 0;
+    };
 }
 
 }  // namespace engine::bindings

@@ -91,6 +91,15 @@ public:
         float mass = 0.0f;
     };
     bool shape_info(BodyId id, ShapeInfo& out) const;
+    // Run-time terrain edits (README "Run-time erosion"): rewrites the samples [x0, x0 + w) x
+    // [y0, y0 + h) of a height field made by cook_heightfield from `heights` (the whole grid,
+    // samples^2, row-major; `holes` optional, samples^2 bytes) and wakes the bodies above that
+    // region (`origin` = the body's position, `spacing` = metres between samples). The region is
+    // widened to Jolt's 4-sample blocks. Main thread, between steps (no queries may run). False
+    // for a shape that is not a height field.
+    bool set_heightfield_heights(const CookedShapeRef& shape, const glm::vec3& origin, float spacing,
+                                 std::uint32_t samples, std::uint32_t x0, std::uint32_t y0, std::uint32_t w,
+                                 std::uint32_t h, std::span<const float> heights, std::span<const std::uint8_t> holes);
     // Teleports the body (wakes it unless static).
     void set_transform(BodyId id, const glm::vec3& position, const glm::quat& rotation);
     // Kinematic bodies: moves to the target over the next step of `dt` seconds (the body

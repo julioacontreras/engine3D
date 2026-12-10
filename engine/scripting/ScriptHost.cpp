@@ -337,6 +337,12 @@ void ScriptHost::queue_start(entt::entity e) {
     if (impl_) impl_->pending_start.push_back(e);
 }
 
+void ScriptHost::set_terrain_heights(std::size_t index, const terrain::TerrainHeightfield* heights) {
+    if (!impl_ || index >= impl_->context.terrains.size() || impl_->context.terrains[index].heights == nullptr) return;
+    impl_->context.terrains[index].heights = heights;
+    if (index == 0) impl_->context.terrain = heights;
+}
+
 void ScriptHost::start_pending() {
     if (!impl_ || impl_->pending_start.empty()) return;
     ENGINE_PROFILE_SCOPE("Scripts: start");
