@@ -35,6 +35,7 @@
 [[vk::binding(17)]] Texture2D<float4> terrainNormalMap : register(t1);
 [[vk::binding(18)]] Texture2DArray<float4> layerAlbedo : register(t2);
 [[vk::binding(19)]] Texture2DArray<float4> layerDetail : register(t3);
+[[vk::binding(20)]] Texture2D<float> terrainSunShadow : register(t4);  // TerrainRenderer sun shadow mask
 [[vk::binding(32)]] SamplerState materialSampler : register(s0);
 [[vk::binding(36)]] SamplerState normalMapSampler : register(s4);  // anisotropic, clamp
 
@@ -280,6 +281,16 @@ float4 shadeTerrain(TerrainVSOutput input, out ReflectionInputs refl)
         // lit by its smooth normal. The lookup moves off the surface by about half a cell.
         float3 lookup = input.worldPosition + m.macroN * (0.15 + input.viewDepth * 0.005);
         shadow = sunShadow(lookup, m.macroN, geomNoL, input.viewDepth, cascade);
+        // Beyond the cascades (fading in over the last quarter of the last one): the
+        // heightfield's own shadow from the sun mask, so distant mountains still shadow valleys.
+        if (terrain.sunShadow.x != 0.0)
+        {
+            float2 uv = (input.worldPosition.xz - terrain.origin.xz) * terrain.size.z;
+            float mask = terrainSunShadow.SampleLevel(linearClamp, uv, 0.0);
+            float lastSplit = frame.cascadeSplits[kCascadeCount - 1];
+            float far = saturate((input.viewDepth - 0.75 * lastSplit) / (0.25 * lastSplit));
+            shadow = lerp(shadow, min(shadow, mask), far);
+        }
     }
     float contact = frame.ssrParams.y != 0.0 ? contactShadows.Load(int3(int2(input.position.xy), 0)) : 1.0;
     // Contact shadows are for small occluders near the camera (a character's feet). On the

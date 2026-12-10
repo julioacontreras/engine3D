@@ -23,8 +23,14 @@ constexpr double kNormalNsPerTexel = 0.6;
 
 // TerrainUniforms in include/terrain_common.slang.
 struct TerrainUniformsGpu {
-    glm::vec4 origin, size, camera, prev_camera, grid, material0, material1, grass, dirt, rock, snow;
+    glm::vec4 origin, size, camera, prev_camera, grid, material0, material1, grass, dirt, rock, snow, sun_shadow;
 };
+// TerrainSunShadowParams in terrain_normals.slang.
+struct SunShadowParamsGpu {
+    glm::vec4 sun;   // xyz toward the sun, w penumbra slope
+    glm::vec4 grid;  // x height samples per side, y spacing (m), z mask size, w march distance (m)
+};
+constexpr std::uint32_t kSunShadowSize = 1024;
 // TerrainNode.
 struct NodeGpu {
     glm::vec4 rect;
@@ -105,6 +111,9 @@ bool TerrainRenderer::init(rhi::Device& device, PipelineRegistry& r, const Forma
     c.compute = {normals, "generateNormals"};
     c.debug_name = "Terrain normals";
     ok = r.add(device, c, normals_pipeline_) && ok;
+    c.compute = {normals, "generateSunShadow"};
+    c.debug_name = "Terrain sun shadow";
+    ok = r.add(device, c, sun_shadow_pipeline_) && ok;
     c.compute = {layers, "generateLayers"};
     c.debug_name = "Terrain material layers";
     ok = r.add(device, c, layers_pipeline_) && ok;
@@ -204,6 +213,8 @@ void TerrainRenderer::destroy(rhi::Device& device, Gpu& g) {
 
 void TerrainRenderer::shutdown(rhi::Device& device) {
     if (device_ == nullptr) return;
+    if (sun_shadow_.valid()) device.destroy(sun_shadow_);
+    sun_shadow_ = {};
     destroy(device, active_);
     destroy(device, staged_);
     stage_ = Stage::None;
@@ -360,6 +371,16 @@ void TerrainRenderer::commit(rhi::Device& device, const RenderTerrain& t) {
     origin_ = t.origin;
     have_previous_ = false;
     gpu_bytes_ = active_.bytes;
+    sun_shadow_ready_ = false;  // new heights: march again
+    if (enabled_ && !sun_shadow_.valid()) {
+        rhi::TextureDesc td;
+        td.width = td.height = kSunShadowSize;
+        td.format = rhi::Format::R32Float;
+        td.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
+        td.debug_name = "Terrain sun shadow";
+        sun_shadow_ = device.create_texture(td);
+        sun_shadow_written_ = false;
+    }
     if (enabled_) {
         const terrain::TerrainHeightfield& h = *active_.data;
         ENGINE_LOG_INFO("Terrain committed: {:.0f} m, {}x{} samples ({:.2f} m), heights {:.1f} .. {:.1f} m, {} LOD levels, "
@@ -479,6 +500,24 @@ void TerrainRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
     u.dirt = glm::vec4(m.dirt_tint, 0.0f);
     u.rock = glm::vec4(m.rock_tint, 0.0f);
     u.snow = glm::vec4(m.snow_tint, 0.0f);
+    // Sun shadow mask (terrain shadows beyond the cascades): re-marched when the sun has moved
+    // by more than a quarter of a degree or the heights changed.
+    const glm::vec3 to_sun = -glm::normalize(in.sun_direction);
+    sun_shadow_alloc_ = {};
+    if (in.shadows && in.sun_shadow_mask && desc_.casts_shadows && sun_shadow_.valid() && to_sun.y > 0.0f) {
+        if (!sun_shadow_ready_ || glm::dot(to_sun, sun_shadow_dir_) < std::cos(glm::radians(0.25f))) {
+            const terrain::TerrainHeightfield& hf = *active_.data;
+            SunShadowParamsGpu p{};
+            p.sun = glm::vec4(to_sun, 0.03f);
+            p.grid = glm::vec4(static_cast<float>(hf.samples), hf.spacing, static_cast<float>(kSunShadowSize), hf.size);
+            sun_shadow_alloc_ = uniforms.push(p);
+            if (sun_shadow_alloc_) {
+                sun_shadow_dir_ = to_sun;
+                sun_shadow_ready_ = true;
+            }
+        }
+        u.sun_shadow = glm::vec4(sun_shadow_ready_ ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
+    }
     uniforms_alloc_ = uniforms.push(u);
     previous_camera_ = camera;
     have_previous_ = true;
@@ -500,6 +539,18 @@ void TerrainRenderer::record_cull(rhi::CommandList& cmd, std::uint32_t timing_sl
     cmd.end_compute_pass();
     cmd.buffer_barrier(args_alloc_.buffer, S::ShaderWrite, S::IndirectArgument);
     cmd.buffer_barrier(entries_alloc_.buffer, S::ShaderWrite, S::ShaderRead);
+    if (sun_shadow_alloc_) {
+        cmd.barrier(sun_shadow_, sun_shadow_written_ ? S::ShaderRead : S::Undefined, S::ShaderWrite);
+        cmd.begin_compute_pass("Terrain sun shadow", rhi::kNoTiming);
+        cmd.set_compute_pipeline(sun_shadow_pipeline_);
+        cmd.set_uniform_buffer(1, sun_shadow_alloc_.buffer, sun_shadow_alloc_.offset);
+        cmd.set_texture(0, active_.heights);
+        cmd.set_storage_texture(2, sun_shadow_);
+        cmd.dispatch(groups_for(kSunShadowSize, 8), groups_for(kSunShadowSize, 8));
+        cmd.end_compute_pass();
+        cmd.barrier(sun_shadow_, S::ShaderWrite, S::ShaderRead);
+        sun_shadow_written_ = true;
+    }
 }
 
 void TerrainRenderer::record_depth(rhi::CommandList& cmd, const UniformRing::Allocation& frame) {
@@ -536,6 +587,7 @@ void TerrainRenderer::record_forward(rhi::CommandList& cmd, const UniformRing::A
     cmd.set_texture(11, l.fog);
     cmd.set_texture(12, l.contact);
     cmd.set_texture(14, l.cloud_shadow);
+    if (sun_shadow_written_) cmd.set_texture(4, sun_shadow_);
     cmd.set_texture(13, l.probe_cubes);
     cmd.set_texture(15, l.probe_atlas);
     if (l.probes) cmd.set_uniform_buffer(5, l.probes.buffer, l.probes.offset);

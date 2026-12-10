@@ -64,6 +64,8 @@ public:
         bool shadows = false;
         float time = 0.0f;
         bool reset_history = false;      // no previous camera (first frame, scene switch)
+        glm::vec3 sun_direction{0.0f, -1.0f, 0.0f};  // the direction sunlight travels
+        bool sun_shadow_mask = true;                  // terrain shadows beyond the cascades
     };
 
     static constexpr std::uint32_t kMaxNodes = 4096;
@@ -139,6 +141,13 @@ private:
     // Pipelines (registered for hot reload; stable addresses).
     rhi::GraphicsPipelineHandle depth_pipeline_, forward_pipeline_, forward_ssr_pipeline_, shadow_pipeline_;
     rhi::ComputePipelineHandle cull_pipeline_, heights_pipeline_, normals_pipeline_, layers_pipeline_;
+    // Terrain shadows beyond the cascades: a mask of the heightfield's own shadow from the sun
+    // (terrain_normals.slang generateSunShadow), marched again when the sun moves.
+    rhi::ComputePipelineHandle sun_shadow_pipeline_;
+    rhi::TextureHandle sun_shadow_;
+    UniformRing::Allocation sun_shadow_alloc_;  // this frame: march (none = keep the mask)
+    glm::vec3 sun_shadow_dir_{0.0f, 1.0f, 0.0f};
+    bool sun_shadow_ready_ = false, sun_shadow_written_ = false;
     rhi::BufferHandle grid_indices_;
     std::uint32_t grid_index_count_ = 0;
     rhi::TextureHandle layer_albedo_, layer_detail_;

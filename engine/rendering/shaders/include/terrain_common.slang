@@ -27,6 +27,7 @@ struct TerrainUniforms
     float4 dirtTint;
     float4 rockTint;
     float4 snowTint;
+    float4 sunShadow;   // x 1 = the sun shadow mask is valid (terrain.slang, beyond the cascades)
 };
 
 struct TerrainNode

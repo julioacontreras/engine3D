@@ -356,6 +356,10 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
     if (!create_local_shadow_map()) return false;
     // Development override: ENGINE_LOCAL_SHADOWS=0 starts with point/spot light shadows off.
     if (const char* ls = std::getenv("ENGINE_LOCAL_SHADOWS"); ls != nullptr && ls[0] == '0') settings_.local_shadows = false;
+    // ENGINE_TERRAIN_FAR_SHADOWS=0 starts without the terrain's shadows beyond the cascades.
+    if (const char* ts = std::getenv("ENGINE_TERRAIN_FAR_SHADOWS"); ts != nullptr && ts[0] == '0') {
+        settings_.terrain_far_shadows = false;
+    }
     // ENGINE_FLUID_SHADOWS=0 starts with the fluid out of the sun's shadow maps.
     if (const char* fs = std::getenv("ENGINE_FLUID_SHADOWS"); fs != nullptr && fs[0] == '0') settings_.fluid_shadows = false;
     // ENGINE_GPU_CULLING=0 starts with the CPU culling fallback (testing).
@@ -2577,6 +2581,8 @@ void Renderer::update_frame_data(float aspect) {
         ti.frustum_culling = settings_.frustum_culling && !warming_up_;
         for (std::uint32_t c = 0; c < kShadowCascades; ++c) ti.cascade_view_proj[c] = cascades_.view_proj[c];
         ti.cascade_mask = cascade_mask_;
+        ti.sun_direction = sun_dir;
+        ti.sun_shadow_mask = settings_.terrain_far_shadows;
         ti.shadows = shadows;
         ti.time = static_cast<float>(frame_counter_ % 3600000) / 60.0f;
         ti.reset_history = !had_previous_view;
