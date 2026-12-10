@@ -5,11 +5,11 @@
   },
   "start": "idle",
   "states": {
-    "idle": { "clip": "Survey" },
+    "idle": { "clip": "Survey", "root_motion": false },
     "move": {
       "blend": {
         "parameter": "speed",
-        "clips": [ { "clip": "Walk", "at": 1.2 }, { "clip": "Run", "at": 4.5 } ]
+        "clips": [ { "clip": "WalkForward", "at": 1.2 }, { "clip": "RunForward", "at": 1.5 } ]
       }
     }
   },

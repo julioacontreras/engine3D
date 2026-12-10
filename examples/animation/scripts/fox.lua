@@ -2,8 +2,13 @@
 -- "fox_model" and an orbit camera rig ("cam_yaw" > "cam_pitch" > "camera") that follows it.
 -- WASD moves relative to the camera, Shift runs, Space jumps, the mouse orbits the camera.
 -- The fox turns smoothly toward where it moves; its speed drives the walk/run blend.
--- Properties: walk_speed, run_speed, turn_speed (deg/s), look_speed, camera_height,
--- autoplay (debug only, keep false: walks, then runs in a circle by itself for headless checks).
+-- Root motion: the model's animator takes the forward motion from the hip of the WalkForward and
+-- RunForward clips ("root_motion" in the scene) and moves this character with it, so the script
+-- only steers and never sets the walk velocity while root motion is on. Foot IK (the "ik" chains)
+-- plants the four feet on the ramps; F turns it off and on. The head looks at CesiumMan when near.
+-- Properties: walk_speed, run_speed (the speed parameter of the blend, at the clips' own speeds),
+-- turn_speed (deg/s), look_speed, camera_height,
+-- autoplay (debug only, keep false: walks up the ramp and stops on it, for headless checks).
 
 local function deadzone(v) return math.abs(v) < 0.15 and 0 or v end
 
@@ -25,6 +30,7 @@ function on_start(self)
   self.cam_pitch = self.pitch_node:rotation().x
   self.heading = self.entity:rotation().y
   self.speed = 0
+  self.walker = scene.find("walker")
   input.set_mouse_captured(true)
 end
 
@@ -44,10 +50,8 @@ function on_update(self, dt)
   local running = input.key_down("shift") or input.gamepad_axis("left_trigger") > 0.3
   if self.autoplay then
     self.t = (self.t or 0) + dt
-    if self.t > 0.5 then
-      dir = vec3.direction(self.cam_yaw + self.t * 25, 0)
-      running = self.t > 2.5
-    end
+    if self.t > 0.5 and self.t < 2.9 then dir = vec3.direction(self.heading, 0) end
+    if self.t > 2.9 then self.cam_yaw = math.min(self.cam_yaw + 40 * dt, self.heading + 50) end
   end
   local target_speed = dir:length() * (running and self.run_speed or self.walk_speed)
   -- Ease the speed so the walk/run blend and the transitions stay smooth.
@@ -60,7 +64,17 @@ function on_update(self, dt)
     self.heading = self.heading + math.clamp(angle_delta(self.heading, want), -step, step)
   end
   self.entity:set_rotation(vec3(0, self.heading, 0))
-  self.entity:set_walk_velocity(vec3.direction(self.heading, 0) * self.speed)
+  local root_motion = self.model:root_motion()
+  if not root_motion then
+    self.entity:set_walk_velocity(vec3.direction(self.heading, 0) * self.speed)
+  end
+
+  if input.key_pressed("f") then self.model:set_foot_ik(not self.model:foot_ik()) end
+  if self.walker and self.walker:world_position():distance(self.entity:world_position()) < 4 then
+    self.model:set_look_at(self.walker:world_position() + vec3.up * 1.2)
+  else
+    self.model:clear_look_at()
+  end
 
   if input.key_pressed("space") or input.gamepad_pressed("south") then
     self.entity:jump(4.5)  -- only when standing on the ground
@@ -86,6 +100,10 @@ function on_update(self, dt)
   end
   self.camera:set_position(vec3(0, 0, self.cam_current))
 
-  hud.text("WASD move   Shift run   Space jump   mouse orbit      speed ",
-           math.floor(self.speed * 10 + 0.5) / 10, " m/s   ", self.model:anim_state())
+  -- Ground speed from the root motion of this frame (what actually moves the fox).
+  local moved = root_motion and self.model:root_motion_delta():length() / math.max(dt, 1e-4) or self.speed
+  self.ground_speed = math.lerp(self.ground_speed or 0, moved, math.min(1, dt * 4))
+  hud.text("WASD move  Shift run  Space jump  F foot IK: ", self.model:foot_ik() and "on" or "off",
+           "   ", math.floor(self.ground_speed * 10 + 0.5) / 10, " m/s  ", self.model:anim_state(),
+           root_motion and " (root motion)" or "")
 end

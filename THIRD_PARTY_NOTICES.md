@@ -43,3 +43,11 @@ Sample assets under `examples/` are licensed separately from the engine code.
 | Asset | Source | License | Notes |
 |---|---|---|---|
 | `examples/hello/assets/WaterBottle/WaterBottle.glb` | [Khronos glTF-Sample-Assets](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/WaterBottle), commit e124e8d, by Microsoft | CC0 1.0 Universal | Textured PBR model used by the Phase 2 renderer demo. Attribution is not required. Details in `LICENSE.txt` next to the asset. SHA256 b337e526fd6a162013c2984aeec163f5fbb4f717252724dfc3f3458bd51df94b. DamagedHelmet was considered and rejected: its upstream README also credits an earlier non-commercial (CC BY-NC) model |
+
+### Downloaded test assets
+
+`tools/fetch_test_assets.py` downloads further test assets into gitignored folders. They are not stored in or distributed with the repository; the script's header lists each source and license, and each file is pinned by SHA256.
+
+| Asset | Source | License | Notes |
+|---|---|---|---|
+| AnimatedMorphCube (`examples/sponza/assets/AnimatedMorphCube/`, copied to `examples/animation/assets/`) | [Khronos glTF-Sample-Assets](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/AnimatedMorphCube), commit 4995a63 | Model files: CC0 1.0 Universal; `LICENSE.md` and `README.md`: CC-BY 4.0 | Morph target test model for Phase 8: two targets with position, normal and tangent deltas, and a weights clip. The upstream `LICENSE.md` is downloaded next to the model |
