@@ -1,5 +1,5 @@
 // Anisotropic fluid splats (README "Fluid", "Anisotropic splats"): the covariance and eigen math
-// of simulation/FluidAnisotropy.h, which the GPU kernel fluidAnisotropy mirrors.
+// of simulation/FluidAnisotropy.h, which the GPU's writeAnisotropy (fluid_simulate.slang) mirrors.
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>

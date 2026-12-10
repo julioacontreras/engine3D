@@ -172,3 +172,22 @@ uint fluidHash(uint x)
     x ^= x >> 16;
     return x;
 }
+
+// The density constraint's gradient between particles i and j (r = x_i - x_j). Particles at the
+// same point have no direction between them: the gradient is zero, the solve never separates them,
+// and every particle that lands on them stays too. A box domain clamps everything that hits a
+// corner to the same point, so a dam break collected a quarter of its particles in the corner cell
+// (and the neighbour search over that cell cost several milliseconds). Closer than
+// kCoincident x h, the pair gets an arbitrary but fixed direction, opposite for j and i
+// (FluidSolver.cpp pair_gradient).
+static const float kCoincident = 1e-3;
+
+float3 pairGradient(float3 r, float r2, uint i, uint j, float h)
+{
+    float e = kCoincident * h;
+    if (r2 >= e * e) return spikyGradient(r, sqrt(r2), h);
+    uint k = fluidHash(min(i, j) * 9781u + max(i, j) * 6271u);
+    float3 d = float3(float(k & 1023u), float((k >> 10) & 1023u), float((k >> 20) & 1023u)) / 1023.0 - 0.5;
+    d *= e / max(length(d), 1e-3);
+    return spikyGradient(i < j ? d : -d, e, h);
+}
