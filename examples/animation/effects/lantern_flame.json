@@ -1,0 +1,10 @@
+{
+  "extends": "builtin:fire",
+  "name": "lantern flame",
+  "light": { "enabled": false },
+  "emitters": [
+    { "name": "smoke", "remove": true },
+    { "name": "heat haze", "remove": true },
+    { "name": "embers", "remove": true }
+  ]
+}
