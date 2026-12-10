@@ -72,6 +72,17 @@ and common errors.
   (`scripts/main.lua`), and wind plays in the background. **Needs `python3 -I tools/fetch_test_assets.py` first** (generates the ground,
   wall, pillar and cannonball with their textures into the gitignored `destruction/assets/`).
 
+- `drone/`: a spherical sentinel drone, modelled entirely by code
+  (`tools/make_drone.py`, pure Python: geometry, painted PBR textures, three node-animation clips
+  `Idle`, `Deploy` and `Fire`), and an arena to fly it in (`scenes/arena.json`, the start scene):
+  the mouse aims, WASD moves, Space and C go up and down, Shift boosts, a click fires plasma bolts
+  (`scripts/pilot.lua`, `scripts/bolt.lua`) that break the destructible walls and pillars, R rebuilds
+  them and Tab frees the mouse. The script property `demo` turns and fires on its own (for unattended
+  runs). `scenes/main.json` is a studio showcase of the model. `assets/drone/drone.glb` is in the
+  repository (regenerate it with `python3 examples/drone/tools/make_drone.py`). **Needs
+  `python3 -I tools/fetch_test_assets.py` first** for the arena pieces, sounds and HDR (copied
+  into the gitignored `drone/assets/arena/`, `assets/sounds/` and `assets/environment/`).
+
 ## Test assets (not in the repository)
 
 Test assets are for local testing only. They are not stored in the repository and not

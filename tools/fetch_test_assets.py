@@ -67,6 +67,10 @@ a stone pillar and a cannonball, generated here the same way.
 It also runs tools/generate_sounds.py: the examples' sound effects and music, synthesized (WAV files
 in examples/collector/assets/sounds/ and examples/destruction/assets/sounds/).
 
+examples/drone/ (if that game folder exists) then gets copies of the destruction arena pieces
+(assets/arena/), its sounds (assets/sounds/) and the studio HDR (assets/environment/). The drone
+model itself (assets/drone/drone.glb) is in the repository, made by examples/drone/tools/make_drone.py.
+
 At the end it lists the examples whose scenes have a `lightmaps` component: they need
 `engine examples/<name> --bake-lighting` after fetching (the bake is not stored).
 """
@@ -1149,6 +1153,32 @@ def place_destruction_assets():
     print("placed examples/destruction/assets/ (generated ground, wall, pillar, cannonball)")
 
 
+def place_drone_assets():
+    """examples/drone/ reuses the destruction arena (ground, wall, pillar), its sounds and the studio HDR
+    (all gitignored there). Runs after place_destruction_assets() and generate_sounds.py."""
+    game = ROOT / "examples/drone"
+    src = ROOT / "examples/destruction/assets"
+    if not (game / "game.json").is_file() or not (src / "wall.gltf").is_file():
+        return
+    arena = game / "assets/arena"
+    arena.mkdir(parents=True, exist_ok=True)
+    for name in ("ground", "wall", "pillar"):
+        for ext in (".gltf", ".bin"):
+            shutil.copy2(src / (name + ext), arena / (name + ext))
+    for name in ("flagstones.png", "bricks.png", "stone.png"):
+        shutil.copy2(src / name, arena / name)
+    sounds = game / "assets/sounds"
+    sounds.mkdir(parents=True, exist_ok=True)
+    for name in ("impact.wav", "debris.wav", "wind_loop.wav"):
+        if (src / "sounds" / name).is_file():
+            shutil.copy2(src / "sounds" / name, sounds / name)
+    hdr = ROOT / "examples/hello/assets/environment/studio_small_09_1k.hdr"
+    if hdr.is_file():
+        (game / "assets/environment").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(hdr, game / "assets/environment" / hdr.name)
+    print("placed examples/drone/assets/ (arena pieces, sounds and studio HDR copied)")
+
+
 def print_bake_reminder():
     """Examples whose scenes have a `lightmaps` component need a bake after fetching (baked/ is not stored)."""
     names = sorted(g.parent.parent.name for g in (ROOT / "examples").glob("*/scenes/*.json")
@@ -1180,6 +1210,7 @@ def main():
     place_destruction_assets()
     # Sound effects and music for the examples (synthesized, nothing downloaded).
     subprocess.run([sys.executable, "-I", str(ROOT / "tools/generate_sounds.py")], check=True)
+    place_drone_assets()
     print_bake_reminder()
     return 0
 

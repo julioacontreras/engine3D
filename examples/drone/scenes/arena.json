@@ -1,0 +1,1544 @@
+{
+  "format_version": 1,
+  "name": "Drone arena",
+  "preload_effects": [
+    "builtin:magic_orb",
+    "builtin:magic_impact",
+    "builtin:sparks"
+  ],
+  "preload_sounds": [
+    "assets/sounds/impact.wav",
+    "assets/sounds/debris.wav"
+  ],
+  "entities": [
+    {
+      "id": "ambience",
+      "audio_source": {
+        "clip": "assets/sounds/wind_loop.wav",
+        "volume": 0.25,
+        "loop": true,
+        "autoplay": true,
+        "spatial": false,
+        "bus": "ambient"
+      }
+    },
+    {
+      "id": "sky",
+      "environment": {
+        "sky": "atmosphere",
+        "exposure": 0.6
+      }
+    },
+    {
+      "id": "sun",
+      "transform": {
+        "rotation": [
+          -32,
+          150,
+          0
+        ]
+      },
+      "light": {
+        "type": "directional",
+        "color": [
+          1,
+          0.93,
+          0.85
+        ],
+        "intensity": 100000,
+        "casts_shadows": true
+      }
+    },
+    {
+      "id": "ground",
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_0_0",
+      "transform": {
+        "position": [
+          -80,
+          0,
+          -80
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_0_1",
+      "transform": {
+        "position": [
+          -80,
+          0,
+          -40
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_0_2",
+      "transform": {
+        "position": [
+          -80,
+          0,
+          0
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_0_3",
+      "transform": {
+        "position": [
+          -80,
+          0,
+          40
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_0_4",
+      "transform": {
+        "position": [
+          -80,
+          0,
+          80
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_1_0",
+      "transform": {
+        "position": [
+          -40,
+          0,
+          -80
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_1_1",
+      "transform": {
+        "position": [
+          -40,
+          0,
+          -40
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_1_2",
+      "transform": {
+        "position": [
+          -40,
+          0,
+          0
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_1_3",
+      "transform": {
+        "position": [
+          -40,
+          0,
+          40
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_1_4",
+      "transform": {
+        "position": [
+          -40,
+          0,
+          80
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_2_0",
+      "transform": {
+        "position": [
+          0,
+          0,
+          -80
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_2_1",
+      "transform": {
+        "position": [
+          0,
+          0,
+          -40
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_2_3",
+      "transform": {
+        "position": [
+          0,
+          0,
+          40
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_2_4",
+      "transform": {
+        "position": [
+          0,
+          0,
+          80
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_3_0",
+      "transform": {
+        "position": [
+          40,
+          0,
+          -80
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_3_1",
+      "transform": {
+        "position": [
+          40,
+          0,
+          -40
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_3_2",
+      "transform": {
+        "position": [
+          40,
+          0,
+          0
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_3_3",
+      "transform": {
+        "position": [
+          40,
+          0,
+          40
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_3_4",
+      "transform": {
+        "position": [
+          40,
+          0,
+          80
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_4_0",
+      "transform": {
+        "position": [
+          80,
+          0,
+          -80
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_4_1",
+      "transform": {
+        "position": [
+          80,
+          0,
+          -40
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_4_2",
+      "transform": {
+        "position": [
+          80,
+          0,
+          0
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_4_3",
+      "transform": {
+        "position": [
+          80,
+          0,
+          40
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ground_4_4",
+      "transform": {
+        "position": [
+          80,
+          0,
+          80
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/ground.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          40,
+          0.2,
+          40
+        ],
+        "offset": [
+          0,
+          -0.1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "wall_0",
+      "tags": [
+        "target"
+      ],
+      "transform": {
+        "position": [
+          4.975,
+          1.25,
+          -12.01
+        ],
+        "rotation": [
+          0,
+          -22.5,
+          0
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/wall.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          4,
+          2.5,
+          0.4
+        ]
+      },
+      "destructible": {
+        "chunks": 40,
+        "seed": 3,
+        "strength": 120,
+        "debris_mass": 600,
+        "debris_lifetime": 15,
+        "interior_material": "bricks",
+        "impact_fracture": true
+      }
+    },
+    {
+      "id": "wall_1",
+      "tags": [
+        "target"
+      ],
+      "transform": {
+        "position": [
+          12.01,
+          1.25,
+          -4.975
+        ],
+        "rotation": [
+          0,
+          -67.5,
+          0
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/wall.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          4,
+          2.5,
+          0.4
+        ]
+      },
+      "destructible": {
+        "chunks": 40,
+        "seed": 4,
+        "strength": 120,
+        "debris_mass": 600,
+        "debris_lifetime": 15,
+        "interior_material": "bricks",
+        "impact_fracture": true
+      }
+    },
+    {
+      "id": "wall_2",
+      "tags": [
+        "target"
+      ],
+      "transform": {
+        "position": [
+          12.01,
+          1.25,
+          4.975
+        ],
+        "rotation": [
+          0,
+          -112.5,
+          0
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/wall.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          4,
+          2.5,
+          0.4
+        ]
+      },
+      "destructible": {
+        "chunks": 40,
+        "seed": 5,
+        "strength": 120,
+        "debris_mass": 600,
+        "debris_lifetime": 15,
+        "interior_material": "bricks",
+        "impact_fracture": true
+      }
+    },
+    {
+      "id": "wall_3",
+      "tags": [
+        "target"
+      ],
+      "transform": {
+        "position": [
+          4.975,
+          1.25,
+          12.01
+        ],
+        "rotation": [
+          0,
+          -157.5,
+          0
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/wall.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          4,
+          2.5,
+          0.4
+        ]
+      },
+      "destructible": {
+        "chunks": 40,
+        "seed": 6,
+        "strength": 120,
+        "debris_mass": 600,
+        "debris_lifetime": 15,
+        "interior_material": "bricks",
+        "impact_fracture": true
+      }
+    },
+    {
+      "id": "wall_4",
+      "tags": [
+        "target"
+      ],
+      "transform": {
+        "position": [
+          -4.975,
+          1.25,
+          12.01
+        ],
+        "rotation": [
+          0,
+          -202.5,
+          0
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/wall.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          4,
+          2.5,
+          0.4
+        ]
+      },
+      "destructible": {
+        "chunks": 40,
+        "seed": 7,
+        "strength": 120,
+        "debris_mass": 600,
+        "debris_lifetime": 15,
+        "interior_material": "bricks",
+        "impact_fracture": true
+      }
+    },
+    {
+      "id": "wall_5",
+      "tags": [
+        "target"
+      ],
+      "transform": {
+        "position": [
+          -12.01,
+          1.25,
+          4.975
+        ],
+        "rotation": [
+          0,
+          -247.5,
+          0
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/wall.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          4,
+          2.5,
+          0.4
+        ]
+      },
+      "destructible": {
+        "chunks": 40,
+        "seed": 8,
+        "strength": 120,
+        "debris_mass": 600,
+        "debris_lifetime": 15,
+        "interior_material": "bricks",
+        "impact_fracture": true
+      }
+    },
+    {
+      "id": "wall_6",
+      "tags": [
+        "target"
+      ],
+      "transform": {
+        "position": [
+          -12.01,
+          1.25,
+          -4.975
+        ],
+        "rotation": [
+          0,
+          -292.5,
+          0
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/wall.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          4,
+          2.5,
+          0.4
+        ]
+      },
+      "destructible": {
+        "chunks": 40,
+        "seed": 9,
+        "strength": 120,
+        "debris_mass": 600,
+        "debris_lifetime": 15,
+        "interior_material": "bricks",
+        "impact_fracture": true
+      }
+    },
+    {
+      "id": "wall_7",
+      "tags": [
+        "target"
+      ],
+      "transform": {
+        "position": [
+          -4.975,
+          1.25,
+          -12.01
+        ],
+        "rotation": [
+          0,
+          -337.5,
+          0
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/wall.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          4,
+          2.5,
+          0.4
+        ]
+      },
+      "destructible": {
+        "chunks": 40,
+        "seed": 10,
+        "strength": 120,
+        "debris_mass": 600,
+        "debris_lifetime": 15,
+        "interior_material": "bricks",
+        "impact_fracture": true
+      }
+    },
+    {
+      "id": "pillar_0",
+      "tags": [
+        "target"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          1.5,
+          -7.0
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/pillar.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          0.6,
+          3,
+          0.6
+        ]
+      },
+      "destructible": {
+        "chunks": 24,
+        "seed": 40,
+        "strength": 80,
+        "debris_mass": 250,
+        "debris_lifetime": 15,
+        "interior_material": "stone"
+      }
+    },
+    {
+      "id": "pillar_1",
+      "tags": [
+        "target"
+      ],
+      "transform": {
+        "position": [
+          4.114,
+          1.5,
+          -5.663
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/pillar.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          0.6,
+          3,
+          0.6
+        ]
+      },
+      "destructible": {
+        "chunks": 24,
+        "seed": 41,
+        "strength": 80,
+        "debris_mass": 250,
+        "debris_lifetime": 15,
+        "interior_material": "stone"
+      }
+    },
+    {
+      "id": "pillar_2",
+      "tags": [
+        "target"
+      ],
+      "transform": {
+        "position": [
+          6.657,
+          1.5,
+          -2.163
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/pillar.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          0.6,
+          3,
+          0.6
+        ]
+      },
+      "destructible": {
+        "chunks": 24,
+        "seed": 42,
+        "strength": 80,
+        "debris_mass": 250,
+        "debris_lifetime": 15,
+        "interior_material": "stone"
+      }
+    },
+    {
+      "id": "pillar_3",
+      "tags": [
+        "target"
+      ],
+      "transform": {
+        "position": [
+          6.657,
+          1.5,
+          2.163
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/pillar.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          0.6,
+          3,
+          0.6
+        ]
+      },
+      "destructible": {
+        "chunks": 24,
+        "seed": 43,
+        "strength": 80,
+        "debris_mass": 250,
+        "debris_lifetime": 15,
+        "interior_material": "stone"
+      }
+    },
+    {
+      "id": "pillar_4",
+      "tags": [
+        "target"
+      ],
+      "transform": {
+        "position": [
+          4.114,
+          1.5,
+          5.663
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/pillar.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          0.6,
+          3,
+          0.6
+        ]
+      },
+      "destructible": {
+        "chunks": 24,
+        "seed": 44,
+        "strength": 80,
+        "debris_mass": 250,
+        "debris_lifetime": 15,
+        "interior_material": "stone"
+      }
+    },
+    {
+      "id": "pillar_5",
+      "tags": [
+        "target"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          1.5,
+          7.0
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/pillar.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          0.6,
+          3,
+          0.6
+        ]
+      },
+      "destructible": {
+        "chunks": 24,
+        "seed": 45,
+        "strength": 80,
+        "debris_mass": 250,
+        "debris_lifetime": 15,
+        "interior_material": "stone"
+      }
+    },
+    {
+      "id": "pillar_6",
+      "tags": [
+        "target"
+      ],
+      "transform": {
+        "position": [
+          -4.114,
+          1.5,
+          5.663
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/pillar.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          0.6,
+          3,
+          0.6
+        ]
+      },
+      "destructible": {
+        "chunks": 24,
+        "seed": 46,
+        "strength": 80,
+        "debris_mass": 250,
+        "debris_lifetime": 15,
+        "interior_material": "stone"
+      }
+    },
+    {
+      "id": "pillar_7",
+      "tags": [
+        "target"
+      ],
+      "transform": {
+        "position": [
+          -6.657,
+          1.5,
+          2.163
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/pillar.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          0.6,
+          3,
+          0.6
+        ]
+      },
+      "destructible": {
+        "chunks": 24,
+        "seed": 47,
+        "strength": 80,
+        "debris_mass": 250,
+        "debris_lifetime": 15,
+        "interior_material": "stone"
+      }
+    },
+    {
+      "id": "pillar_8",
+      "tags": [
+        "target"
+      ],
+      "transform": {
+        "position": [
+          -6.657,
+          1.5,
+          -2.163
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/pillar.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          0.6,
+          3,
+          0.6
+        ]
+      },
+      "destructible": {
+        "chunks": 24,
+        "seed": 48,
+        "strength": 80,
+        "debris_mass": 250,
+        "debris_lifetime": 15,
+        "interior_material": "stone"
+      }
+    },
+    {
+      "id": "pillar_9",
+      "tags": [
+        "target"
+      ],
+      "transform": {
+        "position": [
+          -4.114,
+          1.5,
+          -5.663
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/arena/pillar.gltf"
+      },
+      "rigid_body": {
+        "type": "static"
+      },
+      "collider": {
+        "shape": "box",
+        "size": [
+          0.6,
+          3,
+          0.6
+        ]
+      },
+      "destructible": {
+        "chunks": 24,
+        "seed": 49,
+        "strength": 80,
+        "debris_mass": 250,
+        "debris_lifetime": 15,
+        "interior_material": "stone"
+      }
+    },
+    {
+      "id": "drone",
+      "name": "Drone",
+      "transform": {
+        "position": [
+          0,
+          1.6,
+          2
+        ],
+        "rotation": [
+          0,
+          180,
+          0
+        ]
+      },
+      "mesh_renderer": {
+        "model": "assets/drone/drone.glb"
+      },
+      "animator": {
+        "clip": "Deploy",
+        "loop": false
+      },
+      "script": {
+        "path": "scripts/pilot.lua",
+        "properties": {
+          "speed": 6,
+          "boost": 2.0,
+          "fire_interval": 0.22,
+          "bolt_speed": 45
+        }
+      }
+    },
+    {
+      "id": "eye_light",
+      "parent": "drone",
+      "transform": {
+        "position": [
+          -0.12,
+          0.075,
+          0.74
+        ]
+      },
+      "light": {
+        "type": "point",
+        "color": [
+          0.4,
+          0.72,
+          1.0
+        ],
+        "intensity": 0.8,
+        "range": 4,
+        "casts_shadows": false
+      }
+    },
+    {
+      "id": "thruster",
+      "parent": "drone",
+      "transform": {
+        "position": [
+          0,
+          -0.72,
+          0
+        ]
+      },
+      "light": {
+        "type": "point",
+        "color": [
+          0.45,
+          0.75,
+          1.0
+        ],
+        "intensity": 1.5,
+        "range": 3,
+        "casts_shadows": false
+      }
+    },
+    {
+      "id": "camera",
+      "transform": {
+        "position": [
+          0,
+          2.6,
+          6.5
+        ],
+        "rotation": [
+          -8,
+          0,
+          0
+        ]
+      },
+      "camera": {
+        "fov": 65,
+        "near": 0.05
+      }
+    }
+  ]
+}

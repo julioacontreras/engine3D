@@ -1,0 +1,6 @@
+{
+  "name": "Drone",
+  "start_scene": "scenes/arena.json",
+  "window": { "title": "Drone arena", "width": 1280, "height": 720 },
+  "render": { "anti_aliasing": "taa", "vsync": true, "show_debug_overlay": false }
+}
