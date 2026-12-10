@@ -539,6 +539,8 @@ void TerrainRenderer::record_forward(rhi::CommandList& cmd, const UniformRing::A
     cmd.set_texture(13, l.probe_cubes);
     cmd.set_texture(15, l.probe_atlas);
     if (l.probes) cmd.set_uniform_buffer(5, l.probes.buffer, l.probes.offset);
+    if (l.local_shadow_map.valid()) cmd.set_texture(18, l.local_shadow_map);
+    if (l.local_shadows) cmd.set_uniform_buffer(6, l.local_shadows.buffer, l.local_shadows.offset);
     cmd.set_sampler(0, material_sampler_);
     cmd.set_sampler(1, l.linear_clamp);
     cmd.set_sampler(2, l.shadow);

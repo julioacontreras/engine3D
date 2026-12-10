@@ -1136,7 +1136,6 @@ void GameSession::build_render_world(RenderWorld& out) const {
         r.lightmap = r.static_geometry ? lightmaps_.record_of(e, r.world) : -1;
     }
     for (auto [e, l, t] : reg.view<const Light, const Transform>().each()) {
-        (void)e;
         if (!l.enabled) continue;
         RenderLight& r = out.lights.emplace_back();
         r.type = l.type == LightType::Directional ? RenderLightType::Directional
@@ -1150,6 +1149,7 @@ void GameSession::build_render_world(RenderWorld& out) const {
         r.inner_cone_radians = glm::radians(l.inner_cone_degrees);
         r.outer_cone_radians = glm::radians(l.outer_cone_degrees);
         r.casts_shadows = l.casts_shadows;
+        r.id = static_cast<std::uint32_t>(e) + 1u;
     }
     // Active camera: the lowest creation order wins.
     std::uint64_t best = ~0ull;

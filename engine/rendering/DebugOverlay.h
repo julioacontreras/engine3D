@@ -150,6 +150,16 @@ struct RenderSettings {
     bool contact_shadows = true;    // screen-space short rays toward the sun
     float contact_shadow_length = 0.2f;  // m (scaled with distance, 0.5x .. 2x)
     float contact_shadow_thickness = 0.15f;  // m
+    // Point and spot light shadows (README "Local light shadows").
+    bool local_shadows = true;
+    int local_shadow_lights = 8;          // lights with a shadow at once (budget)
+    int local_shadow_views_per_frame = 12;  // views (spot 1, point 6 faces) re-rendered per frame at most
+    bool local_shadow_cache = true;       // re-render a view only when its light or casters changed
+    float local_normal_offset = 1.5f;     // texels at the receiver's depth
+    float local_depth_bias = -2.0f;       // raster constant bias (reverse Z: negative)
+    float local_slope_bias = -2.5f;       // raster slope-scaled bias
+    // Shown, not edited: lights with a shadow, layers in use, views rendered this frame.
+    std::uint32_t local_shadow_lights_shown = 0, local_shadow_layers_shown = 0, local_shadow_views_shown = 0;
     bool alias_transients = true;   // render graph: transient targets share memory where lifetimes allow
     // Volumetric fog: on when the scene's fog has a density (scene values, editable here).
     bool fog = true;

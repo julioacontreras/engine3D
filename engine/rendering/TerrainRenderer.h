@@ -50,6 +50,9 @@ public:
         // Light probes (Phase 10a; README "Light probes"): b5 uniforms, t13 reflection cubes, t15 atlas.
         UniformRing::Allocation probes;
         rhi::TextureHandle probe_cubes, probe_atlas;
+        // Point and spot light shadows (README "Local light shadows"): b6 uniforms, t18 layers.
+        UniformRing::Allocation local_shadows;
+        rhi::TextureHandle local_shadow_map;
     };
     struct FrameInputs {
         std::uint32_t frame_index = 0;   // ring region (frame in flight)

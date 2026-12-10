@@ -291,7 +291,7 @@ float4 shadeTerrain(TerrainVSOutput input, out ReflectionInputs refl)
     shadow *= contact;
     // The shading normal can face the sun where the heightfield does not: no light there.
     float3 color = directLight(s, N, V, L, frame.sunColor.rgb * shadow * smoothstep(0.0, 0.08, geomNoL));
-    color += punctualLights(s, N, V, input.worldPosition);
+    color += punctualLights(s, N, V, input.worldPosition, 1.0, m.macroN);
 
     float ssao = sampleSsao(input.position.xy, input.viewDepth);
     float ao = min(m.occlusion, ssao);

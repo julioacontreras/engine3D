@@ -156,7 +156,10 @@ void Renderer::rebuild_batches(bool keep_shadow_cache) {
     cpu_counts_.assign(std::size_t{kDrawSets} * std::max(next, 1u), 0u);
     lod_state_.clear();
     lod_key_.clear();
-    if (!keep_shadow_cache) shadow_cache_valid_ = 0;
+    if (!keep_shadow_cache) {
+        shadow_cache_valid_ = 0;
+        local_planner_.reset();
+    }
     for (DrawStatsSlot& s : draw_stats_) {
         s.args = nullptr;
         s.active.clear();
@@ -359,20 +362,22 @@ void Renderer::build_draw_lists() {
     const auto n = static_cast<std::uint32_t>(objects_.size());
     const std::uint32_t slots = batches_.total();  // entries per set (objects x levels used)
     overlay_info_.cull_objects = n;
-    entries_alloc_ = entry_ring_.allocate(std::size_t{kDrawSets} * std::max(slots, 1u) * sizeof(std::uint32_t));
+    // Sets in use this frame: the fixed ones and this frame's point/spot light shadow views.
+    const std::uint32_t sets = kSetLocal0 + local_view_count_;
+    entries_alloc_ = entry_ring_.allocate(std::size_t{sets} * std::max(slots, 1u) * sizeof(std::uint32_t));
     if (!entries_alloc_) return;
     auto* entries = static_cast<std::uint32_t*>(entries_alloc_.cpu);
 
     if (gpu_draws_) {
         // GPU culling: the arguments (instance counts 0), the cull objects and CullData.
-        args_alloc_ = args_ring_.allocate(std::size_t{kDrawSets} * batch_count * kArgsBytes);
+        args_alloc_ = args_ring_.allocate(std::size_t{sets} * batch_count * kArgsBytes);
         objects_alloc_ = object_ring_.allocate(std::size_t{n} * sizeof(gpu::CullObject));
         if (!args_alloc_ || !objects_alloc_ || !visibility_buffer_.valid() || n > visibility_capacity_) {
             args_alloc_ = {};
             return;
         }
         auto* args = static_cast<rhi::DrawIndexedIndirectArgs*>(args_alloc_.cpu);
-        for (std::uint32_t s = 0; s < kDrawSets; ++s) {
+        for (std::uint32_t s = 0; s < sets; ++s) {
             for (const std::uint32_t b : batches_.active()) {
                 rhi::DrawIndexedIndirectArgs a;
                 a.index_count = batch_info_[b].index_count;
@@ -425,7 +430,19 @@ void Renderer::build_draw_lists() {
             triangles += batch_info_[c.batch].index_count / 3;
             ++instances;
         }
-        if (!shadows || !c.casts_shadows) continue;
+        if (!c.casts_shadows) continue;
+        // Point and spot light shadow views (README "Local light shadows"): the camera's level.
+        for (std::uint32_t v = 0; v < local_view_count_; ++v) {
+            const LocalShadowView& lv = local_views_[v];
+            const glm::vec3 lp(lv.sphere);
+            const glm::vec3 d = glm::max(glm::max(c.bounds_min - lp, lp - c.bounds_max), glm::vec3(0.0f));
+            if (glm::dot(d, d) > lv.sphere.w * lv.sphere.w) continue;
+            if (!box_visible(lv.planes, c.bounds_min, c.bounds_max)) continue;
+            std::uint32_t& n = cpu_counts_[std::size_t{kSetLocal0 + v} * batch_count + c.batch];
+            entries[std::size_t{kSetLocal0 + v} * slots + batches_.first(c.batch) + n] = entry;
+            ++n;
+        }
+        if (!shadows) continue;
         for (std::uint32_t k = 0; k < kShadowCascades; ++k) {
             if ((cascade_mask_ >> k & 1u) == 0) continue;
             if (cull_enabled_ && !cascade_overlaps(cascades_, k, c.bounds_min, c.bounds_max)) continue;
@@ -451,7 +468,8 @@ void Renderer::build_draw_lists() {
 
 // ---- Recording ----------------------------------------------------------------------------------
 
-void Renderer::record_batches(rhi::CommandList& cmd, std::uint32_t set, BatchPass pass, std::uint32_t cascade) {
+void Renderer::record_batches(rhi::CommandList& cmd, std::uint32_t set, BatchPass pass, std::uint32_t cascade,
+                              const UniformRing::Allocation* local_view) {
     if (!instances_alloc_ || !entries_alloc_ || (gpu_draws_ && !args_alloc_)) return;
     const auto batch_count = static_cast<std::uint32_t>(batch_info_.size());
     const std::uint32_t slots = batches_.total();
@@ -487,8 +505,14 @@ void Renderer::record_batches(rhi::CommandList& cmd, std::uint32_t set, BatchPas
             bind_skinned_vertices(cmd);
             cmd.set_sampler(0, material_sampler_);
             if (pass == BatchPass::Shadow) {
-                cmd.set_depth_bias(settings_.depth_bias, settings_.slope_bias, 0.0f);
-                cmd.set_uniform_buffer(0, shadow_allocs_[cascade].buffer, shadow_allocs_[cascade].offset);
+                // A point or spot light's view (README "Local light shadows") or a sun cascade.
+                const UniformRing::Allocation& sp = local_view != nullptr ? *local_view : shadow_allocs_[cascade];
+                if (local_view != nullptr) {
+                    cmd.set_depth_bias(settings_.local_depth_bias, settings_.local_slope_bias, 0.0f);
+                } else {
+                    cmd.set_depth_bias(settings_.depth_bias, settings_.slope_bias, 0.0f);
+                }
+                cmd.set_uniform_buffer(0, sp.buffer, sp.offset);
             } else {
                 cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
             }
@@ -509,6 +533,9 @@ void Renderer::record_batches(rhi::CommandList& cmd, std::uint32_t set, BatchPas
                 cmd.set_texture(16, lightmap_pages_.valid() ? lightmap_pages_.irradiance : dummy_lightmap_);
                 cmd.set_texture(17, lightmap_pages_.valid() ? lightmap_pages_.direction : dummy_lightmap_);
                 if (const UniformRing::Allocation& pl = probe_lighting(); pl) cmd.set_uniform_buffer(5, pl.buffer, pl.offset);
+                // Point and spot light shadows (README "Local light shadows"): b6, t18.
+                cmd.set_texture(18, local_shadow_map_);
+                if (local_shadow_alloc_) cmd.set_uniform_buffer(6, local_shadow_alloc_.buffer, local_shadow_alloc_.offset);
                 cmd.set_sampler(1, linear_clamp_);
                 cmd.set_sampler(2, shadow_sampler_);
                 cmd.set_sampler(3, data_sampler_);
@@ -550,6 +577,7 @@ void Renderer::record_cull_phase1(rhi::CommandList& cmd) {
     cmd.begin_compute_pass("GPU culling (phase 1)", kTimingCull1);
     cmd.set_compute_pipeline(cull_phase1_pipeline_);
     cmd.set_uniform_buffer(0, cull_alloc_.buffer, cull_alloc_.offset);
+    if (local_cull_alloc_) cmd.set_uniform_buffer(2, local_cull_alloc_.buffer, local_cull_alloc_.offset);
     cmd.set_texture(0, white_linear_);  // Hi-Z: phase 2 only
     cmd.set_storage_buffer(8, objects_alloc_.buffer, objects_alloc_.offset);
     cmd.set_storage_buffer(10, args_alloc_.buffer, args_alloc_.offset);

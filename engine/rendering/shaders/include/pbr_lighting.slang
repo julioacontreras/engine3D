@@ -10,6 +10,7 @@
 #include "fog_apply.slang"
 #include "cloud_shadow.slang"
 #include "probe_common.slang"
+#include "local_shadows.slang"
 
 [[vk::binding(0)]] ConstantBuffer<FrameData> frame : register(b0);
 [[vk::binding(21)]] TextureCube irradianceMap : register(t5);
@@ -243,9 +244,12 @@ float3 directLight(Surface s, float3 N, float3 V, float3 L, float3 radiance, flo
     return (diffuse + specular) * radiance * NoL;
 }
 
-float3 punctualLights(Surface s, float3 N, float3 V, float3 worldPosition, float diffuseWeight = 1.0)
+// `geometricNormal`: for the shadow lookups' normal offset (zero: the shading normal is used).
+float3 punctualLights(Surface s, float3 N, float3 V, float3 worldPosition, float diffuseWeight = 1.0,
+                      float3 geometricNormal = float3(0.0, 0.0, 0.0))
 {
     float3 sum = 0.0;
+    float3 offsetNormal = dot(geometricNormal, geometricNormal) > 0.0 ? geometricNormal : N;
     uint count = min(frame.debug.z, kMaxLights);
     for (uint i = 0; i < count; ++i)
     {
@@ -266,6 +270,12 @@ float3 punctualLights(Surface s, float3 N, float3 V, float3 worldPosition, float
             float cd = dot(light.directionType.xyz, -L);
             float a = saturate(cd * light.spot.x + light.spot.y);
             attenuation *= a * a;
+        }
+        // Shadow (README "Local light shadows"): only where the light reaches.
+        if (attenuation > 0.0 && dot(N, L) > 0.0)
+        {
+            float NoLg = saturate(dot(offsetNormal, L));
+            attenuation *= localLightShadow(i, worldPosition, toLight, offsetNormal, NoLg, shadowSampler);
         }
         sum += directLight(s, N, V, L, light.color.rgb * attenuation, diffuseWeight);
     }

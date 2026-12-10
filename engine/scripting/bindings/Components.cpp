@@ -18,6 +18,7 @@
 //   e:light_intensity() -> number  e:set_light_intensity(n)     n >= 0 (lux for directional, candela otherwise)
 //   e:light_range() -> number    e:set_light_range(n)           metres, n >= 0 (0 = infinite)
 //   e:light_enabled() -> bool    e:set_light_enabled(bool)      a disabled light is not used
+//   e:light_casts_shadows() -> bool  e:set_light_casts_shadows(bool)  sun cascades; point/spot shadows within the budget
 // camera:
 //   e:fov() -> number            e:set_fov(degrees)             vertical field of view in [1, 179]
 //   e:camera_active() -> bool    e:set_camera_active(bool)      the active camera that is first in the scene file is the view
@@ -133,6 +134,12 @@ void bind_components(ScriptHost::Impl& host) {
     entity["light_enabled"] = [](const LuaEntity& e) { return component<Light>(e, "light_enabled", "light").enabled; };
     entity["set_light_enabled"] = [](const LuaEntity& e, bool v) {
         component<Light>(e, "set_light_enabled", "light").enabled = v;
+    };
+    entity["light_casts_shadows"] = [](const LuaEntity& e) {
+        return component<Light>(e, "light_casts_shadows", "light").casts_shadows;
+    };
+    entity["set_light_casts_shadows"] = [](const LuaEntity& e, bool v) {
+        component<Light>(e, "set_light_casts_shadows", "light").casts_shadows = v;
     };
 
     entity["fov"] = [](const LuaEntity& e) { return component<Camera>(e, "fov", "camera").fov_y_degrees; };

@@ -317,6 +317,7 @@ struct RenderLight {
     float inner_cone_radians = 0.0f;
     float outer_cone_radians = 0.785398f;
     bool casts_shadows = true;
+    std::uint32_t id = 0;  // stable while the light exists (its entity): keeps its shadow (README "Local light shadows")
 };
 
 // One playing particle effect this frame (a `particles` component, or an effect spawned
