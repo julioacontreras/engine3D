@@ -2,9 +2,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cctype>
 #include <format>
+#include <memory>
+#include <span>
 
 #include "assets/AssetManager.h"
+#include "assets/Image.h"
+#include "assets/TextureLoader.h"
 #include "core/JsonUtil.h"
 #include "platform/FileSystem.h"
 #include "rendering/ParticleLibrary.h"
@@ -265,7 +270,8 @@ bool read_enum(const Value& v, const std::string& path, Diagnostics& diag, E& ou
 
 constexpr EnumName<EmitterShape> kShapes[] = {{"point", EmitterShape::Point},   {"sphere", EmitterShape::Sphere},
                                               {"hemisphere", EmitterShape::Hemisphere}, {"cone", EmitterShape::Cone},
-                                              {"box", EmitterShape::Box},       {"disc", EmitterShape::Disc}};
+                                              {"box", EmitterShape::Box},       {"disc", EmitterShape::Disc},
+                                              {"mesh", EmitterShape::Mesh}};
 constexpr EnumName<RenderMode> kModes[] = {{"billboard", RenderMode::Billboard},
                                            {"stretched", RenderMode::Stretched},
                                            {"ribbon", RenderMode::Ribbon}};
@@ -308,9 +314,11 @@ bool expect_object(const Value& v, const std::string& path, Diagnostics& diag) {
 
 void read_shape(const Value& v, const std::string& path, Diagnostics& diag, ShapeDesc& s) {
     if (!expect_object(v, path, diag)) return;
-    each_field(v, path, {"type", "radius", "thickness", "angle", "half_extents", "offset"}, diag,
+    each_field(v, path, {"type", "radius", "thickness", "angle", "half_extents", "offset", "mesh", "normal_offset"}, diag,
                [&](const std::string& k, const Value& f, const std::string& p) {
                    if (k == "type") read_enum(f, p, diag, s.type, kShapes);
+                   if (k == "mesh") read_string(f, p, diag, s.mesh_name, "Body");
+                   if (k == "normal_offset") read_number(f, p, diag, s.normal_offset, -10.0f, 10.0f, " of metres");
                    if (k == "radius") read_number(f, p, diag, s.radius, 0.0f, 1000.0f, " of metres");
                    if (k == "thickness") read_number(f, p, diag, s.thickness, 0.0f, 1.0f);
                    if (k == "angle") read_number(f, p, diag, s.angle_degrees, 0.0f, 89.0f, " of degrees");
@@ -423,6 +431,23 @@ void read_flipbook(const Value& v, const std::string& path, Diagnostics& diag, F
     }
 }
 
+// "texture": a built-in name, or a PNG / KTX2 file of the game folder (a flipbook atlas whose
+// grid is "flipbook"). The file's pixels are read by load_effect (load_custom_textures).
+void read_texture(const Value& v, const std::string& path, Diagnostics& diag, RenderDesc& r) {
+    if (v.is_string()) {
+        const std::string& s = v.get_ref<const std::string&>();
+        std::string ext = std::filesystem::path(s).extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (ext == ".png" || ext == ".ktx2") {
+            auto image = std::make_shared<TextureImage>();
+            image->path = s;
+            r.custom_texture = std::move(image);
+            return;
+        }
+    }
+    if (read_enum(v, path, diag, r.texture, kTextures)) r.custom_texture.reset();
+}
+
 void read_render(const Value& v, const std::string& path, Diagnostics& diag, RenderDesc& r) {
     if (!expect_object(v, path, diag)) return;
     each_field(v, path,
@@ -431,7 +456,7 @@ void read_render(const Value& v, const std::string& path, Diagnostics& diag, Ren
                diag, [&](const std::string& k, const Value& f, const std::string& p) {
                    if (k == "mode") read_enum(f, p, diag, r.mode, kModes);
                    if (k == "blend") read_enum(f, p, diag, r.blend, kBlends);
-                   if (k == "texture") read_enum(f, p, diag, r.texture, kTextures);
+                   if (k == "texture") read_texture(f, p, diag, r);
                    if (k == "flipbook") read_flipbook(f, p, diag, r.flipbook);
                    if (k == "stretch") read_number(f, p, diag, r.stretch, 0.0f, 10.0f, " of seconds of length per m/s");
                    if (k == "soft_fade") read_number(f, p, diag, r.soft_fade, 0.0f, 100.0f, " of metres");
@@ -460,9 +485,10 @@ void read_ribbon(const Value& v, const std::string& path, Diagnostics& diag, Rib
 void read_collision(const Value& v, const std::string& path, Diagnostics& diag, CollisionDesc& c,
                     std::string& splash_name, std::string& splash_path) {
     if (!expect_object(v, path, diag)) return;
-    each_field(v, path, {"mode", "bounce", "friction", "kill", "splash_emitter", "splash_count"}, diag,
+    each_field(v, path, {"mode", "bounce", "friction", "kill", "splash_emitter", "splash_count", "shapes"}, diag,
                [&](const std::string& k, const Value& f, const std::string& p) {
                    if (k == "mode") read_enum(f, p, diag, c.mode, kCollisions);
+                   if (k == "shapes") read_bool(f, p, diag, c.shapes);
                    if (k == "bounce") read_number(f, p, diag, c.bounce, 0.0f, 1.0f);
                    if (k == "friction") read_number(f, p, diag, c.friction, 0.0f, 1.0f);
                    if (k == "kill") read_bool(f, p, diag, c.kill);
@@ -511,14 +537,39 @@ void read_light(const Value& v, const std::string& path, Diagnostics& diag, Ligh
                });
 }
 
+// "emit_from": "mesh" (the surface of the mesh the effect is attached to), "shape" (back to
+// the shape's own type: a sphere when it was a mesh), or { "mesh": "<glTF mesh name>",
+// "normal_offset": m } for a named mesh of that model.
+void read_emit_from(const Value& v, const std::string& path, Diagnostics& diag, ShapeDesc& s) {
+    if (v.is_string() && v.get_ref<const std::string&>() == "mesh") {
+        s.type = EmitterShape::Mesh;
+        return;
+    }
+    if (v.is_string() && v.get_ref<const std::string&>() == "shape") {
+        if (s.type == EmitterShape::Mesh) s.type = EmitterShape::Sphere;
+        return;
+    }
+    if (v.is_object()) {
+        s.type = EmitterShape::Mesh;
+        each_field(v, path, {"mesh", "normal_offset"}, diag, [&](const std::string& k, const Value& f, const std::string& p) {
+            if (k == "mesh") read_string(f, p, diag, s.mesh_name, "Body");
+            if (k == "normal_offset") read_number(f, p, diag, s.normal_offset, -10.0f, 10.0f, " of metres");
+        });
+        return;
+    }
+    diag.error(path, std::format("expected \"mesh\", \"shape\" or {{ \"mesh\": \"<glTF mesh name>\" }}, got {}; ignored",
+                                 got(v)));
+}
+
 // Reads the keys of one emitter object into `e` (which holds the defaults or the base).
 void read_emitter(const Value& v, const std::string& path, Diagnostics& diag, EmitterDesc& e, std::string& splash_name,
                   std::string& splash_path) {
     each_field(v, path,
                {"name", "remove", "local_space", "shape", "spawn", "motion", "appearance", "render", "ribbon",
-                "collision", "camera_volume"},
+                "collision", "camera_volume", "emit_from"},
                diag, [&](const std::string& k, const Value& f, const std::string& p) {
                    if (k == "name") read_string(f, p, diag, e.name, "flames");
+                   if (k == "emit_from") read_emit_from(f, p, diag, e.shape);
                    if (k == "local_space") read_bool(f, p, diag, e.local_space);
                    if (k == "shape") read_shape(f, p, diag, e.shape);
                    if (k == "spawn") read_spawn(f, p, diag, e.spawn);
@@ -714,6 +765,67 @@ EffectParseResult parse_effect(std::string_view text, std::string_view file, con
     return r;
 }
 
+std::shared_ptr<const TextureImage> load_texture_image(const std::filesystem::path& game_folder, const std::string& path,
+                                                       std::string& error) {
+    std::filesystem::path absolute;
+    if (!resolve_game_path(game_folder, path, absolute, error)) return nullptr;
+    auto bytes = fs::read_text_file(absolute, error);
+    if (!bytes) return nullptr;
+    const auto* data = reinterpret_cast<const std::byte*>(bytes->data());
+    const std::span<const std::byte> encoded(data, bytes->size());
+    auto image = std::make_shared<TextureImage>();
+    image->path = path;
+    if (is_ktx2(encoded)) {
+        TextureData t;
+        if (!decode_texture(encoded, true, TranscodeTarget::RGBA8, t, error)) return nullptr;
+        if ((t.format != rhi::Format::RGBA8Unorm && t.format != rhi::Format::RGBA8Srgb) || t.mips.empty()) {
+            error = "a KTX2 flipbook must hold RGBA8 (sRGB) or Basis Universal data";
+            return nullptr;
+        }
+        image->width = t.width;
+        image->height = t.height;
+        image->rgba = std::move(t.mips[0]);
+    } else {
+        ImageRgba8 decoded;
+        if (!decode_image_rgba8(encoded, decoded, error)) return nullptr;
+        image->width = decoded.width;
+        image->height = decoded.height;
+        image->rgba = std::move(decoded.mips[0]);
+    }
+    if (image->width == 0 || image->height == 0 || image->width > 8192 || image->height > 8192 ||
+        image->rgba.size() != std::size_t{image->width} * image->height * 4) {
+        error = std::format("unsupported size {} x {} (1 to 8192 pixels per side)", image->width, image->height);
+        return nullptr;
+    }
+    return image;
+}
+
+// Reads the pixels of every emitter's custom texture (each file once). A file that fails keeps
+// the emitter on its built-in texture, with an error.
+void load_custom_textures(const std::filesystem::path& game_folder, std::string_view file, EffectDesc& desc,
+                          std::vector<std::string>& errors) {
+    std::vector<std::shared_ptr<const TextureImage>> loaded;
+    for (std::size_t i = 0; i < desc.emitters.size(); ++i) {
+        RenderDesc& r = desc.emitters[i].render;
+        if (!r.custom_texture || !r.custom_texture->rgba.empty()) continue;
+        const std::string path = r.custom_texture->path;
+        r.custom_texture.reset();
+        for (const auto& img : loaded) {
+            if (img->path == path) r.custom_texture = img;
+        }
+        if (r.custom_texture) continue;
+        std::string error;
+        std::shared_ptr<const TextureImage> img = load_texture_image(game_folder, path, error);
+        if (!img) {
+            errors.push_back(std::format("{}: emitters[{}].render.texture: \"{}\": {}; drawing the built-in texture", file,
+                                         i, path, error));
+            continue;
+        }
+        loaded.push_back(img);
+        r.custom_texture = std::move(img);
+    }
+}
+
 EffectParseResult load_effect(const std::filesystem::path& game_folder, std::string_view reference) {
     EffectParseResult r;
     Context ctx;
@@ -723,6 +835,7 @@ EffectParseResult load_effect(const std::filesystem::path& game_folder, std::str
     EffectDesc desc;
     if (load_into(ctx, reference, desc, {}, 0)) {
         if (desc.name.empty()) desc.name = std::filesystem::path(reference).stem().string();
+        if (!is_builtin_reference(reference)) load_custom_textures(game_folder, reference, desc, r.errors);
         r.effect = std::move(desc);
     }
     return r;

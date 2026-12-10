@@ -103,6 +103,21 @@ struct Particle
     float startFrame;   // random flipbook start in [0, 1)
 };
 
+// A simple physics shape (fx::ColliderShape, 64 bytes): particles with collision "shapes".
+static const uint kColliderSphere = 0u;
+static const uint kColliderBox = 1u;
+static const uint kColliderCapsule = 2u;
+struct ColliderShape
+{
+    float3 position;
+    uint type;
+    float4 rotation;  // quaternion xyzw
+    float3 size;      // box half extents; sphere x radius; capsule x radius, y half segment
+    float bound;
+    float3 velocity;
+    float pad;
+};
+
 struct RibbonPoint
 {
     float3 position;

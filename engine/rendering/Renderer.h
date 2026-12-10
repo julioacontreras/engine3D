@@ -335,6 +335,11 @@ private:
         // the number of morph weights their vertices reference.
         rhi::BufferHandle morph_vertex_buffer, morph_delta_buffer;
         std::uint32_t morph_weight_count = 0;
+        // Mesh particle emitters (README "Mesh emitters"): fx::EmissionTriangle per level-0
+        // triangle, grouped by glTF mesh (ParticleMesh.h); the range of each mesh.
+        rhi::BufferHandle emission_buffer;
+        std::vector<glm::uvec2> emission_meshes;
+        std::uint32_t emission_triangles = 0;
         // Baked lightmaps (Phase 10b): lightmap UVs per vertex (ModelData::uv2; invalid = none) and
         // the geometry the bake's records name (ModelData::geometry_hash).
         rhi::BufferHandle uv2_buffer;
@@ -998,6 +1003,8 @@ private:
     void prepare_particles();
     void record_particle_occlusion(rhi::CommandList& cmd);
     void record_particle_simulation(rhi::CommandList& cmd);
+    void resolve_particle_meshes();
+    void create_particle_emission_table(std::uint32_t owner, const ModelData& model, GpuModel& out);
 
     // ---- GPU pass timing ----------------------------------------------------------------------
     // Timing slots: one per shadow cascade, then the other passes. Only the last pass of a
@@ -1034,6 +1041,10 @@ private:
     static constexpr std::uint32_t kTimingProbeGather = kShadowCascades + 27;   // probe irradiance at the pixels
     static constexpr std::uint32_t kTimingExposure = kShadowCascades + 28;      // exposure histogram + adaptation
     static constexpr std::uint32_t kTimingLocalShadows = kShadowCascades + 29;  // point/spot light shadow views
+    // Per-effect particle GPU time (ParticleSystem::profile only): the measured effect's draws and
+    // the particle draws after them (each its own render pass).
+    static constexpr std::uint32_t kTimingParticleProbe = kShadowCascades + 30;
+    static constexpr std::uint32_t kTimingParticleRest = kShadowCascades + 31;
     // shadows, depth, SSAO, forward, resolve, bloom, output, volumetrics (sky-view LUT + fog), SSR,
     // culling (GPU culling + Hi-Z), contact shadows, particle simulation, particle draws, skinning,
     // terrain culling, ocean simulation, ocean, vegetation culling, clouds, fluid sim, fluid, probe

@@ -56,6 +56,10 @@ public:
     static constexpr float kOcclusionExtent = 64.0f;  // m covered by the top-down map
     static constexpr rhi::Format kOcclusionFormat = rhi::Format::D16Unorm;
     static constexpr rhi::Format kReactiveFormat = rhi::Format::R8Unorm;  // TAA reactive mask
+    static constexpr std::uint32_t kMaxMeshJobs = 64;            // mesh emitter instances spawning per frame
+    static constexpr std::uint32_t kMaxCustomTextures = 16;      // custom texture layers (scene commit)
+    static constexpr std::uint32_t kMaxCustomTextureSize = 2048;
+    static constexpr std::uint32_t kProfileLines = 8;            // per-effect GPU times shown
 
     struct Stats {
         std::uint32_t alive = 0;       // particles (GPU count, 2-3 frames old)
@@ -75,6 +79,22 @@ public:
         glm::vec3 color{1.0f};  // color * intensity (flicker applied)
         float range = 0.0f;
         float distance = 0.0f;  // to the camera (nearest first)
+    };
+
+    // Where a mesh emitter samples its triangles this frame (resolved by the Renderer from the
+    // mesh instance an effect instance emits from: RenderEffectInstance::emit_mesh).
+    struct MeshSource {
+        rhi::BufferHandle vertices;  // MeshVertex (48 B) or, skinned, this frame's posed vertices (48 B)
+        rhi::BufferHandle table;     // fx::EmissionTriangle per level-0 triangle (ParticleMesh.h)
+        std::uint32_t first = 0, count = 0;  // triangle range (the mesh drawn, or a named mesh)
+        bool skinned = false;
+        std::uint32_t skin_offset = 0;  // posed vertex = skin_offset + vertex index
+        glm::mat4 world{1.0f};          // model space -> world (with the mesh's unbake)
+    };
+    // A mesh emitter instance waiting for its MeshSource this frame.
+    struct MeshRequest {
+        std::uint32_t entity = 0;   // RenderMeshInstance::entity of the mesh it emits from
+        std::string_view mesh_name;  // ShapeDesc::mesh_name (empty = what the instance draws)
     };
 
     struct ViewInfo {
@@ -98,12 +118,32 @@ public:
 
     // CPU part of the frame (see the header comment). `instances` may be empty.
     void update(std::span<const RenderEffectInstance> instances, std::span<const RenderEffectInstance> extra,
-                const glm::vec3& wind, float dt, const ViewInfo& view, std::uint64_t frame);
+                const glm::vec3& wind, float dt, const ViewInfo& view, std::uint64_t frame,
+                std::span<const RenderMeshInstance> meshes = {});
+    // Mesh emitters spawning this frame (after update): the Renderer answers each with
+    // set_mesh_source() before prepare(); unanswered requests spawn nothing this frame.
+    std::span<const MeshRequest> mesh_requests() const { return {mesh_requests_.data(), mesh_request_count_}; }
+    void set_mesh_source(std::uint32_t request, const MeshSource& source);
+    // The simple physics shapes particles with collision.shapes collide with this frame
+    // (RenderWorld::effect_colliders; at most fx::kMaxColliderShapes are used).
+    void set_colliders(std::span<const fx::ColliderShape> shapes);
+    bool uses_mesh_emitters() const { return uses_mesh_; }
     std::span<const EffectLight> lights() const { return {lights_.data(), lights_.size()}; }
     // Emitter gizmos (debug view): shapes and weather volumes as lines.
     std::span<const DebugLine> debug_lines() const { return {debug_lines_.data(), debug_lines_.size()}; }
     bool debug_view = false;  // builds debug_lines() in update()
     bool enabled = true;      // overlay: off = nothing spawns or draws (state is kept)
+    // Per-effect GPU time (overlay "Particle GPU time per effect", ENGINE_PARTICLE_PROFILE=1):
+    // every frame one effect instance's draws go to a render pass of their own, timed with
+    // the profile slot (round robin over the instances); the simulation is shared by every
+    // particle, so each instance gets the measured simulation time x its share of the alive
+    // particles (per-slot GPU counts). Averaged per effect name; see README "Per-effect GPU time".
+    bool profile = false;
+    bool profile_forced() const { return profile_forced_; }  // ENGINE_PARTICLE_PROFILE=1
+    // After the frame's pass timings were read: the probe pass and the simulation of the frame
+    // they belong to (negative = not timed).
+    void add_profile_sample(double probe_ms, double sim_ms);
+    std::string_view profile_text() const { return {profile_text_.data(), profile_text_length_}; }
 
     // ---- GPU part ------------------------------------------------------------------------
     struct PrepareInfo {
@@ -131,10 +171,14 @@ public:
     void record_copy(rhi::CommandList& cmd, rhi::TextureHandle hdr, rhi::TextureHandle copy);
     // Draws every emitter instance into `hdr` (its own render pass, loads the target) and
     // the TAA reactive mask into `reactive` (cleared to 0).
+    // With `profile`, the other instances' draws, the measured instance's draws and an empty
+    // closing pass are separate render passes (timed with timing_slot, `probe_slot` and
+    // `rest_slot`); the measured instance is drawn last while profiling.
     void record_draw(rhi::CommandList& cmd, const UniformRing::Allocation& frame, rhi::TextureHandle hdr,
                      rhi::TextureHandle reactive,
                      rhi::TextureHandle depth, rhi::TextureHandle fog_volume, rhi::TextureHandle scene_copy,
-                     rhi::SamplerHandle linear_clamp, std::uint32_t timing_slot);
+                     rhi::SamplerHandle linear_clamp, std::uint32_t timing_slot,
+                     std::uint32_t probe_slot = rhi::kNoTiming, std::uint32_t rest_slot = rhi::kNoTiming);
 
     Stats stats() const { return stats_; }
     std::uint32_t pool_size() const { return pool_; }
@@ -177,6 +221,8 @@ private:
         bool playing = true;
         bool seen = false;        // in this frame's instance list
         bool fresh = true;        // first frame (no previous transform)
+        std::uint32_t emit_entity = 0;  // mesh emitters: entity of the mesh instance (0 = none)
+        std::uint32_t mesh_request = ~0u;  // this frame's MeshRequest index per instance (one per instance)
     };
 
     struct SlotState {
@@ -202,6 +248,11 @@ private:
     void build_draw_order(const ViewInfo& view);
     void add_debug_gizmos(const InstanceState& st);
     void write_desc(std::uint32_t slot, const fx::EmitterDesc& e);
+    void update_custom_textures();
+    std::uint32_t custom_layer(const std::shared_ptr<const fx::TextureImage>& image) const;
+    void record_draws(rhi::CommandList& cmd, std::size_t first, std::size_t end, const UniformRing::Allocation& frame,
+                      rhi::TextureHandle depth, rhi::TextureHandle fog_volume, rhi::TextureHandle scene_copy,
+                      rhi::SamplerHandle linear_clamp, std::uint32_t instance = kNone, bool only = false);
     void release_desc_slots(EffectEntry& e);
 
     rhi::Device* device_ = nullptr;
@@ -210,7 +261,8 @@ private:
 
     // Pipelines.
     rhi::ComputePipelineHandle init_pipeline_, begin_pipeline_, emit_pipeline_, args_pipeline_, simulate_pipeline_,
-        splash_pipeline_, finish_pipeline_, sort_pipeline_, ribbon_pipeline_, flipbook_pipeline_, sprite_pipeline_;
+        splash_pipeline_, finish_pipeline_, sort_pipeline_, ribbon_pipeline_, flipbook_pipeline_, sprite_pipeline_,
+        emit_mesh_pipeline_;
     rhi::GraphicsPipelineHandle draw_pipeline_, ribbon_draw_pipeline_, distortion_pipeline_, copy_pipeline_;
 
     // Persistent GPU buffers.
@@ -224,6 +276,11 @@ private:
 
     // Textures.
     rhi::TextureHandle flipbook_atlas_, sprite_atlas_, occlusion_map_, dummy_color_;
+    // Custom textures (README "Custom flipbooks"): one sRGB array layer per distinct file the
+    // registered effects use, remade at the scene commit when that set changes.
+    rhi::TextureHandle custom_atlas_;
+    std::vector<std::shared_ptr<const fx::TextureImage>> custom_images_;  // layer i
+    std::uint32_t custom_size_ = 1;
     rhi::SamplerHandle atlas_sampler_;
 
     // Effects and descriptions.
@@ -234,7 +291,7 @@ private:
     std::array<std::uint8_t, kMaxDescSlots> desc_blend_{}, desc_mode_{};
     std::array<bool, kMaxDescSlots> desc_sorted_{}, desc_distortion_{};
     std::array<std::uint32_t, kMaxDescSlots> desc_budget_{}, desc_order_{};
-    bool uses_distortion_ = false, uses_occlusion_ = false;
+    bool uses_distortion_ = false, uses_occlusion_ = false, uses_mesh_ = false;
 
     // Instances and slots.
     std::array<InstanceState, kMaxInstances> instances_{};
@@ -261,6 +318,47 @@ private:
     std::vector<EffectLight> lights_;
     std::vector<DebugLine> debug_lines_;
     std::uint32_t max_spawn_ = 0;
+
+    // Mesh emitters (this frame).
+    struct MeshJob {
+        std::uint16_t slot = 0;
+        std::uint32_t request = 0;
+    };
+    std::array<MeshRequest, kMaxInstances> mesh_requests_{};
+    std::array<MeshSource, kMaxInstances> mesh_sources_{};
+    std::array<bool, kMaxInstances> mesh_resolved_{};
+    std::uint32_t mesh_request_count_ = 0;
+    std::array<MeshJob, kMaxMeshJobs> mesh_jobs_{};
+    std::uint32_t mesh_job_count_ = 0;
+    std::array<UniformRing::Allocation, kMaxMeshJobs> mesh_job_params_{};
+    bool warned_mesh_jobs_ = false;
+
+    // Physics shapes (this frame).
+    std::array<fx::ColliderShape, fx::kMaxColliderShapes> colliders_{};
+    std::uint32_t collider_count_ = 0;
+    UniformRing::Allocation colliders_alloc_;
+    bool uses_shapes_ = false;
+
+    // Per-effect GPU time.
+    struct ProfileEntry {
+        std::string name;
+        double draw_ms = 0.0, sim_ms = 0.0;  // exponential averages per instance of the effect
+        std::uint32_t instances = 0;         // instances alive with this effect (this frame)
+        bool measured = false;
+    };
+    std::vector<ProfileEntry> profile_entries_;  // reserved at init (one per registered effect)
+    std::uint32_t profile_cursor_ = 0;           // round robin over the instances
+    std::uint32_t profile_instance_ = kNone;     // measured this frame (instance index)
+    std::array<std::uint32_t, rhi::kMaxFramesInFlight + 2> profile_history_{};  // measured instance per frame
+    std::array<std::uint32_t, kMaxInstances> profile_alive_{};  // GPU alive count per instance (frame of the stats)
+    std::uint32_t profile_alive_total_ = 0;
+    std::array<char, 1024> profile_text_{};
+    std::size_t profile_text_length_ = 0;
+    std::uint32_t profile_frames_ = 0;
+    double profile_overhead_ms_ = 0.0;  // a measured render pass with no pixels (calibration window)
+    static constexpr std::uint32_t kProfileCalibrate = kNone - 1;
+    bool profile_forced_ = false;
+    void build_profile_text();
 
     // Occlusion map.
     glm::mat4 occlusion_view_proj_{1.0f};

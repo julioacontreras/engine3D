@@ -1242,7 +1242,8 @@ bool Renderer::create_next_model_resource(StagedModel& staged) {
         vb.usage = rhi::BufferUsage::Vertex | rhi::BufferUsage::CopyDst | rt;
         vb.debug_name = "Model vertices";
         const bool skinned = out.skin_range.valid();
-        if (skinned) vb.usage = vb.usage | rhi::BufferUsage::Storage;  // read by the skinning pass
+        // Storage: read by the skinning pass, and by mesh particle emitters (README "Mesh emitters").
+        vb.usage = vb.usage | rhi::BufferUsage::Storage;
         out.vertex_buffer = device_->create_buffer(vb);
         rhi::BufferDesc sb;
         sb.size = model.skin_vertices.size() * sizeof(SkinVertex);
@@ -1303,6 +1304,7 @@ bool Renderer::create_next_model_resource(StagedModel& staged) {
         uploads_.enqueue_buffer(staged.owner, out.vertex_buffer, model.vertices.data(), vb.size);
         uploads_.enqueue_buffer(staged.owner, out.index_buffer, model.indices.data(), ib.size);
         uploads_.enqueue_buffer(staged.owner, out.material_buffer, staged.material_data.data(), mb.size);
+        create_particle_emission_table(staged.owner, model, out);  // RendererParticles.cpp
     } else {
         const std::uint32_t i = staged.next_resource - 1;
         const TextureData& t = model.textures[i];
@@ -1408,6 +1410,7 @@ void Renderer::unload_model(GpuModel& model) {
     destroy(model.uv2_buffer);
     destroy(model.index_buffer);
     destroy(model.material_buffer);
+    destroy(model.emission_buffer);
     model = GpuModel{};
 }
 
@@ -2363,12 +2366,14 @@ void Renderer::update_pass_timings() {
         shadows_valid ? shadows : -1.0, sum(ms[kTimingDepth], ms[kTimingDepth2]), ms[kTimingSsao], ms[kTimingForward],
         ms[kTimingResolve],             ms[kTimingBloom], ms[kTimingOutput], ms[kTimingVolumetrics],
         ms[kTimingSsr],                 sum(ms[kTimingCull1], ms[kTimingCull2]), ms[kTimingContact],
-        ms[kTimingParticleSim],         ms[kTimingParticleDraw], ms[kTimingSkinning], ms[kTimingTerrainCull],
+        ms[kTimingParticleSim],         sum(sum(ms[kTimingParticleDraw], ms[kTimingParticleProbe]), ms[kTimingParticleRest]),
+        ms[kTimingSkinning], ms[kTimingTerrainCull],
         ms[kTimingOceanSim],            ms[kTimingOcean], ms[kTimingVegetationCull],
         sum(sum(ms[kTimingClouds], ms[kTimingCloudShadow]), ms[kTimingCloudTemporal]), ms[kTimingFluidSim],
         ms[kTimingFluid],               ms[kTimingProbeTrace], ms[kTimingProbes], ms[kTimingProbeCapture],
         ms[kTimingProbeGather],         ms[kTimingExposure], ms[kTimingLocalShadows]};
     for (std::size_t i = 0; i < kPassGroups; ++i) pass_last_ms_[i] = static_cast<float>(groups[i]);
+    particles_.add_profile_sample(ms[kTimingParticleProbe], ms[kTimingParticleSim]);  // per-effect GPU time
     const char* resolve = aa_mode_ == AaMode::Taa ? "TAA" : aa_mode_ == AaMode::Upscaler ? "upscale" : "resolve";
     const std::array<const char*, kPassGroups> names = {"shadows", "depth",       "SSAO", "forward",
                                                         resolve,   "bloom",       "output", "volumetrics",

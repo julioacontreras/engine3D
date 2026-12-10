@@ -14,7 +14,7 @@
 // fragmentCopy (that copy).
 // Bindings: b0 FrameData, b1 ParticleRenderParams; t0 flipbook atlas, t1 sprite atlas,
 // t2 scene depth, t3 integrated fog volume, t4 scene color copy (distortion; the copy
-// pass's source); s0 atlas sampler (trilinear, clamp), s1 linear clamp; storage 8 table,
+// pass's source), t5 custom texture array (game-folder flipbooks); s0 atlas sampler (trilinear, clamp), s1 linear clamp; storage 8 table,
 // 9 emitter records, 10 frame lists, 11 particles, 12 index lists (draw range region),
 // 15 ribbon points.
 
@@ -37,6 +37,7 @@ struct RenderParams
 [[vk::binding(18)]] Texture2D<float> sceneDepth : register(t2);
 [[vk::binding(19)]] Texture3D<float4> fogVolume : register(t3);
 [[vk::binding(20)]] Texture2D<float4> sceneColor : register(t4);
+[[vk::binding(21)]] Texture2DArray<float4> customAtlas : register(t5);  // game-folder flipbooks (sRGB)
 [[vk::binding(32)]] SamplerState atlasSampler : register(s0);
 [[vk::binding(33)]] SamplerState linearClamp : register(s1);
 [[vk::binding(72)]] StructuredBuffer<float4> table : register(t8, space1);
@@ -207,6 +208,7 @@ float4 sampleAtlas(uint texture, float2 uv)
 {
     uint atlas = texture >> 8u;
     float layer = float(texture & 0xFFu);
+    if (atlas == 2u) return customAtlas.Sample(atlasSampler, float3(uv, layer));
     return atlas == 0u ? flipbookAtlas.Sample(atlasSampler, float3(uv, layer))
                        : spriteAtlas.Sample(atlasSampler, float3(uv, layer));
 }

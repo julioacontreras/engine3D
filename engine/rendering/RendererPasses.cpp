@@ -579,7 +579,7 @@ bool Renderer::build_frame_graph() {
         const P p = g.add_pass("Particles", [this](rhi::CommandList& cmd) {
             particles_.record_draw(cmd, frame_alloc_, hdr_color_, particle_reactive_, depth_, fog_volume_texture(),
                                    particle_copy_,
-                                   linear_clamp_, kTimingParticleDraw);
+                                   linear_clamp_, kTimingParticleDraw, kTimingParticleProbe, kTimingParticleRest);
         });
         g.write(p, hdr, S::RenderTarget);  // blends onto (loads) the scene
         g.write(p, particle_reactive, S::RenderTarget);

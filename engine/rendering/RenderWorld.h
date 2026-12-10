@@ -336,6 +336,9 @@ struct RenderEffectInstance {
     glm::vec4 tint{1.0f};       // rgb multiplies the color, a the opacity
     float intensity = 1.0f;     // multiplies emissive intensity and the effect's light
     std::uint32_t emit = 0;     // extra particles this frame on every non-ribbon emitter (e:emit(n))
+    // Mesh emitters (fx::EmitterShape::Mesh): index into RenderWorld::meshes of the mesh instance
+    // they emit from (~0 = none: mesh emitters spawn nothing).
+    std::uint32_t emit_mesh = ~0u;
 };
 
 struct RenderWorld {
@@ -361,6 +364,9 @@ struct RenderWorld {
     // follow by their emitters' `wind` factor: the scene's wind field at the camera (Phase 9c).
     std::vector<RenderEffectInstance> effects;
     glm::vec3 wind{0.0f};
+    // Simple physics shapes near the camera that particles with collision.shapes collide with
+    // (at most fx::kMaxColliderShapes, nearest first). Owned by the session; valid until the next frame.
+    std::span<const fx::ColliderShape> effect_colliders;
     // The wind field (Phase 9c): vegetation sways with it.
     RenderWind wind_field;
     // Skeletal animation (Phase 8): this frame's joint palettes, parallel to `meshes`
@@ -394,6 +400,7 @@ struct RenderWorld {
         debug_line_stats = {};
         effects.clear();
         wind = glm::vec3(0.0f);
+        effect_colliders = {};
         wind_field = {};
         skinning = nullptr;
         ocean.enabled = false;

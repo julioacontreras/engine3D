@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <limits>
 
 #include "core/Log.h"
@@ -76,7 +77,8 @@ bool ParticleSystem::init(rhi::Device& device, PipelineRegistry& pipelines, rhi:
     const rhi::ShaderLibraryHandle sim = pipelines.load(device, "particle_sim");
     const rhi::ShaderLibraryHandle render = pipelines.load(device, "particle_render");
     const rhi::ShaderLibraryHandle textures = pipelines.load(device, "particle_textures");
-    if (!sim.valid() || !render.valid() || !textures.valid()) return false;
+    const rhi::ShaderLibraryHandle emit_mesh = pipelines.load(device, "particle_emit_mesh");
+    if (!sim.valid() || !render.valid() || !textures.valid() || !emit_mesh.valid()) return false;
     auto compute = [&](rhi::ShaderLibraryHandle lib, std::string_view entry, std::uint32_t x, std::uint32_t y,
                        rhi::ComputePipelineHandle& out) {
         rhi::ComputePipelineDesc d;
@@ -88,6 +90,7 @@ bool ParticleSystem::init(rhi::Device& device, PipelineRegistry& pipelines, rhi:
     bool ok = compute(sim, "particleInit", 64, 1, init_pipeline_);
     ok = compute(sim, "particleBegin", 64, 1, begin_pipeline_) && ok;
     ok = compute(sim, "particleEmit", 64, 1, emit_pipeline_) && ok;
+    ok = compute(emit_mesh, "particleEmitMesh", 64, 1, emit_mesh_pipeline_) && ok;
     ok = compute(sim, "particleArgs", 1, 1, args_pipeline_) && ok;
     ok = compute(sim, "particleSimulate", 64, 1, simulate_pipeline_) && ok;
     ok = compute(sim, "particleSplash", 64, 1, splash_pipeline_) && ok;
@@ -164,7 +167,9 @@ bool ParticleSystem::init(rhi::Device& device, PipelineRegistry& pipelines, rhi:
     if (void* s = device.mapped_data(stats_buffer_); s != nullptr) std::memset(s, 0, stats_region_ * frames_in_flight_);
     if (!emitter_ring_.init(device, std::size_t{kMaxEmitterSlots} * sizeof(gpu::ParticleEmitter) + 256,
                             "Particle emitter ring", BU::Storage) ||
-        !list_ring_.init(device, std::size_t{kListCount} * 4 + 256, "Particle list ring", BU::Storage)) {
+        !list_ring_.init(device,
+                         std::size_t{kListCount} * 4 + 256 + fx::kMaxColliderShapes * sizeof(fx::ColliderShape) + 256,
+                         "Particle list ring", BU::Storage)) {
         return false;
     }
 
@@ -199,6 +204,15 @@ bool ParticleSystem::init(rhi::Device& device, PipelineRegistry& pipelines, rhi:
     const std::uint32_t black = 0;
     const rhi::TextureMipData mip{&black, 0};
     dummy_color_ = device.create_texture(dd, std::span<const rhi::TextureMipData>(&mip, 1));
+    // Custom textures: a 1 x 1 array until a scene's effects name files (update_custom_textures).
+    rhi::TextureDesc cd;
+    cd.type = rhi::TextureType::Texture2DArray;
+    cd.format = rhi::Format::RGBA8Srgb;
+    cd.debug_name = "Particle custom textures (none)";
+    const std::uint32_t white = 0xFFFFFFFFu;
+    const rhi::TextureMipData wmip{&white, 0};
+    custom_atlas_ = device.create_texture(cd, std::span<const rhi::TextureMipData>(&wmip, 1));
+    if (!custom_atlas_.valid()) return false;
     if (!atlas_sampler_.valid() || !flipbook_atlas_.valid() || !sprite_atlas_.valid() || !occlusion_map_.valid() ||
         !dummy_color_.valid()) {
         return false;
@@ -215,7 +229,12 @@ bool ParticleSystem::init(rhi::Device& device, PipelineRegistry& pipelines, rhi:
     lights_.reserve(kMaxInstances);
     debug_lines_.reserve(kMaxDebugLines);
     effects_.reserve(64);
+    profile_entries_.reserve(kMaxInstances);
     stats_.pool = pool_;
+    if (const char* pr = std::getenv("ENGINE_PARTICLE_PROFILE"); pr != nullptr && pr[0] == '1') {
+        profile = profile_forced_ = true;
+        ENGINE_LOG_INFO("ENGINE_PARTICLE_PROFILE=1: per-effect particle GPU time on (logged every 600 frames)");
+    }
     if (const char* l = std::getenv("ENGINE_PARTICLE_LOG"); l != nullptr && l[0] == '1') log_slots_ = true;
 
     if (!initialize_gpu()) return false;
@@ -316,6 +335,8 @@ void ParticleSystem::shutdown(rhi::Device& device) {
     destroy(sprite_atlas_);
     destroy(occlusion_map_);
     destroy(dummy_color_);
+    destroy(custom_atlas_);
+    custom_images_.clear();
     destroy(atlas_sampler_);
     table_cpu_ = nullptr;
     effects_.clear();
@@ -326,10 +347,106 @@ void ParticleSystem::shutdown(rhi::Device& device) {
 
 // ---- Effect registration (scene commit) -------------------------------------------------------
 
+std::uint32_t ParticleSystem::custom_layer(const std::shared_ptr<const fx::TextureImage>& image) const {
+    if (!image) return ~0u;
+    for (std::size_t i = 0; i < custom_images_.size(); ++i) {
+        if (custom_images_[i] == image) return static_cast<std::uint32_t>(i);
+    }
+    return ~0u;
+}
+
+// One sRGB array layer per custom texture, all resampled to the largest one's power-of-two
+// size (frames keep their grid: UVs are relative), mips by the GPU. Remade only at a scene
+// commit whose set of files differs (a new scene, a hot-reloaded texture or effect): it waits
+// for the GPU first, so no frame in flight samples the old array while it is replaced.
+void ParticleSystem::update_custom_textures() {
+    ENGINE_PROFILE_FUNCTION();
+    rhi::Device& device = *device_;
+    device.wait_idle();
+    if (custom_atlas_.valid()) device.destroy(custom_atlas_);
+    custom_atlas_ = {};
+    std::uint32_t size = 1;
+    for (const auto& img : custom_images_) size = std::max({size, img->width, img->height});
+    std::uint32_t pow2 = 1;
+    while (pow2 < size && pow2 < kMaxCustomTextureSize) pow2 <<= 1;
+    size = custom_images_.empty() ? 1u : pow2;
+    const auto layers = static_cast<std::uint32_t>(std::max<std::size_t>(custom_images_.size(), 1));
+    rhi::TextureDesc d;
+    d.width = d.height = size;
+    d.mip_levels = mip_count(size);
+    d.array_layers = layers;
+    d.type = rhi::TextureType::Texture2DArray;
+    d.format = rhi::Format::RGBA8Srgb;
+    d.usage = rhi::TextureUsage::Sampled;
+    d.debug_name = "Particle custom textures";
+    custom_atlas_ = device.create_texture(d);
+    custom_size_ = size;
+    const std::size_t layer_bytes = std::size_t{size} * size * 4;
+    rhi::BufferDesc bd;
+    bd.size = layer_bytes * layers;
+    bd.usage = rhi::BufferUsage::CopySrc;
+    bd.memory = rhi::MemoryType::Upload;
+    bd.debug_name = "Particle custom texture staging";
+    const rhi::BufferHandle staging = device.create_buffer(bd);
+    auto* dst = staging.valid() ? static_cast<std::uint8_t*>(device.mapped_data(staging)) : nullptr;
+    if (!custom_atlas_.valid() || dst == nullptr) {
+        ENGINE_LOG_ERROR("Particles: custom texture array ({} x {} x {}) failed; custom textures are not drawn", size, size,
+                         layers);
+        if (staging.valid()) device.destroy(staging);
+        custom_images_.clear();
+        return;
+    }
+    std::memset(dst, 0xFF, bd.size);
+    for (std::size_t l = 0; l < custom_images_.size(); ++l) {
+        const fx::TextureImage& img = *custom_images_[l];
+        std::uint8_t* out = dst + l * layer_bytes;
+        // Bilinear resample (sRGB values; the atlas is usually already a power of two).
+        for (std::uint32_t y = 0; y < size; ++y) {
+            const float fy = (static_cast<float>(y) + 0.5f) * static_cast<float>(img.height) / static_cast<float>(size) - 0.5f;
+            const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, static_cast<int>(img.height) - 1);
+            const int y1 = std::min(y0 + 1, static_cast<int>(img.height) - 1);
+            const float ty = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
+            for (std::uint32_t x = 0; x < size; ++x) {
+                const float fx = (static_cast<float>(x) + 0.5f) * static_cast<float>(img.width) / static_cast<float>(size) - 0.5f;
+                const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, static_cast<int>(img.width) - 1);
+                const int x1 = std::min(x0 + 1, static_cast<int>(img.width) - 1);
+                const float tx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
+                for (int c = 0; c < 4; ++c) {
+                    auto at = [&](int xx, int yy) {
+                        return static_cast<float>(img.rgba[(static_cast<std::size_t>(yy) * img.width + static_cast<std::size_t>(xx)) * 4 + static_cast<std::size_t>(c)]);
+                    };
+                    const float v = (at(x0, y0) * (1.0f - tx) + at(x1, y0) * tx) * (1.0f - ty) +
+                                    (at(x0, y1) * (1.0f - tx) + at(x1, y1) * tx) * ty;
+                    out[(std::size_t{y} * size + x) * 4 + static_cast<std::size_t>(c)] =
+                        static_cast<std::uint8_t>(std::clamp(v + 0.5f, 0.0f, 255.0f));
+                }
+            }
+        }
+    }
+    using S = rhi::ResourceState;
+    rhi::CommandList& cmd = device.begin_immediate();
+    cmd.barrier(custom_atlas_, S::Undefined, S::CopyDst);
+    for (std::uint32_t l = 0; l < layers; ++l) {
+        cmd.copy_buffer_to_texture(staging, layer_bytes * l, std::size_t{size} * 4, custom_atlas_, 0, l, 0, size);
+    }
+    cmd.generate_mips(custom_atlas_);
+    cmd.barrier(custom_atlas_, S::CopyDst, S::ShaderRead);
+    double ms = 0.0;
+    device.submit_immediate(&ms);
+    device.destroy(staging);
+    if (!custom_images_.empty()) {
+        ENGINE_LOG_INFO("Particles: {} custom texture{} in a {} x {} array ({:.1f} MB, {:.2f} ms GPU)", custom_images_.size(),
+                        custom_images_.size() == 1 ? "" : "s", size, size,
+                        static_cast<double>(layer_bytes * layers) * 4.0 / 3.0 / (1024.0 * 1024.0), ms);
+    }
+}
+
 void ParticleSystem::write_desc(std::uint32_t slot, const fx::EmitterDesc& e) {
     gpu::ParticleEmitterDesc d{};
     const bool ribbon = e.render.mode == fx::RenderMode::Ribbon;
-    d.shape = glm::vec4(static_cast<float>(e.shape.type), e.shape.radius, e.shape.thickness,
+    const bool mesh = e.shape.type == fx::EmitterShape::Mesh;
+    // Mesh: z carries the offset along the normal (no thickness).
+    d.shape = glm::vec4(static_cast<float>(e.shape.type), e.shape.radius, mesh ? e.shape.normal_offset : e.shape.thickness,
                         e.shape.angle_degrees * kDegrees);
     d.box = glm::vec4(e.shape.box_half_extents, e.local_space ? 1.0f : 0.0f);
     d.offset = glm::vec4(e.shape.offset, e.motion.inherit_velocity);
@@ -343,10 +460,13 @@ void ParticleSystem::write_desc(std::uint32_t slot, const fx::EmitterDesc& e) {
     d.accel = glm::vec4(e.motion.acceleration, std::clamp(e.motion.wind, 0.0f, 1.0f));
     d.turbulence = glm::vec4(e.motion.turbulence, e.motion.turbulence_frequency, e.motion.turbulence_speed,
                              std::clamp(e.appearance.color_variation, 0.0f, 1.0f));
-    d.render = glm::vec4(static_cast<float>(e.render.mode), static_cast<float>(e.render.blend),
-                         static_cast<float>(texture_code(e.render.texture)), std::max(e.render.soft_fade, 0.0f));
+    std::uint32_t code = texture_code(e.render.texture);
+    const std::uint32_t custom = custom_layer(e.render.custom_texture);
+    if (custom != ~0u) code = 0x200u | custom;  // atlas 2: custom textures
+    d.render = glm::vec4(static_cast<float>(e.render.mode), static_cast<float>(e.render.blend), static_cast<float>(code),
+                         std::max(e.render.soft_fade, 0.0f));
     fx::FlipbookDesc fb = e.render.flipbook;
-    if (is_flipbook_texture(e.render.texture)) {
+    if (custom == ~0u && is_flipbook_texture(e.render.texture)) {
         // The built-in flipbooks' own layout (4 x 4 frames).
         fb.columns = 4;
         fb.rows = 4;
@@ -361,12 +481,15 @@ void ParticleSystem::write_desc(std::uint32_t slot, const fx::EmitterDesc& e) {
     d.lighting = glm::vec4(lit ? 1.0f : 0.0f, std::clamp(e.render.lit_wrap, 0.0f, 1.0f),
                            std::max(e.render.lit_translucency, 0.0f),
                            lit ? e.appearance.emission : e.appearance.emissive_intensity);
-    d.collision = glm::vec4(static_cast<float>(e.collision.mode), e.collision.bounce, std::clamp(e.collision.friction, 0.0f, 1.0f),
+    // x: mode | 4 when the emitter also collides with the physics shapes.
+    const std::uint32_t collision = static_cast<std::uint32_t>(e.collision.mode) | (e.collision.shapes ? 4u : 0u);
+    d.collision = glm::vec4(static_cast<float>(collision), e.collision.bounce, std::clamp(e.collision.friction, 0.0f, 1.0f),
                             e.collision.kill ? 1.0f : 0.0f);
     d.volume = e.camera_volume.enabled ? glm::vec4(glm::max(e.camera_volume.half_extents, glm::vec3(0.1f)),
                                                    e.camera_volume.height_offset)
                                        : glm::vec4(0.0f);
-    d.misc = glm::vec4(std::max(e.render.distortion, 0.0f), e.render.texture == fx::BuiltinTexture::Smoke ? 1.0f : 0.0f,
+    d.misc = glm::vec4(std::max(e.render.distortion, 0.0f),
+                       custom == ~0u && e.render.texture == fx::BuiltinTexture::Smoke ? 1.0f : 0.0f,
                        e.ribbon.width, std::max(e.ribbon.lifetime, 0.01f));
     std::memcpy(table_cpu_ + std::size_t{slot} * 16 * 4, &d, sizeof(d));
 
@@ -403,6 +526,24 @@ void ParticleSystem::release_desc_slots(EffectEntry& e) {
 void ParticleSystem::set_effects(std::span<const RenderEffectAsset> effects, std::span<const RenderEffectAsset> extra) {
     ENGINE_PROFILE_FUNCTION();
     if (table_cpu_ == nullptr) return;
+    // Custom textures of every effect registered from now on (layers), before any description
+    // is written (they name their layer).
+    std::vector<std::shared_ptr<const fx::TextureImage>> images;
+    auto collect = [&](const RenderEffectAsset& a) {
+        if (!a.desc) return;
+        for (const fx::EmitterDesc& em : a.desc->emitters) {
+            const auto& img = em.render.custom_texture;
+            if (!img || img->rgba.empty() || images.size() >= kMaxCustomTextures) continue;
+            if (std::find(images.begin(), images.end(), img) == images.end()) images.push_back(img);
+        }
+    };
+    for (const RenderEffectAsset& a : effects) collect(a);
+    for (const RenderEffectAsset& a : extra) collect(a);
+    const bool textures_changed = images != custom_images_;
+    if (textures_changed) {
+        custom_images_ = std::move(images);
+        update_custom_textures();
+    }
     std::vector<EffectEntry> next;
     next.reserve(effects.size() + extra.size());
     std::vector<bool> kept(effects_.size(), false);
@@ -412,6 +553,10 @@ void ParticleSystem::set_effects(std::span<const RenderEffectAsset> effects, std
             EffectEntry& old = effects_[i];
             if (!kept[i] && old.id == a.id && old.name == a.name && old.version == a.version && old.desc == a.desc) {
                 kept[i] = true;
+                // The layers moved: rewrite its descriptions (update_custom_textures waited for the GPU).
+                if (textures_changed) {
+                    for (std::uint32_t k = 0; k < old.emitter_count; ++k) write_desc(old.desc_slots[k], a.desc->emitters[k]);
+                }
                 next.push_back(std::move(old));
                 return;
             }
@@ -464,16 +609,20 @@ void ParticleSystem::set_effects(std::span<const RenderEffectAsset> effects, std
     for (InstanceState& st : instances_) {
         if (st.id != 0 && find_entry(st.effect) == kNone) release_instance(st);
     }
-    uses_distortion_ = uses_occlusion_ = false;
+    uses_distortion_ = uses_occlusion_ = uses_mesh_ = uses_shapes_ = false;
     for (const EffectEntry& e : effects_) {
         for (const fx::EmitterDesc& em : e.desc->emitters) {
             uses_distortion_ = uses_distortion_ || em.render.distortion > 0.0f;
             uses_occlusion_ = uses_occlusion_ || em.collision.mode == fx::CollisionMode::HeightMap;
+            uses_mesh_ = uses_mesh_ || em.shape.type == fx::EmitterShape::Mesh;
+            uses_shapes_ = uses_shapes_ || em.collision.shapes;
         }
     }
     stats_.effects = static_cast<std::uint32_t>(effects_.size());
-    ENGINE_LOG_INFO("Particles: {} effects registered{}{}", effects_.size(), uses_distortion_ ? ", distortion" : "",
-                    uses_occlusion_ ? ", top-down occlusion map" : "");
+    ENGINE_LOG_INFO("Particles: {} effects registered{}{}{}{}{}", effects_.size(), uses_distortion_ ? ", distortion" : "",
+                    uses_occlusion_ ? ", top-down occlusion map" : "", uses_mesh_ ? ", mesh emitters" : "",
+                    uses_shapes_ ? ", physics shape collision" : "",
+                    custom_images_.empty() ? std::string() : std::format(", {} custom textures", custom_images_.size()));
 }
 
 std::uint32_t ParticleSystem::find_entry(fx::EffectId id) const {

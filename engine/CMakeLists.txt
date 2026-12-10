@@ -53,6 +53,7 @@ add_library(engine STATIC
     rendering/LocalShadows.cpp
     rendering/RendererLocalShadows.cpp
     rendering/ParticleLibrary.cpp
+    rendering/ParticleMesh.cpp
     rendering/ParticleSystem.cpp
     rendering/ParticleSystemFrame.cpp
     rendering/ProbeGrid.cpp
@@ -367,6 +368,7 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/ocean_copy.slang
     rendering/shaders/ocean_simulate.slang
     rendering/shaders/ocean_textures.slang
+    rendering/shaders/particle_emit_mesh.slang
     rendering/shaders/particle_render.slang
     rendering/shaders/particle_sim.slang
     rendering/shaders/particle_textures.slang
@@ -417,6 +419,7 @@ set(ENGINE_SHADER_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ocean_common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/ocean_spectrum.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/particle_common.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/particle_sim.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/pbr_lighting.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/probe_common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/probe_reflections.slang
