@@ -721,6 +721,14 @@ void read_weather(const Value& v, std::string_view path, Diagnostics& diag, Scen
             read_number(f, p, diag, d.snow_cover, 0.0f, 1.0f, "");
         } else if (key == "seed") {
             read_uint(f, p, diag, d.seed, 0u, 0xFFFFFFFFu);
+        } else if (key == "thunder") {
+            if (f.is_string()) {
+                w.thunder = f.get<std::string>();
+            } else {
+                diag.error(p, std::format("expected a sound file path, got {}; no thunder", got(f)));
+            }
+        } else if (key == "thunder_volume") {
+            read_number(f, p, diag, w.thunder_volume, 0.0f, 4.0f, "");
         } else if (const std::optional<weather::Param> param = weather::parse_param(key)) {
             const auto i = static_cast<std::size_t>(*param);
             const weather::ParamInfo& info = weather::params()[i];
@@ -730,7 +738,7 @@ void read_weather(const Value& v, std::string_view path, Diagnostics& diag, Scen
                 d.overrides[i] = value;
             }
         } else {
-            diag.warn(p, std::format("unknown key \"{}\" (state, drive_wind, wetness, snow_cover, seed, {}); ignored",
+            diag.warn(p, std::format("unknown key \"{}\" (state, drive_wind, wetness, snow_cover, seed, thunder, thunder_volume, {}); ignored",
                                      key, weather::param_names()));
         }
     }
@@ -2445,6 +2453,8 @@ Value write_entity(const Scene& scene, entt::entity e) {
         if (w.wetness >= 0.0f) wj["wetness"] = json::tidy(w.wetness);
         if (w.snow_cover >= 0.0f) wj["snow_cover"] = json::tidy(w.snow_cover);
         if (w.seed != 1u) wj["seed"] = w.seed;
+        if (!wc->thunder.empty()) wj["thunder"] = wc->thunder;
+        if (wc->thunder_volume != 1.0f) wj["thunder_volume"] = json::tidy(wc->thunder_volume);
         for (std::size_t i = 0; i < weather::kParamCount; ++i) {
             if (w.has_override[i]) wj[std::string(weather::params()[i].name)] = json::tidy(w.overrides[i]);
         }

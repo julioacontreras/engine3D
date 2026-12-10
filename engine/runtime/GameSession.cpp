@@ -374,12 +374,16 @@ void GameSession::read_scene_weather() {
     }
     first = ~0ull;
     for (auto [e, w, id] : scene_->registry().view<const Weather, const EntityId>().each()) {
-        (void)e;
         if (id.order >= first) continue;
         first = id.order;
         weather_.reset(w.desc);
         has_weather_ = true;
+        thunder_clip_ = scene_->registry().get<const Weather>(e).thunder;
+        thunder_volume_ = scene_->registry().get<const Weather>(e).thunder_volume;
     }
+    if (!has_weather_) thunder_clip_.clear();
+    thunder_.clear();
+    thunder_flashes_ = has_weather_ ? weather_.flash_count() : 0;
     has_clouds_ = has_clouds_ || has_weather_;
     if (has_weather_) update_weather(0.0);  // the starting wind
 }
@@ -860,6 +864,20 @@ bool GameSession::begin_load(const std::string& path, PropertyValue data) {
     acquire_effects(*next->scene, rel, next->preload_effects);
     next->environment = acquire_environment(*next->scene, rel);
     next->preload_sounds = scene_audio_.acquire(*next->scene, rel);
+    if (audio_.initialized()) {
+        // The weather's thunder loads with the scene (released with its other preloaded sounds).
+        for (auto [e, w] : next->scene->registry().view<const Weather>().each()) {
+            (void)e;
+            if (w.thunder.empty()) continue;
+            std::string error;
+            const audio::ClipHandle h = audio_.acquire_clip(w.thunder, false, error);
+            if (h.valid()) {
+                next->preload_sounds.push_back(h);
+            } else {
+                ENGINE_LOG_ERROR("{}: weather.thunder: \"{}\": {}; no thunder", rel, w.thunder, error);
+            }
+        }
+    }
     drop_pending();
     pending_ = std::move(next);
     ENGINE_LOG_INFO("Scene {} parsed in {:.2f} ms; loading {} assets in the background", rel,
@@ -1213,8 +1231,40 @@ void GameSession::update(double dt, double alpha) {
     dispatch_animation_events();
     scene_->update_transforms();
     scene_audio_.update(*scene_, dt);  // after the transforms: sources and the listener where they are drawn
+    update_thunder(dt);                 // heard from where the listener is now
     audio_.update(dt);
     update_physics_debug_lines();
+}
+
+void GameSession::update_thunder(double dt) {
+    if (!has_weather_) return;
+    const std::uint64_t flashes = weather_.flash_count();
+    const bool audible = !thunder_clip_.empty() && scene_audio_.engine() != nullptr;
+    if (flashes != thunder_flashes_ && audible) {
+        // The flash in the cloud layer, at the offset the renderer draws it at from the camera
+        // (the listener follows the camera or a character near it).
+        const glm::vec3 listener = audio_.listener_position();
+        const glm::vec2 xz = glm::vec2(listener.x, listener.z) + weather_.flash_offset();
+        const glm::vec3 at(xz.x, std::max(clouds_desc_.bottom, listener.y + 300.0f), xz.y);
+        thunder_.flash(listener, at, thunder_volume_);
+    }
+    thunder_flashes_ = flashes;
+    std::array<weather::ThunderEvent, weather::ThunderScheduler::kMaxPending> due{};
+    const std::size_t n = thunder_.update(static_cast<float>(dt), due);
+    for (std::size_t i = 0; i < n && audible; ++i) {
+        audio::PlayParams p;
+        p.bus = audio::Bus::Ambient;
+        p.volume = std::min(due[i].volume, 4.0f);
+        p.pitch = due[i].pitch;
+        // Panned toward the flash; the distance is in the volume, not the attenuation.
+        p.spatial = true;
+        p.position = audio_.listener_position() + due[i].direction * 10.0f;
+        p.attenuation.min_distance = 100.0f;
+        p.attenuation.max_distance = 200.0f;
+        std::string error;
+        scene_audio_.play(thunder_clip_, false, p, error);
+        if (!error.empty()) ENGINE_LOG_WARN("weather.thunder: {}", error);
+    }
 }
 
 entt::entity GameSession::physics_owner(entt::entity e) const {

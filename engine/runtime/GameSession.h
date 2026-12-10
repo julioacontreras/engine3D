@@ -73,6 +73,7 @@
 #include "scene/Scene.h"
 #include "scripting/ScriptHost.h"
 #include "simulation/OceanWaves.h"
+#include "simulation/WeatherThunder.h"
 #include "simulation/Wind.h"
 
 namespace engine {
@@ -306,6 +307,13 @@ private:
     glm::dvec2 cloud_drift_{0.0};
     bool has_weather_ = false;
     weather::WeatherSystem weather_;
+    // Thunder (README "Weather"): the weather component's clip, and the flashes waiting for
+    // their sound to arrive (played through the audio engine when due).
+    std::string thunder_clip_;
+    float thunder_volume_ = 1.0f;
+    std::uint64_t thunder_flashes_ = 0;  // weather_.flash_count() already scheduled
+    weather::ThunderScheduler thunder_;
+    void update_thunder(double dt);
     // Light probes (Phase 10a): run-time control and the reflection probes in renderer order.
     probes::ProbeControl probe_control_;
     bool has_light_probes_ = false;

@@ -104,6 +104,7 @@ add_library(engine STATIC
     simulation/VegetationScatter.cpp
     simulation/Wind.cpp
     simulation/Weather.cpp
+    simulation/WeatherThunder.cpp
     scripting/ScriptHost.cpp
     scripting/bindings/Animation.cpp
     scripting/bindings/Audio.cpp

@@ -97,6 +97,7 @@ add_executable(engine_tests
     simulation/TerrainTests.cpp
     simulation/VegetationTests.cpp
     simulation/WeatherTests.cpp
+    simulation/WeatherThunderTests.cpp
     simulation/WindTests.cpp
 )
 target_include_directories(engine_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
