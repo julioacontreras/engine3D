@@ -64,8 +64,8 @@ public:
     // ShaderWrite -> IndirectArgument first. first_index is relative to the bound index
     // buffer's offset. Metal: drawIndexedPrimitives:...indirectBuffer:indirectBufferOffset:
     // (MTLDrawIndexedPrimitivesIndirectArguments has the same layout). Vulkan:
-    // vkCmdDrawIndexedIndirect(drawCount 1); consecutive draws that share all bindings can
-    // become one vkCmdDrawIndexedIndirectCount (see engine/rendering/README.md).
+    // vkCmdDrawIndexedIndirect(drawCount 1). (Merging consecutive draws that share all
+    // bindings into one vkCmdDrawIndexedIndirectCount is not done.)
     virtual void draw_indexed_indirect(BufferHandle args, std::size_t offset) = 0;
 
     // Binds a storage buffer (StructuredBuffer / RWStructuredBuffer) range at slot
@@ -132,8 +132,9 @@ public:
     // ---- Temporal upscaling -------------------------------------------------------------
     // Runs `upscaler` on the given inputs (see UpscaleParams for states and usage). Outside
     // passes. Metal: sets the MTLFXTemporalScaler's textures and parameters and encodes it
-    // into the frame's command buffer. Vulkan (planned): ffxFsr*ContextDispatch with the
-    // frame's VkCommandBuffer; the FidelityFX Vulkan backend records its own barriers.
+    // into the frame's command buffer. Vulkan: FidelityFX FSR is not integrated yet (the
+    // plan: ffxFsr*ContextDispatch on the frame's VkCommandBuffer); temporal_upscaler() is
+    // None, create_upscaler() fails and upscale() does nothing.
     virtual void upscale(UpscalerHandle upscaler, const UpscaleParams& params) = 0;
 
     // ---- Ray tracing (Phase 10a; Device::supports_ray_tracing()) ---------------------------
@@ -175,20 +176,41 @@ struct DrawIndexedIndirectArgs {
 };
 static_assert(sizeof(DrawIndexedIndirectArgs) == 20);
 
+// Graphics API behind the RHI. Default: Metal on Apple, Vulkan elsewhere; the ENGINE_BACKEND
+// environment variable (metal | vulkan) overrides Default (resolve_backend()). Vulkan on Apple
+// runs through MoltenVK (development and testing only: no hardware ray tracing there).
+enum class Backend : std::uint8_t { Default, Metal, Vulkan };
+
+std::string_view backend_name(Backend backend);  // "default", "metal", "vulkan"
+// "metal" / "vulkan" (case-insensitive); Default for anything else, with `ok` false.
+Backend parse_backend(std::string_view text, bool* ok = nullptr);
+// True when this build contains the backend (Vulkan: ENGINE_ENABLE_VULKAN).
+bool backend_available(Backend backend);
+// Default -> ENGINE_BACKEND if set and valid, else the platform default. Never returns Default.
+Backend resolve_backend(Backend requested);
+
 struct DeviceDesc {
     std::filesystem::path shader_dir;  // where <name>.metallib / <name>.spv live
+    Backend backend = Backend::Default;
     std::uint32_t frames_in_flight = 3;  // 1..kMaxFramesInFlight; CPU may run this far ahead
     bool validation = false;           // backend debug layers where available
 };
 
 struct SwapchainDesc {
-    // Metal: CAMetalLayer*. Vulkan: VkSurfaceKHR (cast to void*).
+    // Metal: CAMetalLayer*. Vulkan: a VkSurfaceKHR (cast to void*) created for the device's
+    // instance, or nullptr with create_surface set (the usual way: the window system creates the
+    // surface once the device's VkInstance exists).
     // nullptr = offscreen swapchain (headless runs): one render target of width x height per
     // frame in flight; acquire returns the frame slot's texture, end_frame presents nothing,
     // and only the frame slots pace the loop (vsync is ignored). The textures can always be
     // read back. Metal: private MTLTextures. Vulkan: VkImages (COLOR_ATTACHMENT |
-    // TRANSFER_SRC); the Present state maps to COLOR_ATTACHMENT_OPTIMAL or TRANSFER_SRC.
+    // TRANSFER_SRC); the Present state maps to COLOR_ATTACHMENT_OPTIMAL (nothing presents).
     void* native_surface = nullptr;
+    // Vulkan: creates the window's VkSurfaceKHR for `instance` (a VkInstance) and returns it
+    // (0 on failure); see platform/Window::create_vulkan_surface. Metal ignores it. Offscreen
+    // when both this and native_surface are null.
+    std::uint64_t (*create_surface)(void* context, void* instance) = nullptr;
+    void* surface_context = nullptr;
     std::uint32_t width = 0;  // pixels
     std::uint32_t height = 0;
     float content_scale = 1.0f;          // pixels per point (Retina = 2)
@@ -248,8 +270,8 @@ public:
     // each texture in its own allocation.
     // Metal: MTLHeap of type Placement, private storage, hazardTrackingMode Tracked, so
     // Metal orders every access to the heap's resources itself (dependencies at heap
-    // granularity), which also covers aliasing hazards. Vulkan: one VkDeviceMemory
-    // (DEVICE_LOCAL) and vkBindImageMemory at the offset; the first barrier of each placed
+    // granularity), which also covers aliasing hazards. Vulkan: one DEVICE_LOCAL VMA
+    // allocation and vmaBindImageMemory2 at the offset; the first barrier of each placed
     // image has oldLayout UNDEFINED and must wait for all earlier work on the memory
     // (srcStageMask ALL_COMMANDS, srcAccessMask MEMORY_WRITE), which barrier() does for any
     // transition from ResourceState::Undefined.
@@ -279,7 +301,8 @@ public:
     // ---- Ray tracing (Phase 10a; load time) -----------------------------------------------
     // Inline ray queries in compute shaders and acceleration structures. Metal:
     // MTLDevice.supportsRaytracing (Apple silicon; hardware-accelerated from M3). Vulkan:
-    // VK_KHR_acceleration_structure + VK_KHR_ray_query. When false the create functions
+    // VK_KHR_acceleration_structure + VK_KHR_ray_query (not on CPU implementations unless
+    // ENGINE_VULKAN_RAY_TRACING=1: README "Vulkan backend"). When false the create functions
     // return invalid handles and renderers fall back (light probes are off).
     virtual bool supports_ray_tracing() const = 0;
     // Sizes and allocates a bottom-level structure (and its build scratch) for `desc`'s
@@ -322,10 +345,14 @@ public:
     // still uses is legal, as for frames.
     // Metal: a second MTLCommandQueue; completion is the command buffer's status, polled.
     // Vulkan: a second VkQueue of the graphics family (blits and compute are needed, and the
-    // same family needs no queue-family ownership transfers), a command pool per in-flight
-    // submit, and a timeline semaphore signalled with the ticket (polled with
-    // vkGetSemaphoreCounterValue, waited with vkWaitSemaphores). A device without a second
-    // queue submits to the main queue in order (still non-blocking).
+    // same family needs no queue-family ownership transfers), else a queue of another
+    // graphics + compute family with every resource created CONCURRENT between the two
+    // families (MoltenVK exposes four families of one queue each), a command pool per
+    // in-flight submit, and a timeline semaphore signalled with the ticket (polled with
+    // vkGetSemaphoreCounterValue, waited with vkWaitSemaphores). Each frame submit also waits
+    // on the timeline for the tickets the CPU has seen complete (free, and it makes the
+    // ordering explicit to validation). A device without a second queue submits to the main
+    // queue in order (still non-blocking).
     virtual CommandList& begin_background() = 0;
     virtual std::uint64_t submit_background() = 0;
     // Non-blocking: true when the ticket's work finished (or failed: see the log).
@@ -375,8 +402,8 @@ public:
     // a multiple of the refresh period (minus a little slack) to present at a steady divisor
     // of the display rate, e.g. 60 Hz on a 120 Hz display (README "Present rate"). Ignored
     // without vsync and offscreen. Metal: presentDrawable:afterMinimumDuration:. Vulkan:
-    // VK_EXT_present_timing / VK_GOOGLE_display_timing where available, otherwise CPU-side
-    // pacing before vkQueuePresentKHR (FIFO).
+    // CPU-side pacing before vkQueuePresentKHR (FIFO): the present waits until the duration
+    // has passed since the previous one (VK_EXT_present_timing is not used yet).
     virtual void set_present_min_duration(double seconds) = 0;
 
     // Blocks until all submitted GPU work has finished (load time, readback, shutdown).
@@ -403,8 +430,8 @@ public:
     virtual bool read_pass_timings(std::span<double, kMaxTimedPasses> out_ms) const = 0;
 };
 
-// Creates the native backend for this platform (Metal on Apple). Returns nullptr and logs
-// the reason on failure.
+// Creates the backend desc.backend selects (resolve_backend()). Returns nullptr and logs the
+// reason on failure.
 std::unique_ptr<Device> create_device(const DeviceDesc& desc);
 
 }  // namespace engine::rhi

@@ -42,6 +42,7 @@ int main(int argc, char** argv) {
     config.start_scene = cl.options.scene;
     config.bake_lighting = cl.options.bake_lighting;
     config.bake_quality = cl.options.quality;
+    config.backend = cl.options.backend;
     config.audio_device = cl.options.audio_device();
 
     // --editor: the chat + game window (engine/editor). The Application only sees the hooks.

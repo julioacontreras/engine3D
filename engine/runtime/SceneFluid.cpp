@@ -153,7 +153,7 @@ void SceneFluid::fill(RenderFluid& out, const Scene& scene, const ScenePhysics* 
             }
             const glm::mat4 w = t.world();
             const glm::vec3 scale(glm::length(glm::vec3(w[0])), glm::length(glm::vec3(w[1])), glm::length(glm::vec3(w[2])));
-            const glm::mat3 rot(glm::vec3(w[0]) / std::max(scale.x, 1e-6f), glm::vec3(w[1]) / std::max(scale.y, 1e-6f),
+            const glm::mat3 rot = glm::mat3(glm::vec3(w[0]) / std::max(scale.x, 1e-6f), glm::vec3(w[1]) / std::max(scale.y, 1e-6f),
                                 glm::vec3(w[2]) / std::max(scale.z, 1e-6f));
             fluid::CollisionShape s;
             s.position = glm::vec3(w * glm::vec4(c.offset, 1.0f));

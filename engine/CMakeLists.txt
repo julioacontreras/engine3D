@@ -131,6 +131,53 @@ if(APPLE)
     )
 endif()
 
+# Vulkan backend (rendering/vulkan/). Headers and loader through CMake's FindVulkan: the LunarG
+# SDK on Windows, distribution packages on Linux (libvulkan-dev), Homebrew on macOS
+# (vulkan-headers, vulkan-loader, molten-vk). ON wherever Vulkan is found; on Apple, Metal stays
+# the default backend and Vulkan (MoltenVK) is selected with --backend vulkan / ENGINE_BACKEND.
+# Memory: the Vulkan Memory Allocator, vendored in third_party/vma (MIT).
+find_package(Vulkan QUIET)
+option(ENGINE_ENABLE_VULKAN "Build the Vulkan rendering backend" ${Vulkan_FOUND})
+if(ENGINE_ENABLE_VULKAN)
+    find_package(Vulkan REQUIRED)
+    target_sources(engine PRIVATE
+        rendering/vulkan/SpirvReflection.cpp
+        rendering/vulkan/VulkanCommandList.cpp
+        rendering/vulkan/VulkanDevice.cpp
+        rendering/vulkan/VulkanFormats.cpp
+        rendering/vulkan/VulkanMemory.cpp
+        rendering/vulkan/VulkanPipelines.cpp
+        rendering/vulkan/VulkanRayTracing.cpp
+        rendering/vulkan/VulkanSwapchain.cpp)
+    # The headers' own directory, not Vulkan::Vulkan's include path: with Homebrew that is the
+    # shared /opt/homebrew/include, whose other libraries (fmt, ...) would shadow Conan's.
+    file(REAL_PATH "${Vulkan_INCLUDE_DIR}/vulkan/vulkan.h" _vk_header)
+    cmake_path(GET _vk_header PARENT_PATH _vk_include)
+    cmake_path(GET _vk_include PARENT_PATH _vk_include)
+    target_include_directories(engine SYSTEM PRIVATE ${_vk_include} ${PROJECT_SOURCE_DIR}/third_party/vma)
+    target_link_libraries(engine PRIVATE ${Vulkan_LIBRARY})
+    target_compile_definitions(engine PUBLIC ENGINE_HAS_VULKAN)
+    if(APPLE)
+        # Homebrew's layer manifests name the validation layer library without a path, which
+        # dlopen only looks up in the executable's rpaths: add the loader's directory there.
+        cmake_path(GET Vulkan_LIBRARY PARENT_PATH _vk_lib_dir)
+        target_link_options(engine INTERFACE "LINKER:-rpath,${_vk_lib_dir}")
+    endif()
+    # Vulkan structs are initialized as {VK_STRUCTURE_TYPE_...} with the rest zeroed (the API's
+    # idiom), which -Wextra reports as missing field initializers.
+    set_source_files_properties(
+        rendering/vulkan/VulkanCommandList.cpp rendering/vulkan/VulkanDevice.cpp
+        rendering/vulkan/VulkanPipelines.cpp rendering/vulkan/VulkanRayTracing.cpp
+        rendering/vulkan/VulkanSwapchain.cpp
+        PROPERTIES COMPILE_OPTIONS "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wno-missing-field-initializers>")
+    # Third-party implementation file: no engine warning flags.
+    set_source_files_properties(rendering/vulkan/VulkanMemory.cpp PROPERTIES COMPILE_OPTIONS
+        "$<IF:$<CXX_COMPILER_ID:MSVC>,/w,-w>")
+    message(STATUS "Vulkan backend: ON (${Vulkan_LIBRARY})")
+else()
+    message(STATUS "Vulkan backend: OFF")
+endif()
+
 # Public headers are included as <core/Log.h>, <platform/...> etc.
 target_include_directories(engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(engine PUBLIC cxx_std_20)

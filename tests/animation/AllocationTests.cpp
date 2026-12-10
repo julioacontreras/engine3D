@@ -28,8 +28,16 @@ void* operator new(std::size_t size) {
     if (void* p = std::malloc(size == 0 ? 1 : size)) return p;
     throw std::bad_alloc();
 }
+// GCC flags free() on memory from operator new, not seeing that this operator new is malloc.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#endif
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 using namespace engine;
 
@@ -90,8 +98,12 @@ TEST_CASE("Animation evaluation does not allocate in steady state", "[animation]
     REQUIRE(before > 0);  // the counter is live: setting up the scene allocated
     {
         const std::uint64_t probe = g_allocations.load();
-        auto* p = new std::vector<int>(4);
-        delete p;
+        // Direct operator new calls: a new-expression may be elided by the optimizer (GCC -O3
+        // removes `delete new std::vector<int>(4)`), these may not.
+        void* p = ::operator new(16);
+        void* q = ::operator new(32);
+        ::operator delete(q);
+        ::operator delete(p);
         REQUIRE(g_allocations.load() - probe >= 2);
     }
     const std::uint64_t before_serial = g_allocations.load();

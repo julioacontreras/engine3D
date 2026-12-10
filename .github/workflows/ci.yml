@@ -17,13 +17,16 @@ jobs:
 
       - name: Install tools (macOS)
         if: runner.os == 'macOS'
-        run: brew install ninja conan
+        # Vulkan headers and loader + MoltenVK: the Vulkan backend is built next to Metal.
+        run: brew install ninja conan vulkan-headers vulkan-loader molten-vk
 
       - name: Install tools (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y ninja-build python3-pip
+          # Vulkan backend: headers and loader; Mesa's lavapipe (CPU Vulkan) for the headless run.
+          sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers
           # SDL3 from Conan needs system X11/Wayland/audio dev packages; Conan installs them via apt.
           pip install --break-system-packages conan
 
@@ -77,11 +80,23 @@ jobs:
             exit 1
           fi
 
+      # The same on Linux through the Vulkan backend on lavapipe (Mesa's CPU Vulkan driver).
+      - name: Headless run and screenshot (Linux, Vulkan on lavapipe)
+        if: runner.os == 'Linux'
+        run: |
+          ./build/Release/engine/engine examples/hello --headless --frames 60 --size 1280x720 --screenshot "$RUNNER_TEMP/hello.png"
+          size=$(stat -c %s "$RUNNER_TEMP/hello.png")
+          echo "Screenshot: $size bytes"
+          if [ "$size" -lt 20000 ]; then
+            echo "::error::The headless screenshot is missing or nearly empty ($size bytes)"
+            exit 1
+          fi
+
       - name: Upload headless screenshot
-        if: runner.os == 'macOS' && always()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: headless-hello
+          name: headless-hello-${{ runner.os }}
           path: ${{ runner.temp }}/hello.png
           if-no-files-found: ignore
 

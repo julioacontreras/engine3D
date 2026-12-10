@@ -42,6 +42,9 @@ struct ApplicationConfig {
     // probes converge), bake its lightmaps into the game folder and exit (runtime/LightBake.h).
     bool bake_lighting = false;
     std::string bake_quality = "medium";
+    // Rendering backend: "metal", "vulkan", or empty for ENGINE_BACKEND / the platform default
+    // (Metal on Apple, Vulkan elsewhere). --backend sets it.
+    std::string backend;
     // Open the audio output device (interactive and --foreground runs; never headless, quiet-window
     // or --mute runs, whose sounds run silently).
     bool audio_device = false;

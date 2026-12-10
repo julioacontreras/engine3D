@@ -108,7 +108,9 @@ bool ShaderHotReload::start(rhi::Device& device, PipelineRegistry& registry, con
     registry_ = &registry;
     config_ = config;
     const bool metal = device.info().backend == "Metal";
-    target_flag_ = metal ? "metal" : "spirv";
+    // SPIR-V: keep entry point names (Slang renames a lone entry point to "main" otherwise), as
+    // cmake/EngineSlang.cmake does.
+    target_flag_ = metal ? "metal" : "spirv -fvk-use-entrypoint-name";
     extension_ = metal ? ".metal" : ".spv";
     stop_ = false;
     scan(true);

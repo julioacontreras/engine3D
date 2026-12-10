@@ -25,6 +25,20 @@ bool Application::init(const ApplicationConfig& config) {
     config_ = config;
 
     if (!load_game_config()) return false;
+    // The rendering backend decides the window's kind (Metal or Vulkan), so it is resolved
+    // first: --backend, else ENGINE_BACKEND, else the platform default.
+    const bool backend_requested = !config_.backend.empty() || std::getenv("ENGINE_BACKEND") != nullptr;
+    const rhi::Backend backend = rhi::resolve_backend(rhi::parse_backend(config_.backend));
+    config_.backend = std::string(rhi::backend_name(backend));
+    if (config_.enable_renderer && !rhi::backend_available(backend)) {
+        if (backend_requested) {
+            ENGINE_LOG_ERROR("The {} rendering backend is not available in this build", config_.backend);
+            return false;
+        }
+        // E.g. Linux built without Vulkan (ENGINE_ENABLE_VULKAN=OFF).
+        ENGINE_LOG_WARN("No rendering backend in this build; running without a renderer");
+        config_.enable_renderer = false;
+    }
     if (!platform_.init(config_.run_mode)) return false;
 
     if (headless()) {
@@ -41,6 +55,7 @@ bool Application::init(const ApplicationConfig& config) {
         }
         desc.hidden = true;  // shown by run() once the first scene can be drawn
         desc.quiet = config_.run_mode == RunMode::Background;
+        desc.vulkan = config_.enable_renderer && backend == rhi::Backend::Vulkan;
         if (!window_.create(desc)) {
             platform_.shutdown();
             return false;
@@ -55,13 +70,6 @@ bool Application::init(const ApplicationConfig& config) {
 
     jobs_.init();
 
-#if !defined(__APPLE__)
-    if (config_.enable_renderer) {
-        // Only the Metal backend exists so far; the Vulkan backend is a parallel track.
-        ENGINE_LOG_WARN("No rendering backend on this platform yet; running without a renderer");
-        config_.enable_renderer = false;
-    }
-#endif
     // The renderer first (without scene content): the asset pipeline needs its texture
     // format, and the scene's assets load while the main loop already runs.
     if (config_.enable_renderer && !init_renderer()) {
@@ -173,6 +181,7 @@ bool Application::init_renderer() {
     desc.vsync = game_config_.vsync && config_.frame_rate_limit >= 0.0;  // --no-frame-limit turns vsync off too
     desc.show_debug_overlay = game_config_.show_debug_overlay;  // ENGINE_DEBUG_OVERLAY still overrides (Renderer::init)
     desc.allow_screenshots = !config_.screenshot_path.empty();
+    desc.backend = rhi::parse_backend(config_.backend);  // resolved by init()
     desc.bake_lighting = config_.bake_lighting;
     if (config_.editor != nullptr) {
         // Inter for the editor's UI: regular (index 2) and semibold (index 3) at 15 points.

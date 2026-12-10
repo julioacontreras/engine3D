@@ -112,6 +112,9 @@ struct RendererDesc {
     bool ui_keyboard = false;
     // Compiled shaders; empty = "shaders" next to the executable (tests pass the build's folder).
     std::filesystem::path shader_dir;
+    // Rendering backend; Default = ENGINE_BACKEND or the platform's (rhi::resolve_backend). A
+    // window for Vulkan must have been created with WindowDesc::vulkan.
+    rhi::Backend backend = rhi::Backend::Default;
 };
 
 // Per-second GPU timing summary for the application's frame log.

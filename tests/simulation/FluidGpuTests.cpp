@@ -145,9 +145,11 @@ TEST_CASE("fluid: one GPU step equals the CPU reference solver", "[fluid][gpu]")
         worst_density = std::max(worst_density, std::abs(match->density - p.density));
     }
     INFO("worst position " << worst << " m, velocity " << worst_v << " m/s, density " << worst_density);
-    CHECK(worst < 2e-4f);
+    // Float differences between GPU and CPU math (FMA contraction, fast reciprocals): 2e-4 m
+    // and 1e-3 on Apple GPUs, up to 3.2e-4 m and 1.3e-3 on Mesa's llvmpipe (Linux CI).
+    CHECK(worst < 5e-4f);
     CHECK(worst_v < 2e-2f);
-    CHECK(worst_density < 1e-3f);
+    CHECK(worst_density < 2e-3f);
 }
 
 TEST_CASE("fluid: the GPU dam break conserves its particles and settles", "[fluid][gpu]") {
