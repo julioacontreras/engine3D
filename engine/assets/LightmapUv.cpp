@@ -1,6 +1,9 @@
 #include "assets/LightmapUv.h"
 
 #include <algorithm>
+#include <atomic>
+#include <numeric>
+#include <thread>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -112,44 +115,46 @@ double static_surface_area(const ModelData& model) {
     return area;
 }
 
-bool generate_uv2(const ModelData& model, const Uv2Options& options, Uv2Remap& out, std::string& error) {
-    ENGINE_PROFILE_FUNCTION();
-    out = Uv2Remap{};
-    out.geometry_hash = geometry_hash(model);
-    xatlas::Atlas* atlas = xatlas::Create();
-    std::vector<std::uint32_t> charted;  // primitive index of each mesh added
-    std::vector<std::uint32_t> first_vertex;  // its vertex range's start (xatlas sees the range only)
-    for (std::uint32_t pi = 0; pi < model.primitives.size(); ++pi) {
-        const ModelPrimitive& p = model.primitives[pi];
-        if (p.skinned() || p.index_count < 3) continue;
-        std::uint32_t vmin = ~0u, vmax = 0;
-        for (std::uint32_t i = p.first_index; i < p.first_index + p.index_count; ++i) {
-            vmin = std::min(vmin, model.indices[i]);
-            vmax = std::max(vmax, model.indices[i]);
-        }
-        xatlas::MeshDecl d;
-        d.vertexPositionData = &model.vertices[vmin].position;
-        d.vertexPositionStride = sizeof(MeshVertex);
-        d.vertexNormalData = &model.vertices[vmin].normal;
-        d.vertexNormalStride = sizeof(MeshVertex);
-        d.vertexCount = vmax - vmin + 1;
-        d.indexData = model.indices.data() + p.first_index;
-        d.indexCount = p.index_count / 3 * 3;
-        d.indexOffset = -static_cast<std::int32_t>(vmin);
-        d.indexFormat = xatlas::IndexFormat::UInt32;
-        const xatlas::AddMeshError e = xatlas::AddMesh(atlas, d, static_cast<std::uint32_t>(model.primitives.size()));
-        if (e != xatlas::AddMeshError::Success) {
-            xatlas::Destroy(atlas);
-            error = std::format("xatlas could not add primitive {} (error {})", pi, static_cast<int>(e));
-            return false;
-        }
-        charted.push_back(pi);
-        first_vertex.push_back(vmin);
+namespace {
+
+// One primitive charted on its own (a job of generate_uv2's first stage): its charts packed at
+// kReferenceTpu texels per unit without padding, i.e. chart UVs in world units x kReferenceTpu.
+constexpr float kReferenceTpu = 64.0f;
+
+struct ChartedPrimitive {
+    std::uint32_t primitive = 0;
+    std::uint32_t first_vertex = 0;
+    std::vector<std::uint32_t> xref;   // per chart vertex: the primitive-local source vertex
+    std::vector<glm::vec2> uv;         // per chart vertex: UV at kReferenceTpu
+    std::vector<std::uint32_t> indices;
+    std::string error;
+    bool ok = false;
+};
+
+void chart_primitive(const ModelData& model, ChartedPrimitive& job) {
+    const ModelPrimitive& p = model.primitives[job.primitive];
+    std::uint32_t vmin = ~0u, vmax = 0;
+    for (std::uint32_t i = p.first_index; i < p.first_index + p.index_count; ++i) {
+        vmin = std::min(vmin, model.indices[i]);
+        vmax = std::max(vmax, model.indices[i]);
     }
-    if (charted.empty()) {
+    job.first_vertex = vmin;
+    xatlas::Atlas* atlas = xatlas::Create();
+    xatlas::MeshDecl d;
+    d.vertexPositionData = &model.vertices[vmin].position;
+    d.vertexPositionStride = sizeof(MeshVertex);
+    d.vertexNormalData = &model.vertices[vmin].normal;
+    d.vertexNormalStride = sizeof(MeshVertex);
+    d.vertexCount = vmax - vmin + 1;
+    d.indexData = model.indices.data() + p.first_index;
+    d.indexCount = p.index_count / 3 * 3;
+    d.indexOffset = -static_cast<std::int32_t>(vmin);
+    d.indexFormat = xatlas::IndexFormat::UInt32;
+    const xatlas::AddMeshError e = xatlas::AddMesh(atlas, d, 1);
+    if (e != xatlas::AddMeshError::Success) {
         xatlas::Destroy(atlas);
-        error = "the model has no unskinned triangles";
-        return false;
+        job.error = std::format("xatlas could not add primitive {} (error {})", job.primitive, static_cast<int>(e));
+        return;
     }
     xatlas::ChartOptions chart;
     chart.maxIterations = 1;
@@ -159,6 +164,98 @@ bool generate_uv2(const ModelData& model, const Uv2Options& options, Uv2Remap& o
     chart.maxCost = 4.0f;
     chart.normalDeviationWeight = 1.0f;
     xatlas::ComputeCharts(atlas, chart);
+    xatlas::PackOptions pack;
+    pack.padding = 0;
+    pack.texelsPerUnit = kReferenceTpu;
+    pack.resolution = 0;
+    pack.rotateCharts = false;
+    pack.blockAlign = false;
+    pack.bilinear = false;
+    xatlas::PackCharts(atlas, pack);
+    if (atlas->meshCount == 1) {
+        const xatlas::Mesh& mesh = atlas->meshes[0];
+        job.xref.resize(mesh.vertexCount);
+        job.uv.resize(mesh.vertexCount);
+        for (std::uint32_t v = 0; v < mesh.vertexCount; ++v) {
+            job.xref[v] = mesh.vertexArray[v].xref;
+            job.uv[v] = glm::vec2(mesh.vertexArray[v].uv[0], mesh.vertexArray[v].uv[1]);
+        }
+        job.indices.assign(mesh.indexArray, mesh.indexArray + mesh.indexCount);
+        job.ok = !job.indices.empty();
+    }
+    if (!job.ok) job.error = std::format("xatlas made no charts for primitive {}", job.primitive);
+    xatlas::Destroy(atlas);
+}
+
+}  // namespace
+
+bool generate_uv2(const ModelData& model, const Uv2Options& options, Uv2Remap& out, std::string& error) {
+    ENGINE_PROFILE_FUNCTION();
+    out = Uv2Remap{};
+    out.geometry_hash = geometry_hash(model);
+    // Stage 1, in parallel: every unskinned primitive charted in its own xatlas atlas (charts depend
+    // only on the primitive, as in one atlas where xatlas charts each mesh separately). Jobs are
+    // taken largest first; each result depends only on its primitive, so the remap is the same for
+    // any thread count.
+    std::vector<ChartedPrimitive> jobs;
+    for (std::uint32_t pi = 0; pi < model.primitives.size(); ++pi) {
+        const ModelPrimitive& p = model.primitives[pi];
+        if (p.skinned() || p.index_count < 3) continue;
+        jobs.emplace_back().primitive = pi;
+    }
+    if (jobs.empty()) {
+        error = "the model has no unskinned triangles";
+        return false;
+    }
+    std::vector<std::uint32_t> order(jobs.size());
+    std::iota(order.begin(), order.end(), 0u);
+    std::stable_sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) {
+        return model.primitives[jobs[a].primitive].index_count > model.primitives[jobs[b].primitive].index_count;
+    });
+    std::uint32_t threads = options.threads != 0 ? options.threads
+                                                 : std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    threads = std::min<std::uint32_t>(threads, static_cast<std::uint32_t>(jobs.size()));
+    std::atomic<std::uint32_t> next{0};
+    auto worker = [&] {
+        for (std::uint32_t k = next.fetch_add(1); k < order.size(); k = next.fetch_add(1)) {
+            chart_primitive(model, jobs[order[k]]);
+        }
+    };
+    if (threads <= 1) {
+        worker();
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(threads);
+        for (std::uint32_t t = 0; t < threads; ++t) pool.emplace_back(worker);
+        for (std::thread& t : pool) t.join();
+    }
+    for (const ChartedPrimitive& job : jobs) {
+        if (!job.ok) {
+            error = job.error;
+            return false;
+        }
+    }
+
+    // Stage 2: the charts of every primitive (UV islands at kReferenceTpu) packed into one atlas, in
+    // primitive order.
+    xatlas::Atlas* atlas = xatlas::Create();
+    for (const ChartedPrimitive& job : jobs) {
+        xatlas::UvMeshDecl d;
+        d.vertexUvData = job.uv.data();
+        d.vertexStride = sizeof(glm::vec2);
+        d.vertexCount = static_cast<std::uint32_t>(job.uv.size());
+        d.indexData = job.indices.data();
+        d.indexCount = static_cast<std::uint32_t>(job.indices.size());
+        d.indexFormat = xatlas::IndexFormat::UInt32;
+        const xatlas::AddMeshError e = xatlas::AddUvMesh(atlas, d);
+        if (e != xatlas::AddMeshError::Success) {
+            xatlas::Destroy(atlas);
+            error = std::format("xatlas could not add the charts of primitive {} (error {})", job.primitive,
+                                static_cast<int>(e));
+            return false;
+        }
+    }
+    xatlas::ComputeCharts(atlas);  // UV meshes: one chart per island
     // Texel density from the surface area; packed again smaller when the atlas comes out larger
     // than the maximum.
     const double area = static_surface_area(model);
@@ -171,7 +268,7 @@ bool generate_uv2(const ModelData& model, const Uv2Options& options, Uv2Remap& o
     pack.blockAlign = false;
     pack.rotateCharts = true;
     for (int attempt = 0; attempt < 12; ++attempt) {
-        pack.texelsPerUnit = tpu;
+        pack.texelsPerUnit = tpu / kReferenceTpu;  // texels per UV unit of the islands
         pack.resolution = 0;
         xatlas::PackCharts(atlas, pack);
         const std::uint32_t size = std::max(atlas->width, atlas->height);
@@ -182,22 +279,23 @@ bool generate_uv2(const ModelData& model, const Uv2Options& options, Uv2Remap& o
         tpu *= 0.95f * std::pow(static_cast<float>(options.max_resolution) / static_cast<float>(std::max(size, 1u)), 1.5f);
     }
     const std::uint32_t size = std::max(atlas->width, atlas->height);
-    if (atlas->atlasCount > 1 || size == 0 || size > options.max_resolution) {
+    if (atlas->atlasCount > 1 || size == 0 || size > options.max_resolution || atlas->meshCount != jobs.size()) {
         xatlas::Destroy(atlas);
         error = std::format("xatlas could not pack the charts into one {}-texel atlas", options.max_resolution);
         return false;
     }
     out.resolution = size;
-    out.texels_per_unit = atlas->texelsPerUnit;
+    out.texels_per_unit = atlas->texelsPerUnit * kReferenceTpu;
     out.primitives.resize(model.primitives.size());
     const float inv = 1.0f / static_cast<float>(size);
-    for (std::uint32_t m = 0; m < charted.size(); ++m) {
+    for (std::uint32_t m = 0; m < jobs.size(); ++m) {
         const xatlas::Mesh& mesh = atlas->meshes[m];
-        Uv2Primitive& p = out.primitives[charted[m]];
+        const ChartedPrimitive& job = jobs[m];
+        Uv2Primitive& p = out.primitives[job.primitive];
         p.xref.resize(mesh.vertexCount);
         p.uv.resize(mesh.vertexCount);
         for (std::uint32_t v = 0; v < mesh.vertexCount; ++v) {
-            p.xref[v] = first_vertex[m] + mesh.vertexArray[v].xref;
+            p.xref[v] = job.first_vertex + job.xref[mesh.vertexArray[v].xref];
             p.uv[v] = glm::vec2(mesh.vertexArray[v].uv[0], mesh.vertexArray[v].uv[1]) * inv;
         }
         p.indices.assign(mesh.indexArray, mesh.indexArray + mesh.indexCount);
@@ -205,7 +303,7 @@ bool generate_uv2(const ModelData& model, const Uv2Options& options, Uv2Remap& o
     xatlas::Destroy(atlas);
     // Skinned and degenerate primitives keep their vertices (UV 0: never lightmapped).
     for (std::uint32_t pi = 0; pi < model.primitives.size(); ++pi) {
-        if (std::find(charted.begin(), charted.end(), pi) == charted.end()) {
+        if (std::none_of(jobs.begin(), jobs.end(), [&](const ChartedPrimitive& job) { return job.primitive == pi; })) {
             identity_primitive(model, model.primitives[pi], out.primitives[pi], false);
         }
     }
