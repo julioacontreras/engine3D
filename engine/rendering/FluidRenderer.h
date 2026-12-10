@@ -43,6 +43,10 @@ public:
     struct LightingBindings {
         rhi::TextureHandle irradiance, prefiltered, shadow_map, fog, cloud_shadow;
         rhi::SamplerHandle linear_clamp, shadow;
+        // Light probes (README "Light probes", "Probe-lit fluid"): b2 the probe lighting data, t10 the
+        // volumes' atlas. Without them (invalid) the water keeps the sky's light.
+        UniformRing::Allocation probes;
+        rhi::TextureHandle probe_atlas;
     };
     struct FrameInputs {
         std::uint32_t frame_index = 0;     // frame slot (readback and rings)

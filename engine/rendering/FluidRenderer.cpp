@@ -905,6 +905,8 @@ void FluidRenderer::record_composite(rhi::CommandList& cmd, const UniformRing::A
         cmd.set_texture(7, l.shadow_map);
         cmd.set_texture(8, l.fog);
         cmd.set_texture(9, l.cloud_shadow);
+        cmd.set_texture(10, l.probe_atlas.valid() ? l.probe_atlas : l.cloud_shadow);
+        if (l.probes) cmd.set_uniform_buffer(2, l.probes.buffer, l.probes.offset);
         cmd.set_sampler(0, l.linear_clamp);
         cmd.set_sampler(1, l.shadow);
         cmd.set_storage_buffer(8, work_, 0);

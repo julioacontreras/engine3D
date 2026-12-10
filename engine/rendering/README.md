@@ -2454,6 +2454,64 @@ left; box projection of the reflection vector (faded toward the plain vector wit
 sky gets the rest. The SSR composite computes the same environment, so screen-space reflections
 replace exactly what the forward pass added (SSR first, then local probes, then the sky).
 
+### Volumes that follow (2026-12-10)
+
+`light_probes.follow`: `"camera"` or the name of an entity (`docs/scene-format.md`). For open
+worlds: a volume of fixed size (zero = 48 x 16 x 48 m) and spacing that moves with the player
+instead of covering the whole map (DDGI's "infinite scrolling volumes"). `ProbeGrid.h` (tested),
+`ProbeLighting::follow`, `probe_common.slang` `probeSlot` / `probeLogicalCoord` / `slabProbe`.
+
+- **Toroidal grid, no copies**: the volume sits on the world lattice of its spacing; its probe
+  (0, 0, 0) is at lattice cell `anchor`. Lattice cell w always lives in atlas slot w mod counts,
+  so a probe that stays inside the moving grid keeps its slot, its relocation offset and what it
+  learned. The shaders get the scroll (anchor mod counts, `ProbeVolume.base.yzw`, zero for volumes
+  that do not move) and map logical coordinates to slots (sampling) and slots to positions (rays,
+  debug spheres). Two integer modulos per probe lookup; nothing changes for fixed volumes.
+- **Moving**: the anchor centres the grid on the target, per axis, with a quarter-cell
+  hysteresis (a target on a cell boundary does not move the grid back and forth). Each move gives
+  the layers that entered (one slab per axis that moved, `entering_layers`): their slots are
+  reset in the same frame ("Light probes (reset)": zero tiles and data, i.e. "fresh": the lit
+  passes skip them and fall back to the probes around and the sky) and queued; the next updates
+  trace the queued layers first (up to 3/4 of the volume's budget, the round robin keeps the
+  rest), so a layer is lit one or two frames after it enters. A move by the grid's size or more on
+  some axis (a teleport) resets the whole volume and relearns it fast (hysteresis 0.5 for the first
+  sweeps). Up to 6 slabs wait; older ones are dropped to the round robin.
+- **Cost**: the same budget as a fixed volume (layers that enter replace part of the round robin;
+  no extra rays), plus the reset dispatch in the frames that move.
+- **Vegetation in the ray tracing scene** (`RayTracedOutdoor::refocus`): the 2048 traced trees were
+  chosen once at the commit; now the commit keeps the candidates and the choice is made again,
+  nearest to the following volumes' current boxes (and the fixed volumes' and reflection probes'),
+  when a following volume has moved by a quarter of its smaller horizontal size (at least 2 m).
+  Storage reserved at the commit; no allocation.
+- **Limits**: a following volume is never baked (its scene's bake is not used) and does not move
+  without ray tracing; with its updates frozen (`set_update_rate(0)`) entering layers stay unlit
+  (sky). Layers queued while the grid also moves along another axis can miss a few probes (the
+  round robin reaches them within a sweep).
+- **Measured** (M4 Pro, Release, Metal, headless 2560x1440 unpaced, frames 300-1200 of 1200,
+  medians of `ENGINE_FRAME_LOG`, two runs each): `examples/vegetation/scenes/probes_follow.json`
+  (the viewer gliding at 10 m/s through the forest, a 64 x 24 x 64 m volume following the camera:
+  26 x 11 x 26 = 7436 probes at 2.6 m, 256 probes a frame; 2048 of 75 883 trees traced). GPU time
+  per frame 17.0-17.2 ms against 15.3-15.5 ms with `ENGINE_LIGHT_PROBES=0` (+1.6 ms: probe rays
+  1.08, blend 0.12, gather 0.18 ms, the rest the lit passes' sampling; p99 of the probe rays 2.0 ms
+  in frames that also rebuild the instance list). The same volume with the camera standing still
+  costs the same probe-pass times (rays 1.05-1.98, blend 0.11-0.18 ms: run-to-run noise exceeds
+  the reset dispatch, which has no timer of its own). Choosing the traced trees again: 0.20-0.31 ms
+  of main-thread time, 13 times in 1200 frames (every 1.1-1.5 s at 10 m/s). Not measured: frame
+  pacing on screen while moving (play session), a following volume next to a fixed one.
+
+### Probe-lit fluid (2026-12-10)
+
+The particle fluid's surface pass (`fluid_composite.slang`) samples the probe volumes like the
+ocean (b2 `ProbeLightingData`, t10 the atlas): the light the body of water scatters back, the foam
+and the spray droplets (per droplet, in the vertex shader) take the volumes' irradiance where a
+volume covers them, the sky's elsewhere. The reflection keeps the sky and SSR. Two 8-probe lookups
+per surface pixel, skipped when the scene has no volume. `examples/fluid/scenes/probes.json` (the
+courtyard with an automatic volume, 7220 probes): the "Fluid" pass 1.49-1.50 ms with the volume
+against 1.48-1.49 ms with `ENGINE_LIGHT_PROBES=0` and in `scenes/main.json` (no volume) (M4 Pro,
+Release, headless 2560x1440, medians of two runs): within noise. The water in the shaded pool reads
+a little lighter and greener (the scattered light now includes the light bounced off the tiles).
+Vulkan (MoltenVK, no ray tracing): the pass binds the stand-in atlas; validation clean.
+
 ### Debug
 
 Overlay "Rendering" window, "Light probes (Phase 10a)": the volume and the reflection probes on or
@@ -2509,8 +2567,8 @@ interleaved, off / on x 3:
 ### Not done (10a)
 
 Terrain and vegetation in the ray tracing scene (done in wave 2); `mesh_renderer.mesh` instances in
-it (done 2026-12-10: "Mesh parts" above); several probe volumes per scene (done in wave 2); probe-lit grass, impostors, particles, ocean and fluid; probe scrolling around the camera
-for very large open worlds; probe update prioritisation near the camera (round robin); automatic
+it (done 2026-12-10: "Mesh parts" above); several probe volumes per scene (done in wave 2); probe-lit grass, impostors, particles and ocean (wave 2) and fluid (2026-12-10: "Probe-lit fluid"); probe scrolling around the camera
+for very large open worlds (2026-12-10: "Volumes that follow"); probe update prioritisation near the camera (round robin); automatic
 exposure (done in 10b: "Automatic exposure"; the +1 EV of 10a was reverted); baked lightmaps (done in
 10b: "Baked lightmaps").
 

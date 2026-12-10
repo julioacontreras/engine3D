@@ -773,7 +773,7 @@ void read_light_probes(const Value& v, std::string_view path, Diagnostics& diag,
     probes::LightProbeVolumeDesc& d = c.desc;
     each_field(v, path,
                {"size", "spacing", "max_probes", "rays_per_probe", "probes_per_frame", "hysteresis", "intensity", "bias",
-                "bounce", "relocate", "classify", "priority"},
+                "bounce", "relocate", "classify", "priority", "follow"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "size") read_size(f, p, diag, d.size, 0.0f, 10000.0f);
                    if (key == "spacing") {
@@ -809,6 +809,7 @@ void read_light_probes(const Value& v, std::string_view path, Diagnostics& diag,
                            d.priority = static_cast<std::int32_t>(f.get<std::int64_t>());
                        }
                    }
+                   if (key == "follow") read_string(f, p, diag, d.follow, "camera");
                });
     std::size_t volumes = 0;
     for (auto [other, existing] : scene.registry().view<const LightProbes>().each()) {
@@ -2529,6 +2530,7 @@ Value write_entity(const Scene& scene, entt::entity e) {
         if (d.relocate != def.relocate) j["relocate"] = d.relocate;
         if (d.classify != def.classify) j["classify"] = d.classify;
         if (d.priority != def.priority) j["priority"] = d.priority;
+        if (!d.follow.empty()) j["follow"] = d.follow;
         out["light_probes"] = std::move(j);
     }
     if (const Lightmaps* lm = reg.try_get<Lightmaps>(e)) {

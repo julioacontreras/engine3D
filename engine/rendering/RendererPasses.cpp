@@ -979,6 +979,8 @@ void Renderer::record_fluid(rhi::CommandList& cmd) {
     lb.cloud_shadow = cloud_shadow_texture();
     lb.linear_clamp = linear_clamp_;
     lb.shadow = shadow_sampler_;
+    lb.probes = probe_lighting();
+    lb.probe_atlas = probes_.atlas();
     const bool ssr = graph_built_.ssr;
     fluid_.record_composite(cmd, frame_alloc_, lb, hdr_color_, motion_, depth_, ssr ? ssr_normals_ : rhi::TextureHandle{},
                             ssr ? ssr_reflection_ : rhi::TextureHandle{}, fluid_smoothed_, fluid_thickness_,

@@ -25,7 +25,7 @@ struct ProbeVolume
     uint4 atlas;        // x tile columns, y first distance-tile row (texels), z first data row, w atlas width
     float4 atlasSize;   // xy 1 / atlas size, z intensity, w volume edge fade (m)
     float4 params;      // x self-shadow bias (fraction of spacing), y max ray distance (m), z hysteresis, w sky specular occlusion (0/1)
-    uint4 base;         // x first probe of this volume in the shared atlas (probe indices below are the volume's own)
+    uint4 base;         // x first probe of this volume in the shared atlas (probe indices below are the volume's own), yzw scroll (probeSlot)
 };
 
 struct ReflectionProbe
@@ -99,6 +99,45 @@ float4 probeData(Texture2D<float4> atlas, ProbeVolume v, uint probe)
 
 float3 probeGridPosition(ProbeVolume v, uint3 c) { return v.origin.xyz + float3(c) * v.spacing.xyz; }
 
+// ---- Volumes that follow a point (ProbeGrid.h follow_anchor / storage_coord / logical_coord) -------
+// The grid is toroidal: logical probe c (0 at `origin`) lives in atlas slot probeIndex((c + scroll)
+// mod counts), scroll = base.yzw (0 for a volume that does not move), so a probe keeps its slot while
+// the grid scrolls over it. Probe indices handed between passes (update ranges, debug instances) are
+// slots; positions come from the logical coordinate.
+uint probeSlot(ProbeVolume v, uint3 c) { return probeIndex(v, (c + v.base.yzw) % v.counts.xyz); }
+
+uint3 probeLogicalCoord(ProbeVolume v, uint slot)
+{
+    return (probeCoord(v, slot) + v.counts.xyz - v.base.yzw) % v.counts.xyz;
+}
+
+// World position of the probe in `slot` (before its relocation offset).
+float3 probeSlotPosition(ProbeVolume v, uint slot) { return probeGridPosition(v, probeLogicalCoord(v, slot)); }
+
+// Probe i of a slab of entering layers (ProbeGrid.h slab_probe): `slab` x axis + 1, y the first
+// logical layer on that axis; layer-major, then the lower and the higher of the two other axes.
+uint3 slabProbe(ProbeVolume v, uint4 slab, uint i)
+{
+    uint axis = slab.x - 1u;
+    uint low = axis == 0u ? 1u : 0u;
+    uint high = axis == 2u ? 1u : 2u;
+    uint plane = v.counts[low] * v.counts[high];
+    uint3 c = 0u;
+    c[axis] = slab.y + i / plane;
+    uint r = i % plane;
+    c[low] = r % v.counts[low];
+    c[high] = r / v.counts[low];
+    return c;
+}
+
+// The slot of probe i of an update (ProbeTraceParams range and slab): round robin from range.x
+// (wrapping at range.w), or probe range.x + i of a slab of entering layers.
+uint updatedProbeSlot(ProbeVolume v, uint4 range, uint4 slab, uint i)
+{
+    if (slab.x == 0u) return (range.x + i) % range.w;
+    return probeSlot(v, slabProbe(v, slab, range.x + i));
+}
+
 // Atlas uv of direction `d` in a tile of `n` interior texels whose top-left (border) texel is `tile`.
 float2 probeAtlasUv(ProbeVolume v, uint2 tile, uint n, float3 d)
 {
@@ -143,7 +182,7 @@ float3 sampleProbeIrradiance(ProbeVolume v, Texture2D<float4> atlas, SamplerStat
     {
         uint3 offset = uint3(i, i >> 1, i >> 2) & 1u;
         uint3 c = base + offset;
-        uint probe = probeIndex(v, c);
+        uint probe = probeSlot(v, c);
         float4 data = probeData(atlas, v, probe);
         if (data.w != kProbeActive) continue;
         float3 probePosition = probeGridPosition(v, c) + data.xyz;

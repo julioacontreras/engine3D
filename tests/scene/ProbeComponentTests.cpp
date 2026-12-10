@@ -23,7 +23,7 @@ TEST_CASE("light probe components: every key is read and saved back", "[scene][p
         { "id": "gi", "transform": { "position": [1, 5, 0] },
           "light_probes": { "size": [22, 11, 10], "spacing": [1.5, 1.2, 1.5], "max_probes": 4000,
                             "rays_per_probe": 192, "probes_per_frame": 300, "hysteresis": 0.9, "intensity": 1.5,
-                            "bias": 0.4, "bounce": 0.8, "relocate": false, "classify": false } },
+                            "bias": 0.4, "bounce": 0.8, "relocate": false, "classify": false, "follow": "camera" } },
         { "id": "hall", "transform": { "position": [0, 2, 0] },
           "reflection_probe": { "size": [16, 4, 3], "fade": 0.5, "priority": 2, "intensity": 0.8, "parallax": false } }
     ] })",
@@ -43,6 +43,7 @@ TEST_CASE("light probe components: every key is read and saved back", "[scene][p
     CHECK(lp->desc.bounce == 0.8f);
     CHECK_FALSE(lp->desc.relocate);
     CHECK_FALSE(lp->desc.classify);
+    CHECK(lp->desc.follow == "camera");
     const ReflectionProbe* rp = r.scene->registry().try_get<ReflectionProbe>(r.scene->find("hall"));
     REQUIRE(rp != nullptr);
     CHECK(rp->desc.size == glm::vec3(16.0f, 4.0f, 3.0f));

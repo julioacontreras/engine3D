@@ -248,4 +248,91 @@ float volume_blend_weights(std::span<const BlendVolume> volumes, std::span<const
     return remaining;
 }
 
+// ---- Volumes that follow a point ------------------------------------------------------------------
+
+glm::ivec3 follow_anchor(const glm::vec3& target, const glm::vec3& spacing, const glm::uvec3& counts,
+                         const glm::ivec3& previous, bool have_previous, float hysteresis) {
+    glm::ivec3 a = previous;
+    for (int k = 0; k < 3; ++k) {
+        const float s = std::max(spacing[k], 1e-4f);
+        const float half = 0.5f * static_cast<float>(std::max(counts[k], 1u) - 1u);
+        // The anchor (lattice coordinate of probe 0) that would put the grid's centre on the target.
+        const float want = target[k] / s - half;
+        const auto nearest = static_cast<std::int32_t>(std::floor(want + 0.5f));
+        if (!have_previous || std::abs(want - static_cast<float>(previous[k])) > 0.5f + std::max(hysteresis, 0.0f)) {
+            a[k] = nearest;
+        }
+    }
+    return a;
+}
+
+glm::uvec3 scroll_of(const glm::ivec3& anchor, const glm::uvec3& counts) {
+    glm::uvec3 s{0u};
+    for (int k = 0; k < 3; ++k) {
+        const auto c = static_cast<std::int64_t>(std::max(counts[k], 1u));
+        s[k] = static_cast<std::uint32_t>(((anchor[k] % c) + c) % c);
+    }
+    return s;
+}
+
+glm::uvec3 storage_coord(const glm::uvec3& scroll, const glm::uvec3& counts, const glm::uvec3& logical) {
+    return (logical + scroll) % glm::max(counts, glm::uvec3(1u));
+}
+
+glm::uvec3 logical_coord(const glm::uvec3& scroll, const glm::uvec3& counts, const glm::uvec3& storage) {
+    const glm::uvec3 c = glm::max(counts, glm::uvec3(1u));
+    return (storage + c - scroll % c) % c;
+}
+
+EnteringLayers entering_layers(const glm::ivec3& from, const glm::ivec3& to, const glm::uvec3& counts) {
+    EnteringLayers e;
+    for (std::uint32_t k = 0; k < 3; ++k) {
+        const std::int64_t d = std::int64_t{to[k]} - from[k];
+        if (d == 0) continue;
+        const auto c = static_cast<std::int64_t>(counts[k]);
+        if (std::abs(d) >= c) {
+            e = {};
+            e.everything = true;
+            return e;
+        }
+        Slab& s = e.slabs[e.count++];
+        s.axis = k;
+        s.layers = static_cast<std::uint32_t>(std::abs(d));
+        // Moving up: the last |d| layers of the new grid are new; moving down: its first |d|.
+        s.first = static_cast<std::int32_t>(d > 0 ? to[k] + c - d : to[k]);
+    }
+    return e;
+}
+
+namespace {
+// The two axes other than `axis`, lower first.
+void other_axes(std::uint32_t axis, std::uint32_t& low, std::uint32_t& high) {
+    low = axis == 0 ? 1u : 0u;
+    high = axis == 2 ? 1u : 2u;
+}
+}  // namespace
+
+std::uint32_t slab_probes(const Slab& s, const glm::ivec3& anchor, const glm::uvec3& counts) {
+    const std::int64_t lo = std::max<std::int64_t>(s.first, anchor[s.axis]);
+    const std::int64_t hi = std::min<std::int64_t>(std::int64_t{s.first} + s.layers,
+                                                   std::int64_t{anchor[s.axis]} + counts[s.axis]);
+    if (hi <= lo) return 0;
+    std::uint32_t low = 0, high = 0;
+    other_axes(s.axis, low, high);
+    return static_cast<std::uint32_t>(hi - lo) * counts[low] * counts[high];
+}
+
+glm::uvec3 slab_probe(const Slab& s, const glm::ivec3& anchor, const glm::uvec3& counts, std::uint32_t i) {
+    std::uint32_t low = 0, high = 0;
+    other_axes(s.axis, low, high);
+    const std::uint32_t plane = counts[low] * counts[high];
+    const std::int64_t lo = std::max<std::int64_t>(s.first, anchor[s.axis]);
+    glm::uvec3 c{0u};
+    c[s.axis] = static_cast<std::uint32_t>(lo - anchor[s.axis]) + i / plane;
+    const std::uint32_t r = i % plane;
+    c[low] = r % counts[low];
+    c[high] = r / counts[low];
+    return c;
+}
+
 }  // namespace engine::probes

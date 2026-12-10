@@ -100,7 +100,7 @@ struct ProbeResult {
 // (lightmap bake tests).
 using AfterProbes = std::function<void(ProbeLighting&, UniformRing&, rhi::TextureHandle)>;
 bool run_probes(rhi::Device& device, const TestScene& scene, const RenderLightProbes& setup, float sky, int frames,
-                ProbeResult& out, const AfterProbes& after = {}) {
+                ProbeResult& out, const AfterProbes& after = {}, const std::function<glm::vec3(int)>& camera = {}) {
     PipelineRegistry pipelines;
     IblShared ibl;
     REQUIRE(ibl.create(device));
@@ -189,6 +189,10 @@ bool run_probes(rhi::Device& device, const TestScene& scene, const RenderLightPr
         in.sky_scale = 1.0f;
         in.sun_direction = glm::vec3(0.0f, -1.0f, 0.0f);
         in.instances = instances;
+        if (camera) {
+            in.has_camera = true;
+            in.camera = camera(f);
+        }
         probes.prepare(in);
         rhi::CommandList& cmd = device.begin_immediate();
         probes.record(cmd, rhi::kNoTiming, rhi::kNoTiming, rhi::kNoTiming);
@@ -351,6 +355,83 @@ TEST_CASE("light probes: a probe in a closed box lit by a glowing ceiling sees b
     CHECK(down.g < up.g);
     CHECK(side.g > down.g);
     CHECK(std::isfinite(down.r + down.g + down.b));
+    device->destroy(white);
+    device->destroy(white_linear);
+}
+
+TEST_CASE("light probes: a volume that follows the camera keeps each probe's light with its place", "[probes][gpu]") {
+    std::unique_ptr<rhi::Device> device = make_device();
+    if (!device) SKIP("no GPU device");
+    if (!device->supports_ray_tracing()) SKIP("no ray tracing on this GPU");
+    const std::array<std::uint8_t, 4> white_px = {255, 255, 255, 255};
+    rhi::TextureDesc td;
+    td.format = rhi::Format::RGBA8Srgb;
+    const rhi::TextureMipData mip{white_px.data(), 0};
+    const rhi::TextureHandle white = device->create_texture(td, std::span(&mip, 1));
+    td.format = rhi::Format::RGBA8Unorm;
+    const rhi::TextureHandle white_linear = device->create_texture(td, std::span(&mip, 1));
+
+    // A floor at y = 0, dark for x < 0 and glowing (radiance 1) for x > 0; no sky, no sun.
+    TestScene scene;
+    add_quad(scene.vertices, scene.indices, glm::vec3(-20, 0, 0), glm::vec3(0, 0, 10), glm::vec3(20, 0, 0));
+    scene.geometries.push_back({0, 6, 0, false, false});
+    add_quad(scene.vertices, scene.indices, glm::vec3(20, 0, 0), glm::vec3(0, 0, 10), glm::vec3(20, 0, 0));
+    scene.geometries.push_back({6, 6, 1, false, false});
+    scene.materials.push_back(grey_material(*device, white, white_linear));
+    scene.materials.push_back(grey_material(*device, white, white_linear, glm::vec3(1.0f)));
+
+    // 9 x 3 x 5 probes 1 m apart that follow the camera from x = -20 to x = 2 at 0.5 m a frame
+    // (every probe enters through the moving edge), with a slow round robin (16 probes a frame) so
+    // the layers that enter must be updated ahead of it.
+    RenderLightProbes setup;
+    setup.volume = true;
+    setup.center = glm::vec3(0.0f, 1.5f, 0.0f);
+    setup.desc.size = glm::vec3(8.0f, 2.0f, 4.0f);
+    setup.desc.spacing = glm::vec3(1.0f);
+    setup.desc.follow = "camera";
+    setup.desc.probes_per_frame = 16;
+    setup.desc.relocate = false;
+    setup.desc.classify = false;
+    const auto camera = [](int f) {
+        const float x = std::min(-20.0f + 0.5f * static_cast<float>(std::max(f - 20, 0)), 2.0f);
+        return glm::vec3(x, 1.5f, 0.0f);
+    };
+    probes::GridLayout grid;
+    glm::uvec3 scroll{0u};
+    std::uint32_t entering = 0;
+    ProbeResult r;
+    // 20 frames at the start, 44 moving, then 12 at the end (barely more than one round-robin sweep).
+    REQUIRE(run_probes(
+        *device, scene, setup, 0.0f, 76, r,
+        [&](ProbeLighting& p, UniformRing&, rhi::TextureHandle) {
+            grid = p.volume_grid(0);
+            scroll = p.volume_scroll(0);
+            entering = p.statistics().entering;
+        },
+        camera));
+    (void)entering;
+    REQUIRE(grid.counts == glm::uvec3(9u, 3u, 5u));
+    // Centred on the camera: x from -2 to 6, y from 1 to 3 (the lattice of the 1 m spacing).
+    CHECK(grid.origin.x == -2.0f);
+    CHECK(grid.origin.y == 1.0f);
+    CHECK(scroll == probes::scroll_of(glm::ivec3(glm::round(grid.origin / grid.spacing)), grid.counts));
+    for (std::uint32_t z = 0; z < grid.counts.z; ++z) {
+        for (std::uint32_t y = 0; y < grid.counts.y; ++y) {
+            for (std::uint32_t x = 0; x < grid.counts.x; ++x) {
+                const glm::uvec3 s = probes::storage_coord(scroll, grid.counts, {x, y, z});
+                const std::uint32_t slot = s.x + grid.counts.x * (s.y + grid.counts.y * s.z);
+                const glm::vec3 p = grid.origin + glm::vec3(x, y, z) * grid.spacing;
+                INFO("probe at " << p.x << ", " << p.y << ", " << p.z);
+                CHECK(r.data(slot).w == 1.0f);  // updated (active)
+                const float down = r.irradiance(slot, glm::vec3(0.0f, -1.0f, 0.0f)).g;
+                // Over the glowing half the floor fills most of the lower hemisphere; 2 m or more over
+                // the dark half it covers a small part of it (the cosine-weighted share of the half
+                // plane: 0.05 to 0.22 at these heights).
+                if (p.x >= 2.0f) CHECK(down > 0.6f);
+                if (p.x <= -2.0f) CHECK(down < 0.35f);
+            }
+        }
+    }
     device->destroy(white);
     device->destroy(white_linear);
 }

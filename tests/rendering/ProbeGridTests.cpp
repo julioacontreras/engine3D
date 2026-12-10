@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <memory>
 #include <set>
 #include <vector>
 
@@ -309,4 +310,139 @@ TEST_CASE("ray tracing scene: vegetation instances get the vegetation shader's t
     CHECK(glm::dot(glm::vec3(m[0]), glm::vec3(m[2])) == Approx(0.0f).margin(1e-5));
     // Right-handed (no mirror: front faces stay front faces for the rays).
     CHECK(glm::determinant(glm::mat3(m)) == Approx(8.0f));
+}
+
+// ---- Volumes that follow (README "Light probes", "Volumes that follow") ---------------------------
+
+TEST_CASE("following volume: the anchor centres the grid on the target, with hysteresis", "[probes]") {
+    const glm::vec3 spacing(2.0f, 1.0f, 2.0f);
+    const glm::uvec3 counts(9u, 5u, 8u);
+    const glm::vec3 target(31.0f, 4.2f, -7.0f);
+    const glm::ivec3 a = follow_anchor(target, spacing, counts, glm::ivec3(0), false);
+    // The grid's centre (anchor + (counts - 1) / 2) x spacing lies within half a cell of the target.
+    const glm::vec3 centre = (glm::vec3(a) + 0.5f * glm::vec3(counts - 1u)) * spacing;
+    for (int k = 0; k < 3; ++k) CHECK(std::abs(centre[k] - target[k]) <= 0.5f * spacing[k] + 1e-4f);
+    // A small move (under 0.75 of a cell from the centre) keeps the anchor; a larger one moves it.
+    CHECK(follow_anchor(centre + glm::vec3(1.4f, 0.0f, 0.0f), spacing, counts, a, true) == a);
+    const glm::ivec3 b = follow_anchor(centre + glm::vec3(1.7f, 0.0f, 0.0f), spacing, counts, a, true);
+    CHECK(b == a + glm::ivec3(1, 0, 0));
+    // Back across the cell boundary (but not by 0.75 of a cell) does not move it back.
+    CHECK(follow_anchor(centre + glm::vec3(0.6f, 0.0f, 0.0f), spacing, counts, b, true) == b);
+    // Negative coordinates: the same rule.
+    const glm::ivec3 n = follow_anchor(-target, spacing, counts, glm::ivec3(0), false);
+    const glm::vec3 nc = (glm::vec3(n) + 0.5f * glm::vec3(counts - 1u)) * spacing;
+    for (int k = 0; k < 3; ++k) CHECK(std::abs(nc[k] + target[k]) <= 0.5f * spacing[k] + 1e-4f);
+}
+
+TEST_CASE("following volume: a lattice cell keeps its slot while the grid scrolls", "[probes]") {
+    const glm::uvec3 counts(5u, 3u, 4u);
+    for (const glm::ivec3 anchor : {glm::ivec3(0), glm::ivec3(7, -2, 3), glm::ivec3(-11, 5, -9)}) {
+        const glm::uvec3 scroll = scroll_of(anchor, counts);
+        std::set<std::uint32_t> slots;
+        for (std::uint32_t z = 0; z < counts.z; ++z) {
+            for (std::uint32_t y = 0; y < counts.y; ++y) {
+                for (std::uint32_t x = 0; x < counts.x; ++x) {
+                    const glm::uvec3 c(x, y, z);
+                    const glm::uvec3 s = storage_coord(scroll, counts, c);
+                    CHECK(logical_coord(scroll, counts, s) == c);
+                    // The slot depends on the lattice cell only: (anchor + c) mod counts.
+                    const glm::ivec3 w = anchor + glm::ivec3(c);
+                    const glm::ivec3 m = ((w % glm::ivec3(counts)) + glm::ivec3(counts)) % glm::ivec3(counts);
+                    CHECK(glm::ivec3(s) == m);
+                    slots.insert(s.x + counts.x * (s.y + counts.y * s.z));
+                }
+            }
+        }
+        CHECK(slots.size() == std::size_t{counts.x} * counts.y * counts.z);  // a permutation
+    }
+}
+
+TEST_CASE("following volume: the entering layers are exactly the lattice cells that are new", "[probes]") {
+    const glm::uvec3 counts(6u, 4u, 5u);
+    const glm::ivec3 from(3, -1, 10);
+    const auto inside = [&](const glm::ivec3& a, const glm::ivec3& w) {
+        return glm::all(glm::greaterThanEqual(w, a)) && glm::all(glm::lessThan(w, a + glm::ivec3(counts)));
+    };
+    for (const glm::ivec3 d : {glm::ivec3(1, 0, 0), glm::ivec3(-2, 0, 0), glm::ivec3(0, 3, 0), glm::ivec3(1, -1, 2),
+                               glm::ivec3(-5, 0, 4), glm::ivec3(0, 0, 0)}) {
+        const glm::ivec3 to = from + d;
+        const EnteringLayers e = entering_layers(from, to, counts);
+        REQUIRE_FALSE(e.everything);
+        // Every probe of every slab is new; every new cell is in some slab.
+        std::set<std::uint32_t> covered;
+        for (std::uint32_t k = 0; k < e.count; ++k) {
+            const std::uint32_t n = slab_probes(e.slabs[k], to, counts);
+            CHECK(n == e.slabs[k].layers * (counts.x * counts.y * counts.z / counts[e.slabs[k].axis]));
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const glm::uvec3 c = slab_probe(e.slabs[k], to, counts, i);
+                REQUIRE(glm::all(glm::lessThan(c, counts)));
+                CHECK_FALSE(inside(from, to + glm::ivec3(c)));
+                covered.insert(c.x + counts.x * (c.y + counts.y * c.z));
+            }
+        }
+        std::size_t fresh = 0;
+        for (std::uint32_t z = 0; z < counts.z; ++z) {
+            for (std::uint32_t y = 0; y < counts.y; ++y) {
+                for (std::uint32_t x = 0; x < counts.x; ++x) {
+                    if (inside(from, to + glm::ivec3(x, y, z))) continue;
+                    ++fresh;
+                    CHECK(covered.count(x + counts.x * (y + counts.y * z)) == 1);
+                }
+            }
+        }
+        CHECK(covered.size() == fresh);
+    }
+    // A move by the grid's size or more on some axis: nothing stays.
+    CHECK(entering_layers(from, from + glm::ivec3(0, 4, 0), counts).everything);
+    CHECK(entering_layers(from, from + glm::ivec3(-9, 1, 0), counts).everything);
+    // A slab that has since left the grid holds no probe.
+    const EnteringLayers e = entering_layers(from, from + glm::ivec3(1, 0, 0), counts);
+    REQUIRE(e.count == 1);
+    CHECK(slab_probes(e.slabs[0], from + glm::ivec3(1, 0, 0), counts) == counts.y * counts.z);
+    CHECK(slab_probes(e.slabs[0], from + glm::ivec3(1 - 6, 0, 0), counts) == 0);
+}
+
+TEST_CASE("ray tracing scene: vegetation is chosen again around a volume that moves", "[probes]") {
+    // A row of 100 trees along x, one every 10 m; 10 are traced.
+    auto trees = std::make_shared<std::vector<vegetation::Instance>>();
+    for (int i = 0; i < 100; ++i) {
+        vegetation::Instance t;
+        t.position = glm::vec3(10.0f * static_cast<float>(i), 0.0f, 0.0f);
+        t.scale = 1.0f;
+        trees->push_back(t);
+    }
+    RenderVegetation veg;
+    veg.enabled = true;
+    RenderVegetationLayer& layer = veg.layers.emplace_back();
+    layer.model = 3;
+    layer.instances = trees;
+    RayTracedOutdoor outdoor;
+    const auto model_index = [](RenderModelId id) { return id == 3 ? 0u : ~0u; };
+    outdoor.select_vegetation(veg, model_index, {}, 10);
+    REQUIRE(outdoor.vegetation().size() == 10);
+    const auto xs = [&] {
+        std::vector<float> v;
+        for (const RayTracedScene::Instance& i : outdoor.vegetation()) v.push_back(i.world[3].x);
+        std::sort(v.begin(), v.end());
+        return v;
+    };
+    // A volume around x = 200: the ten nearest trees.
+    std::array<RayTracedOutdoor::Box, 1> box = {
+        RayTracedOutdoor::Box{glm::vec3(190.0f, -5.0f, -20.0f), glm::vec3(210.0f, 5.0f, 20.0f)}};
+    CHECK(outdoor.refocus(box));
+    std::vector<float> got = xs();
+    REQUIRE(got.size() == 10);
+    CHECK(got.front() >= 150.0f);
+    CHECK(got.back() <= 250.0f);
+    CHECK(std::find(got.begin(), got.end(), 200.0f) != got.end());
+    // A small move (under a quarter of the box) keeps the choice; a large one moves it.
+    box[0].min.x += 4.0f;
+    box[0].max.x += 4.0f;
+    CHECK_FALSE(outdoor.refocus(box));
+    box[0].min.x += 600.0f;
+    box[0].max.x += 600.0f;
+    CHECK(outdoor.refocus(box));
+    got = xs();
+    CHECK(got.front() >= 750.0f);
+    CHECK(outdoor.refocus_count() == 2);
 }

@@ -104,6 +104,7 @@ bool ProbeLighting::init(rhi::Device& device, PipelineRegistry& pipelines, const
     ok = pipelines.add(device, compute(trace, "captureReflection", "Reflection probe capture", 8, 8), capture_pipeline_) && ok;
     ok = pipelines.add(device, compute(blend, "blendProbes", "Light probes (blend)", 256, 1), blend_pipeline_) && ok;
     ok = pipelines.add(device, compute(blend, "clearAtlas", "Light probes (clear)", 8, 8), clear_pipeline_) && ok;
+    ok = pipelines.add(device, compute(blend, "resetProbes", "Light probes (reset)", 256, 1), reset_pipeline_) && ok;
     ok = pipelines.add(device, compute(gather, "gatherProbes", "Light probes (gather)", 8, 8), gather_pipeline_) && ok;
     // Lightmap bakes (Phase 10b): compiled at init like the rest (a bake is not the frame loop,
     // but the runtime never creates pipelines on first use).
@@ -311,8 +312,17 @@ void ProbeLighting::commit(const RenderLightProbes& probes, std::span<const RayT
             o.desc = m.desc;
             o.center = m.center;
         }
-        for (Volume& o : volumes_) {
-            o.automatic = !(o.desc.size.x > 0.0f && o.desc.size.y > 0.0f && o.desc.size.z > 0.0f);
+        for (std::size_t i = 0; i < volumes_.size(); ++i) {
+            Volume& o = volumes_[i];
+            o.source = static_cast<std::uint32_t>(i);
+            const bool sized = o.desc.size.x > 0.0f && o.desc.size.y > 0.0f && o.desc.size.z > 0.0f;
+            // A volume that follows needs a size of its own (not the static geometry's bounds).
+            o.follows = !o.desc.follow.empty();
+            if (o.follows && !sized) {
+                o.desc.size = glm::vec3(probes::kFollowDefaultSize[0], probes::kFollowDefaultSize[1],
+                                        probes::kFollowDefaultSize[2]);
+            }
+            o.automatic = !o.follows && !sized;
             volume_auto_ = volume_auto_ || o.automatic;
         }
     }
@@ -514,6 +524,12 @@ bool ProbeLighting::configure_volumes(const glm::vec3* static_min, const glm::ve
             v.grid = probes::make_grid(v.center - v.desc.size * 0.5f, v.center + v.desc.size * 0.5f, v.desc.spacing,
                                        v.desc.max_probes);
         }
+        if (v.follows && v.grid.count() > 0) {
+            // On the world lattice of its spacing, centred on the entity until a target moves it.
+            v.anchor = probes::follow_anchor(v.center, v.grid.spacing, v.grid.counts, glm::ivec3(0), false);
+            v.grid.origin = glm::vec3(v.anchor) * v.grid.spacing;
+            v.pending_count = 0;
+        }
     }
     return configure_grids();
 }
@@ -583,7 +599,9 @@ bool ProbeLighting::configure_grids() {
         return c == g.counts && glm::all(glm::lessThan(glm::abs(o - g.origin), glm::vec3(1e-3f))) &&
                glm::all(glm::lessThan(glm::abs(s - g.spacing), glm::vec3(1e-3f)));
     };
-    bool baked_match = baked_ != nullptr && baked_->more.size() + 1 == volumes_.size() &&
+    // A volume that follows is never baked (it moves): its scene's bake is not used.
+    const bool any_follows = std::any_of(volumes_.begin(), volumes_.end(), [](const Volume& v) { return v.follows; });
+    bool baked_match = !any_follows && baked_ != nullptr && baked_->more.size() + 1 == volumes_.size() &&
                        same(baked_->counts, baked_->origin, baked_->spacing, volumes_[0].grid) &&
                        baked_->width == atlas_layout_.width && baked_->height == atlas_layout_.height &&
                        baked_->texels.size() == std::size_t{baked_->width} * baked_->height * 4;
@@ -638,8 +656,69 @@ gpu::ProbeVolume ProbeLighting::gpu_volume(const Volume& vol, bool on, float int
     float hysteresis = std::clamp(vol.desc.hysteresis, 0.0f, 0.995f);
     if (sweeps < kFastSweeps) hysteresis = std::min(hysteresis, 0.5f);
     v.params = glm::vec4(vol.desc.bias, 1.5f * glm::length(g.spacing), hysteresis, 0.0f);
-    v.base = glm::uvec4(vol.base, 0u, 0u, 0u);
+    const glm::uvec3 scroll = vol.follows ? probes::scroll_of(vol.anchor, g.counts) : glm::uvec3(0u);
+    v.base = glm::uvec4(vol.base, scroll);
     return v;
+}
+
+void ProbeLighting::follow(Volume& v, const glm::vec3& target, UniformRing& uniforms) {
+    const glm::uvec3 counts = v.grid.counts;
+    const glm::ivec3 to = probes::follow_anchor(target, v.grid.spacing, counts, v.anchor, true);
+    if (to == v.anchor) return;
+    const probes::EnteringLayers entering = probes::entering_layers(v.anchor, to, counts);
+    v.anchor = to;
+    v.grid.origin = glm::vec3(to) * v.grid.spacing;
+    ++follow_serial_;
+    const auto reset = [&](const glm::uvec4& range, const glm::uvec4& slab) {
+        if (v.reset_count >= v.resets.size() || range.y == 0) return;
+        gpu::ProbeTraceParams p{};
+        p.range = range;
+        p.slab = slab;
+        const UniformRing::Allocation a = uniforms.push(p);
+        if (!a) return;
+        v.resets[v.reset_count] = a;
+        v.reset_probes[v.reset_count] = range.y;
+        ++v.reset_count;
+        stats_.entered += range.y;
+    };
+    if (entering.everything) {
+        // Moved by the grid's size or more (a teleport): every probe starts over, fast at first.
+        v.reset_count = 0;
+        v.pending_count = 0;
+        v.updates_done = 0;
+        v.relearn_until = 0;
+        v.schedule.reset(v.grid.count());
+        reset(glm::uvec4(0u, v.grid.count(), 0u, v.grid.count()), glm::uvec4(0u));
+        return;
+    }
+    for (std::uint32_t k = 0; k < entering.count; ++k) {
+        const probes::Slab& s = entering.slabs[k];
+        const std::uint32_t n = probes::slab_probes(s, to, counts);
+        const auto first_layer = static_cast<std::uint32_t>(std::max<std::int64_t>(s.first, to[s.axis]) - to[s.axis]);
+        reset(glm::uvec4(0u, n, 0u, n), glm::uvec4(s.axis + 1u, first_layer, 0u, 0u));
+        // Traced ahead of the round robin; when too many wait, the oldest is dropped (its probes stay
+        // unlit until the round robin reaches them: the lit passes skip unlit probes).
+        if (v.pending_count == Volume::kMaxPending) {
+            std::copy(v.pending.begin() + 1, v.pending.end(), v.pending.begin());
+            std::copy(v.pending_done.begin() + 1, v.pending_done.end(), v.pending_done.begin());
+            --v.pending_count;
+        }
+        v.pending[v.pending_count] = s;
+        v.pending_done[v.pending_count] = 0;
+        ++v.pending_count;
+    }
+}
+
+std::uint32_t ProbeLighting::following_boxes(std::span<glm::vec3> mins, std::span<glm::vec3> maxs) const {
+    std::uint32_t n = 0;
+    if (!volume_ready_) return 0;
+    for (const Volume& v : volumes_) {
+        if (!v.follows || n >= mins.size() || n >= maxs.size()) continue;
+        mins[n] = v.grid.extent_min();
+        maxs[n] = v.grid.extent_max();
+        ++n;
+    }
+    return n;
 }
 
 void ProbeLighting::prepare(const FrameInputs& in) {
@@ -648,6 +727,7 @@ void ProbeLighting::prepare(const FrameInputs& in) {
     frame_index_ = in.frame_index;
     sky_cube_ = in.sky_cube;
     trace_this_frame_ = false;
+    reset_this_frame_ = false;
     capture_this_frame_ = false;
     lighting_data_ = {};
     lighting_data_.reflection.y = kReflectionMips;
@@ -656,7 +736,9 @@ void ProbeLighting::prepare(const FrameInputs& in) {
     stats_ = {};
     for (Volume& v : volumes_) {
         v.trace_this_frame = false;
-        v.lighting = v.trace = v.blend = {};
+        v.lighting = {};
+        v.update_count = 0;
+        v.reset_count = 0;
     }
 
     if (supported_ && scene_.active()) {
@@ -670,6 +752,18 @@ void ProbeLighting::prepare(const FrameInputs& in) {
 
     const std::uint32_t count = volume_ready_ ? total_probes() : 0u;
     const bool volume_on = volume_ready_ && in.settings.enabled && control.enabled;
+    // Volumes that follow the camera or an entity move first (this frame's grids; the layers that
+    // entered are reset before any probe pass reads them).
+    if (volume_ready_ && supported_ && scene_.active() && !frozen_) {
+        for (Volume& v : volumes_) {
+            if (!v.follows) continue;
+            if (probes::follows_camera(v.desc)) {
+                if (in.has_camera) follow(v, in.camera, *in.uniforms);
+            } else if (v.source < probes::kMaxProbeVolumes && control.follow_target[v.source].w > 0.0f) {
+                follow(v, glm::vec3(control.follow_target[v.source]), *in.uniforms);
+            }
+        }
+    }
     show_spheres_ = in.settings.show_probes && volume_ready_;
     sphere_mode_ = in.settings.sphere_mode;
     if (volume_ready_) {
@@ -693,7 +787,8 @@ void ProbeLighting::prepare(const FrameInputs& in) {
         const bool relight = control.relight_serial != relight_serial_;
         relight_serial_ = control.relight_serial;
         const float scale = std::clamp(control.update_rate, 0.0f, 4.0f) * std::clamp(in.settings.budget_scale, 0.0f, 4.0f);
-        // Every volume updates its own budget each frame (one trace and blend dispatch each).
+        // Every volume updates its own budget each frame: one trace and blend dispatch each, two for a
+        // volume that follows while layers that entered wait (those first, then the round robin).
         for (Volume& vol : volumes_) {
             const std::uint32_t vcount = vol.grid.count();
             if (relight || (region_changed && overlaps(vol.grid.origin, vol.grid.extent_max()))) {
@@ -703,28 +798,62 @@ void ProbeLighting::prepare(const FrameInputs& in) {
             const auto budget = std::min({ray_capacity_probes_, vcount,
                                           static_cast<std::uint32_t>(std::lround(static_cast<double>(vol.budget) * scale))});
             if (budget == 0) continue;
-            vol.range = vol.schedule.next(budget);
-            const glm::mat3 rot = probes::random_rotation(next_random(rng_), next_random(rng_), next_random(rng_));
             gpu::ProbeTraceParams p{};
-            // Rows of the rotation (glm is column-major).
-            p.rotation0 = glm::vec4(rot[0][0], rot[1][0], rot[2][0], 0.0f);
-            p.rotation1 = glm::vec4(rot[0][1], rot[1][1], rot[2][1], 0.0f);
-            p.rotation2 = glm::vec4(rot[0][2], rot[1][2], rot[2][2], 0.0f);
-            p.range = glm::uvec4(vol.range.first, vol.range.count, rays, vcount);
             p.params = glm::vec4(1.0e4f, in.sky_scale, std::min(3.0f, static_cast<float>(in.sky_mips) - 1.0f),
                                  std::clamp(vol.desc.bounce, 0.0f, 1.0f));
             p.flags = glm::uvec4(in.light_count, static_cast<std::uint32_t>(in.frame_number), 3u, 0u);
-            trace_params_ = p;  // the reflection captures start from it
-            vol.trace = in.uniforms->push(p);
-            gpu::ProbeTraceParams b = p;
-            b.flags.w = (vol.desc.relocate ? kProbeRelocate : 0u) | (vol.desc.classify ? kProbeClassify : 0u) |
-                        (vol.updates_done < vol.relearn_until ? kProbeRelearn : 0u);
-            vol.blend = in.uniforms->push(b);
-            vol.trace_this_frame = vol.trace && vol.blend;
-            if (vol.trace_this_frame) vol.updates_done += vol.range.count;
+            const std::uint32_t blend_flags = (vol.desc.relocate ? kProbeRelocate : 0u) |
+                                              (vol.desc.classify ? kProbeClassify : 0u) |
+                                              (vol.updates_done < vol.relearn_until ? kProbeRelearn : 0u);
+            const auto add_update = [&](const probes::UpdateRange& range, std::uint32_t total, const glm::uvec4& slab) {
+                const glm::mat3 rot = probes::random_rotation(next_random(rng_), next_random(rng_), next_random(rng_));
+                // Rows of the rotation (glm is column-major).
+                p.rotation0 = glm::vec4(rot[0][0], rot[1][0], rot[2][0], 0.0f);
+                p.rotation1 = glm::vec4(rot[0][1], rot[1][1], rot[2][1], 0.0f);
+                p.rotation2 = glm::vec4(rot[0][2], rot[1][2], rot[2][2], 0.0f);
+                p.range = glm::uvec4(range.first, range.count, rays, total);
+                p.slab = slab;
+                trace_params_ = p;  // the reflection captures start from it
+                Volume::Update& u = vol.updates[vol.update_count];
+                u.range = range;
+                u.trace = in.uniforms->push(p);
+                gpu::ProbeTraceParams b = p;
+                b.flags.w = blend_flags;
+                u.blend = in.uniforms->push(b);
+                if (!u.trace || !u.blend) return false;
+                ++vol.update_count;
+                vol.updates_done += range.count;
+                stats_.updated += range.count;
+                stats_.rays += range.count * rays;
+                return true;
+            };
+            std::uint32_t left = budget;
+            // Layers that entered a following volume, oldest first: up to 3/4 of the budget (the round
+            // robin keeps refreshing the probes that stayed).
+            while (vol.follows && vol.pending_count > 0) {
+                const probes::Slab& s = vol.pending[0];
+                const std::uint32_t n = probes::slab_probes(s, vol.anchor, vol.grid.counts);
+                const std::uint32_t done = vol.pending_done[0];
+                if (done >= n) {
+                    std::copy(vol.pending.begin() + 1, vol.pending.begin() + vol.pending_count, vol.pending.begin());
+                    std::copy(vol.pending_done.begin() + 1, vol.pending_done.begin() + vol.pending_count,
+                              vol.pending_done.begin());
+                    --vol.pending_count;
+                    continue;
+                }
+                const std::uint32_t take = std::min(n - done, std::max(1u, budget - budget / 4));
+                const auto first_layer =
+                    static_cast<std::uint32_t>(std::max<std::int64_t>(s.first, vol.anchor[s.axis]) - vol.anchor[s.axis]);
+                if (add_update({done, take}, n, glm::uvec4(s.axis + 1u, first_layer, 0u, 0u))) {
+                    vol.pending_done[0] = done + take;
+                    left -= std::min(left, take);
+                    stats_.entering += take;
+                }
+                break;
+            }
+            if (left > 0) add_update(vol.schedule.next(left), vcount, glm::uvec4(0u));
+            vol.trace_this_frame = vol.update_count > 0;
             trace_this_frame_ = trace_this_frame_ || vol.trace_this_frame;
-            stats_.updated += vol.range.count;
-            stats_.rays += vol.range.count * rays;
             stats_.frames_per_sweep = std::max(stats_.frames_per_sweep, vol.schedule.frames_per_sweep(budget));
         }
     }
@@ -797,11 +926,15 @@ void ProbeLighting::prepare(const FrameInputs& in) {
     lighting_alloc_ = in.uniforms->push(lighting_data_);
     // The probe passes of each volume see it as `volume` (and every volume for multi-bounce).
     for (Volume& vol : volumes_) {
-        if (!vol.trace_this_frame && !show_spheres_) continue;
+        if (!vol.trace_this_frame && vol.reset_count == 0 && !show_spheres_) continue;
         gpu::ProbeLightingData d = lighting_data_;
         d.volume = gpu_volume(vol, volume_on, control.intensity);
         vol.lighting = in.uniforms->push(d);
-        if (!vol.lighting) vol.trace_this_frame = false;
+        if (!vol.lighting) {
+            vol.trace_this_frame = false;
+            vol.reset_count = 0;
+        }
+        reset_this_frame_ = reset_this_frame_ || vol.reset_count > 0;
     }
 }
 
@@ -841,7 +974,7 @@ void ProbeLighting::record(rhi::CommandList& cmd, std::uint32_t trace_timing_slo
         device_->destroy(reflection_upload_);  // deferred by the RHI until this frame has finished
         reflection_upload_ = {};
     }
-    if (!trace_this_frame_ && !capture_this_frame_) return;
+    if (!trace_this_frame_ && !capture_this_frame_ && !reset_this_frame_) return;
     if (!lighting_alloc_ || !frame_alloc_) return;
     ENGINE_PROFILE_SCOPE("Record light probes");
     cmd.push_debug_group("Light probes");
@@ -849,7 +982,7 @@ void ProbeLighting::record(rhi::CommandList& cmd, std::uint32_t trace_timing_slo
         cmd.pop_debug_group();
         return;
     }
-    if (trace_this_frame_ && volume_ready_) {
+    if ((trace_this_frame_ || reset_this_frame_) && volume_ready_) {
         if (!atlas_cleared_) {
             // A new atlas: every probe starts "fresh" (state 0, no light).
             cmd.barrier(atlas_, S::Undefined, S::ShaderWrite);
@@ -864,34 +997,51 @@ void ProbeLighting::record(rhi::CommandList& cmd, std::uint32_t trace_timing_slo
         // One trace and blend per volume (the ray buffer is reused: each blend reads it before the
         // next trace writes it).
         for (const Volume& vol : volumes_) {
+            if (!vol.lighting) continue;
+            // Layers that entered a following volume: their slots start over (README "Light probes",
+            // "Volumes that follow").
+            for (std::uint32_t r = 0; r < vol.reset_count; ++r) {
+                cmd.barrier(atlas_, S::ShaderRead, S::ShaderWrite);
+                cmd.begin_compute_pass("Light probes (reset)");
+                cmd.set_compute_pipeline(reset_pipeline_);
+                cmd.set_uniform_buffer(1, vol.resets[r].buffer, vol.resets[r].offset);
+                cmd.set_uniform_buffer(2, vol.lighting.buffer, vol.lighting.offset);
+                cmd.set_storage_texture(0, atlas_);
+                cmd.dispatch(vol.reset_probes[r], 1, 1);
+                cmd.end_compute_pass();
+                cmd.barrier(atlas_, S::ShaderWrite, S::ShaderRead);
+            }
             if (!vol.trace_this_frame) continue;
             const std::uint32_t rays = vol.desc.rays_per_probe;
-            cmd.buffer_barrier(rays_, S::ShaderRead, S::ShaderWrite);
-            cmd.begin_compute_pass("Light probes (trace)", trace_timing_slot);
-            cmd.set_compute_pipeline(trace_pipeline_);
-            cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
-            cmd.set_uniform_buffer(1, vol.trace.buffer, vol.trace.offset);
-            cmd.set_uniform_buffer(2, vol.lighting.buffer, vol.lighting.offset);
-            scene_.bind(cmd);
-            cmd.set_texture(1, atlas_);
-            cmd.set_texture(2, sky_cube_);
-            cmd.set_sampler(0, linear_clamp_);
-            cmd.set_storage_buffer(13, rays_, 0);
-            cmd.dispatch(groups(vol.range.count * rays, 64), 1, 1);
-            cmd.end_compute_pass();
-            cmd.buffer_barrier(rays_, S::ShaderWrite, S::ShaderRead);
-            cmd.barrier(atlas_, S::ShaderRead, S::ShaderWrite);
-            cmd.begin_compute_pass("Light probes (blend)", timing_slot);
-            cmd.set_compute_pipeline(blend_pipeline_);
-            cmd.set_uniform_buffer(1, vol.blend.buffer, vol.blend.offset);
-            cmd.set_uniform_buffer(2, vol.lighting.buffer, vol.lighting.offset);
-            cmd.set_storage_buffer(13, rays_, 0);
-            cmd.set_storage_texture(0, atlas_);
-            cmd.dispatch(vol.range.count, 1, 1);
-            cmd.end_compute_pass();
-            cmd.barrier(atlas_, S::ShaderWrite, S::ShaderRead);
-            // Only the first pair carries the timing slots (a timing slot is written once per frame).
-            trace_timing_slot = timing_slot = rhi::kNoTiming;
+            for (std::uint32_t k = 0; k < vol.update_count; ++k) {
+                const Volume::Update& u = vol.updates[k];
+                cmd.buffer_barrier(rays_, S::ShaderRead, S::ShaderWrite);
+                cmd.begin_compute_pass("Light probes (trace)", trace_timing_slot);
+                cmd.set_compute_pipeline(trace_pipeline_);
+                cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
+                cmd.set_uniform_buffer(1, u.trace.buffer, u.trace.offset);
+                cmd.set_uniform_buffer(2, vol.lighting.buffer, vol.lighting.offset);
+                scene_.bind(cmd);
+                cmd.set_texture(1, atlas_);
+                cmd.set_texture(2, sky_cube_);
+                cmd.set_sampler(0, linear_clamp_);
+                cmd.set_storage_buffer(13, rays_, 0);
+                cmd.dispatch(groups(u.range.count * rays, 64), 1, 1);
+                cmd.end_compute_pass();
+                cmd.buffer_barrier(rays_, S::ShaderWrite, S::ShaderRead);
+                cmd.barrier(atlas_, S::ShaderRead, S::ShaderWrite);
+                cmd.begin_compute_pass("Light probes (blend)", timing_slot);
+                cmd.set_compute_pipeline(blend_pipeline_);
+                cmd.set_uniform_buffer(1, u.blend.buffer, u.blend.offset);
+                cmd.set_uniform_buffer(2, vol.lighting.buffer, vol.lighting.offset);
+                cmd.set_storage_buffer(13, rays_, 0);
+                cmd.set_storage_texture(0, atlas_);
+                cmd.dispatch(u.range.count, 1, 1);
+                cmd.end_compute_pass();
+                cmd.barrier(atlas_, S::ShaderWrite, S::ShaderRead);
+                // Only the first pair carries the timing slots (a timing slot is written once per frame).
+                trace_timing_slot = timing_slot = rhi::kNoTiming;
+            }
         }
     }
     if (capture_this_frame_) record_capture_step(cmd, capture_timing_slot);
