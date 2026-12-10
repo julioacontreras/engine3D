@@ -166,7 +166,8 @@ public:
 
     void record_simulate(rhi::CommandList& cmd, const UniformRing::Allocation& frame, rhi::TextureHandle depth,
                          rhi::TextureHandle shadow_map, rhi::TextureHandle irradiance, rhi::TextureHandle cloud_shadow,
-                         rhi::SamplerHandle linear_clamp, rhi::SamplerHandle shadow_sampler, std::uint32_t timing_slot);
+                         rhi::SamplerHandle linear_clamp, rhi::SamplerHandle shadow_sampler, std::uint32_t timing_slot,
+                         const UniformRing::Allocation& probes = {}, rhi::TextureHandle probe_atlas = {});
     // Copies the HDR scene color for the distortion pass (fullscreen pass into `copy`).
     void record_copy(rhi::CommandList& cmd, rhi::TextureHandle hdr, rhi::TextureHandle copy);
     // Draws every emitter instance into `hdr` (its own render pass, loads the target) and

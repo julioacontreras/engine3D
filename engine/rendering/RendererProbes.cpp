@@ -9,11 +9,13 @@
 #include "core/Log.h"
 #include "core/Profiler.h"
 #include "core/Time.h"
+#include "rendering/LightmapDenoiser.h"
 #include "rendering/Renderer.h"
 
 namespace engine {
 
-void Renderer::commit_probes(const RenderLightProbes& probes, const lightmap::BakedProbes* baked) {
+void Renderer::commit_probes(const RenderLightProbes& probes, const lightmap::BakedProbes* baked,
+                             const RenderVegetation* vegetation) {
     ENGINE_PROFILE_FUNCTION();
     std::vector<RayTracedScene::ModelView> views;
     // Every model held now is part of this commit (by index); bottom levels a models-only
@@ -47,8 +49,43 @@ void Renderer::commit_probes(const RenderLightProbes& probes, const lightmap::Ba
             v.geometries = m.rt_geometries;
             v.materials = m.rt_materials;
         }
+        // Terrain and vegetation (RayTracedOutdoor.h): the terrain as one more model, the trees as
+        // instances of their own models nearest the probes.
+        const RayTracedOutdoor::Budget budget = RayTracedOutdoor::budget_from_environment();
+        rt_terrain_model_ = ~0u;
+        if (terrain_.active() && terrain_.heights() != nullptr && budget.terrain_cells > 0 &&
+            rt_outdoor_.build_terrain(*device_, *terrain_.heights(), terrain_.origin(), terrain_.desc().material,
+                                      budget.terrain_cells, white_srgb_, white_linear_)) {
+            rt_terrain_model_ = static_cast<std::uint32_t>(views.size());
+            views.push_back(rt_outdoor_.terrain_view());
+        } else {
+            rt_outdoor_.clear(*device_);
+        }
+        if (vegetation != nullptr) {
+            std::vector<RayTracedOutdoor::Box> focus;
+            const auto box = [&](const glm::vec3& c, const glm::vec3& size) {
+                if (size.x > 0.0f && size.y > 0.0f && size.z > 0.0f) focus.push_back({c - 0.5f * size, c + 0.5f * size});
+            };
+            if (probes.volume) box(probes.center, probes.desc.size);
+            for (const RenderProbeVolume& v : probes.more_volumes) box(v.center, v.desc.size);
+            for (const RenderReflectionProbe& r : probes.reflection_probes) box(r.position, r.desc.size);
+            const auto model_index = [&](RenderModelId id) {
+                if (id >= model_slot_.size() || model_slot_[id] == ~0u) return ~0u;
+                const std::uint32_t slot = model_slot_[id];
+                return slot < models_.size() && views[slot].blas.valid() ? slot : ~0u;
+            };
+            rt_outdoor_.select_vegetation(*vegetation, model_index, focus, budget.vegetation_instances);
+        }
+    } else {
+        rt_outdoor_.clear(*device_);
+        rt_terrain_model_ = ~0u;
     }
-    probes_.commit(probes, views, baked, bake_mode_);
+    // Baked reflection cubes: used on GPUs without ray tracing (README "Light probes").
+    const lightmap::BakedReflections* reflections =
+        lightmap_pages_.bundle && lightmap_settings_.bake_probes && lightmap_pages_.bundle->reflections.valid
+            ? &lightmap_pages_.bundle->reflections
+            : nullptr;
+    probes_.commit(probes, views, baked, bake_mode_, reflections);
     for (rhi::AccelerationStructureHandle& b : rt_retired_blas_) device_->destroy(b);
     rt_retired_blas_.clear();
 }
@@ -71,6 +108,18 @@ void Renderer::prepare_probes(const glm::vec3& sun_direction) {
             bmin = have_bounds ? glm::min(bmin, fi.bounds_min) : fi.bounds_min;
             bmax = have_bounds ? glm::max(bmax, fi.bounds_max) : fi.bounds_max;
             have_bounds = true;
+        }
+    }
+    // Terrain and vegetation (not part of the automatic volume's bounds: the probes stay where
+    // the scene's own geometry is).
+    if (probes_.supported() && !warming_up_) {
+        if (rt_terrain_model_ != ~0u && probe_instances_.size() < RayTracedScene::kMaxInstances) {
+            probe_instances_.push_back({rt_terrain_model_, rt_outdoor_.terrain_world()});
+        }
+        for (const RayTracedScene::Instance& v : rt_outdoor_.vegetation()) {
+            if (probe_instances_.size() >= RayTracedScene::kMaxInstances) break;
+            if (v.model >= models_.size() || !models_[v.model].rt_committed) continue;
+            probe_instances_.push_back(v);
         }
     }
     const Environment& env = lighting_environment();
@@ -186,5 +235,17 @@ bool Renderer::bake_lightmap_texels(std::span<const lightmap::Texel> texels, con
     return ok;
 }
 
-}  // namespace engine
+bool Renderer::read_reflection_probes(lightmap::BakedReflections& out) {
+    if (!lightmap_denoiser_) {
+        lightmap_denoiser_ = std::make_shared<LightmapDenoiser>();
+        if (!lightmap_denoiser_->init(*device_, pipelines_)) return false;
+    }
+    if (!lightmap_denoiser_->ready()) return false;
+    LightmapDenoiser& reader = *lightmap_denoiser_;
+    return probes_.read_reflections(out, [&reader](rhi::TextureHandle view, std::uint32_t size, std::uint32_t layer,
+                                                   std::vector<glm::vec4>& texels) {
+        return reader.read_page(view, size, layer, texels);
+    });
+}
 
+}  // namespace engine

@@ -32,6 +32,20 @@
 #define NO_PROBE_LIGHTING  // t13 is the previous displacement here; the open sea keeps the sky's light
 #include "include/pbr_lighting.slang"
 #include "include/ocean_common.slang"
+#include "include/probe_common.slang"
+
+// Light probes (README "Light probes"): water inside a probe volume (a pool, a flooded hall) takes
+// the volume's irradiance instead of the open sky's; t13 and t15 are the ocean's own here, so the
+// volume binds at b5 and t19 and is sampled directly (8 probes, only where the volume covers).
+[[vk::binding(5)]] ConstantBuffer<ProbeLightingData> oceanProbes : register(b5);
+[[vk::binding(83)]] Texture2D<float4> oceanProbeAtlas : register(t19);
+
+float3 waterSkyIrradiance(float3 world, float3 V, float3 sky)
+{
+    float covered;
+    float4 e = sampleProbeVolumes(oceanProbes, oceanProbeAtlas, linearClamp, world, float3(0.0, 1.0, 0.0), V, covered);
+    return sky * (1.0 - e.a) + e.rgb * frame.iblParams.x;
+}
 
 [[vk::binding(17)]] Texture2DArray<float4> oceanDerivatives : register(t1);
 [[vk::binding(18)]] Texture2D<float4> foamTexture : register(t2);
@@ -246,6 +260,7 @@ WaterShading shadeWater(OceanVSOutput input)
     if (L.y > 0.0) shadow = waterShadow(world, input.viewDepth, cascade) * sunCloudShadow(world);
     float3 sun = frame.sunColor.rgb * shadow;
     float3 skyIrradiance = irradianceMap.SampleLevel(linearClamp, float3(0.0, 1.0, 0.0), 0).rgb * frame.iblParams.x;
+    skyIrradiance = waterSkyIrradiance(world, V, skyIrradiance);
 
     // Fresnel of water (F0 = 0.02), Schlick.
     float fresnel = 0.02 + 0.98 * pow(1.0 - NoV, 5.0);

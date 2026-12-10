@@ -83,6 +83,7 @@ MTLPixelFormat to_mtl_pixel(Format f) {
         case Format::RG11B10Float: return MTLPixelFormatRG11B10Float;
         case Format::RGB9E5Float: return MTLPixelFormatRGB9E5Float;
         case Format::BC7Unorm: return MTLPixelFormatBC7_RGBAUnorm;
+        case Format::BC6HUfloat: return MTLPixelFormatBC6H_RGBUfloat;
         case Format::BC7Srgb: return MTLPixelFormatBC7_RGBAUnorm_sRGB;
         case Format::ASTC4x4Unorm: return MTLPixelFormatASTC_4x4_LDR;
         case Format::ASTC4x4Srgb: return MTLPixelFormatASTC_4x4_sRGB;
@@ -1585,7 +1586,8 @@ bool MetalDevice::supports_format(Format format) const {
         case Format::ASTC4x4Unorm:
         case Format::ASTC4x4Srgb: return [device_ supportsFamily:MTLGPUFamilyApple2];
         case Format::BC7Unorm:
-        case Format::BC7Srgb: return device_.supportsBCTextureCompression;
+        case Format::BC7Srgb:
+        case Format::BC6HUfloat: return device_.supportsBCTextureCompression;
         case Format::RGB32Float:
         case Format::Undefined: return false;
         default: return true;

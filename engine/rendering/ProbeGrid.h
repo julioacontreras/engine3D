@@ -138,4 +138,20 @@ void blend_order(std::span<const BlendProbe> probes, std::span<std::uint32_t> or
 float blend_weights(std::span<const BlendProbe> probes, std::span<const std::uint32_t> order, const glm::vec3& p,
                     std::span<float> weights);
 
+// ---- Several irradiance volumes ------------------------------------------------------------------
+// Volumes share one atlas (each from its first probe, `base`) and blend like the reflection probes:
+// higher priority first, then the smaller grid (the denser, more local volume). Each takes its
+// volume_weight of what the volumes before it left; a volume without a usable probe at the point
+// (`usable` false) takes nothing and leaves it to the next. The sky gets the rest (returned).
+// Mirrors sampleProbeVolumes in probe_common.slang.
+struct BlendVolume {
+    GridLayout grid;
+    float fade = 1.0f;
+    std::int32_t priority = 0;
+    bool usable = true;
+};
+void volume_blend_order(std::span<const BlendVolume> volumes, std::span<std::uint32_t> order);
+float volume_blend_weights(std::span<const BlendVolume> volumes, std::span<const std::uint32_t> order,
+                           const glm::vec3& p, std::span<float> weights);
+
 }  // namespace engine::probes

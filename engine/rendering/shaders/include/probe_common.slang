@@ -10,6 +10,7 @@ static const uint kDepthTexels = 14;
 static const uint kIrradianceTile = 8;
 static const uint kDepthTile = 16;
 static const uint kMaxReflectionProbes = 8;
+static const uint kMaxProbeVolumes = 4;
 
 // Probe states (data texel w).
 static const float kProbeFresh = 0.0;     // never updated: not sampled, its first update is not blended
@@ -24,6 +25,7 @@ struct ProbeVolume
     uint4 atlas;        // x tile columns, y first distance-tile row (texels), z first data row, w atlas width
     float4 atlasSize;   // xy 1 / atlas size, z intensity, w volume edge fade (m)
     float4 params;      // x self-shadow bias (fraction of spacing), y max ray distance (m), z hysteresis, w sky specular occlusion (0/1)
+    uint4 base;         // x first probe of this volume in the shared atlas (probe indices below are the volume's own)
 };
 
 struct ReflectionProbe
@@ -39,6 +41,8 @@ struct ProbeLightingData
     ProbeVolume volume;
     uint4 reflection;   // x probe count (blend order), y prefiltered mip count, z 1 = t15 holds the half-resolution gather, w unused
     ReflectionProbe probes[kMaxReflectionProbes];
+    ProbeVolume volumes[kMaxProbeVolumes];  // every volume in blend order; `volume` is the one a probe pass works on
+    uint4 volumeInfo;   // x volumes
 };
 
 float sqr(float x) { return x * x; }
@@ -71,16 +75,19 @@ uint3 probeCoord(ProbeVolume v, uint index)
 
 uint2 irradianceTile(ProbeVolume v, uint probe)
 {
+    probe += v.base.x;
     return uint2(probe % v.atlas.x, probe / v.atlas.x) * kIrradianceTile;
 }
 
 uint2 depthTile(ProbeVolume v, uint probe)
 {
+    probe += v.base.x;
     return uint2((probe % v.atlas.x) * kDepthTile, v.atlas.y + (probe / v.atlas.x) * kDepthTile);
 }
 
 uint2 dataTexel(ProbeVolume v, uint probe)
 {
+    probe += v.base.x;
     return uint2(probe % v.atlas.w, v.atlas.z + probe / v.atlas.w);
 }
 
@@ -176,6 +183,37 @@ float3 sampleProbeIrradiance(ProbeVolume v, Texture2D<float4> atlas, SamplerStat
     }
     visibility = count > 0.0 ? visSum / count : 0.0;
     return weightSum > 0.0 ? sum / weightSum : 0.0;
+}
+
+// Every volume's irradiance at a surface, blended in order (ProbeGrid.cpp volume_blend_weights):
+// each volume takes its weight of what the volumes before it left (a volume without a usable
+// probe at the point leaves it to the next). Returns the irradiance times
+// each volume's intensity, premultiplied by the weight of the volumes whose probes were usable
+// (rgb), and that weight (a). `covered`: the weight of every volume around the point, usable
+// probes or not (inside a volume whose probes are all fresh the sky is not used either).
+float4 sampleProbeVolumes(ProbeLightingData L, Texture2D<float4> atlas, SamplerState linearClamp, float3 position,
+                          float3 normal, float3 toCamera, out float covered)
+{
+    covered = 0.0;
+    float remaining = 1.0;
+    float4 sum = 0.0;
+    uint n = min(L.volumeInfo.x, kMaxProbeVolumes);
+    for (uint i = 0; i < n; ++i)
+    {
+        ProbeVolume v = L.volumes[i];
+        float w = probeVolumeWeight(v, position) * remaining;
+        if (w <= 0.0) continue;
+        covered += w;
+        float weightSum;
+        float visibility;
+        float3 e = sampleProbeIrradiance(v, atlas, linearClamp, position, normal, toCamera, weightSum, visibility);
+        if (weightSum <= 0.0) continue;  // no usable probe here: the volumes after it fill in
+        sum += float4(e * v.atlasSize.z * w, w);
+        remaining -= w;
+        if (remaining <= 1e-3) break;
+    }
+    covered = saturate(covered);
+    return sum;
 }
 
 // ---- Reflection probes (ProbeGrid.cpp box_influence / box_project) ----------------------------------

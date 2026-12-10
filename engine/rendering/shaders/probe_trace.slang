@@ -231,13 +231,12 @@ float3 shadeHitBounce(Hit h, float3 rayDirection, float albedoMip, float bounceW
     // More bounces: the probes' irradiance at the hit (last update's), else the sky's.
     if (bounceWeight > 0.0)
     {
-        float weight;
-        float visibility;
-        float3 probes = sampleProbeIrradiance(lighting.volume, probeAtlas, linearClamp, h.position, h.normal,
-                                              -rayDirection, weight, visibility);
-        float volume = probeVolumeWeight(lighting.volume, h.position);
+        // Every volume's (a smaller volume inside this one lights its own surfaces), the sky
+        // outside them.
+        float covered;
+        float4 probes = sampleProbeVolumes(lighting, probeAtlas, linearClamp, h.position, h.normal, -rayDirection, covered);
         float3 sky = skyRadiance(h.normal, 6.0);
-        float3 indirect = weight > 0.0 ? lerp(sky, probes * lighting.volume.atlasSize.z, volume) : sky * (1.0 - volume);
+        float3 indirect = probes.rgb + sky * (1.0 - covered);
         irradiance += indirect * bounceWeight;
     }
     return diffuse * irradiance + m0.rgb;

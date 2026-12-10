@@ -5,7 +5,9 @@
 // lightmap can store light per surface point.
 //
 // - generate_uv2(): charts and packing by xatlas (MIT, third_party/xatlas) over the model's
-//   unskinned full-detail primitives, single-threaded (the same result on every run). Charts
+//   unskinned full-detail primitives: each primitive charted in its own atlas on a thread of its
+//   own (xatlas itself is built single-threaded), then the charts of all of them packed into one
+//   atlas in primitive order, so the result is the same on every run and any thread count. Charts
 //   split vertices along their seams, so the result is a remap: per primitive the original vertex
 //   each new vertex copies (`xref`), its UV, and the primitive's triangles over the new vertices.
 // - uv2_from_model(): the same remap for a model whose file has its own lightmap UVs (TEXCOORD_1,
@@ -51,6 +53,7 @@ struct Uv2Options {
     std::uint32_t max_resolution = 2048;  // the atlas is scaled down to fit this
     std::uint32_t min_resolution = 32;
     std::uint32_t padding = 2;          // texels between charts (bilinear filtering and dilation)
+    std::uint32_t threads = 0;          // primitives charted in parallel; 0 = the hardware's (same result)
 };
 
 // FNV-1a over the full-detail geometry: vertex positions, indices, primitive ranges.

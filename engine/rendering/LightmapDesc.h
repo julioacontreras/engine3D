@@ -84,18 +84,47 @@ struct BakedProbes {
     glm::vec3 spacing{0.0f};
     std::uint32_t width = 0, height = 0;
     std::vector<std::uint16_t> texels;  // RGBA16F, width x height
+    // The scene's further volumes, in commit order (their probes follow the first volume's in the
+    // atlas): a bake is used only when every grid matches.
+    struct Grid {
+        glm::uvec3 counts{0u};
+        glm::vec3 origin{0.0f};
+        glm::vec3 spacing{0.0f};
+    };
+    std::vector<Grid> more;
 };
 
-// A loaded bake: pages of irradiance (RGB9E5, E / pi) and dominant direction (RGBA8: direction x
-// directionality, * 0.5 + 0.5), the instances and the probes.
+// The reflection probes' prefiltered cubes after a bake (RGBA16F, `mips` levels from `size`), in the
+// renderer's blend order, with each probe's box: GPUs without ray tracing load them instead of
+// capturing (README "Light probes", "Without ray tracing"). Texels: for each mip, for each probe,
+// for each face (+X, -X, +Y, -Y, +Z, -Z), (size >> mip)^2 RGBA16F texels.
+struct BakedReflections {
+    struct Probe {
+        glm::vec3 position{0.0f};
+        glm::vec3 size{0.0f};
+    };
+    bool valid = false;
+    std::uint32_t size = 0, mips = 0;
+    std::vector<Probe> probes;
+    std::vector<std::uint16_t> texels;
+};
+
+// A loaded bake: pages of irradiance (BC6H or RGB9E5, E / pi) and dominant direction (RGBA8:
+// direction x directionality, * 0.5 + 0.5), the instances and the probes.
 struct LightmapBundle {
     Mode mode = Mode::Indirect;
-    std::uint32_t size = 0;    // page width and height (texels)
+    std::uint32_t size = 0;    // page width and height (texels, a multiple of 4)
     std::uint32_t layers = 0;  // pages
-    std::vector<std::uint32_t> irradiance;  // size * size * layers RGB9E5 texels
+    // Irradiance: BC6H blocks (`irradiance_bc6h`, bc6h::encoded_size(size, size) bytes per page) when
+    // `bc6h`, else RGB9E5 texels (`irradiance`, size * size * layers). The loader decodes BC6H into
+    // RGB9E5 on GPUs without BC texture compression (assets/LightmapFile.h).
+    bool bc6h = false;
+    std::vector<std::uint8_t> irradiance_bc6h;
+    std::vector<std::uint32_t> irradiance;
     std::vector<std::uint32_t> direction;   // size * size * layers RGBA8 texels
     std::vector<InstanceRecord> instances;
     BakedProbes probes;
+    BakedReflections reflections;
     std::string folder;        // game-relative, for messages
 };
 

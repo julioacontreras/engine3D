@@ -31,6 +31,7 @@
 #include "include/common.slang"
 #include "include/particle_common.slang"
 #include "include/cloud_shadow.slang"
+#include "include/probe_common.slang"
 
 struct SimParams
 {
@@ -61,6 +62,11 @@ struct MeshEmitParams
 [[vk::binding(18)]] TextureCube irradianceMap : register(t2);
 [[vk::binding(19)]] Texture2D<float> occlusionMap : register(t3);
 [[vk::binding(20)]] Texture2D<float> cloudShadowMap : register(t4);
+// Light probes (README "Light probes", "Probe-lit grass, impostors, particles and water"): b5 the
+// probe lighting data, t5 the volume's atlas (sampled directly: particles are not in the depth
+// buffer the gather reads).
+[[vk::binding(5)]] ConstantBuffer<ProbeLightingData> particleProbes : register(b5);
+[[vk::binding(21)]] Texture2D<float4> particleProbeAtlas : register(t5);
 [[vk::binding(32)]] SamplerState linearClamp : register(s0);
 [[vk::binding(33)]] SamplerComparisonState shadowSampler : register(s1);
 [[vk::binding(72)]] StructuredBuffer<float4> table : register(t8, space1);
@@ -118,6 +124,20 @@ float4 particleLight(float3 p)
     float3 down = irradianceMap.SampleLevel(linearClamp, float3(0.0, -1.0, 0.0), 0).rgb;
     float3 side = irradianceMap.SampleLevel(linearClamp, normalize(p - frame.cameraPosition.xyz + 1e-4), 0).rgb;
     float3 ambient = (0.35 * up + 0.25 * down + 0.4 * side) * frame.iblParams.x;
+    // Inside a probe volume: its irradiance from above and below instead of the open sky's.
+    if (particleProbes.volumeInfo.x > 0u)
+    {
+        float3 V = normalize(frame.cameraPosition.xyz - p + 1e-4);
+        float covered;
+        float4 eu = sampleProbeVolumes(particleProbes, particleProbeAtlas, linearClamp, p, float3(0.0, 1.0, 0.0), V, covered);
+        float4 ed = sampleProbeVolumes(particleProbes, particleProbeAtlas, linearClamp, p, float3(0.0, -1.0, 0.0), V, covered);
+        float w = min(eu.a, ed.a);
+        if (w > 0.0)
+        {
+            float3 probes = (0.6 * eu.rgb / eu.a + 0.4 * ed.rgb / ed.a) * frame.iblParams.x;
+            ambient = lerp(ambient, probes, w);
+        }
+    }
     float3 punctual = 0.0;
     uint count = min(frame.debug.z, kMaxLights);
     for (uint i = 0; i < count; ++i)

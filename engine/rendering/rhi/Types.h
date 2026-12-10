@@ -110,6 +110,11 @@ enum class Format : std::uint8_t {
     // Shared-exponent HDR color (sampled only; baked lightmaps). Metal: RGB9E5Float. Vulkan:
     // E5B9G9R9_UFLOAT_PACK32.
     RGB9E5Float,
+    // BC6H unsigned half-float RGB, 4x4 blocks of 16 bytes (sampled only; compressed baked
+    // lightmaps, assets/Bc6h.h). Metal: BC6H_RGBUfloat (supportsBCTextureCompression). Vulkan:
+    // BC6H_UFLOAT_BLOCK (textureCompressionBC). Check supports_format(); the lightmap loader falls
+    // back to RGB9E5 where it is missing.
+    BC6HUfloat,
 };
 
 // Size of one texel block: 1x1 for uncompressed formats, 4x4 for BC7 and ASTC 4x4.

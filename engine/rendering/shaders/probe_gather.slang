@@ -66,15 +66,6 @@ void gatherProbes(uint3 id : SV_DispatchThreadID)
     if (any(isnan(N))) N = V;
     if (dot(N, V) < 0.0) N = -N;
 
-    ProbeVolume v = lighting.volume;
-    float volume = probeVolumeWeight(v, c);
-    float4 result = 0.0;
-    if (volume > 0.0)
-    {
-        float weightSum;
-        float visibility;
-        float3 e = sampleProbeIrradiance(v, probeAtlas, linearClamp, c, N, V, weightSum, visibility);
-        if (weightSum > 0.0) result = float4(e * v.atlasSize.z * volume, volume);
-    }
-    gather[id.xy] = result;
+    float covered;
+    gather[id.xy] = sampleProbeVolumes(lighting, probeAtlas, linearClamp, c, N, V, covered);
 }

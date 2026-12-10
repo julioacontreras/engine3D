@@ -223,4 +223,29 @@ float blend_weights(std::span<const BlendProbe> probes, std::span<const std::uin
     return remaining;
 }
 
+void volume_blend_order(std::span<const BlendVolume> volumes, std::span<std::uint32_t> order) {
+    const std::size_t n = std::min(volumes.size(), order.size());
+    for (std::size_t i = 0; i < n; ++i) order[i] = static_cast<std::uint32_t>(i);
+    auto size = [&](std::uint32_t i) {
+        const glm::vec3 e = volumes[i].grid.extent_max() - volumes[i].grid.extent_min();
+        return e.x * e.y * e.z;
+    };
+    std::stable_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(n), [&](std::uint32_t a, std::uint32_t b) {
+        if (volumes[a].priority != volumes[b].priority) return volumes[a].priority > volumes[b].priority;
+        return size(a) < size(b);
+    });
+}
+
+float volume_blend_weights(std::span<const BlendVolume> volumes, std::span<const std::uint32_t> order,
+                           const glm::vec3& p, std::span<float> weights) {
+    float remaining = 1.0f;
+    for (std::size_t k = 0; k < order.size() && k < weights.size(); ++k) {
+        const BlendVolume& v = volumes[order[k]];
+        const float w = v.usable ? volume_weight(v.grid, p, v.fade) * remaining : 0.0f;
+        weights[k] = w;
+        remaining -= w;
+    }
+    return remaining;
+}
+
 }  // namespace engine::probes

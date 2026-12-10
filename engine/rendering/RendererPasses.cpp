@@ -52,7 +52,7 @@ Renderer::GraphKey Renderer::graph_key() const {
     k.gpu_cull = settings_.gpu_culling && !models_.empty();
     k.occlusion = k.gpu_cull && settings_.occlusion_culling;
     k.contact = settings_.contact_shadows && settings_.shadows && (!models_.empty() || k.terrain || k.vegetation);
-    k.probes = probes_.supported() && probes_.scene_has_probes();
+    k.probes = probes_.usable() && probes_.scene_has_probes();
     k.probe_spheres = k.probes && settings_.show_probes;
     k.probe_gather = k.probes && probes_.volume_requested();
     k.auto_exposure = auto_exposure_on();
@@ -992,6 +992,8 @@ void Renderer::record_ocean(rhi::CommandList& cmd) {
     lb.linear_clamp = linear_clamp_;
     lb.shadow = shadow_sampler_;
     lb.data = data_sampler_;
+    lb.probes = probe_lighting();
+    lb.probe_atlas = probes_.atlas();
     ocean_.record_draw(cmd, frame_alloc_, lb, ocean_refraction_color_, ocean_refraction_depth_, ssr_targets);
     cmd.end_render_pass();
 }

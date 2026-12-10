@@ -1135,7 +1135,8 @@ bool VulkanDevice::supports_format(Format format) const {
         case Format::ASTC4x4Unorm:
         case Format::ASTC4x4Srgb: return features_.textureCompressionASTC_LDR == VK_TRUE;
         case Format::BC7Unorm:
-        case Format::BC7Srgb: return features_.textureCompressionBC == VK_TRUE;
+        case Format::BC7Srgb:
+        case Format::BC6HUfloat: return features_.textureCompressionBC == VK_TRUE;
         case Format::RGB32Float:
         case Format::Undefined: return false;
         default: break;

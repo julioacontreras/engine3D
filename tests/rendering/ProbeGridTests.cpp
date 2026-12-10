@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "rendering/ProbeGrid.h"
+#include "rendering/RayTracedOutdoor.h"
 
 using namespace engine;
 using namespace engine::probes;
@@ -234,4 +235,78 @@ TEST_CASE("reflection probes: blend order and weights (priority, then the smalle
     CHECK(sky == Approx(0.0f));
     sky = blend_weights(two, o2, glm::vec3(50.0f), w2);
     CHECK(sky == Approx(1.0f));
+}
+
+TEST_CASE("probe volumes: blend order and weights (priority, the smaller grid, unusable volumes)", "[probes]") {
+    // A big outdoor volume 0..40 m, a house 10..14 m inside it, a priority volume 30..40 m.
+    const GridLayout outdoor = make_grid(glm::vec3(0.0f), glm::vec3(40.0f), glm::vec3(4.0f), 4096);
+    const GridLayout house = make_grid(glm::vec3(10.0f), glm::vec3(14.0f), glm::vec3(1.0f), 4096);
+    const GridLayout priority = make_grid(glm::vec3(30.0f), glm::vec3(40.0f), glm::vec3(2.0f), 4096);
+    std::array<BlendVolume, 3> volumes = {
+        BlendVolume{outdoor, 2.0f, 0, true},
+        BlendVolume{house, 1.0f, 0, true},
+        BlendVolume{priority, 1.0f, 3, true},
+    };
+    std::array<std::uint32_t, 3> order{};
+    volume_blend_order(volumes, order);
+    CHECK(order == std::array<std::uint32_t, 3>{2u, 1u, 0u});
+    std::array<float, 3> w{};
+    // In the house: the house takes everything.
+    float sky = volume_blend_weights(volumes, order, glm::vec3(12.0f), w);
+    CHECK(w[0] == 0.0f);
+    CHECK(w[1] == Approx(1.0f));
+    CHECK(w[2] == Approx(0.0f));
+    CHECK(sky == Approx(0.0f));
+    // Half a metre outside the house's probes (fade 1 m): half the house, the rest outdoor.
+    sky = volume_blend_weights(volumes, order, glm::vec3(14.5f, 12.0f, 12.0f), w);
+    CHECK(w[1] == Approx(0.5f));
+    CHECK(w[2] == Approx(0.5f));
+    CHECK(sky == Approx(0.0f));
+    // Where the priority volume overlaps the outdoor one it wins.
+    sky = volume_blend_weights(volumes, order, glm::vec3(35.0f), w);
+    CHECK(w[0] == Approx(1.0f));
+    CHECK(w[2] == Approx(0.0f));
+    // Past the outdoor volume's fade: the sky.
+    sky = volume_blend_weights(volumes, order, glm::vec3(43.0f, 20.0f, 20.0f), w);
+    CHECK(sky == Approx(1.0f));
+    // A volume without usable probes (fresh, or inside a wall) leaves the point to the next one.
+    volumes[1].usable = false;
+    sky = volume_blend_weights(volumes, order, glm::vec3(12.0f), w);
+    CHECK(w[1] == 0.0f);
+    CHECK(w[2] == Approx(1.0f));
+    CHECK(sky == Approx(0.0f));
+    // The weights always sum to one with the sky's share.
+    volumes[1].usable = true;
+    for (float x = -3.0f; x <= 44.0f; x += 0.37f) {
+        sky = volume_blend_weights(volumes, order, glm::vec3(x, 12.2f, 13.9f), w);
+        CHECK(w[0] + w[1] + w[2] + sky == Approx(1.0f));
+        CHECK(sky >= -1e-6f);
+    }
+}
+
+TEST_CASE("ray tracing scene: vegetation instances get the vegetation shader's transform", "[probes]") {
+    vegetation::Instance i;
+    i.position = glm::vec3(10.0f, 2.0f, -3.0f);
+    i.scale = 2.0f;
+    i.yaw = 0.7f;
+    // No tilt: a yaw about +Y (vegRotate: x' = c x + s z, z' = -s x + c z), scaled, translated.
+    glm::mat4 m = vegetation_instance_world(i);
+    const glm::vec3 x = glm::vec3(m * glm::vec4(1.0f, 0.0f, 0.0f, 0.0f));
+    CHECK(x.x == Approx(2.0f * std::cos(0.7f)));
+    CHECK(x.y == Approx(0.0f).margin(1e-6));
+    CHECK(x.z == Approx(-2.0f * std::sin(0.7f)));
+    CHECK(glm::vec3(m[3]) == i.position);
+    // Tilted: +Y goes to the up axis; the axes stay orthogonal and keep the scale.
+    i.tilt_x = 0.3f;
+    i.tilt_z = -0.2f;
+    m = vegetation_instance_world(i);
+    const glm::vec3 up = glm::normalize(glm::vec3(0.3f, 1.0f, -0.2f));
+    const glm::vec3 y = glm::vec3(m[1]) / 2.0f;
+    CHECK(glm::length(y - up) == Approx(0.0f).margin(1e-5));
+    CHECK(glm::length(glm::vec3(m[0])) == Approx(2.0f));
+    CHECK(glm::length(glm::vec3(m[2])) == Approx(2.0f));
+    CHECK(glm::dot(glm::vec3(m[0]), glm::vec3(m[1])) == Approx(0.0f).margin(1e-5));
+    CHECK(glm::dot(glm::vec3(m[0]), glm::vec3(m[2])) == Approx(0.0f).margin(1e-5));
+    // Right-handed (no mirror: front faces stay front faces for the rays).
+    CHECK(glm::determinant(glm::mat3(m)) == Approx(8.0f));
 }

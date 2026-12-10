@@ -8,6 +8,7 @@
 #include <memory>
 
 #include "assets/AssetManager.h"
+#include "assets/Bc6h.h"
 #include "assets/GltfLoader.h"
 #include "assets/Image.h"
 #include "assets/LightmapFile.h"
@@ -142,6 +143,11 @@ bool bake_lighting(GameSession& session, Renderer& renderer, const std::filesyst
     bundle.size = page_size;
     bundle.layers = layers;
     const std::size_t page_texels = std::size_t{page_size} * page_size;
+    // BC6H irradiance (4x smaller than RGB9E5) unless ENGINE_LIGHTMAP_BC6H=0.
+    const char* bc6h_env = std::getenv("ENGINE_LIGHTMAP_BC6H");
+    bundle.bc6h = bc6h_env == nullptr || bc6h_env[0] != '0';
+    const std::size_t page_blocks = bc6h::encoded_size(page_size, page_size);
+    if (bundle.bc6h) bundle.irradiance_bc6h.assign(page_blocks * layers, 0u);
     bundle.irradiance.assign(page_texels * layers, 0u);
     bundle.direction.assign(page_texels * layers, 0u);
     const float fs = static_cast<float>(page_size);
@@ -187,11 +193,87 @@ bool bake_lighting(GameSession& session, Renderer& renderer, const std::filesyst
         for (std::size_t k = 0; k < index.size(); ++k) page_sums[index[k]] = sums[k];
         std::vector<lightmap::Resolved> resolved(page_texels);
         const std::int64_t t0 = Clock::now_ns();
-        lightmap::resolve_page(gbuffer, page_sums, page_size, resolved);
+        // Means, the a-trous denoise (GPU unless ENGINE_LIGHTMAP_GPU_DENOISE=0 or unavailable; the
+        // CPU filter computes the same), dilation.
+        std::vector<lightmap::FilterTexel> filter(page_texels);
+        lightmap::resolve_means(gbuffer, page_sums, page_size, filter);
+        const char* gpu_env = std::getenv("ENGINE_LIGHTMAP_GPU_DENOISE");
+        double denoise_gpu_ms = 0.0;
+        const bool on_gpu = (gpu_env == nullptr || gpu_env[0] != '0') &&
+                            renderer.denoise_lightmap_page(gbuffer, page_size, filter, &denoise_gpu_ms);
+        if (!on_gpu) lightmap::atrous_filter(gbuffer, page_size, filter);
+        const double denoise_s = ns_to_seconds(Clock::now_ns() - t0);
+        lightmap::finish_resolve(filter, page_size, resolved);
+        ENGINE_LOG_INFO("Lightmap bake: page {} filtered on the {} in {:.3f} s{}", layer + 1, on_gpu ? "GPU" : "CPU",
+                        denoise_s, on_gpu ? std::format(" ({:.1f} ms of GPU time)", denoise_gpu_ms) : std::string());
         lightmap::encode_page(resolved, std::span(bundle.irradiance).subspan(page_texels * layer, page_texels),
                               std::span(bundle.direction).subspan(page_texels * layer, page_texels));
         ENGINE_LOG_INFO("Lightmap bake: page {} denoised and dilated in {:.1f} s", layer + 1,
                         ns_to_seconds(Clock::now_ns() - t0));
+        if (bundle.bc6h) {
+            const std::int64_t t1 = Clock::now_ns();
+            std::vector<glm::vec3> rgb(page_texels);
+            for (std::size_t t = 0; t < page_texels; ++t) rgb[t] = resolved[t].irradiance;
+            // Texels no sample ever reads (outside every chart and its dilation) take the mean of
+            // the block's valid texels: a black texel would stretch the block's range from zero
+            // and cost the valid ones their precision.
+            for (std::uint32_t by = 0; by < page_size; by += 4) {
+                for (std::uint32_t bx = 0; bx < page_size; bx += 4) {
+                    glm::vec3 sum(0.0f);
+                    int count = 0;
+                    for (std::uint32_t y = by; y < by + 4; ++y) {
+                        for (std::uint32_t x = bx; x < bx + 4; ++x) {
+                            if (resolved[std::size_t{y} * page_size + x].valid) {
+                                sum += rgb[std::size_t{y} * page_size + x];
+                                ++count;
+                            }
+                        }
+                    }
+                    if (count == 0 || count == 16) continue;
+                    for (std::uint32_t y = by; y < by + 4; ++y) {
+                        for (std::uint32_t x = bx; x < bx + 4; ++x) {
+                            if (!resolved[std::size_t{y} * page_size + x].valid) {
+                                rgb[std::size_t{y} * page_size + x] = sum / static_cast<float>(count);
+                            }
+                        }
+                    }
+                }
+            }
+            const auto blocks = std::span(bundle.irradiance_bc6h).subspan(page_blocks * layer, page_blocks);
+            bc6h::encode_image(rgb, page_size, page_size, blocks);
+            // Error of the covered texels against the uncompressed irradiance (luminance, relative
+            // to the texel's own value with a floor of 1% of the page's mean: near-black texels).
+            std::vector<glm::vec3> decoded(page_texels);
+            bc6h::decode_image(blocks, page_size, page_size, decoded);
+            const auto lum = [](glm::vec3 c) { return 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b; };
+            double page_mean = 0.0;
+            std::size_t n = 0;
+            for (std::size_t t = 0; t < page_texels; ++t) {
+                if (resolved[t].valid) {
+                    page_mean += lum(rgb[t]);
+                    ++n;
+                }
+            }
+            page_mean /= static_cast<double>(std::max<std::size_t>(n, 1));
+            std::vector<float> errors;
+            errors.reserve(n);
+            double sum = 0.0;
+            for (std::size_t t = 0; t < page_texels; ++t) {
+                if (!resolved[t].valid) continue;
+                const double ref = lum(rgb[t]);
+                const double e = std::abs(lum(decoded[t]) - ref) / std::max(ref, 0.01 * page_mean + 1e-6);
+                sum += e;
+                errors.push_back(static_cast<float>(e));
+            }
+            std::sort(errors.begin(), errors.end());
+            const double p99 = errors.empty() ? 0.0 : errors[errors.size() * 99 / 100];
+            ENGINE_LOG_INFO("Lightmap bake: page {} BC6H-encoded in {:.2f} s ({:.1f} MB -> {:.1f} MB; relative error "
+                            "mean {:.2f}%, 99th percentile {:.1f}%)",
+                            layer + 1, ns_to_seconds(Clock::now_ns() - t1),
+                            static_cast<double>(page_texels * 4) / (1024.0 * 1024.0),
+                            static_cast<double>(page_blocks) / (1024.0 * 1024.0),
+                            n > 0 ? 100.0 * sum / static_cast<double>(n) : 0.0, 100.0 * p99);
+        }
         if (const char* preview = std::getenv("ENGINE_LIGHTMAP_PREVIEW"); preview != nullptr && preview[0] == '1') {
             // Development aid: the page as a PNG next to the bake (irradiance / (1 + irradiance), sRGB-ish).
             std::vector<std::uint8_t> rgba(page_texels * 4);
@@ -212,15 +294,22 @@ bool bake_lighting(GameSession& session, Renderer& renderer, const std::filesyst
     // 4. Probes.
     if (settings.bake_probes) {
         if (renderer.read_probe_volume(bundle.probes)) {
-            ENGINE_LOG_INFO("Lightmap bake: probe volume stored ({} x {} x {} probes after {} sweeps)",
+            ENGINE_LOG_INFO("Lightmap bake: probe volume stored ({} x {} x {} probes{}, after {} sweeps of the slowest)",
                             bundle.probes.counts.x, bundle.probes.counts.y, bundle.probes.counts.z,
+                            bundle.probes.more.empty() ? std::string()
+                                                       : std::format(" and {} more volume(s)", bundle.probes.more.size()),
                             renderer.probe_volume_sweeps());
         } else {
             ENGINE_LOG_INFO("Lightmap bake: the scene has no light probe volume; none stored");
         }
+        if (renderer.read_reflection_probes(bundle.reflections)) {
+            ENGINE_LOG_INFO("Lightmap bake: {} reflection probe cube(s) stored (used by GPUs without ray tracing)",
+                            bundle.reflections.probes.size());
+        }
     }
 
     // 5. Files.
+    if (bundle.bc6h) bundle.irradiance = {};
     lightmap::BakeInfo info;
     info.settings = bake;
     info.quality = std::string(quality_name);

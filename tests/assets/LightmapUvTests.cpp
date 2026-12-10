@@ -132,3 +132,76 @@ TEST_CASE("lightmap UVs: the model's own TEXCOORD_1 is used when it does not ove
     for (std::size_t v = 0; v < m.uv2.size(); ++v) m.uv2[v] = glm::vec2(m.vertices[v].position);
     CHECK_FALSE(lightmap::uv2_from_model(m, 64, remap, error));
 }
+
+TEST_CASE("lightmap UVs: charting in parallel gives the same remap on any thread count", "[lightmap]") {
+    // 24 primitives: cubes of different sizes and offsets (a single primitive each), so the jobs
+    // finish in a different order on every thread count.
+    ModelData m;
+    for (int k = 0; k < 24; ++k) {
+        const ModelData c = cube();
+        const auto base = static_cast<std::uint32_t>(m.vertices.size());
+        const auto first = static_cast<std::uint32_t>(m.indices.size());
+        const float s = 0.5f + 0.25f * static_cast<float>(k % 7);
+        for (MeshVertex v : c.vertices) {
+            v.position = v.position * glm::vec3(s, 1.0f + 0.1f * static_cast<float>(k % 3), s) + glm::vec3(3.0f * k, 0, 0);
+            m.vertices.push_back(v);
+        }
+        for (std::uint32_t i : c.indices) m.indices.push_back(base + i);
+        ModelPrimitive p;
+        p.first_index = first;
+        p.index_count = static_cast<std::uint32_t>(c.indices.size());
+        p.lods[0] = {first, p.index_count, 0.0f};
+        m.primitives.push_back(p);
+    }
+    m.materials.emplace_back();
+    std::string error;
+    lightmap::Uv2Options o;
+    o.texels_per_unit = 16.0f;
+    o.threads = 1;
+    lightmap::Uv2Remap one;
+    REQUIRE(lightmap::generate_uv2(m, o, one, error));
+    REQUIRE(one.primitives.size() == 24);
+    for (std::uint32_t threads : {2u, 5u, 16u}) {
+        o.threads = threads;
+        lightmap::Uv2Remap many;
+        REQUIRE(lightmap::generate_uv2(m, o, many, error));
+        CHECK(many.resolution == one.resolution);
+        CHECK(many.texels_per_unit == one.texels_per_unit);
+        for (std::size_t p = 0; p < one.primitives.size(); ++p) {
+            CHECK(many.primitives[p].uv == one.primitives[p].uv);
+            CHECK(many.primitives[p].xref == one.primitives[p].xref);
+            CHECK(many.primitives[p].indices == one.primitives[p].indices);
+        }
+    }
+    // Every primitive's charts are inside the atlas and the primitives do not overlap.
+    std::vector<std::uint8_t> cover(std::size_t{one.resolution} * one.resolution, 0);
+    std::size_t overlapped = 0, covered = 0;
+    for (std::size_t p = 0; p < one.primitives.size(); ++p) {
+        const lightmap::Uv2Primitive& prim = one.primitives[p];
+        std::vector<std::uint8_t> mine(cover.size(), 0);
+        for (std::size_t t = 0; t < prim.indices.size(); t += 3) {
+            glm::vec2 q[3];
+            for (int k = 0; k < 3; ++k) q[k] = prim.uv[prim.indices[t + static_cast<std::size_t>(k)]] * static_cast<float>(one.resolution);
+            const int x0 = static_cast<int>(std::floor(std::min({q[0].x, q[1].x, q[2].x})));
+            const int x1 = static_cast<int>(std::ceil(std::max({q[0].x, q[1].x, q[2].x})));
+            const int y0 = static_cast<int>(std::floor(std::min({q[0].y, q[1].y, q[2].y})));
+            const int y1 = static_cast<int>(std::ceil(std::max({q[0].y, q[1].y, q[2].y})));
+            for (int y = std::max(y0, 0); y < std::min(y1, static_cast<int>(one.resolution)); ++y) {
+                for (int x = std::max(x0, 0); x < std::min(x1, static_cast<int>(one.resolution)); ++x) {
+                    const glm::vec2 c(x + 0.5f, y + 0.5f);
+                    const float a = triangle_area(q[0], q[1], q[2]);
+                    const float s = triangle_area(c, q[1], q[2]) + triangle_area(q[0], c, q[2]) + triangle_area(q[0], q[1], c);
+                    if (a > 0.0f && s <= a * 1.0001f) mine[static_cast<std::size_t>(y) * one.resolution + static_cast<std::size_t>(x)] = 1;
+                }
+            }
+        }
+        for (std::size_t i = 0; i < cover.size(); ++i) {
+            if (!mine[i]) continue;
+            ++covered;
+            if (cover[i]) ++overlapped;
+            cover[i] = 1;
+        }
+    }
+    CHECK(covered > 0);
+    CHECK(overlapped == 0);
+}

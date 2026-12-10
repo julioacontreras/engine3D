@@ -13,6 +13,7 @@ add_executable(engine_tests
     assets/GeneratedModelTests.cpp
     assets/GltfSkinTests.cpp
     assets/ImageTests.cpp
+    assets/Bc6hTests.cpp
     assets/LightmapUvTests.cpp
     assets/MeshLodTests.cpp
     assets/Ktx2TranscodeTests.cpp
@@ -41,6 +42,7 @@ add_executable(engine_tests
     rendering/LodCrossFadeTests.cpp
     rendering/ImpostorTests.cpp
     rendering/LightmapBakeTests.cpp
+    rendering/LightmapGpuTests.cpp
     rendering/LocalShadowsTests.cpp
     rendering/ParticleMeshTests.cpp
     rendering/ParticleTests.cpp

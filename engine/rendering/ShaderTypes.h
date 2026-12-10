@@ -280,6 +280,7 @@ static_assert(sizeof(SkinDispatch) == 32 + 16 * kSkinJobsPerDispatch);
 
 // ---- Light probes (Phase 10a; shaders/include/probe_common.slang, probe_*.slang) --------------
 inline constexpr std::uint32_t kMaxReflectionProbes = 8;
+inline constexpr std::uint32_t kMaxProbeVolumes = 4;  // irradiance volumes per scene (one shared atlas)
 
 struct ProbeVolume {
     glm::vec4 origin;      // xyz world position of probe (0, 0, 0), w 1 = sample the volume
@@ -288,6 +289,7 @@ struct ProbeVolume {
     glm::uvec4 atlas;      // x tile columns, y first distance-tile row, z first data row, w atlas width
     glm::vec4 atlas_size;  // xy 1 / atlas size, z intensity, w volume edge fade (m)
     glm::vec4 params;      // x self-shadow bias, y max distance (moments), z hysteresis, w unused
+    glm::uvec4 base;       // x first probe of this volume in the shared atlas
 };
 
 struct ReflectionProbe {
@@ -302,6 +304,10 @@ struct ProbeLightingData {
     ProbeVolume volume;
     glm::uvec4 reflection;  // x probes (blend order), y prefiltered mip count
     ReflectionProbe probes[kMaxReflectionProbes];
+    // Every volume, in blend order (higher priority, then the smaller box, first); `volume` above is
+    // the one a probe pass updates or draws.
+    ProbeVolume volumes[kMaxProbeVolumes];
+    glm::uvec4 volume_info;  // x volumes
 };
 
 struct ProbeTraceParams {

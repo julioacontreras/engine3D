@@ -206,10 +206,18 @@ struct RenderReflectionProbe {
     glm::vec3 position{0.0f};  // capture point and box centre (world)
 };
 
+struct RenderProbeVolume {
+    probes::LightProbeVolumeDesc desc;
+    glm::vec3 center{0.0f};
+};
+
 struct RenderLightProbes {
     bool volume = false;
     probes::LightProbeVolumeDesc desc;
     glm::vec3 center{0.0f};  // world centre of the volume's box (unused when automatic)
+    // Further volumes (the next `light_probes` components in file order, up to
+    // probes::kMaxProbeVolumes in all), blended with the first by priority.
+    std::vector<RenderProbeVolume> more_volumes;
     std::vector<RenderReflectionProbe> reflection_probes;
 };
 

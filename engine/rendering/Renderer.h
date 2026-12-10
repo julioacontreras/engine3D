@@ -54,6 +54,7 @@
 #include "rendering/ParticleSystem.h"
 #include "rendering/PresentPacer.h"
 #include "rendering/ProbeLighting.h"
+#include "rendering/RayTracedOutdoor.h"
 #include "rendering/RenderGraph.h"
 #include "rendering/ScreenSpaceReflections.h"
 #include "rendering/RenderWorld.h"
@@ -239,6 +240,12 @@ public:
     // The probe volume's current state (bake); false without a volume.
     bool read_probe_volume(lightmap::BakedProbes& out) { return probes_.read_volume(out); }
     std::uint64_t probe_volume_sweeps() const { return probes_.volume_sweeps(); }
+    // The reflection probes' captured cubes (bake; for GPUs without ray tracing); false without probes.
+    bool read_reflection_probes(lightmap::BakedReflections& out);
+    // The a-trous denoise of a page on the GPU (LightmapDenoiser; created at the first call). False
+    // when unavailable: the caller filters on the CPU (lightmap::atrous_filter).
+    bool denoise_lightmap_page(std::span<const lightmap::Texel> gbuffer, std::uint32_t size,
+                               std::span<lightmap::FilterTexel> texels, double* gpu_ms = nullptr);
 
 private:
     bool init_impl(Window* window, const RendererDesc& desc);  // window == nullptr: headless
@@ -642,6 +649,7 @@ private:
     // ---- Pipelines, samplers, defaults --------------------------------------------------------
     // Shader libraries and pipelines are registered for hot reloading (debug builds).
     PipelineRegistry pipelines_;
+    std::shared_ptr<class LightmapDenoiser> lightmap_denoiser_;  // bake only (RendererLightmaps.cpp)
     ShaderHotReload hot_reload_;
     std::array<rhi::GraphicsPipelineHandle, static_cast<std::size_t>(PassKind::Count)> pbr_pipelines_{};
     std::array<rhi::GraphicsPipelineHandle, static_cast<std::size_t>(PassKind::Count)> prepass_pipelines_{};
@@ -981,17 +989,23 @@ private:
     std::uint32_t lightmapped_instances_ = 0;  // this frame
     bool warned_lightmap_hash_ = false;
     bool create_lightmap_defaults();
+    void shutdown_lightmap_denoiser();
     void begin_lightmap_upload(const RenderLightmaps& lightmaps);
     void commit_lightmaps(const RenderLightmaps& lightmaps);
     void destroy_lightmap_pages(LightmapPages& pages);
     // InstanceData::lightmap / lightmap_info of an instance (zero when not lightmapped this frame).
     void pack_lightmap(const FrameInstance& fi, gpu::InstanceData& out);
     std::vector<RayTracedScene::Instance> probe_instances_;  // this frame's static instances (reserved)
+    // Terrain and vegetation as rays see them (RayTracedOutdoor.h); the terrain's model index in
+    // the ray tracing commit (~0u: none).
+    RayTracedOutdoor rt_outdoor_;
+    std::uint32_t rt_terrain_model_ = ~0u;
     // This frame's probe inputs (update_frame_data); in warm-up every model at its origin.
     void prepare_probes(const glm::vec3& sun_direction);
     // The probe uniforms every lit pass binds (always valid once a frame was prepared).
     const UniformRing::Allocation& probe_lighting() const { return probes_.lighting(); }
-    void commit_probes(const RenderLightProbes& probes, const lightmap::BakedProbes* baked);
+    void commit_probes(const RenderLightProbes& probes, const lightmap::BakedProbes* baked,
+                       const RenderVegetation* vegetation = nullptr);
     probes::ProbeControl probe_control_;  // this frame's (RenderWorld::probe_control)
     rhi::TextureHandle probe_gather_;     // graph transient: half-resolution probe irradiance
     // What the lit passes bind at t15: the half-resolution gather, or the atlas (per-pixel sampling).
