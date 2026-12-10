@@ -551,6 +551,7 @@ void Renderer::shutdown() {
     ocean_.shutdown(*device_);
     fluid_.shutdown(*device_);
     shutdown_lightmap_denoiser();
+    rt_outdoor_.clear(*device_);
     probes_.shutdown();
     auto_exposure_.shutdown(*device_);
     destroy_lightmap_pages(lightmap_pages_);
@@ -1966,7 +1967,8 @@ void Renderer::commit_scene_upload() {
     commit_lightmaps(assets.lightmaps);
     commit_probes(assets.probes, lightmap_pages_.bundle && lightmap_settings_.bake_probes && lightmap_pages_.bundle->probes.valid
                                      ? &lightmap_pages_.bundle->probes
-                                     : nullptr);
+                                     : nullptr,
+                  &assets.vegetation);
     {
         // Vegetation (Phase 9c): the layers' models are the committed models.
         std::vector<VegetationRenderer::ModelView> views(models_.size());

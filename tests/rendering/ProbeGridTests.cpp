@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "rendering/ProbeGrid.h"
+#include "rendering/RayTracedOutdoor.h"
 
 using namespace engine;
 using namespace engine::probes;
@@ -281,4 +282,31 @@ TEST_CASE("probe volumes: blend order and weights (priority, the smaller grid, u
         CHECK(w[0] + w[1] + w[2] + sky == Approx(1.0f));
         CHECK(sky >= -1e-6f);
     }
+}
+
+TEST_CASE("ray tracing scene: vegetation instances get the vegetation shader's transform", "[probes]") {
+    vegetation::Instance i;
+    i.position = glm::vec3(10.0f, 2.0f, -3.0f);
+    i.scale = 2.0f;
+    i.yaw = 0.7f;
+    // No tilt: a yaw about +Y (vegRotate: x' = c x + s z, z' = -s x + c z), scaled, translated.
+    glm::mat4 m = vegetation_instance_world(i);
+    const glm::vec3 x = glm::vec3(m * glm::vec4(1.0f, 0.0f, 0.0f, 0.0f));
+    CHECK(x.x == Approx(2.0f * std::cos(0.7f)));
+    CHECK(x.y == Approx(0.0f).margin(1e-6));
+    CHECK(x.z == Approx(-2.0f * std::sin(0.7f)));
+    CHECK(glm::vec3(m[3]) == i.position);
+    // Tilted: +Y goes to the up axis; the axes stay orthogonal and keep the scale.
+    i.tilt_x = 0.3f;
+    i.tilt_z = -0.2f;
+    m = vegetation_instance_world(i);
+    const glm::vec3 up = glm::normalize(glm::vec3(0.3f, 1.0f, -0.2f));
+    const glm::vec3 y = glm::vec3(m[1]) / 2.0f;
+    CHECK(glm::length(y - up) == Approx(0.0f).margin(1e-5));
+    CHECK(glm::length(glm::vec3(m[0])) == Approx(2.0f));
+    CHECK(glm::length(glm::vec3(m[2])) == Approx(2.0f));
+    CHECK(glm::dot(glm::vec3(m[0]), glm::vec3(m[1])) == Approx(0.0f).margin(1e-5));
+    CHECK(glm::dot(glm::vec3(m[0]), glm::vec3(m[2])) == Approx(0.0f).margin(1e-5));
+    // Right-handed (no mirror: front faces stay front faces for the rays).
+    CHECK(glm::determinant(glm::mat3(m)) == Approx(8.0f));
 }

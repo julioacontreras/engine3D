@@ -1,0 +1,88 @@
+#pragma once
+
+// Terrain and vegetation in the ray tracing scene (Phase 10a; README "Ray tracing scene",
+// "Terrain and vegetation"). Probe rays, reflection captures and lightmap bakes then hit the
+// ground and the trees instead of passing through to the sky.
+//
+//   - Terrain: a coarse copy of the heightfield (at most `terrain_cells` cells per side, the
+//     same diagonal split as the renderer's finest level) as one bottom-level structure, with a
+//     small albedo texture over the whole terrain from the material's layer rules (grass, dirt,
+//     rock, snow and their tints; the generated layer textures stay on the GPU). One instance.
+//   - Vegetation: instances of the layers' own models (their bottom-level structures exist:
+//     every uploaded model has one), at most `vegetation_instances` of them, nearest first to the
+//     places the probes look at (the volumes and reflection boxes; the terrain's centre without
+//     them). No extra geometry memory: a top-level instance each.
+//
+// Built at the scene commit (an immediate bottom-level build of the terrain, a few milliseconds);
+// per frame only the instances are appended to the ray tracing scene's list.
+
+#include <cstdint>
+#include <functional>
+#include <span>
+#include <vector>
+
+#include <glm/glm.hpp>
+
+#include "rendering/RayTracedScene.h"
+#include "rendering/RenderWorld.h"
+#include "rendering/rhi/Device.h"
+
+namespace engine {
+
+namespace terrain {
+struct TerrainHeightfield;
+struct TerrainMaterial;
+}  // namespace terrain
+
+class RayTracedOutdoor {
+public:
+    struct Budget {
+        std::uint32_t terrain_cells = 256;          // per side (the heightfield's own resolution when finer)
+        std::uint32_t vegetation_instances = 2048;  // top-level instances (of RayTracedScene::kMaxInstances)
+    };
+    struct Box {
+        glm::vec3 min{0.0f}, max{0.0f};
+    };
+
+    // Reads ENGINE_RT_TERRAIN_CELLS and ENGINE_RT_VEGETATION (development overrides; 0 = off).
+    static Budget budget_from_environment();
+
+    // The terrain's mesh and bottom-level structure (`origin`: the heightfield's corner in the
+    // world). Replaces the previous one. `white_srgb` / `white_linear`: the renderer's default
+    // textures (the material's emissive and metallic-roughness maps). False (logged) when it
+    // cannot be built.
+    bool build_terrain(rhi::Device& device, const terrain::TerrainHeightfield& heights, const glm::vec3& origin,
+                       const terrain::TerrainMaterial& material, std::uint32_t cells, rhi::TextureHandle white_srgb,
+                       rhi::TextureHandle white_linear);
+    // The vegetation instances to trace: `model_index` maps a layer's model to the index of its
+    // ModelView in the ray tracing commit (~0u: not traced).
+    void select_vegetation(const RenderVegetation& vegetation, const std::function<std::uint32_t(RenderModelId)>& model_index,
+                           std::span<const Box> focus, std::uint32_t budget);
+    void clear(rhi::Device& device);
+
+    bool has_terrain() const { return blas_.valid(); }
+    // The terrain as a model of the ray tracing commit, and its instance's world matrix.
+    RayTracedScene::ModelView terrain_view() const;
+    glm::mat4 terrain_world() const;
+    // Vegetation instances (model = ModelView index given by select_vegetation's mapping).
+    std::span<const RayTracedScene::Instance> vegetation() const { return vegetation_; }
+    std::uint64_t gpu_bytes() const { return gpu_bytes_; }
+    std::uint32_t terrain_triangles() const { return index_count_ / 3; }
+
+private:
+    rhi::BufferHandle vertices_, indices_;
+    rhi::TextureHandle albedo_;
+    rhi::AccelerationStructureHandle blas_;
+    std::uint32_t vertex_count_ = 0, index_count_ = 0;
+    glm::vec3 origin_{0.0f};
+    RayTracedScene::Geometry geometry_;
+    RayTracedScene::Material material_;
+    std::vector<RayTracedScene::Instance> vegetation_;
+    std::uint64_t gpu_bytes_ = 0;
+};
+
+// Instance transform of a vegetation instance (VegetationRenderer's vegRotate: yaw about +Y, then
+// the tilt that takes +Y to normalize(tilt_x, 1, tilt_z); uniform scale). Exposed for tests.
+glm::mat4 vegetation_instance_world(const vegetation::Instance& i);
+
+}  // namespace engine

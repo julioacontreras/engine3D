@@ -60,6 +60,7 @@ add_library(engine STATIC
     rendering/ParticleSystemFrame.cpp
     rendering/ProbeGrid.cpp
     rendering/ProbeLighting.cpp
+    rendering/RayTracedOutdoor.cpp
     rendering/RayTracedScene.cpp
     rendering/RenderGraph.cpp
     rendering/FluidRenderer.cpp

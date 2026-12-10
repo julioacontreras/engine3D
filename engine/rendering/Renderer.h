@@ -53,6 +53,7 @@
 #include "rendering/ParticleSystem.h"
 #include "rendering/PresentPacer.h"
 #include "rendering/ProbeLighting.h"
+#include "rendering/RayTracedOutdoor.h"
 #include "rendering/RenderGraph.h"
 #include "rendering/ScreenSpaceReflections.h"
 #include "rendering/RenderWorld.h"
@@ -985,11 +986,16 @@ private:
     // InstanceData::lightmap / lightmap_info of an instance (zero when not lightmapped this frame).
     void pack_lightmap(const FrameInstance& fi, gpu::InstanceData& out);
     std::vector<RayTracedScene::Instance> probe_instances_;  // this frame's static instances (reserved)
+    // Terrain and vegetation as rays see them (RayTracedOutdoor.h); the terrain's model index in
+    // the ray tracing commit (~0u: none).
+    RayTracedOutdoor rt_outdoor_;
+    std::uint32_t rt_terrain_model_ = ~0u;
     // This frame's probe inputs (update_frame_data); in warm-up every model at its origin.
     void prepare_probes(const glm::vec3& sun_direction);
     // The probe uniforms every lit pass binds (always valid once a frame was prepared).
     const UniformRing::Allocation& probe_lighting() const { return probes_.lighting(); }
-    void commit_probes(const RenderLightProbes& probes, const lightmap::BakedProbes* baked);
+    void commit_probes(const RenderLightProbes& probes, const lightmap::BakedProbes* baked,
+                       const RenderVegetation* vegetation = nullptr);
     probes::ProbeControl probe_control_;  // this frame's (RenderWorld::probe_control)
     rhi::TextureHandle probe_gather_;     // graph transient: half-resolution probe irradiance
     // What the lit passes bind at t15: the half-resolution gather, or the atlas (per-pixel sampling).
