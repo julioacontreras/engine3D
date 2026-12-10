@@ -677,7 +677,7 @@ void read_light_probes(const Value& v, std::string_view path, Diagnostics& diag,
     probes::LightProbeVolumeDesc& d = c.desc;
     each_field(v, path,
                {"size", "spacing", "max_probes", "rays_per_probe", "probes_per_frame", "hysteresis", "intensity", "bias",
-                "bounce", "relocate", "classify"},
+                "bounce", "relocate", "classify", "priority"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "size") read_size(f, p, diag, d.size, 0.0f, 10000.0f);
                    if (key == "spacing") {
@@ -704,13 +704,25 @@ void read_light_probes(const Value& v, std::string_view path, Diagnostics& diag,
                    if (key == "bounce") read_number(f, p, diag, d.bounce, 0.0f, 1.0f, "");
                    if (key == "relocate") read_bool(f, p, diag, d.relocate);
                    if (key == "classify") read_bool(f, p, diag, d.classify);
+                   if (key == "priority") {
+                       if (!f.is_number_integer() || f.get<std::int64_t>() < -1000 || f.get<std::int64_t>() > 1000) {
+                           diag.error(p, std::format("expected a whole number in [-1000, 1000], got {}; using the "
+                                                     "default {}",
+                                                     got(f), d.priority));
+                       } else {
+                           d.priority = static_cast<std::int32_t>(f.get<std::int64_t>());
+                       }
+                   }
                });
-    for (auto [other, existing, id] : scene.registry().view<const LightProbes, const EntityId>().each()) {
+    std::size_t volumes = 0;
+    for (auto [other, existing] : scene.registry().view<const LightProbes>().each()) {
         (void)other;
         (void)existing;
-        diag.warn(path, std::format("a scene has one light probe volume and entity \"{}\" already has it; this one is "
-                                    "ignored",
-                                    id.value));
+        ++volumes;
+    }
+    if (volumes >= probes::kMaxProbeVolumes) {
+        diag.warn(path, std::format("a scene has at most {} light probe volumes; this one is ignored",
+                                    probes::kMaxProbeVolumes));
         return;
     }
     scene.registry().emplace<LightProbes>(e, c);
@@ -2341,6 +2353,7 @@ Value write_entity(const Scene& scene, entt::entity e) {
         if (d.bounce != def.bounce) j["bounce"] = json::tidy(d.bounce);
         if (d.relocate != def.relocate) j["relocate"] = d.relocate;
         if (d.classify != def.classify) j["classify"] = d.classify;
+        if (d.priority != def.priority) j["priority"] = d.priority;
         out["light_probes"] = std::move(j);
     }
     if (const Lightmaps* lm = reg.try_get<Lightmaps>(e)) {

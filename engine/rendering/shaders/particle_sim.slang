@@ -125,18 +125,17 @@ float4 particleLight(float3 p)
     float3 side = irradianceMap.SampleLevel(linearClamp, normalize(p - frame.cameraPosition.xyz + 1e-4), 0).rgb;
     float3 ambient = (0.35 * up + 0.25 * down + 0.4 * side) * frame.iblParams.x;
     // Inside a probe volume: its irradiance from above and below instead of the open sky's.
-    ProbeVolume v = particleProbes.volume;
-    float volume = probeVolumeWeight(v, p);
-    if (volume > 0.0)
+    if (particleProbes.volumeInfo.x > 0u)
     {
         float3 V = normalize(frame.cameraPosition.xyz - p + 1e-4);
-        float wu, wd, vis;
-        float3 eu = sampleProbeIrradiance(v, particleProbeAtlas, linearClamp, p, float3(0.0, 1.0, 0.0), V, wu, vis);
-        float3 ed = sampleProbeIrradiance(v, particleProbeAtlas, linearClamp, p, float3(0.0, -1.0, 0.0), V, wd, vis);
-        if (wu > 0.0 && wd > 0.0)
+        float covered;
+        float4 eu = sampleProbeVolumes(particleProbes, particleProbeAtlas, linearClamp, p, float3(0.0, 1.0, 0.0), V, covered);
+        float4 ed = sampleProbeVolumes(particleProbes, particleProbeAtlas, linearClamp, p, float3(0.0, -1.0, 0.0), V, covered);
+        float w = min(eu.a, ed.a);
+        if (w > 0.0)
         {
-            float3 probes = (0.6 * eu + 0.4 * ed) * v.atlasSize.z * frame.iblParams.x;
-            ambient = lerp(ambient, probes, volume);
+            float3 probes = (0.6 * eu.rgb / eu.a + 0.4 * ed.rgb / ed.a) * frame.iblParams.x;
+            ambient = lerp(ambient, probes, w);
         }
     }
     float3 punctual = 0.0;

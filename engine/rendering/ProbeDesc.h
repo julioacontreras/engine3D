@@ -15,6 +15,7 @@ inline constexpr std::uint32_t kMaxProbes = 16384;           // probes in one vo
 inline constexpr std::uint32_t kMinRaysPerProbe = 32;
 inline constexpr std::uint32_t kMaxRaysPerProbe = 256;
 inline constexpr std::uint32_t kMaxReflectionProbes = 8;     // per scene (the lit passes loop over them)
+inline constexpr std::uint32_t kMaxProbeVolumes = 4;         // irradiance volumes per scene (gpu::kMaxProbeVolumes)
 
 // An irradiance probe volume (DDGI): a grid of probes, each with octahedral irradiance and
 // distance moments, updated on the GPU by ray tracing a budget of probes every frame.
@@ -32,6 +33,9 @@ struct LightProbeVolumeDesc {
     float bounce = 1.0f;        // light that bounces more than once (0 = one bounce only)
     bool relocate = true;       // move probes out of walls and away from close surfaces
     bool classify = true;       // turn off probes stuck inside geometry
+    // Where volumes overlap the higher priority wins, then the smaller volume (README "Light probes",
+    // "Several volumes").
+    std::int32_t priority = 0;
     friend bool operator==(const LightProbeVolumeDesc&, const LightProbeVolumeDesc&) = default;
 };
 

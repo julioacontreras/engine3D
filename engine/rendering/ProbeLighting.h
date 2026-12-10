@@ -120,7 +120,7 @@ public:
     void record_gather(rhi::CommandList& cmd, const UniformRing::Allocation& ssao, rhi::TextureHandle linear_depth,
                        rhi::TextureHandle output, std::uint32_t width, std::uint32_t height,
                        std::uint32_t timing_slot) const;
-    bool volume_active() const { return lighting_data_.volume.origin.w != 0.0f; }
+    bool volume_active() const { return lighting_data_.volume_info.x > 0u; }
     // Debug spheres, inside a render pass on the HDR target with the scene depth (read only).
     void record_debug(rhi::CommandList& cmd, const UniformRing::Allocation& frame) const;
     bool debug_visible() const { return show_spheres_; }
@@ -159,7 +159,9 @@ public:
                                          std::vector<glm::vec4>& out)>;
     bool read_reflections(lightmap::BakedReflections& out, const ReadLayer& read);
     bool volume_ready() const { return volume_ready_; }
-    std::uint64_t volume_sweeps() const { return grid_.count() > 0 ? updates_done_ / grid_.count() : 0; }
+    // Sweeps of the slowest volume.
+    std::uint64_t volume_sweeps() const;
+    std::uint32_t volume_count() const { return volume_ready_ ? static_cast<std::uint32_t>(volumes_.size()) : 0u; }
     const Statistics& statistics() const { return stats_; }
 
 private:
@@ -172,8 +174,29 @@ private:
         bool pending = true;
         std::array<rhi::TextureHandle, kReflectionMips> views{};  // 6 layers of mip m, 2D array
     };
-    bool configure_volume(const glm::vec3& min, const glm::vec3& max);
-    bool configure_grid(const probes::GridLayout& grid);
+    // One irradiance volume (README "Light probes", "Several volumes"): its probes sit in the shared
+    // atlas from `base`; each is updated every frame with its own budget and schedule.
+    struct Volume {
+        probes::LightProbeVolumeDesc desc;
+        glm::vec3 center{0.0f};
+        bool automatic = false;      // the static geometry's bounds (first frame)
+        probes::GridLayout grid;
+        std::uint32_t base = 0;      // first probe in the atlas
+        std::uint32_t budget = 0;    // probes per frame before the update-rate scale
+        probes::UpdateSchedule schedule;
+        std::uint64_t updates_done = 0;   // probe updates since it started (sweeps = / count)
+        std::uint64_t relearn_until = 0;  // updates_done below this: no hysteresis
+        // This frame.
+        probes::UpdateRange range;
+        UniformRing::Allocation lighting, trace, blend;
+        bool trace_this_frame = false;
+    };
+    // Grids of every volume (an automatic one from the static bounds) and the shared atlas.
+    bool configure_volumes(const glm::vec3* static_min, const glm::vec3* static_max);
+    bool configure_grids();
+    std::uint32_t total_probes() const;
+    const probes::LightProbeVolumeDesc& primary_desc() const;
+    gpu::ProbeVolume gpu_volume(const Volume& v, bool on, float intensity_scale) const;
     bool create_reflections(const RenderLightProbes& probes, const lightmap::BakedReflections* baked);
     void warm_up();  // every probe pass once on a tiny scene (init)
     void destroy_volume();
@@ -190,24 +213,20 @@ private:
     rhi::SamplerHandle linear_clamp_;
     rhi::TextureHandle dummy_atlas_, dummy_cubes_;
 
-    // Volume.
+    // Volumes (commit order; volumes_[0] is the scene's first).
+    std::vector<Volume> volumes_;
+    std::array<std::uint32_t, gpu::kMaxProbeVolumes> blend_order_{};
     bool volume_requested_ = false;
-    bool volume_auto_ = false;
+    bool volume_auto_ = false;       // some volume waits for the static bounds
     bool volume_ready_ = false;      // atlas and ray buffer exist
     bool atlas_cleared_ = false;
     const lightmap::BakedProbes* baked_ = nullptr;  // commit()'s
     bool frozen_ = false;                            // the atlas is a bake's: no updates
     std::uint32_t frozen_capture_delay_ = 0;         // frames before a frozen volume's captures
-    probes::LightProbeVolumeDesc desc_;
-    glm::vec3 volume_center_{0.0f};
-    probes::GridLayout grid_;
     probes::AtlasLayout atlas_layout_;
-    probes::UpdateSchedule schedule_;
     rhi::TextureHandle atlas_;
     rhi::BufferHandle rays_;
-    std::uint32_t ray_capacity_probes_ = 0;  // probes the ray buffer holds per update
-    std::uint64_t updates_done_ = 0;         // probe updates since the volume started (sweeps = / count)
-    std::uint64_t relearn_until_ = 0;        // updates_done_ below this: no hysteresis
+    std::uint32_t ray_capacity_probes_ = 0;  // probes the ray buffer holds per update (the largest volume's)
     std::uint32_t relight_serial_ = 0;
     std::uint32_t changed_serial_ = 0;  // ProbeControl::changed_serial last seen
     std::uint32_t rng_ = 0x9E3779B9u;
@@ -227,10 +246,9 @@ private:
 
     // This frame.
     UniformRing* uniforms_ = nullptr;
-    UniformRing::Allocation frame_alloc_, lighting_alloc_, trace_alloc_, blend_alloc_;
+    UniformRing::Allocation frame_alloc_, lighting_alloc_;
     gpu::ProbeLightingData lighting_data_{};
-    probes::UpdateRange range_;
-    bool trace_this_frame_ = false;
+    bool trace_this_frame_ = false;  // some volume traces
     bool capture_this_frame_ = false;
     bool show_spheres_ = false;
     int sphere_mode_ = 0;

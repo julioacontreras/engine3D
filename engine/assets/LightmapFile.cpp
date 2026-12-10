@@ -276,6 +276,18 @@ bool write_bundle(const std::filesystem::path& folder, const LightmapBundle& b, 
         p["counts"] = vec_json(&counts.x, 3);
         p["origin"] = vec_json(&b.probes.origin.x, 3);
         p["spacing"] = vec_json(&b.probes.spacing.x, 3);
+        if (!b.probes.more.empty()) {
+            json::Value list = json::Value::array();
+            for (const BakedProbes::Grid& g : b.probes.more) {
+                json::Value v = json::Value::object();
+                const glm::vec3 c(g.counts);
+                v["counts"] = vec_json(&c.x, 3);
+                v["origin"] = vec_json(&g.origin.x, 3);
+                v["spacing"] = vec_json(&g.spacing.x, 3);
+                list.push_back(std::move(v));
+            }
+            p["more_volumes"] = std::move(list);
+        }
         m["probes"] = std::move(p);
     } else {
         std::filesystem::remove(folder / "probes.ktx2", ec);
@@ -382,6 +394,19 @@ bool read_bundle(const std::filesystem::path& folder, LightmapBundle& out, std::
                       p.texels, error, 4)) {
             p.counts = glm::uvec3(counts);
             p.valid = layers_p == 1;
+            if (const auto mv = it->find("more_volumes"); mv != it->end() && mv->is_array()) {
+                for (const json::Value& j : *mv) {
+                    BakedProbes::Grid g;
+                    glm::vec3 c(0.0f);
+                    if (!read_floats(j["counts"], &c.x, 3) || !read_floats(j["origin"], &g.origin.x, 3) ||
+                        !read_floats(j["spacing"], &g.spacing.x, 3)) {
+                        p.valid = false;
+                        break;
+                    }
+                    g.counts = glm::uvec3(c);
+                    p.more.push_back(g);
+                }
+            }
         } else {
             ENGINE_LOG_WARN("Lightmaps {}: the baked probes are not usable ({}); the volume updates as usual",
                             folder.string(), error);

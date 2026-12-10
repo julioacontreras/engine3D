@@ -1552,15 +1552,22 @@ SceneRenderAssets GameSession::render_assets() const {
         a.cloud_quality = c.desc.quality;
         break;
     }
-    // Light probes (Phase 10a): the first volume in file order, the reflection probes.
+    // Light probes (Phase 10a): the volumes in file order (the first, then the others), the
+    // reflection probes.
     {
-        std::uint64_t first_volume = ~0ull;
+        std::vector<std::pair<std::uint64_t, RenderProbeVolume>> volumes;
         for (auto [e, lp, id] : scene.registry().view<const LightProbes, const EntityId>().each()) {
-            if (id.order >= first_volume) continue;
-            first_volume = id.order;
-            a.probes.volume = true;
-            a.probes.desc = lp.desc;
-            a.probes.center = glm::vec3(world_matrix(scene, e)[3]);
+            volumes.push_back({id.order, RenderProbeVolume{lp.desc, glm::vec3(world_matrix(scene, e)[3])}});
+        }
+        std::sort(volumes.begin(), volumes.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+        for (std::size_t i = 0; i < volumes.size() && i < probes::kMaxProbeVolumes; ++i) {
+            if (i == 0) {
+                a.probes.volume = true;
+                a.probes.desc = volumes[i].second.desc;
+                a.probes.center = volumes[i].second.center;
+            } else {
+                a.probes.more_volumes.push_back(volumes[i].second);
+            }
         }
         for (entt::entity e : reflection_probes_of(scene)) {
             RenderReflectionProbe& r = a.probes.reflection_probes.emplace_back();

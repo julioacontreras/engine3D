@@ -84,6 +84,14 @@ struct BakedProbes {
     glm::vec3 spacing{0.0f};
     std::uint32_t width = 0, height = 0;
     std::vector<std::uint16_t> texels;  // RGBA16F, width x height
+    // The scene's further volumes, in commit order (their probes follow the first volume's in the
+    // atlas): a bake is used only when every grid matches.
+    struct Grid {
+        glm::uvec3 counts{0u};
+        glm::vec3 origin{0.0f};
+        glm::vec3 spacing{0.0f};
+    };
+    std::vector<Grid> more;
 };
 
 // The reflection probes' prefiltered cubes after a bake (RGBA16F, `mips` levels from `size`), in the

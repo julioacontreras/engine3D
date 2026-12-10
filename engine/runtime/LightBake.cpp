@@ -294,8 +294,10 @@ bool bake_lighting(GameSession& session, Renderer& renderer, const std::filesyst
     // 4. Probes.
     if (settings.bake_probes) {
         if (renderer.read_probe_volume(bundle.probes)) {
-            ENGINE_LOG_INFO("Lightmap bake: probe volume stored ({} x {} x {} probes after {} sweeps)",
+            ENGINE_LOG_INFO("Lightmap bake: probe volume stored ({} x {} x {} probes{}, after {} sweeps of the slowest)",
                             bundle.probes.counts.x, bundle.probes.counts.y, bundle.probes.counts.z,
+                            bundle.probes.more.empty() ? std::string()
+                                                       : std::format(" and {} more volume(s)", bundle.probes.more.size()),
                             renderer.probe_volume_sweeps());
         } else {
             ENGINE_LOG_INFO("Lightmap bake: the scene has no light probe volume; none stored");

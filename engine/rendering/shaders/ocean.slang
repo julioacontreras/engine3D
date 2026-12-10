@@ -42,13 +42,9 @@
 
 float3 waterSkyIrradiance(float3 world, float3 V, float3 sky)
 {
-    ProbeVolume v = oceanProbes.volume;
-    float w = probeVolumeWeight(v, world);
-    if (w <= 0.0) return sky;
-    float weightSum;
-    float visibility;
-    float3 e = sampleProbeIrradiance(v, oceanProbeAtlas, linearClamp, world, float3(0.0, 1.0, 0.0), V, weightSum, visibility);
-    return weightSum > 0.0 ? lerp(sky, e * v.atlasSize.z * frame.iblParams.x, w) : sky;
+    float covered;
+    float4 e = sampleProbeVolumes(oceanProbes, oceanProbeAtlas, linearClamp, world, float3(0.0, 1.0, 0.0), V, covered);
+    return sky * (1.0 - e.a) + e.rgb * frame.iblParams.x;
 }
 
 [[vk::binding(17)]] Texture2DArray<float4> oceanDerivatives : register(t1);
