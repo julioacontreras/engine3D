@@ -858,6 +858,58 @@ lookup. Casters are culled per cascade (light-space overlap) and the main view i
 frustum-culled per primitive. All of these are adjustable in the overlay's "Rendering" window,
 which also has a cascade visualization toggle.
 
+### Local light shadows (2026-12-10)
+
+Point and spot lights with `casts_shadows` (scene key and `e:set_light_casts_shadows(b)`) get
+shadow maps in one 2D-array `D16Unorm` texture of 24 square layers of 1024²: a spot light takes
+one layer (perspective view down its cone), a point light six (cube faces widened by a guard
+band so the filter never reads past a face). Planner: `LocalShadows.h` (pure C++, unit tested
+in `tests/rendering/LocalShadowsTests.cpp`); renderer side: `RendererLocalShadows.cpp`; lookup:
+`shaders/include/local_shadows.slang` (same 5x5 PCF with 9 taps as the cascades, normal offset
+scaled by view depth).
+
+- Budget: each frame the visible casting lights are ranked by importance (range over distance
+  to the camera, a bonus for lights that already have a shadow so similar lights do not swap);
+  the best ones that fit get a shadow, at most 8 lights. Gaining or losing a shadow crossfades.
+- Caching: a view re-renders only when its key changes (light placement plus the key of each
+  caster inside it; skinned and moving casters change every frame), at most 12 views per frame,
+  most important first. Static lights over static geometry render once.
+- Culling: each rendered view gets its own GPU-culled draw set (`gpu_cull.slang`, frustum
+  planes plus the light's range sphere); every scene model casts, skinned meshes included.
+  Terrain and grass receive local shadows (they do not cast them).
+- Overlay ("Rendering"): on/off, lights budget, views per frame, cache on/off, and the counts
+  in use. `ENGINE_LOCAL_SHADOWS=0` starts with them off.
+
+### Other shadow casters (2026-12-10)
+
+- Grass: blades cast into the cascades that start within `grass.shadow_distance` (scene key,
+  default 20 m, 0 = none), from the grass bands that start inside it, with a vertex-only
+  pipeline and raster depth bias but no slope bias (edge-on blades would vanish). Overlay
+  slider "Grass shadow distance scale" scales it (0..3). Only grass tiles visible to the camera cast.
+- Fluid: the particles are drawn into the cascades whose depth range overlaps the domain as
+  discs (1.25 particle radii) pushed back one radius along the light, with Bayer-dithered
+  coverage (opacity 0.5), so after PCF the water gives a light, translucent shadow; spray does
+  not cast. Overlay checkbox, `ENGINE_FLUID_SHADOWS=0`.
+- Terrain beyond the cascades: a compute pass (`generateSunShadow` in `terrain_normals.slang`)
+  marches the heightfield toward the sun (up to 128 steps, growing step) into a 1024² `R32Float`
+  visibility mask with a soft penumbra, re-run only when the sun moves more than 0.25 degrees.
+  Terrain shading fades from the cascade result to `min(cascade, mask)` over the last quarter
+  of the last cascade, so far ridges shadow each other at a low sun. Only the terrain's own
+  shading reads it (not objects or vegetation). Overlay checkbox,
+  `ENGINE_TERRAIN_FAR_SHADOWS=0`.
+
+Measurements (M4 Pro, Metal, 1440p, Release, `--headless`, 1500 frames, median GPU busy):
+
+| Feature | Example | Off | On |
+|---|---|---|---|
+| Local shadows (3 point lanterns, 1 spot) | animation `scenes/night.json` | 5.08 ms | 5.97 ms (local shadow pass 0.20, forward +0.60) |
+| Grass shadows | vegetation | 7.15 ms | 7.34 ms (shadows 0.60 -> 0.73) |
+| Fluid shadows | fluid | 5.75 ms | 6.22 ms (shadows 0.13 -> 0.38) |
+| Terrain mask | terrain | 4.81-4.85 ms | 4.82-4.85 ms (forward +0.05; the march is rare) |
+
+The other examples are within noise of the values before these changes (hello 2.39/2.47,
+sponza 6.30/6.31, collector 6.12/6.13, effects 5.75/5.84, animation 5.99/5.99, ocean 5.29/5.33).
+
 ## Tone mapping and exposure
 
 `tonemap.slang`: AgX (Troy Sobotka's, with Benjamin Wrensch's polynomial fit of the base
@@ -1111,6 +1163,8 @@ and `onscreen_ms` (time between this frame and the previous one actually appeari
 Metal's `presentedTime` through `Device::presented_seconds()`; -1 when not shown, headless, or on
 Vulkan, which does not report it). Used for the destruction hitch measurements ("Destruction",
 "Hitch around the detonation").
+2026-12-10: `ENGINE_LOCAL_SHADOWS=0`, `ENGINE_FLUID_SHADOWS=0`, `ENGINE_TERRAIN_FAR_SHADOWS=0`
+(see "Local light shadows" and "Other shadow casters").
 
 ## Reference measurements (Phase 3a)
 

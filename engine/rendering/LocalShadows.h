@@ -1,6 +1,6 @@
 #pragma once
 
-// Shadows of point and spot lights (README "Local light shadows"). Pure C++ and glm, no RHI:
+// Shadows of point and spot lights (rendering README "Local light shadows"). Pure C++ and glm, no RHI:
 // the per-frame plan (which lights get a shadow, which of their views are re-rendered this
 // frame, the matrices) and the GPU data the lit shaders read. Unit tested
 // (tests/rendering/LocalShadowsTests.cpp). The renderer side is RendererLocalShadows.cpp.
