@@ -1754,7 +1754,22 @@ ShaderLibraryHandle MetalDevice::load_shader_library(std::string_view name) {
         const std::filesystem::path lib_path = shader_dir_ / (n + ".metallib");
         NSError* error = nil;
         id<MTLLibrary> library = nil;
-        if (fs::is_regular_file(lib_path)) {
+        // A .metallib older than the .metal next to it is stale: it was built when the Metal
+        // toolchain was available and is no longer rebuilt (e.g. the toolchain was removed), so
+        // it would silently run old shader code. Compile the current .metal instead.
+        bool use_lib = fs::is_regular_file(lib_path);
+        if (use_lib) {
+            const std::filesystem::path src = shader_dir_ / (n + ".metal");
+            std::error_code ec1, ec2;
+            const auto lib_time = std::filesystem::last_write_time(lib_path, ec1);
+            const auto src_time = std::filesystem::last_write_time(src, ec2);
+            if (!ec1 && !ec2 && src_time > lib_time) {
+                ENGINE_LOG_WARN("Metal: {} is older than {}; ignoring the stale library", lib_path.string(),
+                                src.string());
+                use_lib = false;
+            }
+        }
+        if (use_lib) {
             NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:lib_path.c_str()]];
             library = [device_ newLibraryWithURL:url error:&error];
             if (library == nil) {
