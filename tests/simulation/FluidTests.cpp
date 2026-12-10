@@ -237,3 +237,32 @@ TEST_CASE("Fluid: columns under a body at the surface are filled in from the ope
     clear.update(fb, 0.05f, above);
     CHECK(clear.sample(0.7f, 0.7f).height == without.sample(0.7f, 0.7f).height);
 }
+
+// Particles at one point have no direction between them (a zero kernel gradient): before
+// FluidSolver.cpp pair_gradient a cluster of them never separated, and a box domain clamps
+// everything that runs into a corner to one point, so a dam break's corners collected ever more.
+TEST_CASE("Fluid: particles at the same point are pushed apart", "[fluid]") {
+    FluidDesc d;
+    d.bounds_min = glm::vec3(0.0f);
+    d.bounds_max = glm::vec3(1.0f);
+    d.particle_radius = 0.02f;
+    d.max_particles = 64;
+    d.gravity = glm::vec3(0.0f);
+    Solver s;
+    s.init(d, glm::vec3(0.0f));
+    for (int i = 0; i < 40; ++i) s.add_particle(glm::vec3(0.5f), glm::vec3(0.0f));
+    for (int f = 0; f < 30; ++f) s.step(1.0f / 60.0f);
+    const auto p = s.particles();
+    REQUIRE(p.size() == 40u);
+    std::size_t coincident = 0;
+    float spread = 0.0f;
+    for (std::size_t i = 0; i < p.size(); ++i) {
+        spread = std::max(spread, glm::length(p[i].x - glm::vec3(0.5f)));
+        for (std::size_t j = i + 1; j < p.size(); ++j) {
+            if (glm::length(p[i].x - p[j].x) < 1e-3f * spacing(d)) ++coincident;
+        }
+    }
+    INFO(coincident << " coincident pairs, spread " << spread << " m");
+    CHECK(coincident == 0u);
+    CHECK(spread > spacing(d));
+}
