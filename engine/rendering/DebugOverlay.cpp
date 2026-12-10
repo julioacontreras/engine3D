@@ -556,6 +556,7 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::SliderFloat("Contact thickness", &s.contact_shadow_thickness, 0.01f, 1.0f, "%.2f m");
         ImGui::SeparatorText("Point and spot light shadows");
         ImGui::Checkbox("Fluid shadows", &s.fluid_shadows);
+        ImGui::Combo("Fluid surface", &s.fluid_resolution, "Scene's choice\0Full resolution\0Half resolution\0");
         ImGui::Checkbox("Terrain shadows beyond the cascades", &s.terrain_far_shadows);
         ImGui::Checkbox("Light shadows", &s.local_shadows);
         ImGui::SameLine();

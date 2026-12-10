@@ -12,6 +12,8 @@ struct FluidDraw
                         // w anisotropic splat size (x radius x the axis scales)
     uint4 offsets;      // x particle array (float4 index into work), y capacity (particles per array), z anisotropy
                         // arrays (float4 index; fluid_simulate.slang fluidAnisotropy), w flags (kFluidDraw*)
+    float4 surface;     // the surface targets (depth, motion, smoothing): x internal pixels per surface pixel (1, or 2
+                        // at half resolution), yz their size, w unused
 };
 
 static const uint kFluidDrawAnisotropic = 1u;   // ellipsoids from the neighbourhood (FluidLook::anisotropic)

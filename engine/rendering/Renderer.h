@@ -537,6 +537,7 @@ private:
         bool vegetation = false;           // vegetation culling pass and draws (README "Vegetation")
         bool clouds = false;               // cloud shadow map, march and temporal passes (README "Volumetric clouds")
         bool fluid = false;                // fluid simulation, splats, smoothing, copy and surface (README "Fluid")
+        bool fluid_half = false;           // the fluid's surface targets at half resolution
         bool probes = false;               // light probe pass (README "Light probes")
         bool probe_spheres = false;        // light probe debug spheres
         bool probe_gather = false;         // half-resolution probe irradiance (needs the SSAO depth)

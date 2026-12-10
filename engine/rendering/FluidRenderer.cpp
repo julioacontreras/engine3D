@@ -38,6 +38,7 @@ constexpr std::uint32_t kMaxOccupancy = 16384;  // coarse cells of the buoyancy 
 struct DrawGpu {
     glm::vec4 particle, absorption, scatter, thickness, spray;
     glm::uvec4 offsets;
+    glm::vec4 surface;
 };
 struct SmoothGpu {
     glm::vec4 params;
@@ -336,6 +337,9 @@ void FluidRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
     simulate_ = in.simulate;
     render_width_ = in.render_width;
     render_height_ = in.render_height;
+    surface_scale_ = in.half_surface ? 2u : 1u;
+    surface_width_ = std::max(render_width_ / surface_scale_, 1u);
+    surface_height_ = std::max(render_height_ / surface_scale_, 1u);
     proj_y_ = in.proj_y;
 
     // Statistics of the frame that last used this slot (it has finished: begin_frame waited).
@@ -524,6 +528,8 @@ void FluidRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
     const std::uint32_t flags = (look.anisotropic && aniso_enabled_ ? kDrawAnisotropic : 0u) |
                                 (cull_interior_ ? kDrawCullInterior : 0u);
     dg.offsets = glm::uvec4(array_offset(final_array), capacity_, 10u * capacity_, flags);
+    dg.surface = glm::vec4(static_cast<float>(surface_scale_), static_cast<float>(surface_width_),
+                           static_cast<float>(surface_height_), 0.0f);
     draw_alloc_ = uniforms.push(dg);
     if (!draw_alloc_) visible_ = false;
     // Sun shadows: discs facing the sun (fluid_splat.slang FluidShadowPass).
@@ -720,6 +726,13 @@ void FluidRenderer::record_export(rhi::CommandList& cmd, rhi::BufferHandle readb
 
 bool FluidRenderer::draw_ready() const { return have_frame_ && visible_ && draw_alloc_; }
 
+glm::ivec4 FluidRenderer::surface_rect() const {
+    if (surface_scale_ == 1u) return rect_;
+    const int k = static_cast<int>(surface_scale_);
+    return glm::ivec4(rect_.x / k, rect_.y / k, std::min((rect_.z + k - 1) / k, static_cast<int>(surface_width_)),
+                      std::min((rect_.w + k - 1) / k, static_cast<int>(surface_height_)));
+}
+
 void FluidRenderer::record_shadow(rhi::CommandList& cmd, std::uint32_t cascade, float depth_bias, float slope_bias) {
     if (!draw_ready() || cascade >= shadow_allocs_.size() || !shadow_allocs_[cascade]) return;
     const UniformRing::Allocation& s = shadow_allocs_[cascade];
@@ -746,8 +759,8 @@ void FluidRenderer::record_depth(rhi::CommandList& cmd, const UniformRing::Alloc
     pass.depth = {zbuffer, rhi::LoadOp::Clear, rhi::StoreOp::DontCare, 0.0f};
     cmd.begin_render_pass(pass);
     cmd.set_pipeline(depth_pipeline_);
-    cmd.set_scissor({rect_.x, rect_.y, static_cast<std::uint32_t>(rect_.z - rect_.x),
-                     static_cast<std::uint32_t>(rect_.w - rect_.y)});
+    const glm::ivec4 sr = surface_rect();
+    cmd.set_scissor({sr.x, sr.y, static_cast<std::uint32_t>(sr.z - sr.x), static_cast<std::uint32_t>(sr.w - sr.y)});
     cmd.set_uniform_buffer(0, frame.buffer, frame.offset);
     cmd.set_uniform_buffer(1, draw_alloc_.buffer, draw_alloc_.offset);
     cmd.set_texture(0, scene_depth);
@@ -784,12 +797,14 @@ void FluidRenderer::record_smooth(rhi::CommandList& cmd, std::uint32_t direction
     if (!draw_ready()) return;
     SmoothGpu s{};
     const float smoothing = std::clamp(fluid_.desc->look.smoothing, 0.25f, 3.0f);
-    const float pixels_per_metre = proj_y_ * static_cast<float>(render_height_) * 0.5f;
-    s.params = glm::vec4(smoothing * 4.0f * desc_.particle_radius, pixels_per_metre, 48.0f,
+    // In surface pixels (half resolution: half the radius in pixels, the same in metres).
+    const float pixels_per_metre = proj_y_ * static_cast<float>(surface_height_) * 0.5f;
+    s.params = glm::vec4(smoothing * 4.0f * desc_.particle_radius, pixels_per_metre, 48.0f / static_cast<float>(surface_scale_),
                          4.0f * desc_.particle_radius);
-    s.direction = glm::ivec4(direction == 0 ? 1 : 0, direction == 0 ? 0 : 1, static_cast<int>(render_width_),
-                             static_cast<int>(render_height_));
-    s.rect = rect_;
+    s.direction = glm::ivec4(direction == 0 ? 1 : 0, direction == 0 ? 0 : 1, static_cast<int>(surface_width_),
+                             static_cast<int>(surface_height_));
+    const glm::ivec4 sr = surface_rect();
+    s.rect = sr;
     const UniformRing::Allocation a = params_ring_.push(s);
     if (!a) return;
     cmd.begin_compute_pass(direction == 0 ? "Fluid smoothing (x)" : "Fluid smoothing (y)", timing_slot);
@@ -797,8 +812,8 @@ void FluidRenderer::record_smooth(rhi::CommandList& cmd, std::uint32_t direction
     cmd.set_uniform_buffer(0, a.buffer, a.offset);
     cmd.set_texture(0, in);
     cmd.set_storage_texture(1, out);
-    cmd.dispatch(groups_for(static_cast<std::uint32_t>(rect_.z - rect_.x), 8),
-                 groups_for(static_cast<std::uint32_t>(rect_.w - rect_.y), 8));
+    cmd.dispatch(groups_for(static_cast<std::uint32_t>(std::max(sr.z - sr.x, 1)), 8),
+                 groups_for(static_cast<std::uint32_t>(std::max(sr.w - sr.y, 1)), 8));
     cmd.end_compute_pass();
 }
 

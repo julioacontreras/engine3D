@@ -110,6 +110,14 @@ SplatVSOutput splatVertex(uint vertexId, uint instanceId, float scale, bool dept
     return o;
 }
 
+// The opaque scene's depth under a surface pixel (the surface targets may be half resolution:
+// the internal pixel at the centre of the block).
+float sceneDepthAt(float2 surfacePixel)
+{
+    int2 full = clamp(int2(surfacePixel * draw.surface.x), int2(0, 0), int2(frame.renderSize.xy) - 1);
+    return sceneDepth.Load(int3(full, 0));
+}
+
 // Distance from the capsule's axis in radii (squared), and the fragment's offset in the view
 // plane (m).
 float capsule(SplatVSOutput input, out float2 offset)
@@ -151,7 +159,7 @@ DepthOutput fluidDepthFragment(SplatVSOutput input)
         float3 hit = d * t;
         float4 hclip = mul(frame.proj, float4(hit, 1.0));
         float hdepth = hclip.z / hclip.w;
-        if (hdepth < sceneDepth.Load(int3(int2(input.position.xy), 0))) discard;  // behind the opaque scene
+        if (hdepth < sceneDepthAt(input.position.xy)) discard;  // behind the opaque scene
         DepthOutput e;
         e.viewDepth = -hit.z;
         e.motion = input.motion;
@@ -167,8 +175,7 @@ DepthOutput fluidDepthFragment(SplatVSOutput input)
     float3 view = input.center + float3(offset, sqrt(1.0 - r2) * input.radius - (input.radius - draw.particle.x));
     float4 clip = mul(frame.proj, float4(view, 1.0));
     float deviceDepth = clip.z / clip.w;
-    float scene = sceneDepth.Load(int3(int2(input.position.xy), 0));
-    if (deviceDepth < scene) discard;  // reverse Z: behind the opaque scene
+    if (deviceDepth < sceneDepthAt(input.position.xy)) discard;  // reverse Z: behind the opaque scene
     DepthOutput o;
     o.viewDepth = -view.z;
     o.motion = input.motion;

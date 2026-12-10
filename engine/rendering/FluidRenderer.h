@@ -50,6 +50,7 @@ public:
         std::uint32_t render_width = 1, render_height = 1;
         float frame_dt = 1.0f / 60.0f;     // this frame's time step (motion vectors)
         bool simulate = true;              // false while the renderer warms up
+        bool half_surface = false;         // the surface targets are half the internal size (GraphKey::fluid_half)
         // Sun shadows: the cascades the water casts into (record_shadow).
         bool shadows = false;
         std::array<glm::mat4, 4> cascade_view_proj{};
@@ -86,6 +87,8 @@ public:
     void prepare(UniformRing& uniforms, const FrameInputs& in);
     // Something to draw this frame (particles exist and the domain is on screen).
     bool visible() const { return committed_ && visible_; }
+    // The committed scene asks for the half-resolution surface (FluidLook::half_resolution).
+    bool half_resolution_requested() const { return committed_ && desc_.look.half_resolution; }
 
     void record_simulation(rhi::CommandList& cmd, std::uint32_t timing_slot);
     // Inside shadow cascade `cascade`'s render pass: the water particles (not the spray) as
@@ -135,6 +138,7 @@ private:
                       const UniformRing::Allocation& params, std::uint32_t groups, bool indirect,
                       std::uint32_t timing_slot = rhi::kNoTiming);
     bool draw_ready() const;
+    glm::ivec4 surface_rect() const;  // rect_ in surface pixels
 
     rhi::Device* device_ = nullptr;
     std::uint32_t frames_in_flight_ = 1;
@@ -182,6 +186,7 @@ private:
     bool simulate_ = true;
     glm::ivec4 rect_{0};  // fluid's screen rectangle in internal pixels (x0, y0, x1, y1)
     std::uint32_t render_width_ = 1, render_height_ = 1;
+    std::uint32_t surface_scale_ = 1, surface_width_ = 1, surface_height_ = 1;  // surface targets
     float proj_y_ = 1.0f;
     UniformRing::Allocation input_alloc_, draw_alloc_;
     std::uint32_t shapes_ = 0, impulses_ = 0, drains_ = 0;

@@ -363,6 +363,8 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
     }
     // ENGINE_FLUID_SHADOWS=0 starts with the fluid out of the sun's shadow maps.
     if (const char* fs = std::getenv("ENGINE_FLUID_SHADOWS"); fs != nullptr && fs[0] == '0') settings_.fluid_shadows = false;
+    // ENGINE_FLUID_HALF_RES=1 / 0: the fluid's surface at half / full resolution whatever the scene says.
+    if (const char* fh = std::getenv("ENGINE_FLUID_HALF_RES"); fh != nullptr) settings_.fluid_resolution = fh[0] == '1' ? 2 : 1;
     // ENGINE_GPU_CULLING=0 starts with the CPU culling fallback (testing).
     if (const char* gc = std::getenv("ENGINE_GPU_CULLING"); gc != nullptr && gc[0] == '0') settings_.gpu_culling = false;
     if (!create_pipelines()) return false;
@@ -2682,6 +2684,7 @@ void Renderer::update_frame_data(float aspect) {
         fi.frame_dt = frame_dt_ > 0.0f ? frame_dt_ : 1.0f / 60.0f;
         fi.simulate = !warming_up_;
         fi.shadows = shadows && settings_.fluid_shadows;
+        fi.half_surface = graph_key().fluid_half;  // the graph recorded this frame has this key
         for (std::uint32_t c = 0; c < kShadowCascades && c < fi.cascade_view_proj.size(); ++c) {
             fi.cascade_view_proj[c] = cascades_.view_proj[c];
             fi.cascade_split_far[c] = cascades_.split_far[c];
