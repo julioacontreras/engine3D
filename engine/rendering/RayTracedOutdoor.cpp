@@ -13,6 +13,7 @@
 #include "assets/GltfLoader.h"
 #include "core/Log.h"
 #include "core/Profiler.h"
+#include "core/Time.h"
 #include "simulation/TerrainHeightfield.h"
 
 namespace engine {
@@ -312,8 +313,11 @@ bool RayTracedOutdoor::refocus(std::span<const Box> moving, float min_move) {
         moving_centres_[i] = 0.5f * (moving[i].min + moving[i].max);
     }
     moving_count_ = n;
+    const std::int64_t start = Clock::now_ns();
     choose(focus_, false);
     ++refocus_count_;
+    ENGINE_LOG_DEBUG("Ray tracing scene: vegetation chosen again around the moving probes ({} of {} candidates, {:.2f} ms)",
+                     vegetation_.size(), candidates_.size(), static_cast<double>(Clock::now_ns() - start) * 1e-6);
     return true;
 }
 

@@ -2471,6 +2471,17 @@ instead of covering the whole map (DDGI's "infinite scrolling volumes"). `ProbeG
   without ray tracing; with its updates frozen (`set_update_rate(0)`) entering layers stay unlit
   (sky). Layers queued while the grid also moves along another axis can miss a few probes (the
   round robin reaches them within a sweep).
+- **Measured** (M4 Pro, Release, Metal, headless 2560x1440 unpaced, frames 300-1200 of 1200,
+  medians of `ENGINE_FRAME_LOG`, two runs each): `examples/vegetation/scenes/probes_follow.json`
+  (the viewer gliding at 10 m/s through the forest, a 64 x 24 x 64 m volume following the camera:
+  26 x 11 x 26 = 7436 probes at 2.6 m, 256 probes a frame; 2048 of 75 883 trees traced). GPU time
+  per frame 17.0-17.2 ms against 15.3-15.5 ms with `ENGINE_LIGHT_PROBES=0` (+1.6 ms: probe rays
+  1.08, blend 0.12, gather 0.18 ms, the rest the lit passes' sampling; p99 of the probe rays 2.0 ms
+  in frames that also rebuild the instance list). The same volume with the camera standing still
+  costs the same probe-pass times (rays 1.05-1.98, blend 0.11-0.18 ms: run-to-run noise exceeds
+  the reset dispatch, which has no timer of its own). Choosing the traced trees again: 0.20-0.31 ms
+  of main-thread time, 13 times in 1200 frames (every 1.1-1.5 s at 10 m/s). Not measured: frame
+  pacing on screen while moving (play session), a following volume next to a fixed one.
 
 ### Probe-lit fluid (2026-12-10)
 
@@ -2478,7 +2489,12 @@ The particle fluid's surface pass (`fluid_composite.slang`) samples the probe vo
 ocean (b2 `ProbeLightingData`, t10 the atlas): the light the body of water scatters back, the foam
 and the spray droplets (per droplet, in the vertex shader) take the volumes' irradiance where a
 volume covers them, the sky's elsewhere. The reflection keeps the sky and SSR. Two 8-probe lookups
-per surface pixel, skipped when the scene has no volume.
+per surface pixel, skipped when the scene has no volume. `examples/fluid/scenes/probes.json` (the
+courtyard with an automatic volume, 7220 probes): the "Fluid" pass 1.49-1.50 ms with the volume
+against 1.48-1.49 ms with `ENGINE_LIGHT_PROBES=0` and in `scenes/main.json` (no volume) (M4 Pro,
+Release, headless 2560x1440, medians of two runs): within noise. The water in the shaded pool reads
+a little lighter and greener (the scattered light now includes the light bounced off the tiles).
+Vulkan (MoltenVK, no ray tracing): the pass binds the stand-in atlas; validation clean.
 
 ### Debug
 
