@@ -884,7 +884,8 @@ void read_fluid(const Value& v, std::string_view path, Diagnostics& diag, Scene&
         v, path,
         {"bounds", "container", "particle_radius", "max_particles", "substeps", "iterations", "viscosity", "vorticity",
          "cohesion", "friction", "gravity", "density", "coupling", "collide_terrain", "collide_bodies", "color",
-         "clarity", "scatter", "foam", "refraction", "smoothing", "emitters", "blocks", "drains"},
+         "clarity", "scatter", "foam", "refraction", "smoothing", "anisotropic", "half_resolution", "buoyancy",
+         "emitters", "blocks", "drains"},
         diag, [&](const std::string& key, const Value& f, const std::string& p) {
             if (key == "bounds") {
                 glm::vec3 lo = d.bounds_min, hi = d.bounds_max;
@@ -922,6 +923,18 @@ void read_fluid(const Value& v, std::string_view path, Diagnostics& diag, Scene&
             if (key == "foam") read_number(f, p, diag, l.foam, 0.0f, 1.0f, "");
             if (key == "refraction") read_number(f, p, diag, l.refraction, 0.0f, 2.0f, "");
             if (key == "smoothing") read_number(f, p, diag, l.smoothing, 0.25f, 3.0f, " of particle radii");
+            if (key == "anisotropic") read_bool(f, p, diag, l.anisotropic);
+            if (key == "half_resolution") read_bool(f, p, diag, l.half_resolution);
+            if (key == "buoyancy") {
+                const std::string t = f.is_string() ? f.get<std::string>() : std::string();
+                if (t == "volume") {
+                    d.buoyancy = fluid::Buoyancy::Volume;
+                } else if (t == "surface") {
+                    d.buoyancy = fluid::Buoyancy::Surface;
+                } else {
+                    diag.error(p, std::format("expected \"volume\" or \"surface\", got {}; using \"volume\"", got(f)));
+                }
+            }
             if (key == "emitters") {
                 read_fluid_list(f, p, diag, d.emitters, fluid::kMaxEmitters, "emitter",
                                 [&](const Value& o, const std::string& q, fluid::Emitter& em) {
@@ -1812,6 +1825,9 @@ Value write_fluid(const fluid::FluidDesc& f) {
     if (l.foam != d.look.foam) j["foam"] = json::tidy(l.foam);
     if (l.refraction != d.look.refraction) j["refraction"] = json::tidy(l.refraction);
     if (l.smoothing != d.look.smoothing) j["smoothing"] = json::tidy(l.smoothing);
+    if (l.anisotropic != d.look.anisotropic) j["anisotropic"] = l.anisotropic;
+    if (l.half_resolution != d.look.half_resolution) j["half_resolution"] = l.half_resolution;
+    if (f.buoyancy != d.buoyancy) j["buoyancy"] = f.buoyancy == fluid::Buoyancy::Volume ? "volume" : "surface";
     if (!f.emitters.empty()) {
         const fluid::Emitter de;
         Value list = Value::array();

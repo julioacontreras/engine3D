@@ -43,6 +43,7 @@
 #include "rendering/DebugLineRenderer.h"
 #include "rendering/DebugOverlay.h"
 #include "rendering/DrawBatching.h"
+#include "rendering/LodCrossFade.h"
 #include "rendering/DrawCulling.h"
 #include "rendering/LightmapBake.h"
 #include "rendering/LocalShadows.h"
@@ -87,6 +88,7 @@ struct RendererDesc {
     // "Temporal anti-aliasing"). ENGINE_TAA_SCALE overrides it.
     float taa_render_scale = 1.0f;
     float lod_bias = 0.0f;  // game.json render.lod_bias (DrawBatching.h lod_threshold_pixels)
+    bool lod_crossfade = false;  // game.json render.lod_crossfade (LodCrossFade.h)
     bool vsync = true;
     // Present rate with vsync (README "Present rate"): Auto presents at a steady divisor of
     // the display rate (60 Hz on a 120 Hz display) while the GPU cannot hold the full rate,
@@ -537,6 +539,7 @@ private:
         bool vegetation = false;           // vegetation culling pass and draws (README "Vegetation")
         bool clouds = false;               // cloud shadow map, march and temporal passes (README "Volumetric clouds")
         bool fluid = false;                // fluid simulation, splats, smoothing, copy and surface (README "Fluid")
+        bool fluid_half = false;           // the fluid's surface targets at half resolution
         bool probes = false;               // light probe pass (README "Light probes")
         bool probe_spheres = false;        // light probe debug spheres
         bool probe_gather = false;         // half-resolution probe irradiance (needs the SSAO depth)
@@ -643,6 +646,9 @@ private:
     std::array<rhi::GraphicsPipelineHandle, static_cast<std::size_t>(PassKind::Count)> pbr_pipelines_{};
     std::array<rhi::GraphicsPipelineHandle, static_cast<std::size_t>(PassKind::Count)> prepass_pipelines_{};
     rhi::GraphicsPipelineHandle shadow_pipeline_, shadow_masked_pipeline_;
+    // LOD cross-fade (LodCrossFade.h): the dithering variants, used by batches with a fade.
+    std::array<rhi::GraphicsPipelineHandle, static_cast<std::size_t>(PassKind::Count)> prepass_dither_pipelines_{};
+    rhi::GraphicsPipelineHandle shadow_dither_pipeline_, shadow_masked_dither_pipeline_;
     rhi::GraphicsPipelineHandle sky_pipeline_, tonemap_pipeline_, exposure_pipeline_, triangle_pipeline_;
     rhi::GraphicsPipelineHandle taa_pipeline_, taa_upsample_pipeline_, bloom_down_pipeline_, bloom_up_pipeline_;
     rhi::ComputePipelineHandle ssao_depth_pipeline_, ssao_gtao_pipeline_, ssao_blur_pipeline_;
@@ -707,6 +713,7 @@ private:
         std::uint32_t lod = 0;
         std::array<std::uint8_t, kShadowCascades> shadow_lods{};  // level per cascade (shadow_lod())
         bool casts_shadows = true;
+        std::uint32_t fade = 0;  // LOD cross-fade entry bits (LodCrossFade.h lod_fade_bits)
     };
     UniformRing instance_ring_;          // InstanceData array (structured buffer)
     UniformRing object_ring_;            // gpu::CullObject array
@@ -722,6 +729,9 @@ private:
     std::vector<std::uint32_t> cpu_counts_;   // CPU mode: [kDrawSets][batches] instances
     std::vector<std::uint32_t> lod_state_;    // per object: current LOD (hysteresis)
     std::vector<std::uint64_t> lod_key_;      // per object: (entity, item) the state belongs to
+    std::vector<LodFade> lod_fade_;           // per object: LOD cross-fade (LodCrossFade.h)
+    std::vector<std::uint8_t> batch_fading_;  // per batch: drawn with a cross-fade this frame
+    std::vector<CpuObject> fading_objects_;   // this frame's outgoing levels (scratch)
     bool gpu_draws_ = false;                  // this frame's lists come from the GPU culling passes
     bool cull_enabled_ = true;                // this frame: frustum culling (off during warm-up)
     std::uint32_t cascade_mask_ = 0xF;        // cascades rendered this frame

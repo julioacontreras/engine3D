@@ -154,7 +154,8 @@ TEST_CASE("fluid in a session: a light body floats at its waterline on the fluid
     game.write("scenes/main.json", R"({ "format_version": 1, "entities": [
         { "id": "camera", "transform": { "position": [0, 3, 6] }, "camera": {} },
         { "id": "water", "transform": { "position": [0, 1, 0] },
-          "fluid": { "bounds": { "min": [-1, 0, -1], "max": [1, 1.5, 1] }, "particle_radius": 0.025, "max_particles": 1024 } },
+          "fluid": { "bounds": { "min": [-1, 0, -1], "max": [1, 1.5, 1] }, "particle_radius": 0.025, "max_particles": 1024,
+                     "buoyancy": "surface" } },
         { "id": "cube", "transform": { "position": [0, 1.6, 0] }, "rigid_body": { "mass": 10.8 },
           "collider": { "shape": "box", "size": [0.3, 0.3, 0.3] } },
         { "id": "stone", "transform": { "position": [0.6, 1.6, 0.6] }, "rigid_body": { "mass": 270 },
@@ -213,5 +214,89 @@ TEST_CASE("fluid in a session: a light body floats at its waterline on the fluid
     const glm::vec3 v = physics->world().linear_velocity(cb->body);
     CHECK(v.x > 0.3f);
     CHECK(pos(cube).y == Catch::Approx(1.33f).margin(0.03f));
+    CHECK(session.scripts().error_count() == 0);
+}
+
+// Buoyancy::Volume (the default; simulation/FluidBuoyancy.h): Archimedes from the water the GPU
+// counted around each body. A fake readback holds flat water up to y = 1.3 in the occupancy cells
+// (the cells the bodies cover read as holes, as the particles would leave them).
+TEST_CASE("fluid in a session: bodies float at the waterline of the volume they displace",
+          "[fluid][session][buoyancy]") {
+    test::TempGameFolder game;
+    game.write("scenes/main.json", R"({ "format_version": 1, "entities": [
+        { "id": "camera", "transform": { "position": [0, 3, 6] }, "camera": {} },
+        { "id": "water", "transform": { "position": [0, 1, 0] },
+          "fluid": { "bounds": { "min": [-1, 0, -1], "max": [1, 1.5, 1] }, "particle_radius": 0.025, "max_particles": 1024 } },
+        { "id": "cube", "transform": { "position": [-0.4, 1.6, 0] }, "rigid_body": { "mass": 10.8 },
+          "collider": { "shape": "box", "size": [0.3, 0.3, 0.3] } },
+        { "id": "ball", "transform": { "position": [0.4, 1.6, -0.4] }, "rigid_body": { "mass": 2.0944 },
+          "collider": { "shape": "sphere", "radius": 0.1 } },
+        { "id": "stone", "transform": { "position": [0.5, 1.6, 0.5] }, "rigid_body": { "mass": 54 },
+          "collider": { "shape": "box", "size": [0.3, 0.3, 0.3] } }
+    ] })");
+    GameSession session;
+    REQUIRE(session.init(desc_for(game, "scenes/main.json")));
+    fluid::FluidController* f = session.fluid();
+    REQUIRE(f != nullptr);
+    REQUIRE(f->desc().buoyancy == fluid::Buoyancy::Volume);
+    ScenePhysics* physics = session.physics();
+    REQUIRE(physics != nullptr);
+    const entt::entity cube = session.scene().find("cube"), ball = session.scene().find("ball"),
+                       stone = session.scene().find("stone");
+    CHECK_FALSE(physics->floats(cube));  // not on the surface model: the fluid lifts it
+    const SceneFluid& sf = session.scene_fluid();
+    REQUIRE(sf.volume_buoyancy());
+
+    // Occupancy cells of 0.2 m over the domain (10 x 8 x 10 from (-1, 1, -1)): the bottom layer
+    // full, the second half full (water to y = 1.3), dry above; still water in the columns.
+    auto feed = [&](float flow) {
+        fluid::FluidFeedback& fb = f->feedback();
+        fb.valid = true;
+        fb.generation = f->generation();
+        ++fb.frame;
+        fb.columns_x = fb.columns_z = 20;
+        fb.column_cell = 0.1f;
+        fb.column_origin = glm::vec2(-1.0f);
+        fb.column_floor = 1.0f;
+        fb.columns.assign(400, fluid::WaterColumn{1.275f, 40u, glm::vec3(flow, 0.0f, 0.0f)});
+        fb.occupancy_dims = glm::uvec3(10, 8, 10);
+        fb.occupancy_cell = 0.2f;
+        fb.occupancy_origin = glm::vec3(-1.0f, 1.0f, -1.0f);
+        fb.occupancy.assign(800, 0.0f);
+        for (std::uint32_t z = 0; z < 10; ++z) {
+            for (std::uint32_t x = 0; x < 10; ++x) {
+                fb.occupancy[(z * 8 + 0) * 10 + x] = 1.0f;
+                fb.occupancy[(z * 8 + 1) * 10 + x] = 0.5f;
+            }
+        }
+    };
+    auto pos = [&](entt::entity e) { return session.scene().registry().get<Transform>(e).world_position(); };
+    RenderWorld world;
+    auto run = [&](int steps, float flow) {
+        for (int i = 0; i < steps; ++i) {
+            feed(flow);
+            session.fixed_update(kStep);
+            session.update(kStep, 1.0);
+            session.build_render_world(world);  // the bodies' shapes and poses
+        }
+    };
+    run(360, 0.0f);
+    const PhysicsBody* cb = physics->find(cube);
+    REQUIRE(cb != nullptr);
+    INFO("cube " << pos(cube).y << ", ball " << pos(ball).y << ", stone " << pos(stone).y << ", cube submerged "
+                 << sf.submerged(cube));
+    // 400 kg/m^3: 40% of 0.3 m under water, its centre 3 cm over the waterline, at rest.
+    CHECK(pos(cube).y == Catch::Approx(1.33f).margin(0.01f));
+    CHECK(sf.submerged(cube) == Catch::Approx(0.4f).margin(0.03f));
+    CHECK(glm::length(physics->world().linear_velocity(cb->body)) < 0.05f);
+    // A ball of 500 kg/m^3 floats half under: its centre on the waterline.
+    CHECK(pos(ball).y == Catch::Approx(1.3f).margin(0.015f));
+    // 2000 kg/m^3: sinks to the floor of the domain (no collider there: through it, under the water).
+    CHECK(pos(stone).y < 1.15f);
+
+    // A current carries the floating cube along (the drag against the water's velocity).
+    run(120, 0.6f);
+    CHECK(physics->world().linear_velocity(cb->body).x > 0.3f);
+    CHECK(pos(cube).y == Catch::Approx(1.33f).margin(0.02f));
     CHECK(session.scripts().error_count() == 0);
 }

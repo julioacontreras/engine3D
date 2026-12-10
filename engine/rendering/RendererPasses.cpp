@@ -44,6 +44,9 @@ Renderer::GraphKey Renderer::graph_key() const {
     k.terrain = terrain_.active();
     k.ocean = ocean_.active();
     k.fluid = fluid_.active();
+    // Overlay / ENGINE_FLUID_HALF_RES: 0 the scene's choice, 1 full, 2 half resolution.
+    k.fluid_half = k.fluid && (settings_.fluid_resolution == 2 ||
+                               (settings_.fluid_resolution == 0 && fluid_.half_resolution_requested()));
     k.vegetation = vegetation_.active() && (settings_.vegetation || settings_.grass);
     k.ssr = settings_.ssr && aa_mode_ != AaMode::Off && (!models_.empty() || k.terrain || k.ocean || k.fluid);
     k.gpu_cull = settings_.gpu_culling && !models_.empty();
@@ -210,15 +213,17 @@ bool Renderer::build_frame_graph() {
     Id fl_copy = RenderGraph::kInvalid, fl_copy_depth = RenderGraph::kInvalid;
     if (key.fluid) {
         const std::uint32_t w = render_width_, h = render_height_;
-        fl_depth = g.create_texture("Fluid depth", texture_2d(w, h, FluidRenderer::kDepthFormat, U::RenderTarget | U::Sampled));
-        fl_motion = g.create_texture("Fluid motion", texture_2d(w, h, FluidRenderer::kMotionFormat,
+        // The surface targets (splat depth and motion, smoothing): half size with key.fluid_half.
+        const std::uint32_t sw = key.fluid_half ? std::max(w / 2, 1u) : w, sh = key.fluid_half ? std::max(h / 2, 1u) : h;
+        fl_depth = g.create_texture("Fluid depth", texture_2d(sw, sh, FluidRenderer::kDepthFormat, U::RenderTarget | U::Sampled));
+        fl_motion = g.create_texture("Fluid motion", texture_2d(sw, sh, FluidRenderer::kMotionFormat,
                                                                 U::RenderTarget | U::Sampled));
-        fl_z = g.create_texture("Fluid splat depth", texture_2d(w, h, FluidRenderer::kZBufferFormat, U::DepthStencil));
+        fl_z = g.create_texture("Fluid splat depth", texture_2d(sw, sh, FluidRenderer::kZBufferFormat, U::DepthStencil));
         fl_thick = g.create_texture("Fluid thickness", texture_2d(std::max(w / 2, 1u), std::max(h / 2, 1u),
                                                                   FluidRenderer::kThicknessFormat,
                                                                   U::RenderTarget | U::Sampled));
-        fl_tmp = g.create_texture("Fluid smoothing", texture_2d(w, h, FluidRenderer::kDepthFormat, U::Storage | U::Sampled));
-        fl_smooth = g.create_texture("Fluid smoothed depth", texture_2d(w, h, FluidRenderer::kDepthFormat,
+        fl_tmp = g.create_texture("Fluid smoothing", texture_2d(sw, sh, FluidRenderer::kDepthFormat, U::Storage | U::Sampled));
+        fl_smooth = g.create_texture("Fluid smoothed depth", texture_2d(sw, sh, FluidRenderer::kDepthFormat,
                                                                         U::Storage | U::Sampled));
         fl_copy = g.create_texture("Fluid scene color copy", texture_2d(w, h, FluidRenderer::kCopyColorFormat,
                                                                         U::RenderTarget | U::Sampled));

@@ -38,6 +38,7 @@ add_executable(engine_tests
     rendering/CameraTests.cpp
     rendering/ChunkRenderGpuTests.cpp
     rendering/DrawBatchingTests.cpp
+    rendering/LodCrossFadeTests.cpp
     rendering/ImpostorTests.cpp
     rendering/LightmapBakeTests.cpp
     rendering/LocalShadowsTests.cpp
@@ -88,6 +89,7 @@ add_executable(engine_tests
     scripting/WeatherScriptTests.cpp
     scripting/WindScriptTests.cpp
     simulation/FluidGpuTests.cpp
+    simulation/FluidAnisotropyTests.cpp
     simulation/FluidTests.cpp
     simulation/FractureTests.cpp
     simulation/OceanGpuTests.cpp

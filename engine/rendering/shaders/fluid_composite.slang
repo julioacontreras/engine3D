@@ -100,21 +100,69 @@ struct FluidSurface
     float deviceDepth;
 };
 
+// Half-resolution surface (FluidDraw.surface.x = 2; README "Fluid", "Half-resolution surface"):
+// the smoothed depth at a full-resolution uv from the four nearest surface texels, bilinear
+// weights over the texels that hold water and lie on the nearest layer (within `range` of the
+// nearest; a farther layer or the background never blends into an edge). 0: no water here
+// (less than half of the bilinear weight on water: the silhouette stays sharp at the internal
+// resolution instead of growing blocks).
+float upsampledDepth(float2 uv)
+{
+    float2 size = draw.surface.yz;
+    float2 f = uv * size - 0.5;
+    int2 i0 = int2(floor(f));
+    float2 t = f - float2(i0);
+    int2 last = int2(size) - 1;
+    float d[4];
+    float w[4] = { (1.0 - t.x) * (1.0 - t.y), t.x * (1.0 - t.y), (1.0 - t.x) * t.y, t.x * t.y };
+    float nearest = 1e30;
+    [unroll]
+    for (int k = 0; k < 4; ++k)
+    {
+        int2 q = clamp(i0 + int2(k & 1, k >> 1), int2(0, 0), last);
+        d[k] = fluidDepth.Load(int3(q, 0));
+        if (d[k] > 0.0) nearest = min(nearest, d[k]);
+    }
+    if (nearest >= 1e30) return 0.0;
+    float range = 4.0 * draw.particle.x + 0.02 * nearest;
+    float sum = 0.0, weights = 0.0, wet = 0.0;
+    [unroll]
+    for (int k = 0; k < 4; ++k)
+    {
+        if (d[k] <= 0.0) continue;
+        wet += w[k];
+        if (d[k] - nearest > range) continue;
+        sum += w[k] * d[k];
+        weights += w[k];
+    }
+    if (wet < 0.5 || weights <= 0.0) return 0.0;
+    return sum / weights;
+}
+
+// The smoothed depth at a full-resolution pixel / uv (either resolution).
+float surfaceDepth(int2 pixel, float2 uv)
+{
+    if (draw.surface.x > 1.0) return upsampledDepth(uv);
+    int2 last = int2(frame.renderSize.xy) - 1;
+    return fluidDepth.Load(int3(clamp(pixel, int2(0, 0), last), 0));
+}
+
 FluidSurface shadeFluid(FullscreenOutput input)
 {
     int2 pixel = int2(input.position.xy);
-    float d = fluidDepth.Load(int3(pixel, 0));
-    if (d <= 0.0) discard;
     float2 uv = input.uv;
-    float2 texel = frame.renderSize.zw;
+    float d = surfaceDepth(pixel, uv);
+    if (d <= 0.0) discard;
+    // Normals from neighbours a surface texel away (one internal pixel at full resolution).
+    float2 texel = frame.renderSize.zw * draw.surface.x;
+    int step = int(draw.surface.x);
     float3 P = viewPosition(uv, d);
 
     // Normal from the depth: the smaller one-sided difference on each axis.
-    int2 last = int2(frame.renderSize.xy) - 1;
-    float dr = fluidDepth.Load(int3(min(pixel + int2(1, 0), last), 0));
-    float dl = fluidDepth.Load(int3(max(pixel - int2(1, 0), int2(0, 0)), 0));
-    float dd = fluidDepth.Load(int3(min(pixel + int2(0, 1), last), 0));
-    float du = fluidDepth.Load(int3(max(pixel - int2(0, 1), int2(0, 0)), 0));
+    float dr = surfaceDepth(pixel + int2(step, 0), uv + float2(texel.x, 0.0));
+    float dl = surfaceDepth(pixel - int2(step, 0), uv - float2(texel.x, 0.0));
+    float dd = surfaceDepth(pixel + int2(0, step), uv + float2(0.0, texel.y));
+    float du = surfaceDepth(pixel - int2(0, step), uv - float2(0.0, texel.y));
     float3 ddxP = (dr > 0.0 ? viewPosition(uv + float2(texel.x, 0.0), dr) : P) - P;
     float3 ddxN = P - (dl > 0.0 ? viewPosition(uv - float2(texel.x, 0.0), dl) : P);
     float3 ddyP = (dd > 0.0 ? viewPosition(uv + float2(0.0, texel.y), dd) : P) - P;
@@ -182,7 +230,7 @@ FluidSurface shadeFluid(FullscreenOutput input)
 
     FluidSurface s;
     s.color = float4(color, 1.0);
-    s.motion = fluidMotion.Load(int3(pixel, 0));
+    s.motion = fluidMotion.Load(int3(int2(input.position.xy / draw.surface.x), 0));
     if (frame.debug.x == 8) s.color = float4(abs(s.motion) * frame.renderSize.xy * 0.05, 0.0, 1.0);
     s.normal = N;
     s.roughness = roughness;

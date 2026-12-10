@@ -209,6 +209,7 @@ void apply_environment_overrides(RenderSettings& rs, StartupSettings& s) {
     flag("ENGINE_VEGETATION", rs.vegetation);
     flag("ENGINE_GRASS", rs.grass);
     flag("ENGINE_IMPOSTORS", rs.impostors);
+    flag("ENGINE_LOD_CROSSFADE", rs.lod_crossfade);
     if (const char* b = std::getenv("ENGINE_LOD_BIAS"); b != nullptr) {
         rs.lod_bias = std::clamp(std::strtof(b, nullptr), -4.0f, 6.0f);
         ENGINE_LOG_INFO("ENGINE_LOD_BIAS={:.2f} (development override)", rs.lod_bias);
@@ -266,6 +267,7 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
     settings_.render_scale = desc.render_scale;
     settings_.taa_render_scale = desc.taa_render_scale;
     settings_.lod_bias = desc.lod_bias;
+    settings_.lod_crossfade = desc.lod_crossfade;
     settings_.present_rate = static_cast<int>(desc.present_rate);
     settings_.present_fixed_hz = static_cast<float>(std::max(desc.present_fixed_hz, 1.0));
     StartupSettings startup;
@@ -363,6 +365,8 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
     }
     // ENGINE_FLUID_SHADOWS=0 starts with the fluid out of the sun's shadow maps.
     if (const char* fs = std::getenv("ENGINE_FLUID_SHADOWS"); fs != nullptr && fs[0] == '0') settings_.fluid_shadows = false;
+    // ENGINE_FLUID_HALF_RES=1 / 0: the fluid's surface at half / full resolution whatever the scene says.
+    if (const char* fh = std::getenv("ENGINE_FLUID_HALF_RES"); fh != nullptr) settings_.fluid_resolution = fh[0] == '1' ? 2 : 1;
     // ENGINE_GPU_CULLING=0 starts with the CPU culling fallback (testing).
     if (const char* gc = std::getenv("ENGINE_GPU_CULLING"); gc != nullptr && gc[0] == '0') settings_.gpu_culling = false;
     if (!create_pipelines()) return false;
@@ -837,6 +841,14 @@ bool Renderer::create_pipelines() {
         d.depth = {true, true, rhi::CompareOp::GreaterEqual};  // reverse Z
         d.depth_format = depth_format_;
         ok = r.add(*device_, d, prepass_pipelines_[k]) && ok;
+        // LOD cross-fade (LodCrossFade.h): the same prepass with the fade's screen-door mask.
+        static constexpr std::array<std::string_view, 4> kDitherNames = {
+            "Depth prepass opaque (LOD fade)", "Depth prepass opaque double-sided (LOD fade)",
+            "Depth prepass masked (LOD fade)", "Depth prepass masked double-sided (LOD fade)"};
+        rhi::GraphicsPipelineDesc dd = d;
+        dd.debug_name = kDitherNames[k];
+        dd.fragment = {pbr, is_masked(k) ? "fragmentDepthMaskedDither" : "fragmentDepthDither"};
+        ok = r.add(*device_, dd, prepass_dither_pipelines_[k]) && ok;
 
         // Forward: depth Equal, no writes; no alpha test needed (the prepass discarded).
         rhi::GraphicsPipelineDesc p;
@@ -884,6 +896,16 @@ bool Renderer::create_pipelines() {
     smp.vertex_layout.attribute_count = 2;
     smp.vertex_layout.attributes[1] = {1, 0, rhi::Format::RG32Float, offsetof(MeshVertex, uv)};
     ok = r.add(*device_, smp, shadow_masked_pipeline_) && ok;
+    rhi::GraphicsPipelineDesc sdp = sp;
+    sdp.debug_name = "Shadow depth (LOD fade)";
+    sdp.vertex = {shadow, "vertexDepthDither"};
+    sdp.fragment = {shadow, "fragmentDepthDither"};
+    ok = r.add(*device_, sdp, shadow_dither_pipeline_) && ok;
+    rhi::GraphicsPipelineDesc smdp = smp;
+    smdp.debug_name = "Shadow depth masked (LOD fade)";
+    smdp.vertex = {shadow, "vertexMaskedDither"};
+    smdp.fragment = {shadow, "fragmentMaskedDither"};
+    ok = r.add(*device_, smdp, shadow_masked_dither_pipeline_) && ok;
 
     rhi::GraphicsPipelineDesc skyp;
     skyp.debug_name = "Sky";
@@ -2579,7 +2601,7 @@ void Renderer::update_frame_data(float aspect) {
     f.cloud_shadow = graph_built_.clouds && settings_.clouds ? clouds_.frame_shadow() : glm::vec4(0.0f);
     f.cloud_shadow2 = clouds_.frame_shadow2();
     f.debug = glm::uvec4(static_cast<std::uint32_t>(settings_.debug_view), settings_.show_cascades ? 1u : 0u,
-                         light_count_, 0u);
+                         light_count_, static_cast<std::uint32_t>(frame_counter_ & 15u));  // w: LOD fade phase
     const float rw = static_cast<float>(render_width_), rh = static_cast<float>(render_height_);
     f.render_size = glm::vec4(rw, rh, 1.0f / rw, 1.0f / rh);
     f.jitter = glm::vec4(2.0f * jitter_pixels_.x / rw, -2.0f * jitter_pixels_.y / rh, 0.0f, 0.0f);
@@ -2682,6 +2704,7 @@ void Renderer::update_frame_data(float aspect) {
         fi.frame_dt = frame_dt_ > 0.0f ? frame_dt_ : 1.0f / 60.0f;
         fi.simulate = !warming_up_;
         fi.shadows = shadows && settings_.fluid_shadows;
+        fi.half_surface = graph_key().fluid_half;  // the graph recorded this frame has this key
         for (std::uint32_t c = 0; c < kShadowCascades && c < fi.cascade_view_proj.size(); ++c) {
             fi.cascade_view_proj[c] = cascades_.view_proj[c];
             fi.cascade_split_far[c] = cascades_.split_far[c];
@@ -2703,7 +2726,8 @@ void Renderer::ensure_instance_capacity(std::size_t count) {
         const GpuModel& model = models_[fi.model];
         objects += fi.mesh < 0 ? model.items.size() : model.meshes[static_cast<std::size_t>(fi.mesh)].item_count;
     }
-    ensure_draw_capacity(objects);
+    // A LOD cross-fade adds a second cull object per fading item (LodCrossFade.h).
+    ensure_draw_capacity(settings_.lod_crossfade ? objects * 2 : objects);
 }
 
 void Renderer::warm_up() {

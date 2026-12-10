@@ -6,8 +6,10 @@
 //
 //   start()           the scene's `fluid` component (the first in file order) starts the
 //                     controller at the entity's world position
-//   fixed_step()      once per fixed step, before the physics step: the momentum the water gave
-//                     dynamic bodies (the renderer's feedback, a few frames old) goes to them as
+//   fixed_step()      once per fixed step, before the physics step: with Buoyancy::Volume, lift
+//                     and drag from the water each dynamic body displaces (FluidBuoyancy.h, the
+//                     GPU's occupancy a few frames old, the body's pose now); the momentum the
+//                     water gave dynamic bodies (the renderer's feedback) goes to them as
 //                     impulses; then the controller's emitters
 //   water()           the water's surface for floating bodies (ScenePhysics::set_water): height
 //                     and mean velocity per column, from the GPU's columns a few frames old
@@ -25,7 +27,10 @@
 #include <entt/entity/fwd.hpp>
 #include <glm/glm.hpp>
 
+#include <glm/gtc/quaternion.hpp>
+
 #include "rendering/RenderWorld.h"
+#include "simulation/FluidBuoyancy.h"
 #include "simulation/FluidController.h"
 
 namespace engine {
@@ -42,6 +47,11 @@ public:
     void stop() { controller_.stop(); }
     bool active() const { return controller_.active(); }
     fluid::FluidController* controller() { return controller_.active() ? &controller_ : nullptr; }
+    // Bodies float by the volume they displace (FluidDesc::buoyancy), not on the surface.
+    bool volume_buoyancy() const { return controller_.active() && controller_.desc().buoyancy == fluid::Buoyancy::Volume; }
+    // Share of the body's volume under water at the last fixed step (Buoyancy::Volume; 0 when
+    // dry or not a floating body).
+    float submerged(entt::entity e) const;
     const fluid::FluidController& controller_ref() const { return controller_; }
 
     void fixed_step(float dt, ScenePhysics* physics);
@@ -63,8 +73,18 @@ public:
 
 private:
     bool in_water(entt::entity e) const;
+    void apply_volume_buoyancy(float dt, ScenePhysics& physics);
     mutable fluid::FluidController controller_;
     mutable std::vector<fluid::CollisionShape> shapes_;
+    // The body's pose when its shape was exported (fill): buoyancy moves the shape to the pose now.
+    struct Pose {
+        glm::vec3 position{0.0f};
+        glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
+        bool valid = false;
+    };
+    mutable std::vector<Pose> poses_;            // parallel to shapes_
+    std::vector<float> submerged_;               // parallel to shapes_ (last fixed step)
+    std::vector<fluid::PointForce> forces_;      // one body's (capacity kBuoyancySamples^3)
     std::uint64_t generation_ = 0;
     fluid::WaterSurface surface_;
     std::vector<fluid::BodyBounds> bounds_;  // the shapes' extents (capacity kMaxShapes)

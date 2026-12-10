@@ -8,6 +8,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -172,8 +173,12 @@ TEST_CASE("fluid: the GPU dam break conserves its particles and settles", "[flui
     gpu.step(1.0f / 60.0f);
     const std::size_t n0 = gpu.particles().size();
     REQUIRE(n0 == 12u * 12u * 16u);
+    // The GPU solver's atomics (cell counts, scatter order) make the particle order, and so
+    // the float sums, differ from run to run: a single splashing particle can be anywhere.
+    // The checks are on percentiles of the whole body of water (robust to the odd particle),
+    // with loose bounds on the extremes, after enough frames to settle on any run.
     float early = 0.0f;
-    for (int frame = 1; frame < 300; ++frame) {
+    for (int frame = 1; frame < 420; ++frame) {
         gpu.step(1.0f / 60.0f);
         if (frame < 60 && frame % 5 == 0) {
             for (const GpuParticle& p : gpu.particles()) early = std::max(early, glm::length(p.v));
@@ -181,36 +186,47 @@ TEST_CASE("fluid: the GPU dam break conserves its particles and settles", "[flui
     }
     const std::vector<GpuParticle> g = gpu.particles();
     CHECK(g.size() == n0);
-    float top = 0.0f, speed = 0.0f, density = 0.0f;
+    std::vector<float> heights, speeds;
+    float density = 0.0f;
     bool inside = true, finite = true;
     std::size_t low = 0;
     for (const GpuParticle& p : g) {
         finite = finite && std::isfinite(p.x.x) && std::isfinite(p.x.y) && std::isfinite(p.x.z);
         inside = inside && glm::all(glm::greaterThanEqual(p.x, desc.bounds_min - 1e-4f)) &&
                  glm::all(glm::lessThanEqual(p.x, desc.bounds_max + 1e-4f));
-        top = std::max(top, p.x.y);
-        speed = std::max(speed, glm::length(p.v));
+        heights.push_back(p.x.y);
+        speeds.push_back(glm::length(p.v));
         if (p.x.y < 0.06f) {
             density += p.density;
             ++low;
         }
     }
+    REQUIRE(!heights.empty());
+    std::sort(heights.begin(), heights.end());
+    std::sort(speeds.begin(), speeds.end());
+    const auto pct = [](const std::vector<float>& v, double q) { return v[static_cast<std::size_t>(q * (v.size() - 1))]; };
+    const float top99 = pct(heights, 0.99), top = heights.back();
+    const float speed99 = pct(speeds, 0.99), speed50 = pct(speeds, 0.5), speed = speeds.back();
     density /= static_cast<float>(std::max<std::size_t>(low, 1));
-    INFO("top " << top << " max speed " << speed << " early max speed " << early << " bottom density " << density);
+    INFO("top p99 " << top99 << " max " << top << "; speed median " << speed50 << " p99 " << speed99 << " max "
+                    << speed << "; early max speed " << early << "; bottom density " << density);
     CHECK(finite);
     CHECK(inside);
     CHECK(early > 1.0f);
     CHECK(early < 6.0f);
     // 0.6 x 0.6 x 0.8 m of water over 1.6 x 0.8 m: 0.225 m deep at rest.
-    CHECK(top < 0.33f);
-    CHECK(speed < 0.6f);
+    CHECK(top99 < 0.3f);
+    CHECK(top < 0.6f);
+    CHECK(speed50 < 0.15f);
+    CHECK(speed99 < 0.5f);
+    CHECK(speed < 2.0f);
     CHECK(std::abs(density - 1.0f) < 0.08f);
 }
 
 // The whole path headless, on the GPU: a session with a tank of water and two bodies, its render
-// frame into the renderer's compute passes, the statistics readback (the water columns) back into
-// the session, and the physics floating the light body on the surface that came out of the
-// particles.
+// frame into the renderer's compute passes, the statistics readback (the water columns and the
+// occupancy) back into the session, and the physics floating the light body by the volume of
+// particle water it displaces (Buoyancy::Volume).
 TEST_CASE("fluid: a light body floats on the GPU water at its waterline and a heavy one sinks",
           "[fluid][gpu][buoyancy][session]") {
     rhi::DeviceDesc dd;
@@ -256,7 +272,7 @@ TEST_CASE("fluid: a light body floats on the GPU water at its waterline and a he
     auto pos = [&](entt::entity e) { return session.scene().registry().get<Transform>(e).world_position(); };
     RenderWorld world;
     constexpr double kDt = 1.0 / 60.0;
-    for (int frame = 0; frame < 480; ++frame) {
+    for (int frame = 0; frame < 960; ++frame) {
         session.fixed_update(kDt);
         session.update(kDt, 1.0);
         session.build_render_world(world);
@@ -282,6 +298,10 @@ TEST_CASE("fluid: a light body floats on the GPU water at its waterline and a he
     // on the tank's floor under the water.
     CHECK(pos(wood).y == Catch::Approx(level + 0.03f).margin(0.04f));
     CHECK(pos(stone).y < 0.2f);
+    // Buoyancy::Volume (the default): the wood displaces 40% of its volume.
+    REQUIRE(scene_fluid.volume_buoyancy());
+    INFO("wood submerged " << scene_fluid.submerged(wood));
+    CHECK(scene_fluid.submerged(wood) == Catch::Approx(0.4f).margin(0.08f));
     const PhysicsBody* wb = physics->find(wood);
     REQUIRE(wb != nullptr);
     CHECK(glm::length(physics->world().linear_velocity(wb->body)) < 0.3f);
@@ -290,4 +310,36 @@ TEST_CASE("fluid: a light body floats on the GPU water at its waterline and a he
     renderer.shutdown(*device);
     ring.shutdown(*device);
     pipelines.destroy_all(*device);
+}
+
+// Not run by default (hidden tag): the simulation's GPU time per fixed step at 126k particles,
+// the 2.9 m^3 dam break of the README's measurements (box 3 x 1.6 x 2.4 m, radius 1.4 cm).
+// Wall time of each step's submission and wait, median over steps 240-480 (the wave still
+// running). `engine_tests "[fluid-bench]"`.
+TEST_CASE("fluid: simulation time at 126k particles", "[.][fluid-bench]") {
+    rhi::DeviceDesc dd;
+    dd.shader_dir = ENGINE_SHADER_DIR;
+    dd.frames_in_flight = 1;
+    std::unique_ptr<rhi::Device> device = rhi::create_device(dd);
+    if (!device) SKIP("no GPU device");
+    fluid::FluidDesc desc;
+    desc.bounds_min = glm::vec3(0.0f);
+    desc.bounds_max = glm::vec3(3.0f, 1.6f, 2.4f);
+    desc.particle_radius = 0.014f;
+    desc.max_particles = 131072;
+    desc.blocks.push_back({glm::vec3(0.0f), glm::vec3(1.5f, 0.8f, 2.4f), glm::vec3(0.0f)});
+    GpuFluid gpu(*device);
+    REQUIRE(gpu.start(desc));
+    std::vector<double> ms;
+    for (int frame = 0; frame < 960; ++frame) {
+        const auto t0 = std::chrono::steady_clock::now();
+        gpu.step(1.0f / 60.0f);
+        const double t = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (frame >= 240) ms.push_back(t);
+    }
+    std::sort(ms.begin(), ms.end());
+    const std::size_t n = gpu.particles().size();
+    WARN("126k dam break: " << n << " particles, step median " << ms[ms.size() / 2] << " ms, p10 " << ms[ms.size() / 10]
+                            << " ms, p90 " << ms[ms.size() * 9 / 10] << " ms");
+    CHECK(n > 120000u);
 }

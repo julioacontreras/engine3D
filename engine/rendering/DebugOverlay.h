@@ -147,6 +147,7 @@ struct RenderSettings {
     bool lod = true;                // levels of detail (generated at load)
     float lod_bias = 0.0f;          // log2 of the error threshold in pixels (game.json render.lod_bias)
     float lod_hysteresis = 0.25f;   // fraction of the threshold an object must undercut to coarsen
+    bool lod_crossfade = false;     // dithered cross-fade between levels (LodCrossFade.h)
     // Phase 6b shadows.
     bool shadow_cache = true;       // far cascades (2, 3) update on alternate frames
     bool contact_shadows = true;    // screen-space short rays toward the sun
@@ -154,6 +155,7 @@ struct RenderSettings {
     float contact_shadow_thickness = 0.15f;  // m
     // Point and spot light shadows (README "Local light shadows").
     bool fluid_shadows = true;  // the fluid's water casts sun shadows
+    int fluid_resolution = 0;   // the fluid's surface: 0 the scene's choice, 1 full, 2 half resolution
     bool terrain_far_shadows = true;  // the terrain's sun shadow mask beyond the cascades
     bool local_shadows = true;
     int local_shadow_lights = 8;          // lights with a shadow at once (budget)

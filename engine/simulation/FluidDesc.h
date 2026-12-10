@@ -77,7 +77,25 @@ struct FluidLook {
     float foam = 0.6f;               // white water where it churns (0 = none, 1 = a lot)
     float refraction = 1.0f;         // distortion of what is seen through the water (0..2)
     float smoothing = 1.0f;          // surface smoothing in particle radii (0.25..3)
+    // Particles drawn as ellipsoids shaped by their neighbourhood (flat discs at the surface,
+    // needles in thin streams; simulation/FluidAnisotropy.h) instead of spheres.
+    bool anisotropic = true;
+    // The surface's depth splats and smoothing at half the internal resolution, upsampled by
+    // depth (cheaper on large screens; the renderer's overlay can override it).
+    bool half_resolution = false;
     friend bool operator==(const FluidLook&, const FluidLook&) = default;
+};
+
+// How dynamic bodies float in the water (README "Fluid", "Floating bodies").
+enum class Buoyancy : std::uint8_t {
+    // Archimedes from the particles: each body's volume sampled against the water the GPU counted
+    // around it (fluid fraction per layer of the cells next to the body), lift and drag at every
+    // submerged sample, applied by the session through the physics world (SceneFluid). Every
+    // dynamic body without a Buoyancy component: light ones float, heavy ones sink slower.
+    Volume,
+    // The earlier model: bodies float on the water's surface (columns' highest particle) as on the
+    // ocean (ScenePhysics::set_water), light ones without a Buoyancy component included.
+    Surface,
 };
 
 struct FluidDesc {
@@ -95,6 +113,7 @@ struct FluidDesc {
     glm::vec3 gravity{0.0f, -9.81f, 0.0f};
     float density = 1000.0f;          // kg/m^3: the mass that pushes bodies (one-way coupling)
     float coupling = 1.0f;            // how hard the water pushes dynamic bodies (0 = not at all)
+    Buoyancy buoyancy = Buoyancy::Volume;
     bool collide_terrain = true;      // the scene's terrain is a floor
     bool collide_bodies = true;       // static, kinematic and dynamic boxes, spheres, capsules; characters
     FluidLook look;

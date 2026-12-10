@@ -32,15 +32,25 @@ struct SplatVSOutput
     float  foam     : TEXCOORD4;
     float  stretch  : TEXCOORD5;  // half-length of the capsule's segment, in radii
     float2 axis     : TEXCOORD6;  // unit stretch direction in the view plane
+    // Anisotropic splats (depth pass): the quad's view-space position, and the ellipsoid as
+    // the rows of the matrix taking view space into its unit sphere, about `center`.
+    float3 viewPos  : TEXCOORD7;
+    nointerpolation float3 row0 : TEXCOORD8;
+    nointerpolation float3 row1 : TEXCOORD9;
+    nointerpolation float3 row2 : TEXCOORD10;
+    nointerpolation uint ellipsoid : TEXCOORD11;
 };
 
 // Fast particles become capsules along their motion (in the view plane), reaching about half
 // way to the next particle of their stream: jets and sheets draw as continuous water instead of
 // a string of beads.
-SplatVSOutput splatVertex(uint vertexId, uint instanceId, float scale)
+SplatVSOutput splatVertex(uint vertexId, uint instanceId, float scale, bool depthPass)
 {
     FluidParticle p = loadParticle(work, draw, instanceId);
     SplatVSOutput o;
+    o.viewPos = 0.0;
+    o.row0 = o.row1 = o.row2 = 0.0;
+    o.ellipsoid = 0u;
     o.radius = draw.particle.x * scale;
     o.foam = p.foam;
     o.motion = 0.0;
@@ -58,6 +68,37 @@ SplatVSOutput splatVertex(uint vertexId, uint instanceId, float scale)
         o.position = float4(2.0, 2.0, 2.0, 1.0);  // outside the clip volume: spray is drawn later
         return o;
     }
+    if (depthPass)
+    {
+        FluidAniso an = loadAniso(work, draw, instanceId);
+        if (an.interior)
+        {
+            o.position = float4(2.0, 2.0, 2.0, 1.0);  // inside the water: its neighbours hide it
+            return o;
+        }
+        if (an.ellipsoid)
+        {
+            // An ellipsoid about the smoothed centre (README "Fluid", "Anisotropic splats"): a
+            // camera-facing quad around its bounding sphere, moved toward the camera by that
+            // radius; the fragment intersects the view ray with the ellipsoid.
+            float3 r = an.scale * (draw.particle.x * draw.spray.w);
+            float bound = max(r.x, max(r.y, r.z));
+            o.center = mul(frame.view, float4(p.position + an.offset, 1.0)).xyz;
+            o.row0 = mul(frame.view, float4(an.axis0, 0.0)).xyz / r.x;
+            o.row1 = mul(frame.view, float4(an.axis1, 0.0)).xyz / r.y;
+            o.row2 = mul(frame.view, float4(an.axis2, 0.0)).xyz / r.z;
+            o.ellipsoid = 1u;
+            o.radius = bound;
+            o.stretch = 0.0;
+            o.corner = c;
+            o.viewPos = o.center + float3(c * bound, bound);
+            o.position = mul(frame.proj, float4(o.viewPos, 1.0));
+            float4 cur = mul(frame.unjitteredViewProj, float4(p.position, 1.0));
+            float4 prev = mul(frame.prevUnjitteredViewProj, float4(p.position - p.velocity * draw.particle.z, 1.0));
+            o.motion = motionVector(cur, prev);
+            return o;
+        }
+    }
     float2 b = float2(-o.axis.y, o.axis.x);
     float2 offset = (o.axis * o.corner.x + b * o.corner.y) * o.radius;
     // Toward the camera by a radius so the front of the sphere is not clipped.
@@ -67,6 +108,14 @@ SplatVSOutput splatVertex(uint vertexId, uint instanceId, float scale)
     float4 previous = mul(frame.prevUnjitteredViewProj, float4(p.position - p.velocity * draw.particle.z, 1.0));
     o.motion = motionVector(current, previous);
     return o;
+}
+
+// The opaque scene's depth under a surface pixel (the surface targets may be half resolution:
+// the internal pixel at the centre of the block).
+float sceneDepthAt(float2 surfacePixel)
+{
+    int2 full = clamp(int2(surfacePixel * draw.surface.x), int2(0, 0), int2(frame.renderSize.xy) - 1);
+    return sceneDepth.Load(int3(full, 0));
 }
 
 // Distance from the capsule's axis in radii (squared), and the fragment's offset in the view
@@ -84,7 +133,7 @@ float capsule(SplatVSOutput input, out float2 offset)
 [shader("vertex")]
 SplatVSOutput fluidDepthVertex(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
 {
-    return splatVertex(vertexId, instanceId, draw.spray.z);
+    return splatVertex(vertexId, instanceId, draw.spray.z, true);
 }
 
 struct DepthOutput
@@ -97,6 +146,26 @@ struct DepthOutput
 [shader("fragment")]
 DepthOutput fluidDepthFragment(SplatVSOutput input)
 {
+    if (input.ellipsoid != 0u)
+    {
+        // Ray from the camera (the view-space origin) through the quad: |M (t d - c)| = 1.
+        float3 d = normalize(input.viewPos);
+        float3 a = float3(dot(input.row0, d), dot(input.row1, d), dot(input.row2, d));
+        float3 b = float3(dot(input.row0, input.center), dot(input.row1, input.center), dot(input.row2, input.center));
+        float qa = dot(a, a), qb = dot(a, b), qc = dot(b, b) - 1.0;
+        float disc = qb * qb - qa * qc;
+        if (disc < 0.0) discard;
+        float t = (qb - sqrt(disc)) / qa;
+        float3 hit = d * t;
+        float4 hclip = mul(frame.proj, float4(hit, 1.0));
+        float hdepth = hclip.z / hclip.w;
+        if (hdepth < sceneDepthAt(input.position.xy)) discard;  // behind the opaque scene
+        DepthOutput e;
+        e.viewDepth = -hit.z;
+        e.motion = input.motion;
+        e.depth = hdepth;
+        return e;
+    }
     float2 offset;
     float r2 = capsule(input, offset);
     if (r2 > 1.0) discard;
@@ -106,8 +175,7 @@ DepthOutput fluidDepthFragment(SplatVSOutput input)
     float3 view = input.center + float3(offset, sqrt(1.0 - r2) * input.radius - (input.radius - draw.particle.x));
     float4 clip = mul(frame.proj, float4(view, 1.0));
     float deviceDepth = clip.z / clip.w;
-    float scene = sceneDepth.Load(int3(int2(input.position.xy), 0));
-    if (deviceDepth < scene) discard;  // reverse Z: behind the opaque scene
+    if (deviceDepth < sceneDepthAt(input.position.xy)) discard;  // reverse Z: behind the opaque scene
     DepthOutput o;
     o.viewDepth = -view.z;
     o.motion = input.motion;
@@ -136,9 +204,9 @@ FluidShadowVSOutput fluidShadowVertex(uint vertexId : SV_VertexID, uint instance
     FluidParticle p = loadParticle(work, draw, instanceId);
     FluidShadowVSOutput o;
     o.corner = float2((vertexId & 1u) != 0u ? 1.0 : -1.0, (vertexId & 2u) != 0u ? 1.0 : -1.0);
-    if (p.density < draw.spray.x)
+    if (p.density < draw.spray.x || loadAniso(work, draw, instanceId).interior)
     {
-        o.position = float4(2.0, 2.0, 2.0, 1.0);  // spray casts no shadow
+        o.position = float4(2.0, 2.0, 2.0, 1.0);  // spray casts no shadow; the water's inside is covered
         return o;
     }
     float r = draw.particle.x * 1.25;  // neighbours (2 radii apart) still overlap in the sun's view
@@ -164,7 +232,7 @@ void fluidShadowFragment(FluidShadowVSOutput input)
 [shader("vertex")]
 SplatVSOutput fluidThicknessVertex(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
 {
-    return splatVertex(vertexId, instanceId, 2.0);
+    return splatVertex(vertexId, instanceId, 2.0, false);
 }
 
 [shader("fragment")]

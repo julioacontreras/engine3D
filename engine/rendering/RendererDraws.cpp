@@ -288,6 +288,12 @@ void Renderer::build_draw_lists() {
     const float proj_scale = lod_projection_scale(view_.fov_y, static_cast<float>(std::max(output_height_, 1u)));
     const float threshold = lod_threshold_pixels(settings_.lod_bias);
     const float hysteresis = std::clamp(settings_.lod_hysteresis, 0.0f, 0.9f);
+    // LOD cross-fade (LodCrossFade.h): a fading object's old level is a second cull object
+    // with the complementary mask, appended after the others (so object indices, which key
+    // the hysteresis state, do not move).
+    const bool crossfade = use_lod && settings_.lod_crossfade;
+    fading_objects_.clear();
+    batch_fading_.assign(batch_count, 0);
 
     lightmapped_instances_ = 0;
     for (std::uint32_t i = 0; i < instances_.size(); ++i) {
@@ -325,11 +331,18 @@ void Renderer::build_draw_lists() {
                 if (o >= lod_key_.size()) {
                     lod_key_.push_back(key);  // grows only past the most objects so far
                     lod_state_.push_back(lod);
+                    lod_fade_.push_back({});
                 } else {
+                    if (known) {
+                        lod_fade_step(lod_fade_[o], lod_state_[o], lod, crossfade);
+                    } else {
+                        lod_fade_[o] = {};
+                    }
                     lod_key_[o] = key;
                     lod_state_[o] = lod;
                 }
             }
+            const LodFade fade = use_lod && d.lod_count > 1 && o < lod_fade_.size() ? lod_fade_[o] : LodFade{};
             CpuObject obj;
             obj.bounds_min = box.min;
             obj.bounds_max = box.max;
@@ -338,6 +351,7 @@ void Renderer::build_draw_lists() {
             obj.batch = d.batch + lod;
             obj.lod = lod;
             obj.casts_shadows = fi.casts_shadows;
+            obj.fade = lod_fade_bits(fade.frames, false);
             // The batch ranges hold every level the object may be drawn with in any set: the
             // camera's and, for casters, each cascade's (coarser where the shadow map's texels
             // are larger than the level's error).
@@ -355,9 +369,35 @@ void Renderer::build_draw_lists() {
                     added |= 1u << sl;
                 }
             }
+            if (fade.frames > 0) {
+                // The outgoing level: its batch and shadow levels (never finer than its own
+                // camera level), with the complementary mask.
+                CpuObject old = obj;
+                old.lod = fade.from;
+                old.batch = d.batch + fade.from;
+                old.fade = lod_fade_bits(fade.frames, true);
+                batches_.add(old.batch);
+                batch_fading_[obj.batch] = batch_fading_[old.batch] = 1;
+                std::uint32_t old_added = 1u << fade.from;
+                for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
+                    std::uint32_t sl = fade.from;
+                    if (fi.casts_shadows) {
+                        sl = shadow_lod(std::span<const float>(d.lod_errors.data(), d.lod_count), fi.scale,
+                                        cascades_.texel_world[c], kShadowLodTexelFraction, fade.from);
+                    }
+                    old.shadow_lods[c] = static_cast<std::uint8_t>(sl);
+                    batch_fading_[d.batch + sl] = batch_fading_[d.batch + obj.shadow_lods[c]] = 1;
+                    if (fi.casts_shadows && (old_added >> sl & 1u) == 0) {
+                        batches_.add(d.batch + sl);
+                        old_added |= 1u << sl;
+                    }
+                }
+                fading_objects_.push_back(old);
+            }
             push_logged(objects_, obj, "cull objects");
         }
     }
+    for (const CpuObject& f : fading_objects_) push_logged(objects_, f, "cull objects");
     batches_.finish(batch_order_);
     const auto n = static_cast<std::uint32_t>(objects_.size());
     const std::uint32_t slots = batches_.total();  // entries per set (objects x levels used)
@@ -393,7 +433,7 @@ void Renderer::build_draw_lists() {
             const CpuObject& c = objects_[o];
             gpu::CullObject g;
             g.bounds_min = c.bounds_min;
-            g.entry = pack_draw_entry(c.instance, c.lod) | (c.casts_shadows ? 0x80000000u : 0u);
+            g.entry = pack_draw_entry(c.instance, c.lod) | c.fade | (c.casts_shadows ? 0x80000000u : 0u);
             g.bounds_max = c.bounds_max;
             g.batch = pack_cull_batch(c.base_batch, c.lod, c.shadow_lods);
             gpu_objects[o] = g;
@@ -423,7 +463,7 @@ void Renderer::build_draw_lists() {
     std::fill(cpu_counts_.begin(), cpu_counts_.end(), 0u);
     std::uint32_t triangles = 0, instances = 0, shadow_instances = 0;
     for (const CpuObject& c : objects_) {
-        const std::uint32_t entry = pack_draw_entry(c.instance, c.lod);
+        const std::uint32_t entry = pack_draw_entry(c.instance, c.lod) | c.fade;
         if (!cull_enabled_ || box_visible(frustum_planes_, c.bounds_min, c.bounds_max)) {
             std::uint32_t& cnt = cpu_counts_[std::size_t{kSetPrepass1} * batch_count + c.batch];
             entries[std::size_t{kSetPrepass1} * slots + batches_.first(c.batch) + cnt++] = entry;
@@ -494,6 +534,10 @@ void Renderer::record_batches(rhi::CommandList& cmd, std::uint32_t set, BatchPas
             case BatchPass::Depth: pipeline = prepass_pipelines_[kind]; break;
             case BatchPass::Forward: pipeline = ssr_targets ? pbr_ssr_pipelines_[kind] : pbr_pipelines_[kind]; break;
             case BatchPass::Shadow: pipeline = masked ? shadow_masked_pipeline_ : shadow_pipeline_; break;
+        }
+        if (b < batch_fading_.size() && batch_fading_[b] != 0) {  // LOD cross-fade (LodCrossFade.h)
+            if (pass == BatchPass::Depth) pipeline = prepass_dither_pipelines_[kind];
+            if (pass == BatchPass::Shadow) pipeline = masked ? shadow_masked_dither_pipeline_ : shadow_dither_pipeline_;
         }
         if (!bound_valid || pipeline != bound) {
             bound = pipeline;

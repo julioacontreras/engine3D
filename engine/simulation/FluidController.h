@@ -81,6 +81,14 @@ struct FluidFeedback {
     glm::vec2 column_origin{0.0f};
     float column_floor = 0.0f;  // world height of the domain's floor
     std::vector<WaterColumn> columns;
+    // The water per cell of a coarse grid over the domain (Buoyancy::Volume; FluidBuoyancy.h):
+    // occupancy_dims cells of occupancy_cell (cubes) from occupancy_origin (world min corner),
+    // +x fastest, then +y, then +z; each the share of its volume the particles in it stand for
+    // (count x spacing^3 / cell^3; above 1 where the water is compressed). Sized once per scene.
+    glm::uvec3 occupancy_dims{0u};
+    float occupancy_cell = 0.0f;
+    glm::vec3 occupancy_origin{0.0f};
+    std::vector<float> occupancy;
 };
 
 // The frame's work, handed to the renderer (RenderWorld::fluid). Spans point into the
