@@ -1106,8 +1106,11 @@ implementations); see "Vulkan backend".
 reserved at init) written at shutdown: frame, interval, main-thread time outside `render()`,
 `render()` time, recording time without waits, GPU time and the 26 pass groups of the most recent
 completed frame (about frames-in-flight earlier), instances, batches, models, upload in progress,
-commit this frame. Used for the destruction hitch measurements ("Destruction", "Hitch around the
-detonation").
+commit this frame, and (2026-12-10) `present_hz` (the present rate chosen for the frame, 0 headless)
+and `onscreen_ms` (time between this frame and the previous one actually appearing on screen, from
+Metal's `presentedTime` through `Device::presented_seconds()`; -1 when not shown, headless, or on
+Vulkan, which does not report it). Used for the destruction hitch measurements ("Destruction",
+"Hitch around the detonation").
 
 ## Reference measurements (Phase 3a)
 
@@ -2457,10 +2460,86 @@ What this shows:
   push frames over the 8.33 ms budget until the pacer drops back. Both fall in the reported 2-5 s
   window. The play-session checks below decide it.
 
-Play-session checks (windowed, AC power, 120 Hz display): run with `ENGINE_FRAME_LOG=out.csv` and
-`--log-level debug`; note whether "Present rate: ..." lines appear around the hitch; repeat with
-`ENGINE_PRESENT_RATE=60` (fixed 60 Hz) and see if the hitch goes; check the frame's
-`outside_ms` / `record_ms` / `gpu_ms` in the log to tell main thread, recording and GPU apart.
+#### Follow-up (2026-12-10): swap latency, deadline, hitch
+
+M4 Pro, 120 Hz display, AC power, Release, examples/destruction copied to a scratch folder with
+`demo` true (ball at 1 s breaks `wall_west`, detonation of the other 6 objects at 2 s, restore at
+6 s); `ENGINE_FRAME_LOG` on every run; no other engine process or build running. Headless runs:
+`--headless` (2560x1440), `ENGINE_HEADLESS_HZ=60|120|45|40|30` with `--fixed-dt` matching the rate
+(game time = wall time, as in a window), or unpaced (game time 1/60 s per frame, frames ~3.4 ms).
+Variants: the example as shipped (2 walls with `impact_fracture`), none, all 7.
+
+**Crash found and fixed.** Headless at 60 Hz the demo crashed (SIGSEGV in `read_gpu_draw_stats`)
+at the second run-time model in 10 of 10 runs (2 of 10 at 120 Hz): the models-only upload resizes
+the draw-argument ring in `reserve_scene_capacity()` while the old batches keep rendering until the
+commit, and the statistics readback of a frame slot recorded before the resize pointed into the
+freed ring. The resize now drops those pointers. 0 crashes in the 100+ runs since.
+
+**Swap latency** (hit to the frame that draws the run-time pieces; "steps" = 60 Hz fixed steps;
+from the "broke around the impact" / "missed the deadline" log lines):
+
+| Pacing | Scene | Swaps | Frames | Steps | Wall clock | Fallbacks (deadline 4) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 60 Hz, 10 runs | 2 impact walls | 20 | 4 | 3 | 49.9-50.6 ms | 0 |
+| 60 Hz, 5 runs | all 7 impact | 35 | 4 | 3 | 50.0-50.4 ms | 0 |
+| 60 Hz + GPU competitor, 5 runs | 2 impact walls | 10 | 4 | 3 | 49.9-50.6 ms | 0 |
+| 120 Hz, 10 runs | 2 impact walls | 20 | 4 (9 once) | 1-2 (4 once) | 24.9-26.1 ms (66.6 once) | 0 |
+| 120 Hz, 5 runs | all 7 impact | 35 | 4 | 1-2 | 24.9-25.5 ms | 0 |
+| 45 Hz, 5 runs | 2 impact walls | 10 | 4 | 4 | 66.7-67.1 ms | 0 (no margin left) |
+| 40 Hz, 5 runs | 2 impact walls | 0 | - | 5 | - | 10 of 10 |
+| unpaced, 10 runs | 2 impact walls | 15 | 4-5 | 3-4 (5) | 9.4-14.3 ms | 5 of 20 (the detonation's wall at 5) |
+| Vulkan 60 Hz / 120 Hz, 3 runs each | 2 impact walls | 6 / 6 | 4 / 4 | 3 / 1-2 | 49.8-50.5 / 24.9-26.0 ms | 0 |
+
+The latency is **frame-bound**: the worker cut (4-10 ms) is ready the next frame, the generated
+model finishes on the job system and is requested the frame after, the models-only upload is
+resident one frame later, and the swap happens in that frame: 4 frames at every rate. In fixed steps
+that is 4 at 45 Hz, 3 at 60 Hz and 1-2 at 120 Hz, so the former deadline of 4 steps left no margin at
+45 Hz, one step at 60 Hz (one late frame or the 5-frame detonation case falls back) and failed every
+hit at 40 Hz. **Deadline now 6 steps (100 ms of game time)**: verified headless, unpaced 0 fallbacks
+in 20 (swaps at 4-7 frames, 3-6 steps), 45 Hz 0 of 10, 40 Hz 0 of 10 (5 steps, 74-77 ms), 30 Hz half
+fall back (6 steps, 101-104 ms: the intended limit; below ~40 fps the load-time pieces break at once
+instead of a hit that visibly waits). Steps rather than frames: they are game time, so the bound
+on the visible delay is the same at every refresh rate; the effect plays at the hit and covers the
+50 ms (60 Hz) / 25 ms (120 Hz) typical wait.
+
+**Hitch.** Late frames (interval over 1.5 periods) per configuration, headless paced: 60 Hz 3 in 10
+runs with impact and 3 in 10 without; 120 Hz 7 and 42 (the latter clustered in two runs while the
+machine was busy); none within -100..+500 ms of the detonation in any paced run. Every one of them
+is main-thread time outside `render()` (`outside_ms` 12-43 ms against 16 ms of pacing sleep,
+`record_ms` 0.3-2.5, GPU 3.5-12 ms), at random times (before the hit, after the restore) with and
+without `impact_fracture`, so they are the thread waking late (scheduling), not destruction work.
+GPU around the detonation: 60 Hz 3.4-13 ms (clock-dependent), 120 Hz 4-9 ms; the detonation frame
+costs +2-3 ms unpaced. With a GPU competitor (a second headless engine at 3840x2160, unpaced) the
+120 Hz GPU time rises from 5.7 to 7.3 ms median, p99 7.0 to 10.0 ms: over the 8.33 ms budget, so in
+a window contention shows as 8.3/16.7 ms alternation at 120 Hz, not a single 30 ms frame.
+
+Present rate: inactive headless, so its decisions were replayed offline: `PresentPacer` (auto,
+120 Hz display, start 60 Hz) fed with the GPU times of the 60 Hz paced run while at 60 Hz and of the
+120 Hz paced run while at 120 Hz, 15 run pairs. At 60 Hz the GPU clocks down and takes 5-13 ms,
+above the 6.25 ms raise threshold, so it **never raises directly**; it probes 120 Hz 5 s after the
+grace and the probe passes, every time. Three visible windowed runs taken before test runs went
+headless-only (auto, `--foreground`) agree: 60 Hz with every frame on screen at 16.67 ms through
+the hit and the detonation (swaps 3 steps / 4 frames, 49.8-52.6 ms), the probe at ~6 s, "120 Hz
+holds", only the switch frame itself at 16.7 ms; elsewhere one 25 ms and one 41.7 ms on-screen
+frame (that one: 39.7 ms main thread outside `render()`, 2.3 s after the detonation, no rate
+change). So in this timeline neither the raise nor the probe coincides with the detonation, and
+the slow frames seen are main-thread stalls. Not settled headless: whether a hand-fired detonation
+during the probe (~5-6 s after start) or with the GPU shared looks bad on screen.
+
+Play-session checks (a real window; needs someone at the machine): with `ENGINE_FRAME_LOG` the log
+now has `present_hz` and `onscreen_ms`, so an on-screen hitch shows as `onscreen_ms` over 1.5x
+`1000 / present_hz`. In a scratch copy of the example with `demo` true:
+
+    ENGINE_FRAME_LOG=auto.csv  build/Release/engine/engine <copy> --foreground --frames 1000 --mute
+    ENGINE_PRESENT_RATE=60 ENGINE_FRAME_LOG=fixed60.csv build/Release/engine/engine <copy> --foreground --frames 540 --mute
+    ENGINE_PRESENT_RATE=display ENGINE_FRAME_LOG=fixed120.csv build/Release/engine/engine <copy> --foreground --frames 1080 --mute
+
+Keep the window in front for the whole run (a covered window shows `onscreen_ms` -1). Look for
+`onscreen_ms` spikes around the detonation (frame ~121 at 60 Hz, ~241 at 120 Hz) and around the
+"Present rate: trying 120 Hz" line; for each, `outside_ms` / `record_ms` / `gpu_ms` say main thread,
+recording or GPU. Without `demo` (interactive, Space fires, E detonates), detonate during the
+probe at 5-6 s as well. On screen, check that the side walls break into the smaller run-time pieces
+around the hit (a log line "broke around the impact", not "missed the deadline").
 
 ## Reference measurements (Phase 6a)
 

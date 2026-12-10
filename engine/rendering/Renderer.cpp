@@ -298,6 +298,7 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
     }
     device_ = rhi::create_device(dd);
     if (!device_) return false;
+    if (!frame_log_path_.empty()) device_->enable_present_log();
     settings_.upscaler_available = device_->temporal_upscaler() != rhi::UpscalerKind::None;
 
     rhi::SwapchainDesc sd;
@@ -470,20 +471,41 @@ void Renderer::write_frame_log() {
         "probe_rays", "probe_blend", "probe_capture", "probe_gather", "exposure"};
     std::fprintf(f, "frame,interval_ms,outside_ms,render_ms,record_ms,gpu_ms");
     for (const char* n : kNames) std::fprintf(f, ",%s", n);
-    std::fprintf(f, ",instances,batches,models,upload,commit\n");
+    std::fprintf(f, ",instances,batches,models,upload,commit,present_hz,onscreen_ms\n");
+    fill_presented_times(true);
+    double last_presented = -1.0;
     for (const FrameLogRow& r : frame_log_) {
         std::fprintf(f, "%llu,%.3f,%.3f,%.3f,%.3f,%.3f", static_cast<unsigned long long>(r.frame), r.interval_ms,
                      r.outside_ms, r.render_ms, r.record_ms, r.gpu_ms);
         for (const float ms : r.pass_ms) std::fprintf(f, ",%.3f", ms);
-        std::fprintf(f, ",%u,%u,%u,%u,%u\n", r.instances, r.batches, r.models, r.upload, r.commit);
+        // On screen: time since the previous frame that appeared (-1 not shown or not known).
+        double onscreen = -1.0;
+        if (r.presented_s > 0.0) {
+            if (last_presented > 0.0) onscreen = 1000.0 * (r.presented_s - last_presented);
+            last_presented = r.presented_s;
+        }
+        std::fprintf(f, ",%u,%u,%u,%u,%u,%.1f,%.3f\n", r.instances, r.batches, r.models, r.upload, r.commit,
+                     r.present_hz, onscreen);
     }
     std::fclose(f);
     ENGINE_LOG_INFO("ENGINE_FRAME_LOG: {} frames written to {}", frame_log_.size(), frame_log_path_);
 }
 
+void Renderer::fill_presented_times(bool final_pass) {
+    // Presented handlers run a frame or two after the present; give up on a row after 120 frames
+    // (or at shutdown) and leave it at -1.
+    while (frame_log_presented_ < frame_log_.size()) {
+        FrameLogRow& r = frame_log_[frame_log_presented_];
+        r.presented_s = device_->presented_seconds(r.present_id);
+        if (r.presented_s < 0.0 && !final_pass && frame_log_.size() - frame_log_presented_ < 120) break;
+        ++frame_log_presented_;
+    }
+}
+
 void Renderer::shutdown() {
     if (!device_) return;
     device_->wait_idle();
+    if (!frame_log_path_.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(50));  // last presented handlers
     write_frame_log();
     hot_reload_.stop();
     overlay_.shutdown();
@@ -2855,7 +2877,10 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
         r.models = static_cast<std::uint32_t>(models_.size());
         r.upload = upload_.active ? 1 : 0;
         r.commit = committed_this_frame_ ? 1 : 0;
+        r.present_hz = window_ != nullptr && vsync_ ? static_cast<float>(present_pacer_.present_hz()) : 0.0f;
+        r.present_id = device_->present_log_id();
         frame_log_last_end_ns_ = end_ns;
+        fill_presented_times(false);
     }
     committed_this_frame_ = false;
 }

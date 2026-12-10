@@ -34,14 +34,16 @@ bool grow_ring(rhi::Device& device, UniformRing& ring, std::size_t bytes, const 
 }
 
 // Sizes a per-frame ring for `bytes` at scene upload time (not the frame loop): no warning.
-void reserve_ring(rhi::Device& device, UniformRing& ring, std::size_t bytes, const char* what) {
-    if (bytes <= ring.capacity_per_frame()) return;
+// True when the ring was reallocated (pointers into its old memory are gone).
+bool reserve_ring(rhi::Device& device, UniformRing& ring, std::size_t bytes, const char* what) {
+    if (bytes <= ring.capacity_per_frame()) return false;
     const std::size_t size = (bytes + 4095) / 4096 * 4096;
     if (!ring.resize(device, size)) {
         ENGINE_LOG_ERROR("Renderer: {} ring could not be sized to {} KB", what, size / 1024);
-        return;
+        return true;
     }
     ENGINE_LOG_INFO("Renderer: {} ring sized to {} KB per frame in flight at the scene upload", what, size / 1024);
+    return true;
 }
 
 // Default room for models added while a scene runs (run-time fracture), on top of the
@@ -81,7 +83,13 @@ void Renderer::reserve_scene_capacity(const SceneRenderAssets& assets, std::span
     const std::size_t instances = std::max(instances_.size(), assets.models.size()) + generated_items +
                                   assets.reserve_objects + kHeadroomObjects;
 
-    reserve_ring(*device_, args_ring_, std::size_t{kDrawSets} * batches * kArgsBytes + 256, "draw argument");
+    if (reserve_ring(*device_, args_ring_, std::size_t{kDrawSets} * batches * kArgsBytes + 256, "draw argument")) {
+        // The statistics readback points into the old ring's memory. A models-only upload sizes
+        // the ring while the current batches keep rendering until its commit, so a frame slot
+        // recorded before the resize still matches batch_info_ and read_gpu_draw_stats() would
+        // read freed memory (crashed headless in examples/destruction at the second run-time model).
+        for (DrawStatsSlot& st : draw_stats_) st.args = nullptr;
+    }
     reserve_ring(*device_, instance_ring_, instances * sizeof(gpu::InstanceData) + 256, "instance");
     reserve_ring(*device_, object_ring_, objects * sizeof(gpu::CullObject) + 256, "cull object");
     reserve_ring(*device_, entry_ring_, std::size_t{kDrawSets} * objects * kMaxDrawLods * sizeof(std::uint32_t) + 256,
