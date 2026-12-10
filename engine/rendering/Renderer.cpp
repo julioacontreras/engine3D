@@ -2788,7 +2788,16 @@ void Renderer::update_frame_data(float aspect) {
         }
         // Hi-Z occlusion of the main view (README "Vegetation", "Hi-Z occlusion"): culled after
         // the Hi-Z of the phase-1 depth, drawn in the depth prepass phase 2.
-        vi.occlusion = graph_built_.gpu_cull && graph_built_.occlusion && settings_.occlusion_culling && !warming_up_;
+        // Off by default: measured as a small loss in examples/vegetation (README "Vegetation",
+        // "Hi-Z occlusion"). ENGINE_VEGETATION_OCCLUSION=1 (development override) turns it on.
+        static const bool veg_occlusion_on = [] {
+            const char* v = std::getenv("ENGINE_VEGETATION_OCCLUSION");
+            const bool on = v != nullptr && v[0] == '1';
+            if (on) ENGINE_LOG_INFO("ENGINE_VEGETATION_OCCLUSION=1 (development override)");
+            return on;
+        }();
+        vi.occlusion = graph_built_.gpu_cull && graph_built_.occlusion && settings_.occlusion_culling && !warming_up_ &&
+                       veg_occlusion_on;
         vi.view_proj = unjittered_view_proj;
         vi.hiz = glm::vec4(static_cast<float>(render_width_), static_cast<float>(render_height_),
                            static_cast<float>(cull_hiz_level_count_), 0.0f);
