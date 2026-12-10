@@ -79,6 +79,9 @@ bool Renderer::build_frame_graph() {
     // The shadow map keeps its contents between frames: far cascades are re-rendered on
     // alternate frames (cascade cache), so it starts and ends each frame in ShaderRead.
     const Id shadow = g.import_texture("Cascaded shadow map", S::ShaderRead, S::ShaderRead);
+    // Point and spot light shadows (README "Local light shadows"): layers keep their content
+    // between frames (cached views), like the cascades.
+    const Id local_shadow = g.import_texture("Local light shadow layers", S::ShaderRead, S::ShaderRead);
     // Hi-Z for occlusion culling (phase 2), from the phase 1 depth.
     Id cull_hiz = RenderGraph::kInvalid;
     std::array<Id, kMaxCullHizLevels> cull_hiz_levels{};
@@ -292,6 +295,11 @@ bool Renderer::build_frame_graph() {
         const P p = g.add_pass("Shadow cascade", [this, c](rhi::CommandList& cmd) { record_shadow_cascade(cmd, c); });
         g.write(p, shadow, S::DepthWrite);
     }
+    {
+        // This frame's point and spot light shadow views (nothing when every view is cached).
+        const P p = g.add_pass("Local light shadows", [this](rhi::CommandList& cmd) { record_local_shadows(cmd); });
+        g.write(p, local_shadow, S::DepthWrite);
+    }
     if (key.clouds) {
         // The sun through the clouds, for every lit pass after it (sun light, fog, particles).
         const P p = g.add_pass("Cloud shadow map", [this](rhi::CommandList& cmd) {
@@ -402,6 +410,7 @@ bool Renderer::build_frame_graph() {
     }
     {
         const P p = g.add_pass("Forward (HDR)", [this](rhi::CommandList& cmd) { record_forward(cmd); });
+        g.read(p, local_shadow, S::ShaderRead);
         g.write(p, hdr, S::RenderTarget);
         g.write(p, motion, S::RenderTarget);
         g.read(p, depth, S::DepthRead);  // read-only attachment (depth test Equal)
@@ -680,6 +689,7 @@ bool Renderer::build_frame_graph() {
     bloom_levels_ = {};
     for (std::uint32_t i = 0; key.bloom && i < bloom_level_count_; ++i) bloom_levels_[i] = g.texture(bloom[i]);
     g.bind(shadow, shadow_map_);
+    g.bind(local_shadow, local_shadow_map_);
     if (exposure != RenderGraph::kInvalid) g.bind(exposure, exposure_texture_);
     if (upscaled != RenderGraph::kInvalid) g.bind(upscaled, upscaled_);
     graph_built_ = key;
@@ -759,8 +769,10 @@ void Renderer::record_shadow_cascade(rhi::CommandList& cmd, std::uint32_t c) {
         record_batches(cmd, kSetShadow0 + c, BatchPass::Shadow, c);
         terrain_.record_shadow(cmd, c, shadow_allocs_[c], settings_.depth_bias, settings_.slope_bias);
         if (graph_built_.vegetation) {
-            vegetation_.record_shadow(cmd, c, shadow_allocs_[c], settings_.depth_bias, settings_.slope_bias);
+            vegetation_.record_shadow(cmd, c, shadow_allocs_[c], settings_.depth_bias, settings_.slope_bias, frame_alloc_,
+                                      terrain_);
         }
+        if (fluid_.active()) fluid_.record_shadow(cmd, c, settings_.depth_bias, settings_.slope_bias);
     }
     cmd.end_render_pass();
 }
@@ -868,6 +880,8 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
         lb.probes = probe_lighting();
         lb.probe_cubes = probes_.reflection_cubes();
         lb.probe_atlas = probe_irradiance_texture();
+        lb.local_shadows = local_shadow_alloc_;
+        lb.local_shadow_map = local_shadow_map_;
         terrain_.record_forward(cmd, frame_alloc_, lb, ssr_targets);
     }
     if (graph_built_.vegetation) {
@@ -889,6 +903,8 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
         lb.probes = probe_lighting();
         lb.probe_cubes = probes_.reflection_cubes();
         lb.probe_atlas = probe_irradiance_texture();
+        lb.local_shadows = local_shadow_alloc_;
+        lb.local_shadow_map = local_shadow_map_;
         vegetation_.record_forward(cmd, frame_alloc_, lb, ssr_targets, terrain_);
     }
 

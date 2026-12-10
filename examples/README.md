@@ -32,7 +32,10 @@ and common errors.
 - `animation/`: the animation showcase (Phase 8): a third-person fox in Sponza. WASD moves
   relative to the camera, Shift runs, Space jumps, the mouse orbits; the fox's speed drives a
   walk/run blend in a state machine (`animations/fox.json`), and the camera keeps out of walls.
-  CesiumMan walks a circle nearby. **Needs `python3 -I tools/fetch_test_assets.py` first**
+  CesiumMan walks a circle nearby. `scenes/night.json` is the same at night: three lanterns
+  (point lights, one swinging on a Lua pendulum, `scripts/lantern_swing.lua`) and a street lamp
+  (spot light) cast shadows, the fox's and CesiumMan's included (run it with
+  `--scene scenes/night.json`). **Needs `python3 -I tools/fetch_test_assets.py` first**
   (copies the Fox, CesiumMan, Sponza and the sky into the gitignored `animation/assets/`).
 - `ocean/`: the ocean showcase (Phase 9b): the Fox on the beach of a procedural island
   (`terrain` with `island`) in an endless FFT sea at sunset, crates and barrels floating in the

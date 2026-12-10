@@ -176,6 +176,7 @@ Light (error if the entity has no light):
 | `e:light_intensity()` / `e:set_light_intensity(n)` | `n >= 0`. Lux for directional lights, candela for point and spot. |
 | `e:light_range()` / `e:set_light_range(n)` | Metres, `n >= 0` (0 = infinite). |
 | `e:light_enabled()` / `e:set_light_enabled(b)` | `light.enabled` (default true). A disabled light is not used. |
+| `e:light_casts_shadows()` / `e:set_light_casts_shadows(b)` | `light.casts_shadows` (default true). Point and spot lights cast shadows too, within the renderer's budget of 8 lights at once. |
 
 Changing the sun's intensity during play makes the scene brighter or darker against the
 exposure that was set when the scene loaded (`docs/scene-format.md`, "Light units and exposure").

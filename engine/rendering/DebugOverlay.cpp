@@ -503,6 +503,7 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::Checkbox("Grass", &s.grass);
         ImGui::SameLine();
         ImGui::Checkbox("Impostors", &s.impostors);
+        ImGui::SliderFloat("Grass shadow distance scale", &s.grass_shadow_scale, 0.0f, 3.0f, "%.2f");
         ImGui::SameLine();
         ImGui::Checkbox("Clouds", &s.clouds);
         ImGui::SeparatorText("Lighting");
@@ -547,6 +548,19 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::Checkbox("Contact shadows", &s.contact_shadows);
         ImGui::SliderFloat("Contact length", &s.contact_shadow_length, 0.02f, 1.0f, "%.2f m");
         ImGui::SliderFloat("Contact thickness", &s.contact_shadow_thickness, 0.01f, 1.0f, "%.2f m");
+        ImGui::SeparatorText("Point and spot light shadows");
+        ImGui::Checkbox("Fluid shadows", &s.fluid_shadows);
+        ImGui::Checkbox("Terrain shadows beyond the cascades", &s.terrain_far_shadows);
+        ImGui::Checkbox("Light shadows", &s.local_shadows);
+        ImGui::SameLine();
+        ImGui::Checkbox("Cache", &s.local_shadow_cache);
+        ImGui::SliderInt("Shadowed lights", &s.local_shadow_lights, 0, 8);
+        ImGui::SliderInt("Views per frame", &s.local_shadow_views_per_frame, 1, 12);
+        ImGui::SliderFloat("Light normal offset", &s.local_normal_offset, 0.0f, 5.0f, "%.2f texels");
+        ImGui::SliderFloat("Light depth bias", &s.local_depth_bias, -20.0f, 0.0f, "%.1f");
+        ImGui::SliderFloat("Light slope bias", &s.local_slope_bias, -10.0f, 0.0f, "%.2f");
+        ImGui::Text("%u lights shadowed, %u layers, %u views rendered", s.local_shadow_lights_shown,
+                    s.local_shadow_layers_shown, s.local_shadow_views_shown);
         ImGui::SeparatorText("Culling and LOD");
         ImGui::Checkbox("GPU culling", &s.gpu_culling);
         ImGui::SameLine();

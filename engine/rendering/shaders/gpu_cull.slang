@@ -51,7 +51,18 @@ static const uint kSetPrepass2 = 1u;
 static const uint kSetMain = 2u;
 static const uint kSetShadow0 = 3u;
 
+// Point and spot light shadow views rendered this frame (README "Local light shadows";
+// LocalShadows.h): view v appends to draw set counts.y + v at the camera's level.
+static const uint kMaxLocalShadowViews = 12;
+struct LocalShadowCull
+{
+    float4 planes[kMaxLocalShadowViews * 6];
+    float4 spheres[kMaxLocalShadowViews];  // xyz light position, w range
+    uint4 counts;                          // x views, y first draw set
+};
+
 [[vk::binding(0)]] ConstantBuffer<CullData> cull : register(b0);
+[[vk::binding(2)]] ConstantBuffer<LocalShadowCull> localCull : register(b2);
 [[vk::binding(16)]] Texture2D<float> hiz : register(t0);
 [[vk::binding(72)]] StructuredBuffer<CullObject> objects : register(t8, space1);
 [[vk::binding(74)]] RWStructuredBuffer<uint> args : register(u10, space1);
@@ -159,6 +170,24 @@ void cullPhase1(uint3 id : SV_DispatchThreadID)
         {
             if (((cull.counts.w >> c) & 1u) != 0u && ((cull.counts.z & kFlagFrustum) == 0u || inCascade(o, c)))
                 append(kSetShadow0 + c, cascadeBatch(o, c), entry);
+        }
+    }
+    if ((o.entry >> 31) != 0u)
+    {
+        for (uint v = 0u; v < localCull.counts.x; ++v)
+        {
+            float4 s = localCull.spheres[v];
+            float3 d = max(max(o.boundsMin - s.xyz, s.xyz - o.boundsMax), 0.0);
+            if (dot(d, d) > s.w * s.w) continue;
+            bool inside = true;
+            for (uint i = 0u; i < 6u && inside; ++i)
+            {
+                float4 p = localCull.planes[v * 6u + i];
+                float3 c = float3(p.x >= 0.0 ? o.boundsMax.x : o.boundsMin.x, p.y >= 0.0 ? o.boundsMax.y : o.boundsMin.y,
+                                  p.z >= 0.0 ? o.boundsMax.z : o.boundsMin.z);
+                inside = dot(p.xyz, c) + p.w >= 0.0;
+            }
+            if (inside) append(localCull.counts.y + v, cameraBatch(o), entry);
         }
     }
 }

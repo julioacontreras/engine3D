@@ -353,6 +353,17 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
     objects_.reserve(kInitialObjects);
     ensure_draw_capacity(kInitialObjects);
     if (!create_shadow_map()) return false;
+    if (!create_local_shadow_map()) return false;
+    // Development override: ENGINE_LOCAL_SHADOWS=0 starts with point/spot light shadows off.
+    if (const char* ls = std::getenv("ENGINE_LOCAL_SHADOWS"); ls != nullptr && ls[0] == '0') settings_.local_shadows = false;
+    // ENGINE_TERRAIN_FAR_SHADOWS=0 starts without the terrain's shadows beyond the cascades.
+    if (const char* ts = std::getenv("ENGINE_TERRAIN_FAR_SHADOWS"); ts != nullptr && ts[0] == '0') {
+        settings_.terrain_far_shadows = false;
+    }
+    // ENGINE_FLUID_SHADOWS=0 starts with the fluid out of the sun's shadow maps.
+    if (const char* fs = std::getenv("ENGINE_FLUID_SHADOWS"); fs != nullptr && fs[0] == '0') settings_.fluid_shadows = false;
+    // ENGINE_GPU_CULLING=0 starts with the CPU culling fallback (testing).
+    if (const char* gc = std::getenv("ENGINE_GPU_CULLING"); gc != nullptr && gc[0] == '0') settings_.gpu_culling = false;
     if (!create_pipelines()) return false;
     if (!atmosphere_.init(*device_, pipelines_, hdr_format_, motion_format_, depth_format_)) return false;
     if (!fog_volume_.init(*device_, pipelines_)) return false;
@@ -383,6 +394,7 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
         ff.hdr = hdr_format_;
         ff.motion = motion_format_;
         ff.depth = depth_format_;
+        ff.shadow = shadow_format_;
         ff.ssr_normal = ScreenSpaceReflections::kNormalFormat;
         ff.ssr_reflection = ScreenSpaceReflections::kReflectionFormat;
         if (!fluid_.init(*device_, pipelines_, ff)) return false;
@@ -468,7 +480,7 @@ void Renderer::write_frame_log() {
         "shadows",   "depth",     "ssao",          "forward",       "resolve",      "bloom",     "output",
         "volumetrics", "ssr",     "culling",       "contact",       "particle_sim", "particles", "skinning",
         "terrain_cull", "ocean_sim", "ocean",       "vegetation_cull", "clouds",     "fluid_sim", "fluid",
-        "probe_rays", "probe_blend", "probe_capture", "probe_gather", "exposure"};
+        "probe_rays", "probe_blend", "probe_capture", "probe_gather", "exposure", "local_shadows"};
     std::fprintf(f, "frame,interval_ms,outside_ms,render_ms,record_ms,gpu_ms");
     for (const char* n : kNames) std::fprintf(f, ",%s", n);
     std::fprintf(f, ",instances,batches,models,upload,commit,present_hz,onscreen_ms\n");
@@ -567,6 +579,8 @@ void Renderer::shutdown() {
     destroy(shadow_sampler_);
     destroy(exposure_texture_);
     destroy(shadow_map_);
+    for (rhi::TextureHandle& t : local_shadow_layers_) destroy(t);
+    destroy(local_shadow_map_);
     device_.reset();
     window_ = nullptr;
 }
@@ -2169,6 +2183,8 @@ void Renderer::apply_lights(const RenderWorld& world) {
             ++dropped;
             continue;
         }
+        local_light_info_[light_count_] = {l.id, l.casts_shadows, l.intensity * luminance(l.color),
+                                           l.outer_cone_radians};
         lights_[light_count_++] = make_gpu_light(l.position, l.direction, l.color * l.intensity, l.range,
                                                  l.type == RenderLightType::Spot, l.inner_cone_radians,
                                                  l.outer_cone_radians);
@@ -2185,6 +2201,7 @@ void Renderer::apply_lights(const RenderWorld& world) {
             const glm::vec3 d = glm::vec3(fi.world * glm::vec4(pl.direction, 0.0f));
             const float len = glm::length(d);
             g.direction_type = glm::vec4(len > 0.0f ? d / len : pl.direction, g.direction_type.w);
+            local_light_info_[light_count_] = {};  // models' glTF lights cast no shadow
             lights_[light_count_++] = g;
         }
     }
@@ -2309,6 +2326,7 @@ void Renderer::apply_world(const RenderWorld& world, const Input& input, float d
     update_particles(world, dt);
     for (const ParticleSystem::EffectLight& l : particles_.lights()) {
         if (light_count_ >= gpu::kMaxLights) break;
+        local_light_info_[light_count_] = {};  // effects' lights cast no shadow
         lights_[light_count_++] = make_gpu_light(l.position, glm::vec3(0.0f, -1.0f, 0.0f), l.color, l.range, false,
                                                  0.0f, 0.785398f);
     }
@@ -2349,7 +2367,7 @@ void Renderer::update_pass_timings() {
         ms[kTimingOceanSim],            ms[kTimingOcean], ms[kTimingVegetationCull],
         sum(sum(ms[kTimingClouds], ms[kTimingCloudShadow]), ms[kTimingCloudTemporal]), ms[kTimingFluidSim],
         ms[kTimingFluid],               ms[kTimingProbeTrace], ms[kTimingProbes], ms[kTimingProbeCapture],
-        ms[kTimingProbeGather],         ms[kTimingExposure]};
+        ms[kTimingProbeGather],         ms[kTimingExposure], ms[kTimingLocalShadows]};
     for (std::size_t i = 0; i < kPassGroups; ++i) pass_last_ms_[i] = static_cast<float>(groups[i]);
     const char* resolve = aa_mode_ == AaMode::Taa ? "TAA" : aa_mode_ == AaMode::Upscaler ? "upscale" : "resolve";
     const std::array<const char*, kPassGroups> names = {"shadows", "depth",       "SSAO", "forward",
@@ -2358,7 +2376,8 @@ void Renderer::update_pass_timings() {
                                                         "particle sim", "particles", "skinning", "terrain cull",
                                                         "ocean sim", "ocean", "vegetation cull", "clouds",
                                                         "fluid sim", "fluid", "probe rays", "probe blend",
-                                                        "probe capture", "probe gather", "exposure"};
+                                                        "probe capture", "probe gather", "exposure",
+                                                        "local shadows"};
     // The overlay shows a moving average (single frames vary with the GPU's clock). A
     // negative value means the pass was not measured: Metal samples stage boundaries, so a
     // render pass without draws (an empty scene's depth prepass, empty shadow cascades)
@@ -2396,18 +2415,21 @@ GpuTimeSummary Renderer::take_gpu_summary() {
                          "contact {:.2f}, particle sim {:.2f}, particles {:.2f}, skinning {:.3f}, terrain cull {:.3f}, "
                          "ocean sim {:.3f}, ocean {:.2f}, vegetation cull {:.3f}, clouds {:.3f}, fluid sim {:.3f}, "
                          "fluid {:.3f}, probe rays {:.3f}, probe blend {:.3f}, probe capture {:.3f}, probe gather "
-                         "{:.3f}, exposure {:.3f} ms",
+                         "{:.3f}, exposure {:.3f}, local shadows {:.3f} ms",
                          pass_frames_, pass_sum_ms_[0] / n, pass_sum_ms_[1] / n, pass_sum_ms_[2] / n,
                          pass_sum_ms_[3] / n, overlay_info_.pass_names[4], pass_sum_ms_[4] / n, pass_sum_ms_[5] / n,
                          pass_sum_ms_[6] / n, pass_sum_ms_[7] / n, pass_sum_ms_[8] / n, pass_sum_ms_[9] / n,
                          pass_sum_ms_[10] / n, pass_sum_ms_[11] / n, pass_sum_ms_[12] / n, pass_sum_ms_[13] / n,
                          pass_sum_ms_[14] / n, pass_sum_ms_[15] / n, pass_sum_ms_[16] / n, pass_sum_ms_[17] / n,
                          pass_sum_ms_[18] / n, pass_sum_ms_[19] / n, pass_sum_ms_[20] / n, pass_sum_ms_[21] / n,
-                         pass_sum_ms_[22] / n, pass_sum_ms_[23] / n, pass_sum_ms_[24] / n, pass_sum_ms_[25] / n);
+                         pass_sum_ms_[22] / n, pass_sum_ms_[23] / n, pass_sum_ms_[24] / n, pass_sum_ms_[25] / n,
+                         pass_sum_ms_[26] / n);
         ENGINE_LOG_DEBUG("Draws (last frame, culling {}): main {} draws / {} instances / {} triangles, shadows {} draws "
-                         "/ {} instances, {} cull objects",
+                         "/ {} instances, {} cull objects; light shadows {} lights / {} layers / {} views rendered",
                          overlay_info_.culling, overlay_info_.draws, overlay_info_.instances, overlay_info_.triangles,
-                         overlay_info_.shadow_draws, overlay_info_.shadow_instances, overlay_info_.cull_objects);
+                         overlay_info_.shadow_draws, overlay_info_.shadow_instances, overlay_info_.cull_objects,
+                         settings_.local_shadow_lights_shown, settings_.local_shadow_layers_shown,
+                         settings_.local_shadow_views_shown);
     }
     if (graph_built_.auto_exposure && auto_exposure_.feedback().valid) {
         const exposure::ExposureFeedback& fb = auto_exposure_.feedback();
@@ -2588,6 +2610,8 @@ void Renderer::update_frame_data(float aspect) {
         ti.frustum_culling = settings_.frustum_culling && !warming_up_;
         for (std::uint32_t c = 0; c < kShadowCascades; ++c) ti.cascade_view_proj[c] = cascades_.view_proj[c];
         ti.cascade_mask = cascade_mask_;
+        ti.sun_direction = sun_dir;
+        ti.sun_shadow_mask = settings_.terrain_far_shadows;
         ti.shadows = shadows;
         ti.time = static_cast<float>(frame_counter_ % 3600000) / 60.0f;
         ti.reset_history = !had_previous_view;
@@ -2616,6 +2640,10 @@ void Renderer::update_frame_data(float aspect) {
         vi.meshes = settings_.vegetation;
         vi.grass = settings_.grass;
         vi.impostors = settings_.impostors;
+        vi.grass_shadow_scale = settings_.grass_shadow_scale;
+        for (std::uint32_t c = 0; c < kShadowCascades && c < vi.cascade_split_far.size(); ++c) {
+            vi.cascade_split_far[c] = cascades_.split_far[c];
+        }
         vegetation_.prepare(uniforms_, vi, terrain_);
     }
     {
@@ -2641,9 +2669,16 @@ void Renderer::update_frame_data(float aspect) {
         fi.render_height = render_height_;
         fi.frame_dt = frame_dt_ > 0.0f ? frame_dt_ : 1.0f / 60.0f;
         fi.simulate = !warming_up_;
+        fi.shadows = shadows && settings_.fluid_shadows;
+        for (std::uint32_t c = 0; c < kShadowCascades && c < fi.cascade_view_proj.size(); ++c) {
+            fi.cascade_view_proj[c] = cascades_.view_proj[c];
+            fi.cascade_split_far[c] = cascades_.split_far[c];
+        }
+        fi.sun_direction = sun_dir;
         fluid_.prepare(uniforms_, fi);
     }
     prepare_probes(sun_dir);
+    plan_local_shadows();
     build_draw_lists();
     prepare_particles();
 }

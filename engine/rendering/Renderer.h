@@ -45,6 +45,7 @@
 #include "rendering/DrawBatching.h"
 #include "rendering/DrawCulling.h"
 #include "rendering/LightmapBake.h"
+#include "rendering/LocalShadows.h"
 #include "assets/TextureLoader.h"
 #include "rendering/Environment.h"
 #include "rendering/FluidRenderer.h"
@@ -389,7 +390,9 @@ private:
     static constexpr std::uint32_t kSetPrepass2 = 1;  // depth prepass phase 2 (occlusion culling)
     static constexpr std::uint32_t kSetMain = 2;      // forward pass after phase 2
     static constexpr std::uint32_t kSetShadow0 = 3;   // + cascade
-    static constexpr std::uint32_t kDrawSets = kSetShadow0 + kShadowCascades;
+    // Point and spot light shadow views rendered this frame (README "Local light shadows").
+    static constexpr std::uint32_t kSetLocal0 = kSetShadow0 + kShadowCascades;
+    static constexpr std::uint32_t kDrawSets = kSetLocal0 + gpu::kMaxLocalShadowViewsPerFrame;
     enum class BatchPass : std::uint8_t { Depth, Forward, Shadow };
 
     // Anti-aliasing actually in use (Auto resolved, upscaler availability checked).
@@ -455,7 +458,9 @@ private:
     bool models_only_request(const SceneRenderAssets& assets) const;
     void ensure_draw_capacity(std::size_t objects);
     void read_gpu_draw_stats();
-    void record_batches(rhi::CommandList& cmd, std::uint32_t set, BatchPass pass, std::uint32_t cascade);
+    // `local_view`: a point/spot light's shadow view (BatchPass::Shadow; else the cascade's).
+    void record_batches(rhi::CommandList& cmd, std::uint32_t set, BatchPass pass, std::uint32_t cascade,
+                        const UniformRing::Allocation* local_view = nullptr);
     void record_cull_phase1(rhi::CommandList& cmd);
     void record_cull_hiz(rhi::CommandList& cmd, std::uint32_t level);
     void record_cull_phase2(rhi::CommandList& cmd);
@@ -863,6 +868,28 @@ private:
     std::uint32_t light_count_ = 0;
     bool warned_lights_ = false;
 
+    // ---- Point and spot light shadows (RendererLocalShadows.cpp; README "Local light shadows") ---
+    bool create_local_shadow_map();
+    void plan_local_shadows();  // after the lights and the frustum, before build_draw_lists()
+    void record_local_shadows(rhi::CommandList& cmd);
+    struct LocalLightInfo {  // per lights_ entry
+        std::uint32_t id = 0;     // RenderLight::id
+        bool casts = false;       // scene light with casts_shadows (models' glTF lights: no)
+        float intensity = 0.0f;   // candela
+        float outer_cone = 0.0f;  // radians
+    };
+    std::array<LocalLightInfo, gpu::kMaxLights> local_light_info_{};
+    LocalShadowPlanner local_planner_;
+    std::vector<LocalShadowCaster> local_casters_;
+    std::array<LocalShadowView, gpu::kMaxLocalShadowViewsPerFrame> local_views_{};
+    std::uint32_t local_view_count_ = 0;  // views rendered this frame (draw sets kSetLocal0 + v)
+    std::array<UniformRing::Allocation, gpu::kMaxLocalShadowViewsPerFrame> local_pass_allocs_{};
+    UniformRing::Allocation local_shadow_alloc_, local_cull_alloc_;
+    rhi::TextureHandle local_shadow_map_;  // kMaxLocalShadowLayers layers, shadow_format_
+    std::array<rhi::TextureHandle, gpu::kMaxLocalShadowLayers> local_shadow_layers_{};
+    std::uint32_t local_shadow_resolution_ = 1024;
+    std::uint64_t local_shadow_key_ = 0;  // settings the layers' content was made with
+
     // ---- Terrain (Phase 9a; README "Terrain", TerrainRenderer.h) ---------------------------------
     TerrainRenderer terrain_;
 
@@ -1006,11 +1033,12 @@ private:
     static constexpr std::uint32_t kTimingProbeTrace = kShadowCascades + 26;    // probe rays (and the TLAS build)
     static constexpr std::uint32_t kTimingProbeGather = kShadowCascades + 27;   // probe irradiance at the pixels
     static constexpr std::uint32_t kTimingExposure = kShadowCascades + 28;      // exposure histogram + adaptation
+    static constexpr std::uint32_t kTimingLocalShadows = kShadowCascades + 29;  // point/spot light shadow views
     // shadows, depth, SSAO, forward, resolve, bloom, output, volumetrics (sky-view LUT + fog), SSR,
     // culling (GPU culling + Hi-Z), contact shadows, particle simulation, particle draws, skinning,
     // terrain culling, ocean simulation, ocean, vegetation culling, clouds, fluid sim, fluid, probe
-    // rays, probe blend, reflection capture, probe gather, exposure
-    static constexpr std::size_t kPassGroups = 26;
+    // rays, probe blend, reflection capture, probe gather, exposure, local light shadows
+    static constexpr std::size_t kPassGroups = 27;
     std::array<double, kPassGroups> pass_sum_ms_{};
     std::uint32_t pass_frames_ = 0;
     std::array<float, kPassGroups> pass_smoothed_ms_{};  // overlay: moving average (~0.5 s)

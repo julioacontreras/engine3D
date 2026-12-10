@@ -108,6 +108,15 @@ bool FluidRenderer::init(rhi::Device& device, PipelineRegistry& r, const Formats
     d.color_formats[0] = kDepthFormat;
     d.color_formats[1] = kMotionFormat;
     ok = r.add(device, d, depth_pipeline_) && ok;
+    rhi::GraphicsPipelineDesc s;
+    s.debug_name = "Fluid shadow";
+    s.vertex = {splat, "fluidShadowVertex"};
+    s.fragment = {splat, "fluidShadowFragment"};
+    s.cull_mode = rhi::CullMode::None;
+    s.depth = {true, true, rhi::CompareOp::GreaterEqual};
+    s.depth_bias = true;
+    s.depth_format = f.shadow;
+    ok = r.add(device, s, shadow_pipeline_) && ok;
     rhi::GraphicsPipelineDesc t;
     t.debug_name = "Fluid thickness";
     t.vertex = {splat, "fluidThicknessVertex"};
@@ -298,6 +307,7 @@ void FluidRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
     stats_ = {};
     visible_ = false;
     input_alloc_ = draw_alloc_ = {};
+    shadow_allocs_ = {};
     if (!committed_) return;
     ENGINE_PROFILE_SCOPE("Fluid prepare");
     frame_index_ = in.frame_index;
@@ -437,9 +447,12 @@ void FluidRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
     const glm::vec3 lo = origin_ + desc_.bounds_min, hi = origin_ + desc_.bounds_max;
     glm::vec2 mn(1e9f), mx(-1e9f);
     bool behind = false;
+    float depth_min = 1e9f, depth_max = 0.0f;  // view depth of the domain (shadow cascades)
     for (std::uint32_t c = 0; c < 8; ++c) {
         const glm::vec3 p((c & 1) ? hi.x : lo.x, (c & 2) ? hi.y : lo.y, (c & 4) ? hi.z : lo.z);
         const glm::vec4 clip = in.view_proj * glm::vec4(p, 1.0f);
+        depth_min = std::min(depth_min, std::max(clip.w, 0.0f));
+        depth_max = std::max(depth_max, clip.w);
         if (clip.w < 1e-3f) {
             behind = true;
             break;
@@ -478,6 +491,27 @@ void FluidRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
     dg.offsets = glm::uvec4(array_offset(final_array), 0u, 0u, 0u);
     draw_alloc_ = uniforms.push(dg);
     if (!draw_alloc_) visible_ = false;
+    // Sun shadows: discs facing the sun (fluid_splat.slang FluidShadowPass).
+    if (in.shadows && visible_) {
+        const glm::vec3 l = glm::normalize(in.sun_direction);
+        const glm::vec3 ref = std::abs(l.y) < 0.99f ? glm::vec3(0.0f, 1.0f, 0.0f) : glm::vec3(1.0f, 0.0f, 0.0f);
+        const glm::vec3 right = glm::normalize(glm::cross(ref, l));
+        const glm::vec3 up = glm::cross(l, right);
+        struct ShadowGpu {
+            glm::mat4 light_view_proj;
+            glm::vec4 right, up, back;
+        };
+        // Only the cascades whose view-depth range overlaps the domain's (its shadow falls
+        // near it, within about its own size), with room for the cascades' blend band.
+        const float reach = glm::length(hi - lo);
+        for (std::size_t c = 0; c < shadow_allocs_.size(); ++c) {
+            const float start = c == 0 ? 0.0f : in.cascade_split_far[c - 1] * 0.85f;
+            const float end = in.cascade_split_far[c];
+            if (depth_max + reach < start || depth_min - reach > end) continue;
+            shadow_allocs_[c] = uniforms.push(ShadowGpu{in.cascade_view_proj[c], glm::vec4(right, kShadowOpacity),
+                                                        glm::vec4(up, 0.0f), glm::vec4(l, 0.0f)});
+        }
+    }
 }
 
 void FluidRenderer::fill_base(SimParams& p) const {
@@ -642,6 +676,20 @@ void FluidRenderer::record_export(rhi::CommandList& cmd, rhi::BufferHandle readb
 }
 
 bool FluidRenderer::draw_ready() const { return have_frame_ && visible_ && draw_alloc_; }
+
+void FluidRenderer::record_shadow(rhi::CommandList& cmd, std::uint32_t cascade, float depth_bias, float slope_bias) {
+    if (!draw_ready() || cascade >= shadow_allocs_.size() || !shadow_allocs_[cascade]) return;
+    const UniformRing::Allocation& s = shadow_allocs_[cascade];
+    cmd.push_debug_group("Fluid shadow");
+    cmd.set_pipeline(shadow_pipeline_);
+    cmd.set_depth_bias(depth_bias, slope_bias, 0.0f);
+    cmd.set_uniform_buffer(1, draw_alloc_.buffer, draw_alloc_.offset);
+    cmd.set_uniform_buffer(2, s.buffer, s.offset);
+    cmd.set_storage_buffer(8, work_, 0);
+    cmd.set_index_buffer(quad_indices_, rhi::IndexType::Uint16);
+    cmd.draw_indexed_indirect(grid_buffer_, kStateDraw * sizeof(std::uint32_t));
+    cmd.pop_debug_group();
+}
 
 void FluidRenderer::record_depth(rhi::CommandList& cmd, const UniformRing::Allocation& frame,
                                  rhi::TextureHandle scene_depth, rhi::TextureHandle depth_out,

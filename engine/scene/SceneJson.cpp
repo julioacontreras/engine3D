@@ -1040,8 +1040,8 @@ void read_grass(const Value& v, std::string_view path, Diagnostics& diag, vegeta
     if (!expect_object(v, path, diag)) return;
     g.enabled = true;
     each_field(v, path,
-               {"enabled", "density", "height", "height_variation", "width", "distance", "bend", "sway", "color",
-                "tip_color", "on", "max_slope", "height_range", "water_margin"},
+               {"enabled", "density", "height", "height_variation", "width", "distance", "shadow_distance", "bend",
+                "sway", "color", "tip_color", "on", "max_slope", "height_range", "water_margin"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "enabled") read_bool(f, p, diag, g.enabled);
                    if (key == "density") read_number(f, p, diag, g.density, 1.0f, 200.0f, " of blades per square metre");
@@ -1049,6 +1049,7 @@ void read_grass(const Value& v, std::string_view path, Diagnostics& diag, vegeta
                    if (key == "height_variation") read_number(f, p, diag, g.height_variation, 0.0f, 1.0f, "");
                    if (key == "width") read_number(f, p, diag, g.width, 0.005f, 0.3f, " of metres");
                    if (key == "distance") read_number(f, p, diag, g.distance, 10.0f, 250.0f, " of metres");
+                   if (key == "shadow_distance") read_number(f, p, diag, g.shadow_distance, 0.0f, 100.0f, " of metres");
                    if (key == "bend") read_number(f, p, diag, g.bend, 0.0f, 1.0f, "");
                    if (key == "sway") read_number(f, p, diag, g.sway, 0.0f, 3.0f, "");
                    if (key == "color") read_color(f, p, diag, g.color);
@@ -1861,6 +1862,7 @@ Value write_vegetation(const vegetation::VegetationDesc& v) {
         if (g.height_variation != gd.height_variation) gj["height_variation"] = json::tidy(g.height_variation);
         if (g.width != gd.width) gj["width"] = json::tidy(g.width);
         if (g.distance != gd.distance) gj["distance"] = json::tidy(g.distance);
+        if (g.shadow_distance != gd.shadow_distance) gj["shadow_distance"] = json::tidy(g.shadow_distance);
         if (g.bend != gd.bend) gj["bend"] = json::tidy(g.bend);
         if (g.sway != gd.sway) gj["sway"] = json::tidy(g.sway);
         if (g.color != gd.color) gj["color"] = vec3_json(g.color);

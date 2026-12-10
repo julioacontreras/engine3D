@@ -197,7 +197,7 @@ float4 shade(VSOutput input, bool frontFacing, out ReflectionInputs refl)
     float directDiffuse = bakedDirect ? 0.0 : 1.0;
     float3 color = directLight(s, N, V, L, frame.sunColor.rgb * shadow, directDiffuse);
 
-    color += punctualLights(s, N, V, input.worldPosition, directDiffuse);
+    color += punctualLights(s, N, V, input.worldPosition, directDiffuse, geometricNormal);
 
     // Image-based lighting (split sum). Occlusion applies to indirect light only. The
     // material's baked AO and SSAO mostly see the same small-scale occluders, so the

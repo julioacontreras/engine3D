@@ -36,6 +36,7 @@ public:
         rhi::Format depth = rhi::Format::D32Float;
         rhi::Format ssr_normal = rhi::Format::RG16Float;
         rhi::Format ssr_reflection = rhi::Format::RGBA8Unorm;
+        rhi::Format shadow = rhi::Format::D16Unorm;
     };
     struct LightingBindings {
         rhi::TextureHandle irradiance, prefiltered, shadow_map, fog, cloud_shadow;
@@ -49,6 +50,11 @@ public:
         std::uint32_t render_width = 1, render_height = 1;
         float frame_dt = 1.0f / 60.0f;     // this frame's time step (motion vectors)
         bool simulate = true;              // false while the renderer warms up
+        // Sun shadows: the cascades the water casts into (record_shadow).
+        bool shadows = false;
+        std::array<glm::mat4, 4> cascade_view_proj{};
+        std::array<float, 4> cascade_split_far{};     // view depth where each cascade ends
+        glm::vec3 sun_direction{0.0f, -1.0f, 0.0f};  // the direction light travels
     };
     struct Stats {
         std::uint32_t count = 0, spray = 0, dropped = 0;
@@ -82,6 +88,11 @@ public:
     bool visible() const { return committed_ && visible_; }
 
     void record_simulation(rhi::CommandList& cmd, std::uint32_t timing_slot);
+    // Inside shadow cascade `cascade`'s render pass: the water particles (not the spray) as
+    // discs facing the sun, covering a share kShadowOpacity of the texels (a lighter shadow
+    // than a solid's once filtered).
+    static constexpr float kShadowOpacity = 0.5f;
+    void record_shadow(rhi::CommandList& cmd, std::uint32_t cascade, float depth_bias, float slope_bias);
     void record_depth(rhi::CommandList& cmd, const UniformRing::Allocation& frame, rhi::TextureHandle scene_depth,
                       rhi::TextureHandle depth_out, rhi::TextureHandle motion_out, rhi::TextureHandle zbuffer);
     void record_thickness(rhi::CommandList& cmd, const UniformRing::Allocation& frame, rhi::TextureHandle scene_depth,
@@ -131,7 +142,8 @@ private:
     // Pipelines (owned by the registry).
     rhi::ComputePipelineHandle begin_, spawn_args_, spawn_, predict_, scan_blocks_, scan_sums_, scan_add_, reorder_,
         count_, neighbours_, lambda_, delta_, vorticity_, finish_, stats_pipeline_, columns_pipeline_, export_, smooth_;
-    rhi::GraphicsPipelineHandle depth_pipeline_, thickness_pipeline_, copy_pipeline_;
+    rhi::GraphicsPipelineHandle depth_pipeline_, thickness_pipeline_, copy_pipeline_, shadow_pipeline_;
+    std::array<UniformRing::Allocation, 4> shadow_allocs_{};  // this frame, per cascade (none = no shadow)
     std::array<rhi::GraphicsPipelineHandle, 2> composite_pipeline_{}, spray_pipeline_{};  // [ssr]
     rhi::BufferHandle quad_indices_;
     rhi::TextureHandle dummy_ground_;

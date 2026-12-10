@@ -50,6 +50,8 @@ add_library(engine STATIC
     rendering/Environment.cpp
     rendering/Impostor.cpp
     rendering/LightmapBake.cpp
+    rendering/LocalShadows.cpp
+    rendering/RendererLocalShadows.cpp
     rendering/ParticleLibrary.cpp
     rendering/ParticleSystem.cpp
     rendering/ParticleSystemFrame.cpp
