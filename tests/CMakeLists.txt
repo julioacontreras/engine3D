@@ -2,6 +2,7 @@ include(Catch)
 
 add_executable(engine_tests
     animation/AllocationTests.cpp
+    animation/AnimationFeatureTests.cpp
     animation/AnimationTests.cpp
     animation/SampleModelTests.cpp
     assets/AssetManagerTests.cpp
@@ -48,6 +49,7 @@ add_executable(engine_tests
     rendering/SpirvReflectionTests.cpp
     rendering/StagingRingTests.cpp
     rendering/TemporalJitterTests.cpp
+    runtime/AnimationFeatureSessionTests.cpp
     runtime/AnimationSessionTests.cpp
     runtime/AudioSessionTests.cpp
     runtime/DestructionSessionTests.cpp

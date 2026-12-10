@@ -75,7 +75,9 @@ bool solve_two_bone(const glm::vec3& a, const glm::vec3& b, const glm::vec3& c, 
     if (normalize_into(target - a, at) && normalize_into(glm::cross(c - a, target - a), axis1)) {
         r2 = glm::angleAxis(safe_acos(glm::dot(ac, at)), glm::normalize(glm::inverse(a_global) * axis1));
     }
-    a_local = glm::normalize(a_local * scaled(r0 * r2, weight));
+    // In the joint's frame: bend first (r0, which keeps the direction a -> c), then swing a -> c
+    // onto a -> target (r2).
+    a_local = glm::normalize(a_local * scaled(r2 * r0, weight));
     b_local = glm::normalize(b_local * scaled(r1, weight));
     return true;
 }
