@@ -83,6 +83,8 @@ void GamePanel::draw_tabs(ImVec2 pos, float width, ToolPanelFlags& tools) {
         ImGui::Checkbox("Console", &tools.console);
         ImGui::Checkbox("Performance", &tools.performance);
         ImGui::Checkbox("Debug views", &tools.debug);
+        ImGui::Separator();
+        if (ImGui::MenuItem("Projects...")) tools.open_projects = true;
         ImGui::EndPopup();
     }
 }

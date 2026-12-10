@@ -125,7 +125,7 @@ std::string json_string(const std::string& s) {
 
 }  // namespace
 
-bool ensure_empty_project(const fs::path& game_folder, std::string* error) {
+bool ensure_empty_project(const fs::path& game_folder, std::string* error, const std::string& given_name) {
     if (game_folder.empty()) return false;
     if (file_exists(game_folder / "game.json")) return false;
     std::error_code ec;
@@ -137,7 +137,7 @@ bool ensure_empty_project(const fs::path& game_folder, std::string* error) {
         }
     }
     fs::path abs = fs::weakly_canonical(fs::absolute(game_folder, ec), ec);
-    std::string name = abs.filename().string();
+    std::string name = given_name.empty() ? abs.filename().string() : given_name;
     if (name.empty()) name = "New Game";
     const std::string game_json = "{\n  \"name\": " + json_string(name) +
                                   ",\n  \"start_scene\": \"scenes/main.json\",\n  \"window\": { \"title\": " + json_string(name) +

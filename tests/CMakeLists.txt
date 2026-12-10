@@ -24,6 +24,7 @@ add_executable(engine_tests
     editor/ClaudeProcessTests.cpp
     editor/ClaudeProtocolTests.cpp
     editor/MarkdownTests.cpp
+    editor/ProjectListTests.cpp
     editor/SessionStoreTests.cpp
     core/EventDispatcherTests.cpp
     core/GameConfigTests.cpp

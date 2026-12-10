@@ -1,11 +1,15 @@
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
+#include <optional>
 
 #include "core/Application.h"
 #include "core/CommandLine.h"
 #include "core/Log.h"
 #include "editor/Editor.h"
 #include "editor/ProjectContext.h"
+#include "editor/ProjectList.h"
 
 // The engine runtime: `engine [game-folder] [--frames N] [--screenshot PATH] [--headless [--size WxH]]
 // [--background | --foreground] [--editor] [--fixed-dt DT] [--log-level LEVEL] [--no-frame-limit] [--mute]`.
@@ -46,27 +50,46 @@ int main(int argc, char** argv) {
     config.backend = cl.options.backend;
     config.audio_device = cl.options.audio_device();
 
-    // --editor: the chat + game window (engine/editor). The Application only sees the hooks.
-    std::unique_ptr<engine::EditorHooks> editor;
-    if (cl.options.editor) {
-        // The editor starts from an empty project: a folder that is not a game yet gets the
-        // bare files (game.json, an empty scene), before the runtime reads game.json.
-        std::string error;
-        if (engine::editor::ensure_empty_project(config.game_folder, &error)) {
-            ENGINE_LOG_INFO("Editor: created an empty project in {}", config.game_folder);
-        } else if (!error.empty()) {
-            ENGINE_LOG_WARN("Editor: could not create the empty project: {}", error);
-        }
-        editor = engine::editor::create_editor();
-        config.editor = editor.get();
-        config.editor_font_dir = engine::editor::find_font_dir().string();
-    }
+    // Inter: the editor's UI, and the game UI's built-in "default" and "bold" fonts.
+    config.editor_font_dir = engine::editor::find_font_dir().string();
 
+    // --editor: the chat + game window (engine/editor). The Application only sees the hooks.
+    // Without a game folder the editor opens on its start page; picking a project there (or
+    // "Projects..." in the editor) closes the run and the loop starts the next one.
     int exit_code = 1;
-    {
-        engine::Application app;
-        if (app.init(config)) exit_code = app.run();
-        app.shutdown();
+    std::optional<std::filesystem::path> next_project;
+    for (;;) {
+        std::unique_ptr<engine::EditorHooks> editor;
+        if (cl.options.editor) {
+            if (!config.game_folder.empty()) {
+                // The editor starts from an empty project: a folder that is not a game yet gets the
+                // bare files (game.json, an empty scene), before the runtime reads game.json.
+                std::string error;
+                if (engine::editor::ensure_empty_project(config.game_folder, &error)) {
+                    ENGINE_LOG_INFO("Editor: created an empty project in {}", config.game_folder);
+                } else if (!error.empty()) {
+                    ENGINE_LOG_WARN("Editor: could not create the empty project: {}", error);
+                }
+                const auto now = std::chrono::system_clock::now().time_since_epoch();
+                engine::editor::remember_project(engine::editor::projects_root(), config.game_folder,
+                                                 std::chrono::duration_cast<std::chrono::seconds>(now).count());
+            }
+            engine::editor::EditorOptions options;
+            next_project.reset();
+            options.open_project = [&next_project](const std::filesystem::path& folder) { next_project = folder; };
+            editor = engine::editor::create_editor(options);
+            config.editor = editor.get();
+        }
+        {
+            engine::Application app;
+            exit_code = app.init(config) ? app.run() : 1;
+            app.shutdown();
+        }
+        config.editor = nullptr;
+        // A run closed to open another project ended early on purpose (a missing --screenshot of it is no failure).
+        if (!cl.options.editor || !next_project) break;
+        config.game_folder = next_project->string();
+        config.start_scene.clear();  // --scene belonged to the first project
     }
 
     engine::log::shutdown();

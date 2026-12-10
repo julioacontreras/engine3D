@@ -13,7 +13,9 @@ add_library(engine_editor STATIC
     Markdown.cpp
     MarkdownView.cpp
     ProjectContext.cpp
+    ProjectList.cpp
     SessionStore.cpp
+    StartPage.cpp
     ToolPanels.cpp
 )
 add_library(engine::editor ALIAS engine_editor)

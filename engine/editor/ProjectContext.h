@@ -32,7 +32,9 @@ bool ensure_claude_md(const EngineDocs& docs, const std::filesystem::path& game_
 // game.json): creates the folder, game.json (start scene scenes/main.json), an empty
 // scenes/main.json and the scripts/ and assets/ folders. Never overwrites a file. Returns true
 // if it created the project; false if game.json already existed or on error (`error` set).
-bool ensure_empty_project(const std::filesystem::path& game_folder, std::string* error = nullptr);
+// `name` is the game's name in game.json (default: the folder's name).
+bool ensure_empty_project(const std::filesystem::path& game_folder, std::string* error = nullptr,
+                          const std::string& name = {});
 
 // The text added to Claude Code's system prompt for every conversation.
 std::string system_prompt_addition(const EngineDocs& docs);

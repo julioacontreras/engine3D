@@ -23,6 +23,7 @@ struct ToolPanelFlags {
     bool console = false;
     bool performance = false;
     bool debug = false;
+    bool open_projects = false;  // "Projects..." was chosen: back to the start page
 };
 
 class GamePanel {

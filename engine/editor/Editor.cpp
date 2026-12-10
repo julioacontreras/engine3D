@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <optional>
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -13,6 +14,7 @@
 #include "editor/ChatPanel.h"
 #include "editor/EditorUi.h"
 #include "editor/GamePanel.h"
+#include "editor/StartPage.h"
 #include "editor/ToolPanels.h"
 #include "platform/FileSystem.h"
 #include "rendering/Renderer.h"
@@ -44,6 +46,13 @@ public:
             const ImVec4 bg = ImGui::ColorConvertU32ToFloat4(t.background);
             r->set_background(bg.x, bg.y, bg.z);
             r->set_test_triangle(false);  // an empty project shows nothing, not the renderer's test triangle
+        }
+        if (app.game_folder().empty()) {
+            // No project yet: the start page, alone in the window.
+            start_ = std::make_unique<StartPage>(projects_root());
+            if (const char* o = std::getenv("ENGINE_EDITOR_OPEN_PROJECT"); o != nullptr && *o != '\0') open_name_ = o;
+            if (Renderer* r = app.renderer()) r->set_game_hidden(true);
+            return;
         }
         ChatControllerConfig cfg;
         cfg.game_folder = app.game_folder();
@@ -77,6 +86,7 @@ public:
 
     void detach() override {
         log::set_callback({});
+        start_.reset();
         tools_.reset();
         game_.reset();
         chat_.reset();
@@ -84,8 +94,15 @@ public:
         app_ = nullptr;
     }
 
+    bool quit_requested() const override { return leaving_; }
+
     void build_ui() override {
-        if (app_ == nullptr || !controller_) return;
+        if (app_ == nullptr) return;
+        if (start_) {
+            draw_start_page();
+            return;
+        }
+        if (!controller_) return;
         const double now = now_seconds();
         controller_->update(now);
         if (!autosend_.empty() && ++frames_ == 20) {
@@ -111,6 +128,10 @@ public:
         const GamePanel::Result g = game_->draw(game_pos, game_size, now, tool_flags_);
         tools_->draw(tool_flags_, game_pos, game_size);
         shortcuts();
+        if (tool_flags_.open_projects) {
+            tool_flags_.open_projects = false;
+            open_project({});  // back to the start page
+        }
 
         // Where the game is drawn. The other tabs hide it; it keeps running underneath at a minimal size.
         Renderer* r = app_->renderer();
@@ -134,6 +155,34 @@ public:
     Vec2f game_origin() const override { return game_origin_; }
 
 private:
+    void draw_start_page() {
+        ImGuiIO& io = ImGui::GetIO();
+        if (Renderer* r = app_->renderer()) {
+            r->set_game_hidden(true);
+            r->set_game_viewport(0.0f, 0.0f, 16.0f, 16.0f);
+        }
+        std::optional<std::filesystem::path> chosen =
+            start_->draw(ImVec2(0.0f, 0.0f), io.DisplaySize, now_seconds());
+        if (!open_name_.empty() && ++frames_ == 20) {
+            chosen = start_->create_or_open(open_name_);
+            if (!chosen) ENGINE_LOG_WARN("Editor: could not open the project {}", open_name_);
+            open_name_.clear();
+        }
+        if (chosen) open_project(*chosen);
+    }
+
+    // Hands the folder to the caller and closes this run of the editor (the caller starts the next one).
+    void open_project(const std::filesystem::path& folder) {
+        if (leaving_) return;
+        if (!options_.open_project) {
+            ENGINE_LOG_WARN("Editor: cannot switch projects here");
+            return;
+        }
+        ENGINE_LOG_INFO("Editor: opening {}", folder.empty() ? std::string("the start page") : folder.string());
+        options_.open_project(folder);
+        leaving_ = true;
+    }
+
     void shortcuts() {
         const Input& in = app_->input();
         const bool chord = in.key_down(Key::LeftShift) && (in.key_down(Key::LeftSuper) || in.key_down(Key::LeftCtrl) ||
@@ -197,6 +246,9 @@ private:
     std::unique_ptr<ChatPanel> chat_;
     std::unique_ptr<GamePanel> game_;
     std::unique_ptr<ToolPanels> tools_;
+    std::unique_ptr<StartPage> start_;  // no game folder: the start page instead of the panels
+    std::string open_name_;             // ENGINE_EDITOR_OPEN_PROJECT: create or open it at frame 20
+    bool leaving_ = false;              // another project was chosen: the window closes
     ToolPanelFlags tool_flags_;
     std::string autosend_;
     std::string initial_tab_;   // ENGINE_EDITOR_TAB: design | code
