@@ -127,7 +127,7 @@ bool Renderer::bake_lightmap_texels(std::span<const lightmap::Texel> texels, con
         if (sum_buffer.valid()) device_->destroy(sum_buffer);
         return false;
     }
-    std::memset(mapped, 0, sums.size() * sizeof(lightmap::Accumulated));
+    std::memset(static_cast<void*>(mapped), 0, sums.size() * sizeof(lightmap::Accumulated));  // GPU memory
     // Fixed batches (a few tens of milliseconds of GPU work each, so the machine stays responsive)
     // and a fixed number of paths per dispatch: the same sums whatever the GPU's speed.
     constexpr std::uint32_t kBatchTexels = 1u << 17;

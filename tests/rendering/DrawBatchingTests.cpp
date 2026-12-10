@@ -136,7 +136,7 @@ std::vector<std::vector<float>> build_hiz(const std::vector<float>& depth, std::
 TEST_CASE("Hi-Z levels are conservative: every pixel's texel holds at most its depth", "[culling][hiz]") {
     std::mt19937 rng(11);
     std::uniform_real_distribution<float> u(0.0f, 1.0f);
-    for (const auto [w, h] : {std::pair{37u, 23u}, std::pair{64u, 64u}, std::pair{101u, 3u}, std::pair{1715u, 965u}}) {
+    for (const auto& [w, h] : {std::pair{37u, 23u}, std::pair{64u, 64u}, std::pair{101u, 3u}, std::pair{1715u, 965u}}) {
         std::vector<float> depth(std::size_t{w} * h);
         for (float& d : depth) d = u(rng);
         const std::uint32_t levels = hiz_level_count(w, h, 12);
