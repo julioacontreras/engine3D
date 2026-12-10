@@ -103,3 +103,52 @@ TEST_CASE("Rain occlusion: nothing is cast in dry weather", "[weather][session]"
     s.build_render_world(w);
     CHECK_FALSE(w.weather.rain_occlusion.enabled);
 }
+
+TEST_CASE("Rain occlusion: a moving shelter is cast again where it was and where it is", "[weather][session]") {
+    test::TempGameFolder game;
+    game.write("scenes/main.json", R"({ "format_version": 1, "entities": [
+        { "id": "cam", "camera": {}, "transform": { "position": [0, 30, 0] } },
+        { "id": "sky", "weather": { "state": "rain", "wetness": 1 } },
+        { "id": "roof", "transform": { "position": [10, 25, 10] }, "collider": { "shape": "box", "size": [6, 0.4, 6] } },
+        { "id": "cart", "transform": { "position": [-10, 5, -10] }, "rigid_body": { "type": "kinematic" },
+          "collider": { "shape": "box", "size": [3, 0.2, 3] } }
+    ] })");
+    GameSession s;
+    GameSessionDesc d;
+    d.game_folder = game.path();
+    d.start_scene = "scenes/main.json";
+    d.hot_reload = false;
+    REQUIRE(s.init(d));
+    frames(s, 12);
+    const RainOcclusion& r = s.rain_occlusion();
+    REQUIRE(r.active());
+    REQUIRE(r.pending() == 0);
+    CHECK(r.stale() == 0);
+    CHECK(r.tracked_bodies() == 2);
+    const glm::uvec2 cart = cell_of(r, -10.0f, -10.0f);
+    CHECK(r.height(cart.x, cart.y) == Approx(5.1f).margin(0.01f));
+    const std::uint64_t before = r.recasts();
+    frames(s, 5);
+    CHECK(r.recasts() == before);  // nothing moved: nothing is cast again
+
+    // Teleport the static roof (a script moving a static body) and move the kinematic cart.
+    auto& reg = s.scene().registry();
+    reg.get<Transform>(s.scene().find("roof")).set_position({-20, 20, 10});
+    reg.get<Transform>(s.scene().find("cart")).set_position({-10, 5, 0});
+    frames(s, 2);
+    CHECK(r.recasts() > before);
+    CHECK(r.stale() == 0);  // a few dozen cells: within one frame's budget
+    const glm::uvec2 old_roof = cell_of(r, 10.0f, 10.0f);
+    CHECK(r.height(old_roof.x, old_roof.y) == RainOcclusion::kOpen);
+    const glm::uvec2 new_roof = cell_of(r, -20.0f, 10.0f);
+    CHECK(r.height(new_roof.x, new_roof.y) == Approx(20.2f).margin(0.01f));
+    CHECK(r.height(cart.x, cart.y) == RainOcclusion::kOpen);
+    const glm::uvec2 cart_now = cell_of(r, -10.0f, 0.0f);
+    CHECK(r.height(cart_now.x, cart_now.y) == Approx(5.1f).margin(0.01f));
+
+    // A shelter that goes away opens its cells.
+    s.scene().destroy(s.scene().find("roof"));
+    frames(s, 2);
+    CHECK(r.tracked_bodies() == 1);
+    CHECK(r.height(new_roof.x, new_roof.y) == RainOcclusion::kOpen);
+}
