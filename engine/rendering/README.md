@@ -2127,8 +2127,9 @@ so a kernel that reads only positions touches only positions); two predicted-pos
 whose w holds the particle's lambda; vorticity; lambda + density; the three anisotropy arrays:
 208 B per particle), `grid` (uint: the state block with counts and indirect arguments, per-cell
 counts and starts, the scan's block sums, per-particle cell + rank, the neighbour lists: 48 per
-particle, transposed (entry k of particle i at k x capacity + i, so the threads of a SIMD group
-read consecutive words)),
+particle, transposed in blocks of 32 particles (entry k of particle i at (i & ~31) x 48 + k x 32 +
+(i & 31), so the threads of a SIMD group read consecutive words and one particle's list stays
+within 6 KB)),
 a statistics Readback buffer per frame slot, and the ground heights under the domain (from the
 terrain's CPU heights, R32F). Example: 64k particles, 4.6 x 2.6 x 4 m domain at 0.1 m cells:
 23.1 MB (12 MB of it the neighbour lists). Every frame `RenderWorld::fluid` brings the
@@ -2154,9 +2155,19 @@ live count, so the CPU never reads it:
 - neighbours: each particle's neighbours within h, once per substep (48 at most); the same pass
   sums the density and writes the first lambda (it already has every neighbour's distance), then
   `iterations` x (position correction with s_corr and collisions, lambda), Jacobi;
-- vorticity (curl of the velocity), then XSPH viscosity, vorticity confinement (linear in the
-  vorticity, faded out where the water is sparse, at most a quarter of the speed per step), foam
-  (trapped-air potential, decays over ~2 s), commit.
+- vorticity (curl of the velocity; it also copies each particle's velocity aside, so the next
+  kernel reads its neighbours' velocities without racing their updates), then XSPH viscosity,
+  vorticity confinement (linear in the vorticity, faded out where the water is sparse, at most a
+  quarter of the speed per step), foam (trapped-air potential, decays over ~2 s), commit; in the
+  last substep the same neighbour loop also accumulates the anisotropy (below).
+Particles at the same point (two spawned into the same spot, or pressed into a corner where the
+collisions clamp them) have no spiky gradient between them; `pairGradient` (`include/
+fluid_common.slang`, mirrored in `FluidSolver.cpp`) gives such pairs, closer than 1e-3 h, a fixed
+pseudo-random direction from their two indices (opposite for the two), so the density solve pushes
+them apart. Without it a dam break pressed a quarter of its particles onto one point in the tank's
+corner (see the measurements of 2026-12-10, second).
+Shapes whose world bounds do not reach the domain (plus a particle radius) are left out on the
+CPU; each kept shape carries a bounding radius, so `collide` skips the far ones after one load.
 Density is normalized by the poly6 sum of the rest lattice (h = 2 spacings, ~33 neighbours); the
 constraint is one-sided at the surface (no tensile clumping), `cohesion` lets it pull a little.
 The CPU reference (`simulation/FluidSolver.cpp`) runs the same steps: `tests/simulation/
@@ -2211,7 +2222,7 @@ tank, a 400 kg/m^3 cube floats with 0.4 +- 0.08 of it submerged and its centre o
 measured by the columns, a 2000 kg/m^3 cube lies on the floor).
 
 **Screen-space surface** (after the opaque scene and the ocean, before SSR; timing group "fluid"):
-0. "Fluid anisotropy" (after the substeps, in the simulation pass group): per particle the
+0. Anisotropy (in the last substep's "Fluid finish", from the neighbour list it already walks): per particle the
    weighted covariance of its neighbours (Yu and Turk 2013: weights 1 - (r/h)^3, Jacobi
    eigen-decomposition in 5 sweeps, axis ratio at most 4, volume-preserving scales clamped to
    [0.35, 2.5], position smoothed toward the weighted mean by 0.9). Particles with at least 24
@@ -2249,7 +2260,10 @@ targets are half the internal size (a quarter of the pixels; the smoothing radiu
 with them); the composite upsamples the depth with a depth-aware 2 x 2 filter (the four nearest
 half-resolution texels, keeping those on the nearest layer within a relative tolerance, coverage at
 least 0.5) so silhouettes against the scene do not bleed. The thickness pass was half resolution
-already.
+already. Pools of 98304 particles or more (`kHalfSurfaceParticles`) use the half-resolution surface
+unless the overlay or `ENGINE_FLUID_HALF_RES=0` asks for full. The depth splats write
+`SV_DepthLessEqual` (the ray-cast only moves depth back), so early depth testing stays on, and
+interior particles leave the vertex shader before loading the particle.
 Debug views: 2 normals, 8 motion vectors, 9 SSR only, 10 depth contours of the smoothed surface
 (5 cm). `ENGINE_FLUID_SIM=0` / `ENGINE_FLUID_DRAW=0` turn the simulation or the drawing off (to
 measure them apart).
@@ -2280,8 +2294,9 @@ the example's frame graph is 149 MB, 63 MB without the fluid).
 
 **Not done.** Buoyancy from the particles' pressure on the hull inside the solver (the volume
 model samples the occupancy around the body, 2-3 frames old), a Lua query for the surface height, surface tension beyond `cohesion`, cloud shadows on the spray, wet surfaces where
-the water touched, foam advected on the surface, caustics, MetalFX's reactive mask, several fluids per scene, 128k particles within 3 ms (see the
-measurements below). Vulkan: no new RHI calls; the passes record ShaderWrite ->
+the water touched, foam advected on the surface, caustics, MetalFX's reactive mask, several fluids per scene, a converged solve at the bottom of deep pools (4 Jacobi
+iterations leave the lowest layers compressed: 4-11k of 126k particles have more than the 48
+neighbours kept), a cheaper thickness pass (about 1.1 ms at 126k; see the measurements below). Vulkan: no new RHI calls; the passes record ShaderWrite ->
 ShaderWrite / IndirectArgument barriers between dispatches.
 
 ### Measurements (2026-12-03, floating bodies and the smoother surface)
@@ -2320,7 +2335,8 @@ neighbour pass about 1.2 ms, each lambda about 0.5 ms, each position correction 
 substep), and folding the first lambda into the neighbour search saved about 1 ms. The anisotropy
 pass and the occupancy count add back about 0.5 ms (they are in "fluid sim"). A finer grid (cells
 of h / 2) was slower and was reverted. The target of 3 ms for simulation and surface at 128k is
-**not met**: about 6 ms of simulation plus 5-7 ms of surface. 64k (1.8 cm) stays the practical
+**not met**: about 6 ms of simulation plus 5-7 ms of surface. (These per-kernel numbers were taken
+with a quarter of the particles collapsed onto one point; see the next measurements.) 64k (1.8 cm) stays the practical
 size next to a full scene at 60 Hz; the half-resolution surface is the lever for the drawing cost.
 In the courtyard example (about 20k particles) the surface with anisotropic splats and interior
 culling costs about the same as before (the interior particles no longer drawn pay for the
