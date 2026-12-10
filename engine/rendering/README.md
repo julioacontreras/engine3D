@@ -374,6 +374,19 @@ intervals, five alternating runs each: 1 warm-up frame 37.4 / 10.9 / 9.0 / 12.1 
 (9.3 / 15.6 / 13.0 ms in three later Debug Tracy runs). The default is now 3 warm-up frames
 (about 6 ms more GPU time at load, while the window is still hidden).
 
+Checked again (2026-12-10, M4 Pro, headless 2560x1440 at 60 Hz pacing, 3 frames in flight, frame
+log): the first real frames' GPU times equal the steady state, so the warm-up absorbs the
+first-use costs. effects (Sponza + particles): first frame 5.8 ms GPU, then 5.6 ms (shadows 0.6,
+depth 0.1, SSAO 0.8, forward 1.3, the steady values); fluid: 5.5 ms, then 5.4 ms. A run with a
+5.8 ms shadow pass in its second frame did not repeat (another process was using the GPU). Vulkan
+(MoltenVK) is noisier but shows no first-frame step either. What remains in a window is the
+swapchain queue filling: three drawables are free at start, so the first frames run 1-9 ms apart
+and the fourth waits for a refresh. That needs a window to measure; nothing was changed. To check
+on a display (Release; the frame log has `interval_ms` per frame):
+`ENGINE_FRAME_LOG=/tmp/startup.csv ./build/Release/engine/engine examples/effects --frames 240 --foreground`
+and the worst `interval_ms` of the first 12 frames (five runs; 9-12 ms at 120 Hz was the previous
+result).
+
 ## Render graph (Phase 6)
 
 `RenderGraph.h/.cpp`; the frame's declaration and pass bodies are in `RendererPasses.cpp`.
@@ -1939,9 +1952,13 @@ controller that schedules emitters and Lua commands, and the reference solver th
 
 **Data flow.** At the scene commit (`SceneRenderAssets::fluid`) the renderer creates the pool:
 `work` (float4: two particle arrays of position + foam, velocity + density, position at the start
-of the last step; two predicted-position arrays; vorticity; lambda + density: 160 B per
-particle), `grid` (uint: the state block with counts and indirect arguments, per-cell counts and
-starts, the scan's block sums, per-particle cell + rank, the neighbour lists: 48 per particle),
+of the last step, each stored as three separate arrays of `capacity` float4 (structure of arrays,
+so a kernel that reads only positions touches only positions); two predicted-position arrays
+whose w holds the particle's lambda; vorticity; lambda + density; the three anisotropy arrays:
+208 B per particle), `grid` (uint: the state block with counts and indirect arguments, per-cell
+counts and starts, the scan's block sums, per-particle cell + rank, the neighbour lists: 48 per
+particle, transposed (entry k of particle i at k x capacity + i, so the threads of a SIMD group
+read consecutive words)),
 a statistics Readback buffer per frame slot, and the ground heights under the domain (from the
 terrain's CPU heights, R32F). Example: 64k particles, 4.6 x 2.6 x 4 m domain at 0.1 m cells:
 23.1 MB (12 MB of it the neighbour lists). Every frame `RenderWorld::fluid` brings the
@@ -1964,8 +1981,9 @@ live count, so the CPU never reads it:
   sort over a dense grid of cells at least the kernel radius on a side (atomic counts, a
   three-dispatch exclusive scan, reorder of particles and predictions into cell order; removed
   particles go to an extra last cell, so the sort also compacts);
-- neighbours: each particle's neighbours within h, once per substep (48 at most), then
-  `iterations` x (lambda, position correction with s_corr and collisions), Jacobi;
+- neighbours: each particle's neighbours within h, once per substep (48 at most); the same pass
+  sums the density and writes the first lambda (it already has every neighbour's distance), then
+  `iterations` x (position correction with s_corr and collisions, lambda), Jacobi;
 - vorticity (curl of the velocity), then XSPH viscosity, vorticity confinement (linear in the
   vorticity, faded out where the water is sparse, at most a quarter of the speed per step), foam
   (trapped-air potential, decays over ~2 s), commit.
@@ -1979,39 +1997,61 @@ in its tank and settles at rest density with both solver settings.
 **Coupling and floating bodies.** At the prediction, a particle pushed out of a dynamic body gives
 it the opposite momentum (fixed-point atomics per shape); the statistics readback carries it to the
 CPU 2-3 frames later, where the session applies it as an impulse (at most 0.5 m/s of the body's
-velocity per readback). That carries light bodies along currents and splashes, but it is not
-buoyancy (the pressure on a hull is counted a few frames late and capped), so the lift comes from
-the water's surface instead:
+velocity per readback). That carries light bodies along currents and splashes (the bodies push
+the water through the same collisions: two-way), but it is not buoyancy (the pressure on a hull
+is counted a few frames late and capped). The lift comes from the volume of water a body
+displaces (`buoyancy: "volume"`, the default) or from the water's surface (`"surface"`, the
+previous model):
 - **Water columns.** In the last substep of a frame, `fluidFinish` adds every settled particle
   (density >= 0.4 of rest, so not spray) to the column of the grid's x / z cell under it: highest
   height, count and the sum of the velocities (atomic max / add on a small array in the grid
   buffer, 5 uints per column: 46 x 40 columns in the example). `fluidColumns` copies the array to
   the frame slot's readback region (after the statistics) and clears it. No extra dispatch walks
   the particles; the cost is not separable from noise (< 0.05 ms).
-- **WaterSurface** (`simulation/FluidController.h/.cpp`, owned by `SceneFluid`): from the newest
-  readback it builds a height (highest particle's centre + half a spacing, which is where the
-  surface is drawn) and a mean velocity per column. A body floating at the surface carves a hole
-  in the particles (they collide with it), so the highest particle under it is on its hull:
-  columns under a collision shape whose extent contains that height are filled in from the open
-  water around them (up to 8 rings), then a [1 2 1] x [1 2 1] filter smooths the grid and
-  queries interpolate bilinearly (dry where less than a quarter of the weight is wet).
-- **Physics.** `GameSession` gives `ScenePhysics::set_water` a query that answers with the fluid's
-  surface where it has water, else the ocean's; bodies with a `Buoyancy` component float as on the
-  ocean, and with a fluid, light bodies without one do too (`set_implicit_buoyancy`, density under
-  900 kg/m^3, drag 5, 3 cells per axis). A floating body loses the upward part of the particles'
-  push while it is in the water (it would count the lift twice) and keeps the rest. The surface
-  is as old as the readback (2-3 frames), so a ball drops into the water, bobs for a second or so
-  and settles at its waterline (a ball of a tenth of water's density: a sixth of its diameter under),
-  drifting with the column velocity.
+- **Occupancy** (volume buoyancy). "Fluid occupancy" counts the particles of each coarse cell
+  (blocks of k x k x k grid cells, k chosen so there are at most 16384) from the sort's cell
+  starts, one thread per coarse cell, into the readback after the columns. No pass over the
+  particles; 64 KB of readback.
+- **Volume buoyancy** (`simulation/FluidBuoyancy.h/.cpp`, applied by `SceneFluid`). Each dynamic
+  body near the water is sampled on a 5 x 5 x 5 lattice clipped to its collision shape (box,
+  sphere, capsule; the shape's SDF). A body carves a hole in the particles, so the occupancy
+  inside it says nothing; the water at a sample comes from the occupancy columns just outside the
+  body's footprint (one spacing wider, weighted by inverse squared distance), each coarse cell's
+  water lying at the cell's bottom (a cell that is 40% full holds water in its lower 40%;
+  compressed cells count their extra mass). The submerged fraction of each sample gives a force
+  rho g V_sample at the sample's position (so a tilted hull rights itself), and a drag of 5 /s
+  against the ring's water velocity (from the columns), an angular drag of 1; all through
+  `PhysicsWorld::add_force` (at a point) and `add_torque`. While a body is submerged it loses the
+  upward part of the particles' push (counted once). Implicit buoyancy (`set_implicit_buoyancy`)
+  is off with volume buoyancy; bodies with a `Buoyancy` component keep the surface model.
+  `SceneFluid::submerged(entity)` reports the fraction under water.
+- **Surface model** (`buoyancy: "surface"`). `WaterSurface` (`simulation/FluidController.h/.cpp`)
+  builds a height (highest particle's centre + half a spacing) and a mean velocity per column
+  from the newest readback, fills the holes under bodies from the open water around them (up to
+  8 rings) and smooths them [1 2 1] x [1 2 1]; `ScenePhysics::set_water` answers with it where the
+  fluid has water, else the ocean's; bodies with a `Buoyancy` component float as on the ocean,
+  and light bodies without one too (`set_implicit_buoyancy`, density under 900 kg/m^3, drag 5).
+Both lag the readback (2-3 frames): a body drops in, bobs for a second or so and settles at its
+waterline, drifting with the current.
 Tests: `tests/simulation/FluidTests.cpp` (surface from columns, the hole under a body),
-`tests/runtime/FluidSessionTests.cpp` (a cube floats at 1.33 m on a fake surface, a stone sinks, a
-current carries it), `tests/simulation/FluidGpuTests.cpp` (the whole path on the GPU: a 0.3 m
-tank, a 400 kg/m^3 cube floats with its centre 3 cm over the water measured by the columns, a
-2000 kg/m^3 cube lies on the floor).
+`tests/runtime/FluidSessionTests.cpp` (surface model: a cube floats at 1.33 m on a fake surface;
+volume model on a fake occupancy: a 0.33-density cube floats at its waterline, a stone sinks, a
+current carries a body), `tests/simulation/FluidGpuTests.cpp` (the whole path on the GPU: a 0.3 m
+tank, a 400 kg/m^3 cube floats with 0.4 +- 0.08 of it submerged and its centre over the water
+measured by the columns, a 2000 kg/m^3 cube lies on the floor).
 
 **Screen-space surface** (after the opaque scene and the ocean, before SSR; timing group "fluid"):
+0. "Fluid anisotropy" (after the substeps, in the simulation pass group): per particle the
+   weighted covariance of its neighbours (Yu and Turk 2013: weights 1 - (r/h)^3, Jacobi
+   eigen-decomposition in 5 sweeps, axis ratio at most 4, volume-preserving scales clamped to
+   [0.35, 2.5], position smoothed toward the weighted mean by 0.9). Particles with at least 24
+   neighbours whose mean lies within 0.12 spacings of them are interior: they are skipped by the
+   depth and shadow splats (they would be hidden anyway). Three float4 arrays (`work2.z`).
+   Overlay/scene `anisotropic` (default on), `ENGINE_FLUID_ANISOTROPIC=0`,
+   `ENGINE_FLUID_CULL_INTERIOR=0`.
 1. "Fluid depth": every non-spray particle as a camera-facing impostor (own D32F depth buffer,
-   reverse Z): nearest linear view depth (R32F) and that particle's motion vector (RG16F). The
+   reverse Z); with anisotropy, an ellipsoid (1.25 x its scales) ray-cast in the fragment shader
+   (flat surfaces come out flat instead of a quilt of spheres, thin sheets stay thin): nearest linear view depth (R32F) and that particle's motion vector (RG16F). The
    sphere is 1.7 particle radii wide (`kSurfaceSplat`) and moved back along the view by the
    difference, so its crown is where the particle's own sphere would have it: neighbours overlap
    and the lattice's valleys fill in (spheres of one radius left 2.5 cm-deep pits between particles
@@ -2033,6 +2073,13 @@ tank, a 400 kg/m^3 cube floats with its centre 3 cm over the water measured by t
    Fresnel reflection of the prefiltered sky and the sun's highlight (cascaded and cloud shadows),
    foam, fog; writes depth, motion vectors and the SSR inputs (SSR then reflects the scene in the
    water). Then the spray (density below 0.25 of rest): soft droplets, lit, depth-tested.
+**Half-resolution surface** (`look.half_resolution`, overlay "Fluid surface": scene / full / half,
+`ENGINE_FLUID_HALF_RES=1`; graph key `fluid_half`): the depth splats, motion, smoothing and smoothed
+targets are half the internal size (a quarter of the pixels; the smoothing radius in pixels halves
+with them); the composite upsamples the depth with a depth-aware 2 x 2 filter (the four nearest
+half-resolution texels, keeping those on the nearest layer within a relative tolerance, coverage at
+least 0.5) so silhouettes against the scene do not bleed. The thickness pass was half resolution
+already.
 Debug views: 2 normals, 8 motion vectors, 9 SSR only, 10 depth contours of the smoothed surface
 (5 cm). `ENGINE_FLUID_SIM=0` / `ENGINE_FLUID_DRAW=0` turn the simulation or the drawing off (to
 measure them apart).
@@ -2061,12 +2108,10 @@ not investigated further): 64k is the practical maximum next to a full scene at 
 surface costs ~0.9 ms even with few particles (full-resolution targets: the transient memory of
 the example's frame graph is 149 MB, 63 MB without the fluid).
 
-**Not done.** Anisotropic splats (Yu and Turk), two-way coupling with rigid bodies in the solver
-(floating bodies get buoyancy from the surface, not from the particles' pressure), a Lua query for
-the surface height, surface tension beyond `cohesion`, cloud shadows on the spray, wet surfaces where
-the water touched, foam advected on the surface, caustics, MetalFX's reactive mask, the fluid in the
-shadow maps (it receives shadows but casts none), a half-resolution surface option for low-end
-GPUs, several fluids per scene. Vulkan: no new RHI calls; the passes record ShaderWrite ->
+**Not done.** Buoyancy from the particles' pressure on the hull inside the solver (the volume
+model samples the occupancy around the body, 2-3 frames old), a Lua query for the surface height, surface tension beyond `cohesion`, cloud shadows on the spray, wet surfaces where
+the water touched, foam advected on the surface, caustics, MetalFX's reactive mask, several fluids per scene, 128k particles within 3 ms (see the
+measurements below). Vulkan: no new RHI calls; the passes record ShaderWrite ->
 ShaderWrite / IndirectArgument barriers between dispatches.
 
 ### Measurements (2026-12-03, floating bodies and the smoother surface)
@@ -2084,6 +2129,32 @@ Machine noise is about +-0.15 ms (the no-fluid scene read 6.3-7.5 ms across runs
 
 The whole change costs +0.2 ms in the example (the larger depth splats cover more pixels; the
 column accumulation and copy are in the noise). The smoothing filter and its range are unchanged.
+
+### Measurements (2026-12-10, solver layout, anisotropy, half resolution; M4 Pro)
+
+M4 Pro, Release, headless 2560x1440, TAA, one frame in flight, frame-log medians of frames 900-1300
+of `scenes/dam_break_128k.json` (126140 particles, radius 1.4 cm, box domain 3 x 1.6 x 2.4 m),
+three alternating runs of the build before this work (a2c3642) and this one. Two other
+agents were running GPU work on the machine at the same time: run-to-run spread is +-1-3 ms, so
+only the per-kernel differences measured in isolation are firm.
+
+| Run | GPU frame | fluid sim | fluid surface | shadows |
+|---|---|---|---|---|
+| before (3 runs) | 19.0 / 17.6 / 18.5 ms | 5.5 / 7.2 / 6.3 ms | 6.2 / 4.9 / 7.0 ms | 2.6 / 0.8 / 0.9 ms |
+| after, full resolution | 17.1 / 24.5 / 20.6 ms | 6.4 / 6.4 / 5.4 ms | 5.2 / 12.3 / 9.9 ms | 1.0 / 0.9 / 1.0 ms |
+| after, half-resolution surface | 16.0 / 18.0 / 19.0 ms | 6.1 / 5.9 / 6.7 ms | 4.8 / 6.7 / 7.2 ms | 0.9 / 0.9 / 1.0 ms |
+
+Per change, measured kernel by kernel at 126k: the transposed neighbour lists and the
+structure-of-arrays particles shortened the neighbour search and the density solves (the
+neighbour pass about 1.2 ms, each lambda about 0.5 ms, each position correction about 0.35 ms per
+substep), and folding the first lambda into the neighbour search saved about 1 ms. The anisotropy
+pass and the occupancy count add back about 0.5 ms (they are in "fluid sim"). A finer grid (cells
+of h / 2) was slower and was reverted. The target of 3 ms for simulation and surface at 128k is
+**not met**: about 6 ms of simulation plus 5-7 ms of surface. 64k (1.8 cm) stays the practical
+size next to a full scene at 60 Hz; the half-resolution surface is the lever for the drawing cost.
+In the courtyard example (about 20k particles) the surface with anisotropic splats and interior
+culling costs about the same as before (the interior particles no longer drawn pay for the
+ray-cast), and the shadow pass of the fluid's casters is cheaper.
 
 ## Light probes (Phase 10a)
 
@@ -2860,10 +2931,28 @@ instance scale, projected at the distance to the object's bounds, is at most
 `2^lod_bias` output pixels (game.json `render.lod_bias`, overlay "LOD bias",
 `ENGINE_LOD_BIAS`). Hysteresis 0.25: refine as soon as the current level exceeds the
 threshold, coarsen only below 0.75 x threshold, so objects at a boundary do not flip. With a
-1 px threshold transitions are below the pixel and TAA, so no dithered cross-fade was added
-(no popping seen at the default bias). Shadow casters use per cascade the coarsest level whose
+1 px threshold transitions are below the pixel and TAA, so the dithered cross-fade below is off by
+default (no popping seen at the default bias); it matters with a coarser `lod_bias`. Shadow casters use per cascade the coarsest level whose
 error is below half a shadow texel, never finer than the camera's (no distance dependence,
 so no hysteresis needed). Debug view "Level of detail" (10): white 0, green 1, yellow 2, red 3.
+
+**Dithered cross-fade** (`LodCrossFade.h`, `shaders/include/lod_dither.slang`; game.json
+`render.lod_crossfade`, overlay "LOD cross-fade", `ENGINE_LOD_CROSSFADE=1`; off by default). When an
+object's level changes, the old level stays as a second cull object (appended after the others, so
+object indices, which key the hysteresis state, do not move) for 15 frames. The two copies carry
+the fade in their visible-list entries (bits 26..29: frames since the change, bit 30: outgoing;
+the LOD field is bits 24..25) and draw complementary 4 x 4 Bayer screen-door masks: the new level
+keeps the pixels whose threshold is below t, the old one the rest, so every pixel has exactly one
+of them. Only batches with a fade this frame use the dithering pipelines (a depth prepass with a
+fragment stage that discards, and the same for the shadow maps); the forward pass needs nothing
+(its depth Equal test only passes where the prepass kept the fragment). On screen the mask moves
+through the 16 offsets of the tile, one per frame (`frame.debug.w`), so TAA averages it into a
+blend; shadow maps use the masks unshifted, so the shadow does not shimmer, and a shadow caster's
+old and new levels fade together with the camera's (consistent shadows). Cost: Sponza with a dolly
+camera (fades in ~40% of frames, up to 6 objects at once), 2560x1440: not measurable against the
+machine's noise (GPU frame 7-11 ms either way). Tests: `tests/rendering/LodCrossFadeTests.cpp`
+(fade state, entry packing, complementary masks with exact t / 16 coverage at every phase, each
+pixel incoming in t of 16 frames).
 
 ## Shadows (Phase 6b)
 
