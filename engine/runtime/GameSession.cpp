@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <format>
 
@@ -1412,6 +1413,7 @@ void GameSession::update_terrain_erosion() {
         return b != nullptr ? b->heights : nullptr;
     }, p);
     if (!published) return;
+    const auto t0 = std::chrono::steady_clock::now();
     const SceneTerrain::Build* before = terrain_.active_all()[p.slot];
     if (before == nullptr) return;
     const std::uint64_t previous = before->version;
@@ -1438,6 +1440,10 @@ void GameSession::update_terrain_erosion() {
         live.version = b.version;
         live.data = b.heights;
     }
+    ENGINE_LOG_DEBUG("Terrain erosion: request {} batch published ({} samples square{}): {:.2f} ms on the job system, "
+                     "{:.2f} ms to publish",
+                     p.request, p.rect.size, p.last ? ", last" : "", p.job_ms,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
 void GameSession::update_thunder(double dt) {

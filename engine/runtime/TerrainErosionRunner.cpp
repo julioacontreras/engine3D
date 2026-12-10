@@ -54,6 +54,7 @@ std::uint64_t TerrainErosionRunner::request(const Request& r, std::string& error
 
 void TerrainErosionRunner::run(Job& job) {
     ENGINE_PROFILE_SCOPE("Terrain erosion batch");
+    const auto t0 = std::chrono::steady_clock::now();
     const terrain::TerrainHeightfield& in = *job.input;
     job.output = std::make_shared<terrain::TerrainHeightfield>(in);  // copy: the published heights stay as they are
     terrain::TerrainHeightfield& out = *job.output;
@@ -69,6 +70,7 @@ void TerrainErosionRunner::run(Job& job) {
         terrain::refresh_bounds(out, job.rect.x0, job.rect.y0, job.rect.x0 + job.rect.size - 1,
                                 job.rect.y0 + job.rect.size - 1);
     }
+    job.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     job.done.store(true, std::memory_order_release);
 }
 
@@ -108,6 +110,7 @@ bool TerrainErosionRunner::finish(Published& out) {
     out.heights = job->output;
     out.rect = job->rect;
     out.request = q.id;
+    out.job_ms = job->ms;
     ++q.next_batch;
     out.last = q.next_batch >= q.hydraulic_batches + q.thermal_batches;
     if (out.last) queue_.pop_front();

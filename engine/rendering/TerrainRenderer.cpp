@@ -31,6 +31,9 @@ struct TerrainUniformsGpu {
 struct SunShadowParamsGpu {
     glm::vec4 sun;   // xyz toward the sun, w penumbra slope
     glm::vec4 grid;  // x height samples per side, y spacing (m), z mask size, w march distance (m)
+    glm::uvec4 window{0u};  // run-time edits: texel offset, size (z = 0: the whole mask)
+    glm::vec4 edit{0.0f};   // the edited heights rectangle (heights texels x0, y0, x1, y1)
+    glm::vec4 reach{0.0f};  // x farthest edit along a ray that can still shade (heights texels)
 };
 constexpr std::uint32_t kSunShadowSize = 1024;
 // TerrainNode.
@@ -626,15 +629,47 @@ void TerrainRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
     const glm::vec3 to_sun = -glm::normalize(in.sun_direction);
     sun_shadow_alloc_ = {};
     if (in.shadows && in.sun_shadow_mask && desc_.casts_shadows && sun_shadow_.valid() && to_sun.y > 0.0f) {
+        const terrain::TerrainHeightfield& hf = *active_.data;
+        SunShadowParamsGpu p{};
+        p.sun = glm::vec4(to_sun, 0.03f);
+        p.grid = glm::vec4(static_cast<float>(hf.samples), hf.spacing, static_cast<float>(kSunShadowSize), hf.size);
+        sun_shadow_dispatch_ = glm::uvec2(kSunShadowSize);
         if (!sun_shadow_ready_ || glm::dot(to_sun, sun_shadow_dir_) < std::cos(glm::radians(0.25f))) {
-            const terrain::TerrainHeightfield& hf = *active_.data;
-            SunShadowParamsGpu p{};
-            p.sun = glm::vec4(to_sun, 0.03f);
-            p.grid = glm::vec4(static_cast<float>(hf.samples), hf.spacing, static_cast<float>(kSunShadowSize), hf.size);
             sun_shadow_alloc_ = uniforms.push(p);
             if (sun_shadow_alloc_) {
                 sun_shadow_dir_ = to_sun;
                 sun_shadow_ready_ = true;
+                sun_patch_pending_ = false;
+                sun_height_range_ = glm::vec2(hf.min_height, hf.max_height);
+            }
+        } else if (sun_patch_pending_) {
+            // Run-time edit (README "Run-time erosion"): march again only the texels whose ray toward
+            // the sun passes over the edited rectangle close enough to be shaded by it. Beyond
+            // range / (rise - penumbra / 2) a ray is so high over every height the terrain had since
+            // the last full march that it is fully lit there, before and after the edit.
+            sun_height_range_ = glm::vec2(std::min(sun_height_range_.x, hf.min_height),
+                                          std::max(sun_height_range_.y, hf.max_height));
+            const float horizontal = glm::length(glm::vec2(to_sun.x, to_sun.z));
+            const float rise = horizontal > 1e-4f ? to_sun.y / horizontal : 1e9f;
+            const float range = sun_height_range_.y - sun_height_range_.x + hf.spacing;
+            const float reach_m = rise > 0.5f * p.sun.w + 1e-3f ? range / (rise - 0.5f * p.sun.w) + 2.0f * hf.spacing : hf.size;
+            const float reach = std::min(reach_m, hf.size) / hf.spacing;
+            const glm::vec2 dir = horizontal > 1e-4f ? glm::vec2(to_sun.x, to_sun.z) / horizontal : glm::vec2(0.0f);
+            // Heights texels the edit's bilinear lookups touch, padded by one.
+            const glm::vec2 e0 = glm::vec2(sun_patch_rect_.x, sun_patch_rect_.y) - 2.0f;
+            const glm::vec2 e1 = glm::vec2(sun_patch_rect_.z, sun_patch_rect_.w) + 1.0f;
+            p.edit = glm::vec4(e0, e1);
+            p.reach = glm::vec4(reach, 0.0f, 0.0f, 0.0f);
+            // The rays that reach it start in the rectangle swept back along -dir by the reach.
+            const glm::vec2 lo = glm::min(e0, e0 - dir * reach), hi = glm::max(e1, e1 - dir * reach);
+            const float to_mask = static_cast<float>(kSunShadowSize) / (static_cast<float>(hf.samples) - 1.0f);
+            const glm::ivec2 m0 = glm::clamp(glm::ivec2(glm::floor(lo * to_mask - 0.5f)) - 1, 0, static_cast<int>(kSunShadowSize) - 1);
+            const glm::ivec2 m1 = glm::clamp(glm::ivec2(glm::ceil(hi * to_mask - 0.5f)) + 1, 0, static_cast<int>(kSunShadowSize) - 1);
+            p.window = glm::uvec4(glm::uvec2(m0), glm::uvec2(m1 - m0) + 1u);
+            sun_shadow_alloc_ = uniforms.push(p);
+            if (sun_shadow_alloc_) {
+                sun_shadow_dispatch_ = glm::uvec2(p.window.z, p.window.w);
+                sun_patch_pending_ = false;
             }
         }
         u.sun_shadow.x = sun_shadow_ready_ ? 1.0f : 0.0f;
@@ -674,7 +709,13 @@ void TerrainRenderer::record_cull(rhi::CommandList& cmd, std::uint32_t timing_sl
             cmd.generate_mips(active_.normals);
             cmd.barrier(active_.normals, S::CopyDst, S::ShaderRead);
             patch_pending_ = false;
-            sun_shadow_ready_ = false;  // march the far shadows again
+            // March the far shadows again around the edit (next frame's prepare).
+            sun_patch_rect_ = sun_patch_pending_
+                                  ? glm::uvec4(glm::min(glm::uvec2(sun_patch_rect_), glm::uvec2(patch_rect_)),
+                                               glm::max(glm::uvec2(sun_patch_rect_.z, sun_patch_rect_.w),
+                                                        glm::uvec2(patch_rect_.z, patch_rect_.w)))
+                                  : patch_rect_;
+            sun_patch_pending_ = true;
             ++patches_;
         }
         patch_data_ = patch_params_ = patch_normals_ = {};
@@ -700,7 +741,7 @@ void TerrainRenderer::record_cull(rhi::CommandList& cmd, std::uint32_t timing_sl
         cmd.set_uniform_buffer(1, sun_shadow_alloc_.buffer, sun_shadow_alloc_.offset);
         cmd.set_texture(0, active_.heights);
         cmd.set_storage_texture(2, sun_shadow_);
-        cmd.dispatch(groups_for(kSunShadowSize, 8), groups_for(kSunShadowSize, 8));
+        cmd.dispatch(groups_for(sun_shadow_dispatch_.x, 8), groups_for(sun_shadow_dispatch_.y, 8));
         cmd.end_compute_pass();
         cmd.barrier(sun_shadow_, S::ShaderWrite, S::ShaderRead);
         sun_shadow_written_ = true;

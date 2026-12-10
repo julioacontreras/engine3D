@@ -185,6 +185,10 @@ private:
     UniformRing::Allocation sun_shadow_alloc_;  // this frame: march (none = keep the mask)
     glm::vec3 sun_shadow_dir_{0.0f, 1.0f, 0.0f};
     bool sun_shadow_ready_ = false, sun_shadow_written_ = false;
+    glm::uvec2 sun_shadow_dispatch_{0u};  // texels marched this frame (a run-time edit: a window)
+    glm::uvec4 sun_patch_rect_{0u};       // edited heights not marched yet (x0, y0, x1, y1)
+    bool sun_patch_pending_ = false;
+    glm::vec2 sun_height_range_{0.0f};    // min, max height since the last full march
     rhi::BufferHandle grid_indices_;
     std::uint32_t grid_index_count_ = 0;
     rhi::TextureHandle layer_albedo_, layer_detail_;

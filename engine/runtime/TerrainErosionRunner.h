@@ -52,6 +52,7 @@ public:
         terrain::ErosionRect rect;     // samples changed
         std::uint64_t request = 0;
         bool last = false;             // the request is done
+        double job_ms = 0.0;           // the batch's time on the job system (copy, erosion, bounds)
     };
 
     TerrainErosionRunner() = default;
@@ -98,6 +99,7 @@ private:
         JobSystem* jobs = nullptr;
         terrain::ErosionRect rect;
         terrain::ErosionStats stats;
+        double ms = 0.0;
         std::atomic<bool> done{false};
     };
     static void run(Job& job);
