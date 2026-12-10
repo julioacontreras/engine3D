@@ -67,6 +67,13 @@ report it). Jolt splits each cell along the diagonal (i, j)-(i+1, j+1), as the C
 ground agree (test: `tests/runtime/TerrainSessionTests.cpp`, rays within 3 cm of `terrain.height`,
 a character standing on it). The body never follows its entity's transform (`PhysicsBody::fixed`).
 
+Holes: `cook_heightfield(..., holes)` takes an optional samples^2 byte mask; a nonzero sample
+gets Jolt's `cNoCollisionValue`, which removes every triangle touching it (bodies, characters and
+rays pass through), the same triangles the renderer discards. Several terrains: each terrain entity
+gets its own height field body (`engine/rendering/README.md`, "Terrain holes", "Several terrains").
+Pooled tree colliders (`runtime/VegetationColliderPool.h`, "Tree colliders") use only the public
+API: bodies created out of the world, then `set_body_in_world`, `set_body_shape`, `set_transform`.
+
 ## Water: buoyancy and swimming (Phase 9b)
 
 `ScenePhysics::set_water(query)` gives the scene a water surface: `query(x, z)` returns the world

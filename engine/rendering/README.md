@@ -1421,12 +1421,76 @@ with `island` 0.5), the inside lifted to at least 20% of the height so a sea pla
 coast. `material.beach_height` (in `material1.w`) forces the dirt layer below a wobbly line, also
 under the water (sand and pebbles with a sandy `dirt_tint`).
 
-**Not done.** No far-terrain shadows beyond the cascades (200 m): distant hills are lit by
-N.L only (a heightfield horizon map would add them); no erosion simulation (the slope-damped fBm
-gives eroded-looking valleys without one, and CPU and GPU stay identical); no holes; the terrain
-does not move with its entity after load; one terrain per scene; textures are procedural only
-(no photo-texture layers yet); the terrain's edge is a rim (`border`) or a cut. Vulkan: no new
-RHI calls; the same buffer barriers are recorded.
+**Not done.** The terrain does not move with its entity after load; textures are procedural only
+(no photo-texture layers yet); the terrain's edge is a rim (`border`) or a cut; erosion runs at
+load only (no erosion while playing, no sediment or wetness texture for the material). Vulkan: no
+new RHI calls; the same buffer barriers are recorded.
+
+### Terrain erosion
+
+Files: `simulation/TerrainErosion.h/.cpp` (CPU, job system), `TerrainDesc.h` (`TerrainErosion`);
+the scene keys are `terrain.hydraulic` and `terrain.thermal` (`docs/scene-format.md`).
+`build_heightfield` runs it after the heights are generated or loaded, before the physics cook,
+so physics, Lua, the scatter and the drawn ground all see the eroded heights. An eroded terrain's
+GPU heights are uploaded from the CPU copy (the GPU generator would give the uneroded ones).
+
+- **Hydraulic** (droplets, after Beyer 2015): a droplet starts at a hashed position, follows the
+  gradient with inertia, takes sediment while it speeds downhill (up to a capacity that grows with
+  speed, water and slope), drops it where it slows or climbs, and evaporates. It erodes with a
+  brush of `radius` cells and deposits bilinearly. Heights are in cell units inside, so the knobs
+  do not depend on the grid spacing. `droplets` is per square kilometre.
+- **Thermal**: Jacobi passes on the 4-neighbourhood: a sample sheds `rate` of its excess above the
+  `talus` slope to its lower neighbours (rows in parallel, double-buffered).
+- **Deterministic on any number of workers.** The grid is cut into tiles of 2 (steps + radius + 2)
+  cells processed in four checkerboard phases: a droplet moves at most one cell per step, so two
+  tiles of the same phase never touch the same sample. Each tile runs its droplets in order, in
+  place (the sequential algorithm), the tiles of a phase run on any worker, and droplet counts and
+  start positions are hashed from (seed, tile, index). `tests/simulation/TerrainErosionTests.cpp`
+  checks bit-identical heights with no job system, 2 and 7 workers and across runs (another seed
+  gives other heights), that erosion carves and deposits with the mass roughly kept, and that an
+  eroded terrain's GPU heights are uploaded.
+
+examples/terrain (4097^2 samples, 40 000 droplets/km^2 = 670 429 droplets, 24 thermal passes),
+Release, M4 Pro: 374 ms of erosion while the scene loads (heights 354 -> 762 ms; the scene is
+active 1.42 s after the request instead of 0.79 s); up to 5.8 m lowered, 3.6 m raised, mean change
+6.6 cm. The Jolt cook grows from 383 to 595 ms (rougher heights compress less).
+
+### Terrain holes
+
+Cave and tunnel entrances: `terrain.holes` (circles and rotated boxes, metres relative to the
+entity) and/or `terrain.hole_mask` (a grayscale PNG over the whole terrain, black = hole, north =
+-z at the top). Both mark grid samples (`TerrainHeightfield::hole_at`); a triangle with a hole
+sample at a corner is removed, so the edge follows the grid (1 m in the example).
+- **Drawing.** An R8 coverage texture with a mip per LOD level (t19 in `terrain_common.slang`; a
+  1 x 1 "no holes" texture otherwise). A vertex whose texel is mostly hole at its node's level gets
+  a NaN position, which discards its triangles; the same function runs in the prepass, the forward
+  pass and the shadow passes, so depth, shading and shadows agree. Coarse nodes far away use the
+  mip, so a hole smaller than a node cell disappears with distance instead of flickering.
+- **Physics.** The Jolt height field gets `cNoCollisionValue` on hole samples
+  (`JoltCommon.cpp`): bodies and characters fall through.
+- **Lua.** `terrain.height` returns nil on a hole (or the ground of another terrain below it);
+  `terrain.hole(x, z)` says whether a point is on one.
+- **Vegetation.** The scatter skips hole samples and the grass shader draws no blades on them.
+Tests: `tests/simulation/TerrainErosionTests.cpp` ("terrain holes": the mask from shapes, the
+triangle rule, the physics data; height fields of any power-of-two size cook with holes) and
+`tests/runtime/TerrainSessionTests.cpp` ("several terrains": queries and physics on and around a
+hole).
+
+### Several terrains
+
+Up to `terrain::kMaxTerrains` (4) `terrain` entities per scene, in file order. Each has its own
+build (heights, erosion, holes, physics height field body) in `runtime/SceneTerrain.h`; the first
+is the main terrain (grass, ocean shore waves, fluid ground). The renderer
+keeps one `TerrainRenderer` per terrain: the others are created with `init_secondary` and share
+the main one's pipelines, grid, material layers and samplers, owning only their heights, holes and
+per-frame rings; each is culled, drawn in the prepass (phase 1, so it occludes models in Hi-Z),
+the forward pass and the shadow cascades. Vegetation layers scatter on every terrain with the same
+rules (one instance list per layer). Lua queries look at every terrain: `terrain.height` is the
+highest ground without a hole at the point, `terrain.at(x, z)` names the terrain it came from, and
+an optional last argument (the entity id) asks one terrain. Typical use: a small second terrain
+under a hole of the main one (the sinkhole floor in examples/terrain). A second 257^2 terrain costs
+3 ms to build and 4 ms to cook. Test: `tests/runtime/TerrainSessionTests.cpp` ("several terrains":
+Lua queries, holes and physics agree).
 
 ### Fixes to existing features found while building it
 
@@ -1711,8 +1775,41 @@ last frame's wind gives the motion vectors. Shading: two-sided, a normal rounded
 and blended toward the ground's further away, darker toward the root, transmission, the sky's
 reflection mostly hidden (grazing angles in a field). Grass casts no shadows.
 
+### Grass interaction
+
+`GrassTrail.h/.cpp`, `shaders/grass_trail.slang`. A displacement texture around the camera
+(RG16F, 256^2 texels over 64 m, so 25 cm texels) that characters and moving bodies push the
+blades into. Each frame the side-effect compute pass "Grass trail" (after vegetation culling)
+scrolls last frame's texture with the camera (texel-snapped), relaxes it toward zero (an
+e-folding time of 2.5 s: the blades stand up again) and stamps up to 16 benders: blades within
+1.6 x a bender's radius are pushed away from its centre, more the closer they are. The session
+collects the benders in `build_render_world` (`RenderWorld::grass_benders`): every
+`CharacterController` on the ground (radius max(2 x capsule radius, 0.45 m); not while it is more
+than 0.5 m up in a jump), then dynamic bodies whose bottom is within 0.6 m of the ground (radius
+from the collider's horizontal size), up to 16. The grass vertex shader reads the push at each blade's
+root (t3, `FrameData::grass_trail`): the blade leans by it (up to 1.6 x the push) and gets up to
+45% shorter. A 1 x 1 zero texture is bound when the pass is off. `ENGINE_GRASS_TRAIL=0` turns it
+off (A/B). Cost: 0.02-0.05 ms per frame (examples/vegetation, below); nothing is allocated per frame.
+
+### Tree colliders
+
+`vegetation.trunks.pool` (`runtime/VegetationColliderPool.h/.cpp`): instead of the static trunk
+tiles built at load (every trunk of a layer with a `collider`, one compound per tile), a fixed
+pool of `budget` static capsule bodies (default 64) follows the cameras and characters. The trunks
+are bucketed at load into 16 m cells (`SceneVegetation::Build::trunks`); each update, once a point
+has moved 1 m, the pool takes the nearest trunks within `distance` (default 40 m) of each point,
+keeps bodies already on one of them, takes the others out of the world and moves free bodies onto
+the trunks that lack one. Shapes come from a small cache of cooked capsules keyed by radius (2 cm
+steps) and height (10 cm steps), so nothing is cooked once warm. Bodies belong to the terrain
+entity (raycasts and contacts report it), layer "static". Physics public API only
+(`create_body` out of the world, `set_body_in_world`, `set_body_shape`, `set_transform`). Test:
+`tests/runtime/VegetationSessionTests.cpp` ("pooled trunk colliders follow the camera within their
+budget": a budget of 12, never more bodies in the world than that, the nearest trunk is solid
+and belongs to the terrain entity, a trunk beyond reach is passable, nothing moves under the
+refresh distance, the pool follows a moving camera, at most 40 cooked shapes).
+
 **Not done.** Vegetation is not in the Hi-Z occlusion culling (frustum and distance only); grass
-does not cast shadows and is not pushed aside by characters; instances are not physics bodies;
+does not cast shadows; only trunks of layers with a `collider` are physics bodies (no branches);
 no per-instance LOD hysteresis (levels switch at the 2-pixel threshold, which hid it in the
 example); grass needs a terrain; one vegetation component per scene. Vulkan: no new RHI calls
 (buffer barriers around the compute writes are recorded).
@@ -1869,11 +1966,27 @@ within the frame's GPU headroom, as for a moving sun) when the coverage changed 
 or darkness noticeably, the sky's light by 5%, or the clouds drifted 700 m: every ~1-2 minutes in a
 breeze, several times during a weather transition; each swap is a small step, so nothing pops.
 
-**Not done.** Clouds over geometry when the camera is above the cloud base (the sky shader composites
-them over the sky only; rays stop at the scene, so a camera in or above the layer sees them only
-against the sky); no clouds with an image sky; the march is not amortized over several frames
-(checkerboard) yet, which the measured cost did not need; no cloud occlusion of the punctual
-lights; one layer per scene. Vulkan: no new RHI calls (compute passes, 2D and 3D storage textures).
+**Clouds over geometry** (`shaders/clouds_composite.slang`, pass "Clouds (composite)" after the
+forward pass, before the probe spheres and particles). The sky shader composites the clouds over
+sky pixels; this full-screen pass blends them over scene pixels that lie *behind* the clouds: the
+temporal history (radiance, transmittance) with a weight that fades in where the surface is
+farther than the cloud distance (`saturate((surface - cloud) / max(0.1 x surface, 1 m))`), blend
+One / SrcAlpha (`rgb x w`, alpha `lerp(1, transmittance, w)`). So a camera above the cloud base
+sees the layer over the terrain below, and mountains behind a cloud bank are hidden by it; ground
+in front of the clouds is untouched (w = 0). Timed in the "clouds" group.
+
+**Image skies.** With an `hdri` sky the layer is lit by the scene's sun (directional light,
+`sun_illuminance x light_scale`) and the environment's mean sky radiance x `ibl_intensity` instead
+of the atmosphere model; the march binds a 1 x 1 stand-in for the sky-view LUT (no aerial
+perspective toward the sky: `CloudData::sky.w` = 1 switches to the flat `sky.rgb`), and the
+composite pass also covers sky pixels (the image sky shader has no cloud composite). The graph key
+`clouds` no longer requires the atmosphere.
+
+**Not done.** The march is not amortized over several frames (checkerboard) yet, which the
+measured cost did not need; no cloud occlusion of the punctual lights; with an image sky the
+clouds do not shade the image itself and are not in its IBL (the cube is the image); one layer
+per scene. Vulkan: no new RHI calls (compute passes, 2D and 3D storage textures, one full-screen
+blend).
 
 ## Weather (Phase 9c)
 
@@ -1894,9 +2007,66 @@ camera at the weather's intensity (`rate_scale`). In the renderer:
   `terrain.slang`; Lagarde 2013): porous materials darken (albedo x 0.5 at full wetness), upward faces
   get smoother (roughness x 0.3 + 0.05), and puddles form on flat ground where a low world-space
   noise dips, growing with the wetness (roughness 0.03, flat normal, darker): with SSR they mirror the
-  scene. Snow cover whitens and roughens upward faces with a noisy edge. No occlusion: roofs get wet.
+  scene. Snow cover whitens and roughens upward faces with a noisy edge. Both are multiplied by
+  the rain exposure (below), so the ground under a roof stays dry.
 - Lightning: the session's flash brightness boosts the IBL and the background (x (1 + 2.5 flash)) and
   makes the clouds glow around the strokes (a 2.2 km Gaussian, in the march).
+
+### Rain occlusion
+
+`runtime/RainOcclusion.h/.cpp` (session), `rainExposure` in `pbr_lighting.slang`. A top-down map
+around the camera of the highest surface the rain falls on: 48 x 48 cells of 1.5 m (72 m across),
+built with downward physics raycasts that start 60 m above the camera and reach 160 m down. The
+grid follows the camera and scrolls when it crosses a cell; only cells not cast yet are cast, at
+most 384 rays a frame (a whole new map in 6 frames: when the rain starts or after a teleport).
+Cells are not cast again while they stay in the map, so a roof that moves keeps its old shelter
+until the camera leaves the area. Only geometry with colliders shelters; the terrain never does (a height field has no overhangs, so
+its own surface is open sky). A sloped hit is lowered by the slope across a cell, so a roof does
+not shelter itself. The map travels in `FrameData` (`rain_occlusion`: origin and cell size;
+`rain_heights`: half floats relative to the camera's height, open sky = -inf), no texture. A
+surface point is exposed above the stored height of its cell and dry 0.5 m below it, the four
+neighbouring cells' tests blended bilinearly (soft edges); outside the map it is exposed.
+Nothing is cast in dry weather. Cost: below the measurement noise of the session's CPU time
+(< 0.03 ms a frame, Release, examples/vegetation in a storm). Tests:
+`tests/runtime/RainOcclusionTests.cpp` (a roof shelters and the terrain does not; nothing is cast
+in dry weather).
+
+### Thunder
+
+`simulation/WeatherThunder.h/.cpp`, `GameSession::update_thunder`. With `weather.thunder` (a sound
+file), every lightning flash schedules a thunder clap that arrives after the sound's travel time
+from the flash (its offset in the cloud layer from the listener, at 343 m/s: 3-23 s for strokes
+1-8 km away). The volume falls with distance (`1500 / d`, clamped to 0.08..1, times
+`thunder_volume`) and far thunder is pitched down (up to -30% at 8 km: a lower rumble). It plays
+through the audio public API on the ambient bus as a spatial one-shot 10 m from the listener in
+the flash's direction (so it pans). At most 8 claps are pending (the farthest one is replaced).
+The clip is preloaded with the scene. The example sound (`thunder.wav`, 7 s, a crack and rolling
+rumble) is generated by `tools/generate_sounds.py` (license-free). Tests:
+`tests/simulation/WeatherThunderTests.cpp` (delay, volume and pitch by distance, arrival order
+within the budget) and `tests/runtime/AudioSessionTests.cpp` ("Weather: thunder after a flash").
+
+### Measurements (2026-12-10, Phase 9 follow-ups)
+
+M4 Pro, Release, headless 2560 x 1440 (native TAA), unpaced, 900 frames, the first 200 skipped;
+two interleaved runs each, which agreed within 0.02 ms. "Before" is the commit before this work
+(a2c3642) with its own examples; "after" is the new code with the updated examples (terrain:
+erosion, a hole with a second terrain under it, a cloud layer; vegetation: thunder, pooled trunk
+colliders, grass interaction). Frame interval = the real frame time when the loop is GPU-bound.
+
+| Scene, backend | Before | After | Notes |
+|---|---|---|---|
+| terrain, Metal | 4.85 ms | 5.65 ms | +0.8 ms: the example now has clouds (clouds group 0.50 ms) |
+| terrain, Vulkan | 4.81 ms | 5.69 ms | clouds group 0.59 ms |
+| vegetation, Metal | 7.41 ms | 7.61 ms | grass trail off: 7.56 ms |
+| vegetation, Vulkan | 7.57 ms | 7.79 ms | grass trail off: 7.77 ms |
+| vegetation storm, Metal | 7.52 ms | 7.75 ms | rain occlusion on; session CPU 0.11-0.12 ms in both |
+| vegetation storm, Vulkan | 7.66 ms | 7.92 ms | session CPU 0.25 / 0.28 ms |
+
+Every case stays far below 16.7 ms (60 fps at 1440p). The session's CPU time outside rendering
+did not change measurably (rain occlusion, trunk pool and thunder together are under 0.03 ms).
+Loading examples/terrain: active 0.79 s -> 1.42 s after the request (erosion 374 ms, a slower Jolt
+cook of the eroded heights, the second terrain 7 ms). Screenshots of the features (Metal and
+Vulkan) were compared by eye and by per-cell image differences while building them.
 
 ### Measurements (2026-12-02)
 
