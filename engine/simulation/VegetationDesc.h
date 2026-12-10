@@ -129,6 +129,7 @@ struct Instance {
     float tilt_x = 0.0f;       // up axis = normalize(tilt_x, 1, tilt_z) (ground alignment)
     float tilt_z = 0.0f;
     std::uint32_t seed = 0;    // per-instance variation (color, sway phase)
+    friend bool operator==(const Instance&, const Instance&) = default;
 };
 static_assert(sizeof(Instance) == 32);
 

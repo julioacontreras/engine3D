@@ -463,6 +463,37 @@ bool static_geometry(const Scene& scene, entt::entity e) {
     return true;
 }
 
+// mesh_renderer entities with an impostor (README "Impostors", "mesh_renderer entities"): a
+// static, visible whole model becomes an instance of a static vegetation layer. The vegetation
+// instance is yaw about +Y, a tilt of +Y toward the up axis and a uniform scale
+// (vegetation_common.slang vegRotate): the entity's rotation is decomposed that way (an up axis
+// tilted more than ~78 degrees cannot be; such an entity stays a regular mesh).
+bool impostor_instance(const Scene& scene, entt::entity e, const MeshRenderer& m, vegetation::Instance& out) {
+    if (!m.impostor.enabled || !m.visible || m.mesh_index != MeshRenderer::kWholeModel || !m.mesh_name.empty() ||
+        !static_geometry(scene, e)) {
+        return false;
+    }
+    const glm::mat4 w = world_matrix(scene, e);
+    const glm::vec3 ax(w[0]), ay(w[1]), az(w[2]);
+    const float sx = glm::length(ax), sy = glm::length(ay), sz = glm::length(az);
+    if (!(sx > 1e-6f && sy > 1e-6f && sz > 1e-6f)) return false;
+    const glm::vec3 u = ay / sy;
+    if (u.y < 0.2f) return false;
+    // Undo the tilt (vegRotateInverse with yaw 0) on the model's +X axis: (cos yaw, 0, -sin yaw).
+    const glm::vec3 v = ax / sx;
+    const glm::vec3 k(-u.z, 0.0f, u.x);
+    const glm::vec3 r = v * u.y + glm::cross(k, v) + k * (glm::dot(k, v) / (1.0f + u.y));
+    out.position = glm::vec3(w[3]);
+    out.scale = (sx + sy + sz) / 3.0f;
+    out.yaw = std::atan2(-r.z, r.x);
+    out.tilt_x = u.x / u.y;
+    out.tilt_z = u.z / u.y;
+    std::uint32_t h = static_cast<std::uint32_t>(entt::to_integral(e)) * 0x9E3779B9u;
+    h ^= h >> 15;
+    out.seed = h * 0x2C1B3C6Du;
+    return true;
+}
+
 // The mesh instance (index into `meshes`) an effect's "mesh" emitters sample: the entity named
 // by emit_from, else the effect's entity or its nearest ancestor with a mesh_renderer. The
 // first instance of that entity; the emitter's "mesh" key picks a glTF mesh of its model.
@@ -612,8 +643,44 @@ bool GameSession::prepare_vegetation() {
         g.origin = SceneTerrain::origin_of(scene, e, extra->heights->size);
         g.beach_height = tc.desc.material.beach_height;
     }
+    // mesh_renderer entities with an impostor: static layers, one per model and settings (file order).
+    std::vector<SceneVegetation::StaticLayer> statics;
+    {
+        std::vector<std::pair<std::uint64_t, entt::entity>> found;
+        for (auto [e, m, id] : scene.registry().view<const MeshRenderer, const EntityId>().each()) {
+            if (m.impostor.enabled) found.emplace_back(id.order, e);
+        }
+        std::sort(found.begin(), found.end());
+        for (const auto& [order, e] : found) {
+            (void)order;
+            const MeshRenderer& m = scene.registry().get<const MeshRenderer>(e);
+            vegetation::Instance in;
+            if (!impostor_instance(scene, e, m, in)) {
+                ENGINE_LOG_WARN("Entity \"{}\": mesh_renderer.impostor needs a visible, static, whole model standing "
+                                "within ~78 degrees of upright; it is drawn as a regular mesh",
+                                scene.id_of(e));
+                continue;
+            }
+            const std::string model = normalize_game_path(m.model);
+            auto it = std::find_if(statics.begin(), statics.end(), [&](const SceneVegetation::StaticLayer& l) {
+                return l.layer.model == model && l.layer.impostor == m.impostor && l.layer.casts_shadows == m.casts_shadows;
+            });
+            if (it == statics.end()) {
+                SceneVegetation::StaticLayer& l = statics.emplace_back();
+                l.layer.name = "mesh_renderer " + model;
+                l.layer.model = model;
+                l.layer.impostor = m.impostor;
+                l.layer.casts_shadows = m.casts_shadows;
+                l.layer.sway = 0.0f;  // buildings, rocks, props: no wind
+                l.layer.sink = 0.0f;
+                it = statics.end() - 1;
+            }
+            it->instances.push_back(in);
+            it->entities.push_back(static_cast<std::uint32_t>(entt::to_integral(e)));
+        }
+    }
     return vegetation_.prepare(scene, t != nullptr ? t->heights : nullptr, t != nullptr ? t->version : 0, material, origin,
-                               water, desc_.jobs, std::move(more));
+                               water, desc_.jobs, std::move(more), std::move(statics));
 }
 
 void GameSession::acquire_effects(Scene& scene, std::string_view file, std::vector<EffectHandle>& preload) {
@@ -958,6 +1025,13 @@ void GameSession::activate_pending() {
     physics_.reset();
     terrain_.activate();  // the pending scene's terrain (nothing uses the old one any more)
     vegetation_.activate();
+    impostor_entities_.clear();  // drawn by the vegetation's static layers, not as meshes
+    if (const SceneVegetation::Build* v = vegetation_.active()) {
+        for (const SceneVegetation::StaticLayer& l : v->statics) {
+            impostor_entities_.insert(impostor_entities_.end(), l.entities.begin(), l.entities.end());
+        }
+        std::sort(impostor_entities_.begin(), impostor_entities_.end());
+    }
     destruction_.activate(assets_);
     release_assets(*scene_);
     release_effects(*scene_, preload_effects_);
@@ -1484,6 +1558,10 @@ void GameSession::build_render_world(RenderWorld& out) const {
     const auto& reg = scene_->registry();
     for (auto [e, m, t] : reg.view<const MeshRenderer, const Transform>().each()) {
         if (!m.visible || !m.handle.valid()) continue;
+        if (m.impostor.enabled && std::binary_search(impostor_entities_.begin(), impostor_entities_.end(),
+                                                     static_cast<std::uint32_t>(entt::to_integral(e)))) {
+            continue;  // a static vegetation instance (README "Impostors", "mesh_renderer entities")
+        }
         SceneAnimation::append_skin(reg.try_get<Animator>(e), skinning_);
         RenderMeshInstance& r = out.meshes.emplace_back();
         r.model = m.handle.index;
@@ -1802,7 +1880,9 @@ SceneRenderAssets GameSession::render_assets() const {
         a.fluid = SceneFluid::asset(scene, a.terrain.enabled && t != nullptr ? t->heights.get() : nullptr,
                                     a.terrain.origin);
     }
-    // Vegetation (Phase 9c): grass settings and the scattered layers.
+    // Vegetation (Phase 9c): grass settings and the scattered layers, then the static layers
+    // (mesh_renderer entities with an impostor).
+    const SceneVegetation::Build* vb = pending ? vegetation_.prepared() : vegetation_.active();
     for (auto [e, v, id] : scene.registry().view<const Vegetation, const EntityId>().each()) {
         (void)e;
         (void)id;
@@ -1824,7 +1904,26 @@ SceneRenderAssets GameSession::render_assets() const {
             rv.sea_level = ot.world_position().y;
             break;
         }
+        if (!a.terrain.enabled) rv.layers.clear();  // scattered layers need a terrain
         break;
+    }
+    if (vb != nullptr && !vb->statics.empty()) {
+        RenderVegetation& rv = a.vegetation;
+        rv.enabled = true;
+        rv.version = vb->version;
+        if (!a.terrain.enabled) rv.grass.enabled = false;
+        for (std::size_t k = 0; k < vb->statics.size(); ++k) {
+            const SceneVegetation::StaticLayer& sl = vb->statics[k];
+            RenderVegetationLayer& l = rv.layers.emplace_back();
+            l.desc = sl.layer;
+            const entt::entity e = static_cast<entt::entity>(sl.entities.front());
+            if (const MeshRenderer* m = scene.registry().try_get<MeshRenderer>(e);
+                m != nullptr && m->handle.valid() && assets_.model(m->handle) != nullptr) {
+                l.model = m->handle.index;
+            }
+            const std::size_t slot = vb->layers.size() + k;
+            if (slot < vb->instances.size()) l.instances = vb->instances[slot];
+        }
     }
     // Clouds and weather (Phase 9c): the cloud passes join the scene's frame graph.
     a.weather = !scene.registry().view<const Weather>().empty();

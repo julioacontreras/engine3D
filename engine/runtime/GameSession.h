@@ -337,6 +337,8 @@ private:
     // edits for the renderer. terrain_index_: slot -> dense index (Lua's terrains, the renderer's
     // terrain and more_terrains), ~0 = not used.
     TerrainErosionRunner terrain_erosion_;
+    // mesh_renderer entities drawn by the vegetation's static layers (sorted entt ids).
+    std::vector<std::uint32_t> impostor_entities_;
     std::array<RenderTerrainLive, terrain::kMaxTerrains> terrain_live_{};
     std::array<std::size_t, terrain::kMaxTerrains> terrain_index_{};
     void update_terrain_erosion();
