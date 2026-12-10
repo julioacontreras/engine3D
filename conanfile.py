@@ -39,6 +39,8 @@ class EngineConan(ConanFile):
         self.requires("joltphysics/5.6.0")     # MIT (engine/physics only)
         # Phase 6b: level of detail
         self.requires("meshoptimizer/1.3")     # MIT (LOD simplification, vertex cache/fetch optimization; engine/assets only)
+        # Audio (plan 3.9)
+        self.requires("miniaudio/0.11.25")     # MIT-0 / public domain (engine/audio only)
 
     def layout(self):
         # Produces build/<BuildType>/ with generators in build/<BuildType>/generators.

@@ -41,6 +41,9 @@ struct ApplicationConfig {
     // probes converge), bake its lightmaps into the game folder and exit (runtime/LightBake.h).
     bool bake_lighting = false;
     std::string bake_quality = "medium";
+    // Open the audio output device (interactive and --foreground runs; never headless, quiet-window
+    // or --mute runs, whose sounds run silently).
+    bool audio_device = false;
 };
 
 // Engine lifecycle: init() brings up the platform and the window, run() executes

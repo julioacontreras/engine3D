@@ -7,6 +7,7 @@
 
 #include "animation/AnimationGraphJson.h"
 #include "assets/EffectFile.h"
+#include "audio/AudioJson.h"
 #include "ecs/TransformSystem.h"
 #include "rendering/ParticleLibrary.h"
 #include "simulation/VegetationScatter.h"
@@ -1660,7 +1661,7 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
                {"id", "name", "parent", "parent_bone", "transform", "mesh_renderer", "camera", "light", "environment",
                 "script", "tags", "rigid_body", "collider", "character", "particles", "animator", "terrain", "ocean",
                 "buoyancy", "wind", "vegetation", "clouds", "weather", "fluid", "light_probes", "reflection_probe",
-                "lightmaps", "destructible"},
+                "lightmaps", "destructible", "audio_source", "audio_listener"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "tags") {
                        read_tags(f, p, diag, scene, e);
@@ -1714,6 +1715,10 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
                        read_lightmaps(f, p, diag, scene, e);
                    } else if (key == "destructible") {
                        read_destructible(f, p, diag, scene, e);
+                   } else if (key == "audio_source") {
+                       audio_json::read_audio_source(f, p, diag, scene, e);
+                   } else if (key == "audio_listener") {
+                       audio_json::read_audio_listener(f, p, diag, scene, e);
                    } else if (key == "parent_bone") {
                        std::string bone;
                        if (!read_string(f, p, diag, bone, "b_Head_05")) return;
@@ -2372,6 +2377,7 @@ Value write_entity(const Scene& scene, entt::entity e) {
         out["script"] = std::move(sj);
     }
     write_physics(reg, e, out);
+    audio_json::write_audio(reg, e, out);
     return out;
 }
 

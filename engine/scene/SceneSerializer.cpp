@@ -4,6 +4,7 @@
 #include <format>
 #include <fstream>
 
+#include "audio/AudioJson.h"
 #include "platform/FileSystem.h"
 #include "scene/SceneJson.h"
 
@@ -40,7 +41,7 @@ SceneLoadResult parse_scene(std::string_view text, std::string_view file) {
                                    json::describe(root)));
         return finish(std::move(result), diag, file);
     }
-    json::warn_unknown_keys(root, "", {"format_version", "name", "preload_effects", "entities"}, diag);
+    json::warn_unknown_keys(root, "", {"format_version", "name", "preload_effects", "preload_sounds", "entities"}, diag);
 
     if (const auto it = root.find("format_version"); it == root.end()) {
         diag.warn("format_version", std::format("missing; assuming {}. Add \"format_version\": {} at the top",
@@ -85,6 +86,23 @@ SceneLoadResult parse_scene(std::string_view text, std::string_view file) {
         }
     }
 
+    if (const auto it = root.find("preload_sounds"); it != root.end()) {
+        if (!it->is_array()) {
+            diag.error("preload_sounds", std::format("expected a list of sound files such as [\"assets/sounds/hit.wav\"], "
+                                                     "got {}; ignored",
+                                                     json::describe(*it)));
+        } else {
+            for (std::size_t i = 0; i < it->size(); ++i) {
+                std::string path;
+                if (audio_json::read_sound_path((*it)[i], json::join("preload_sounds", i), diag, path) &&
+                    std::find(scene->preload_sounds.begin(), scene->preload_sounds.end(), path) ==
+                        scene->preload_sounds.end()) {
+                    scene->preload_sounds.push_back(std::move(path));
+                }
+            }
+        }
+    }
+
     std::vector<scene_json::PendingParent> parents;
     if (const auto it = root.find("entities"); it != root.end()) {
         if (!it->is_array()) {
@@ -123,6 +141,11 @@ std::string serialize_scene(const Scene& scene) {
         json::Value list = json::Value::array();
         for (const std::string& r : scene.preload_effects) list.push_back(r);
         root["preload_effects"] = std::move(list);
+    }
+    if (!scene.preload_sounds.empty()) {
+        json::Value list = json::Value::array();
+        for (const std::string& r : scene.preload_sounds) list.push_back(r);
+        root["preload_sounds"] = std::move(list);
     }
     std::vector<std::pair<std::uint64_t, entt::entity>> order;
     for (auto [e, id] : scene.registry().view<const EntityId>().each()) {

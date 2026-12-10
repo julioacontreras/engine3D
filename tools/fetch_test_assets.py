@@ -55,6 +55,9 @@ PNG textures, nothing downloaded; CC0 like the rest of the generated props).
 examples/destruction/assets/ (Phase 11, if that game folder exists) gets a ground slab, a brick wall,
 a stone pillar and a cannonball, generated here the same way.
 
+It also runs tools/generate_sounds.py: the examples' sound effects and music, synthesized (WAV files
+in examples/collector/assets/sounds/ and examples/destruction/assets/sounds/).
+
 At the end it lists the examples whose scenes have a `lightmaps` component: they need
 `engine examples/<name> --bake-lighting` after fetching (the bake is not stored).
 """
@@ -1007,6 +1010,8 @@ def main():
     place_vegetation_assets()
     place_fluid_assets()
     place_destruction_assets()
+    # Sound effects and music for the examples (synthesized, nothing downloaded).
+    subprocess.run([sys.executable, "-I", str(ROOT / "tools/generate_sounds.py")], check=True)
     print_bake_reminder()
     return 0
 

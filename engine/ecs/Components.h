@@ -20,6 +20,7 @@
 
 #include "animation/AnimationInstance.h"
 #include "assets/AssetHandle.h"
+#include "audio/AudioTypes.h"  // plain data (audio sources)
 #include "ecs/PropertyValue.h"
 #include "rendering/ExposureDesc.h"  // plain data (automatic exposure)
 #include "rendering/LightmapDesc.h"  // plain data (baked lightmaps)
@@ -456,6 +457,26 @@ struct ReflectionProbe {
 struct Destructible {
     fracture::DestructibleDesc desc;
     bool fractured = false;
+};
+
+// ---- Audio (plan 3.9; docs/scene-format.md "audio_source") -------------------------------
+// A sound played at the entity (audio/SceneAudio.h): its clip loads with the scene. Scene-file
+// data plus the runtime state the session keeps.
+struct AudioSource {
+    audio::AudioSourceDesc desc;
+    // Runtime state (not in the scene file).
+    audio::ClipHandle clip;         // resolved when the scene's assets are
+    audio::VoiceHandle voice;       // the playing sound; invalid when stopped
+    std::uint32_t clip_version = 0; // of the clip the voice plays (hot reload restarts loops)
+    glm::vec3 last_position{0.0f};  // world position at the last update (velocity for doppler)
+    bool has_last_position = false;
+    bool start_pending = false;     // autoplay: starts at the next audio update (world transforms ready)
+};
+
+// Spatial sounds are heard from this entity (its position, -Z forward, +Y up). Without one (or
+// with every listener inactive) the active camera listens. The first active one in file order.
+struct AudioListener {
+    bool active = true;
 };
 
 // Tag: destroyed at the end of the frame (Scene::destroy is deferred).
