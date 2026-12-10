@@ -49,9 +49,10 @@ rhi::AccelerationStructureHandle RayTracedScene::create_model_blas(rhi::Device& 
     return device.create_bottom_level(d);
 }
 
-bool RayTracedScene::init(rhi::Device& device, PipelineRegistry& pipelines) {
+bool RayTracedScene::init(rhi::Device& device, PipelineRegistry& pipelines, std::uint32_t max_instances) {
     ENGINE_PROFILE_FUNCTION();
     device_ = &device;
+    max_instances_ = std::max(max_instances, 1u);
     if (!device.supports_ray_tracing()) return true;  // nothing to trace with; probes stay off
     const rhi::ShaderLibraryHandle lib = pipelines.load(device, "probe_materials");
     if (!lib.valid()) return false;
@@ -64,11 +65,11 @@ bool RayTracedScene::init(rhi::Device& device, PipelineRegistry& pipelines) {
     sd.address_u = sd.address_v = sd.address_w = rhi::AddressMode::Repeat;
     sd.debug_name = "Ray tracing albedo (repeat)";
     repeat_sampler_ = device.create_sampler(sd);
-    if (!instance_ring_.init(device, std::size_t{kMaxInstances} * 48 + 256, "Ray tracing instance records",
+    if (!instance_ring_.init(device, std::size_t{max_instances_} * 48 + 256, "Ray tracing instance records",
                              rhi::BufferUsage::Storage)) {
         return false;
     }
-    tlas_instances_.reserve(kMaxInstances);
+    tlas_instances_.reserve(max_instances_);
     return repeat_sampler_.valid();
 }
 
@@ -128,15 +129,30 @@ bool RayTracedScene::commit(rhi::Device& device, std::span<const ModelView> view
         blas.push_back(v.blas);
         c.first_geometry = static_cast<std::uint32_t>(records.size());
         const auto material_base = static_cast<std::uint32_t>(pending_materials_.size());
+        const auto record_of = [&](const Geometry& g) {
+            const std::uint32_t flags = (g.double_sided ? kGeometryDoubleSided : 0u) | (g.masked ? kGeometryMasked : 0u);
+            return glm::uvec4(static_cast<std::uint32_t>(c.index_offset / 4) + g.first_index,
+                              static_cast<std::uint32_t>(c.vertex_offset / kVertexStride),
+                              material_base +
+                                  std::min<std::uint32_t>(g.material, static_cast<std::uint32_t>(v.materials.size()) - 1u),
+                              flags);
+        };
         for (const Geometry& g : v.geometries) {
             if (g.index_count < 3) continue;  // skipped by create_model_blas too
-            const std::uint32_t flags = (g.double_sided ? kGeometryDoubleSided : 0u) | (g.masked ? kGeometryMasked : 0u);
-            records.emplace_back(static_cast<std::uint32_t>(c.index_offset / 4) + g.first_index,
-                                 static_cast<std::uint32_t>(c.vertex_offset / kVertexStride),
-                                 material_base + std::min<std::uint32_t>(
-                                                     g.material, static_cast<std::uint32_t>(v.materials.size()) - 1u),
-                                 flags);
+            records.push_back(record_of(g));
             triangles_ += g.index_count / 3;
+        }
+        // Mesh parts (mesh_renderer.mesh): their own bottom levels over the same combined vertices
+        // and indices; records in their build order (no geometry is copied).
+        c.parts.assign(v.parts.size(), glm::uvec2(~0u, 0u));
+        for (std::size_t k = 0; k < v.parts.size(); ++k) {
+            const Part& part = v.parts[k];
+            if (!part.blas.valid() || part.geometries.empty()) continue;
+            c.parts[k] = glm::uvec2(static_cast<std::uint32_t>(blas.size()), static_cast<std::uint32_t>(records.size()));
+            blas.push_back(part.blas);
+            for (const std::uint32_t gi : part.geometries) {
+                if (gi < v.geometries.size() && v.geometries[gi].index_count >= 3) records.push_back(record_of(v.geometries[gi]));
+            }
         }
         for (const Material& mat : v.materials) {
             pending_materials_.push_back({mat, static_cast<std::uint32_t>(pending_materials_.size())});
@@ -174,7 +190,7 @@ bool RayTracedScene::commit(rhi::Device& device, std::span<const ModelView> view
     td.debug_name = "Ray tracing albedo layers";
     albedo_ = device.create_texture(td);
     rhi::TopLevelDesc tl;
-    tl.max_instances = kMaxInstances;
+    tl.max_instances = max_instances_;
     tl.bottom_levels = blas.data();
     tl.bottom_level_count = static_cast<std::uint32_t>(blas.size());
     tl.debug_name = "Ray tracing scene";
@@ -191,7 +207,7 @@ bool RayTracedScene::commit(rhi::Device& device, std::span<const ModelView> view
                  pending_materials_.size() * kAlbedoSize * kAlbedoSize * 8 * 4 / 3 +
                  device.acceleration_structure_bytes(tlas_);
     for (rhi::AccelerationStructureHandle b : blas) gpu_bytes_ += device.acceleration_structure_bytes(b);
-    ENGINE_LOG_INFO("Ray tracing scene: {} models, {} geometries, {} triangles, {} materials, {:.1f} MB on the GPU",
+    ENGINE_LOG_INFO("Ray tracing scene: {} structures (models, mesh parts), {} geometries, {} triangles, {} materials, {:.1f} MB on the GPU",
                     blas.size(), records.size(), triangles_, pending_materials_.size(),
                     static_cast<double>(gpu_bytes_) / (1024.0 * 1024.0));
     return true;
@@ -242,10 +258,10 @@ bool RayTracedScene::record(rhi::CommandList& cmd, std::uint32_t frame_index, st
     // This frame's instances: the top-level structure and the records the hits read.
     instance_ring_.begin_frame(frame_index);
     tlas_instances_.clear();
-    const std::size_t n = std::min<std::size_t>(instances.size(), kMaxInstances);
-    if (instances.size() > kMaxInstances && !warned_instances_) {
+    const std::size_t n = std::min<std::size_t>(instances.size(), max_instances_);
+    if (instances.size() > max_instances_ && !warned_instances_) {
         warned_instances_ = true;
-        ENGINE_LOG_WARN("Ray tracing scene: {} static instances, only {} are traced", instances.size(), kMaxInstances);
+        ENGINE_LOG_WARN("Ray tracing scene: {} static instances, only {} are traced", instances.size(), max_instances_);
     }
     instances_alloc_ = instance_ring_.allocate(std::max<std::size_t>(n, 1) * 3 * sizeof(glm::vec4));
     if (!instances_alloc_) return false;
@@ -254,13 +270,19 @@ bool RayTracedScene::record(rhi::CommandList& cmd, std::uint32_t frame_index, st
         const Instance& in = instances[i];
         if (in.model >= models_.size() || models_[in.model].blas_index == ~0u) continue;
         const CommittedModel& m = models_[in.model];
+        std::uint32_t blas_index = m.blas_index, first_geometry = m.first_geometry;
+        if (in.part != ~0u) {
+            if (in.part >= m.parts.size() || m.parts[in.part].x == ~0u) continue;
+            blas_index = m.parts[in.part].x;
+            first_geometry = m.parts[in.part].y;
+        }
         const glm::mat4& w = in.world;
         const auto id = static_cast<std::uint32_t>(tlas_instances_.size());
         rhi::RayTracingInstance& r = tlas_instances_.emplace_back();
         for (int row = 0; row < 3; ++row) {
             for (int col = 0; col < 4; ++col) r.transform[static_cast<std::size_t>(row * 4 + col)] = w[col][row];
         }
-        r.blas_index = m.blas_index;
+        r.blas_index = blas_index;
         r.user_id = id;
         r.mask = 0x01;
         const glm::mat3 upper(w);
@@ -268,7 +290,7 @@ bool RayTracedScene::record(rhi::CommandList& cmd, std::uint32_t frame_index, st
         const glm::mat3 normal = std::abs(det) > 1e-12f ? glm::transpose(glm::inverse(upper)) : upper;
         // Rows of the normal matrix (glm is column-major: row r = (m[0][r], m[1][r], m[2][r])).
         glm::vec4* out = rows + std::size_t{id} * 3;
-        out[0] = glm::vec4(normal[0][0], normal[1][0], normal[2][0], std::bit_cast<float>(m.first_geometry));
+        out[0] = glm::vec4(normal[0][0], normal[1][0], normal[2][0], std::bit_cast<float>(first_geometry));
         out[1] = glm::vec4(normal[0][1], normal[1][1], normal[2][1], det < 0.0f ? -1.0f : 1.0f);
         out[2] = glm::vec4(normal[0][2], normal[1][2], normal[2][2], 0.0f);
     }

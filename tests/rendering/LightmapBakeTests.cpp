@@ -14,6 +14,7 @@
 #include "assets/GltfLoader.h"
 #include "assets/LightmapFile.h"
 #include "rendering/LightmapBake.h"
+#include "simulation/TerrainHeightfield.h"
 
 using namespace engine;
 using Catch::Approx;
@@ -191,4 +192,132 @@ TEST_CASE("RGB9E5 round trip and the bundle files", "[lightmap]") {
     CHECK(read.probes.texels == b.probes.texels);
     std::filesystem::remove_all(folder);
     CHECK_FALSE(lightmap::read_bundle(folder, read, error));
+}
+
+TEST_CASE("lightmap raster: a mesh part rasterizes only its own primitives", "[lightmap]") {
+    // Two floor quads as two glTF meshes (first nodes 0 and 1), each in its own half of the atlas.
+    ModelData m;
+    for (int q = 0; q < 2; ++q) {
+        const auto base = static_cast<std::uint32_t>(m.vertices.size());
+        for (const glm::vec2 c : {glm::vec2(0, 0), glm::vec2(1, 0), glm::vec2(1, 1), glm::vec2(0, 1)}) {
+            MeshVertex v{};
+            v.position = glm::vec3(c.x + 5.0f * static_cast<float>(q), 0.0f, c.y);
+            v.normal = glm::vec3(0.0f, 1.0f, 0.0f);
+            m.vertices.push_back(v);
+            m.uv2.push_back(glm::vec2(c.x * 0.5f + 0.5f * static_cast<float>(q), c.y));
+        }
+        ModelPrimitive p;
+        p.first_index = static_cast<std::uint32_t>(m.indices.size());
+        p.index_count = 6;
+        p.mesh = static_cast<std::uint32_t>(q);
+        p.node = static_cast<std::uint32_t>(q);
+        for (std::uint32_t i : {0u, 2u, 1u, 0u, 3u, 2u}) m.indices.push_back(base + i);
+        m.primitives.push_back(p);
+        ModelMesh mesh;
+        mesh.first_node = static_cast<std::uint32_t>(q);
+        m.meshes.push_back(mesh);
+    }
+    glm::vec2 lo, hi;
+    REQUIRE(lightmap::mesh_uv2_bounds(m, 1, lo, hi));
+    CHECK(lo.x == Approx(0.5f));
+    CHECK(hi.x == Approx(1.0f));
+    REQUIRE(lightmap::mesh_uv2_bounds(m, -1, lo, hi));
+    CHECK(lo.x == Approx(0.0f));
+    CHECK_FALSE(lightmap::mesh_uv2_bounds(m, 5, lo, hi));
+    const std::uint32_t size = 32;
+    std::vector<lightmap::Texel> page(size * size);
+    // Mesh 1's half of the atlas mapped onto the whole page.
+    lightmap::rasterize_instance(m, glm::mat4(1.0f), glm::vec4(2.0f, 1.0f, -1.0f, 0.0f), size, 0.1f, 0, page, 1);
+    std::size_t inside = 0;
+    for (const lightmap::Texel& t : page) {
+        if (t.position.w != 1.0f) continue;
+        ++inside;
+        CHECK(t.position.x >= 5.0f);  // only the second quad
+    }
+    CHECK(inside == size * size);
+}
+
+TEST_CASE("lightmap terrain: texels lie on the traced copy of the heightfield", "[lightmap]") {
+    terrain::TerrainHeightfield h;
+    h.samples = 65;
+    h.size = 64.0f;
+    h.spacing = 1.0f;
+    h.heights.resize(65 * 65);
+    for (std::uint32_t j = 0; j < 65; ++j) {
+        for (std::uint32_t i = 0; i < 65; ++i) h.heights[j * 65 + i] = 0.25f * static_cast<float>(i);  // a ramp along x
+    }
+    h.min_height = 0.0f;
+    h.max_height = 16.0f;
+    CHECK(lightmap::terrain_lightmap_texels(h, 1.0f, 2048) == 64u);
+    CHECK(lightmap::terrain_lightmap_texels(h, 100.0f, 256) == 256u - 2 * lightmap::kTerrainBorder);
+    const std::uint32_t size = 40, n = 32;
+    const float b = static_cast<float>(lightmap::kTerrainBorder);
+    const glm::vec4 so(static_cast<float>(n) / size, static_cast<float>(n) / size, b / size, b / size);
+    std::vector<lightmap::Texel> page(size * size);
+    const glm::vec3 origin(100.0f, 5.0f, -20.0f);
+    lightmap::rasterize_terrain(h, origin, 16, n, so, size, 7, page);
+    std::size_t covered = 0;
+    for (std::uint32_t y = 0; y < size; ++y) {
+        for (std::uint32_t x = 0; x < size; ++x) {
+            const lightmap::Texel& t = page[y * size + x];
+            const bool inner = x >= 2 && x < 2 + n && y >= 2 && y < 2 + n;
+            CHECK((t.position.w == 1.0f) == inner);
+            if (!inner) continue;
+            ++covered;
+            const float lx = (static_cast<float>(x - 2) + 0.5f) / n * 64.0f;
+            CHECK(t.position.x == Approx(lx + origin.x).margin(1e-3));
+            CHECK(t.position.y == Approx(0.25f * lx + origin.y).margin(1e-3));  // planar: exact on any triangle
+            CHECK(t.normal.w == Approx(2.0f));
+            CHECK(t.geometric.y > 0.9f);
+            CHECK(t.geometric.w == 7.0f);
+        }
+    }
+    CHECK(covered == n * n);
+    const std::uint64_t sig = lightmap::terrain_signature(h);
+    CHECK(sig == lightmap::terrain_signature(h));
+    h.heights[32 * 65 + 32] += 1.0f;  // a grid sample
+    CHECK(sig != lightmap::terrain_signature(h));
+}
+
+TEST_CASE("lightmap bundle: mesh part and terrain records round trip", "[lightmap]") {
+    lightmap::LightmapBundle b;
+    b.size = 8;
+    b.layers = 1;
+    b.irradiance.assign(64, 0u);
+    b.direction.assign(64, 0u);
+    lightmap::InstanceRecord r;
+    r.entity = "arch";
+    r.model = "assets/Kit.glb";
+    r.mesh_name = "Arch";
+    b.instances.push_back(r);
+    r.entity = "pillar";
+    r.mesh_name.clear();
+    r.mesh_index = 3;
+    b.instances.push_back(r);
+    lightmap::TerrainRecord t;
+    t.entity = "ground";
+    t.origin = glm::vec3(-512.0f, 0.0f, -512.0f);
+    t.size = 1024.0f;
+    t.samples = 1025;
+    t.signature = 0x0123456789ABCDEFull;
+    t.scale_offset = glm::vec4(0.5f, 0.5f, 0.25f, 0.125f);
+    b.terrains.push_back(t);
+    const std::filesystem::path folder = std::filesystem::temp_directory_path() / "engine_tests_lightmap_parts";
+    std::string error;
+    REQUIRE(lightmap::write_bundle(folder, b, lightmap::BakeInfo{}, error));
+    lightmap::LightmapBundle read;
+    REQUIRE(lightmap::read_bundle(folder, read, error));
+    REQUIRE(read.instances.size() == 2);
+    CHECK(read.instances[0].mesh_name == "Arch");
+    CHECK(read.instances[0].mesh_index == -1);
+    CHECK(read.instances[1].mesh_index == 3);
+    CHECK(read.instances[1].mesh_name.empty());
+    REQUIRE(read.terrains.size() == 1);
+    CHECK(read.terrains[0].entity == "ground");
+    CHECK(read.terrains[0].origin == t.origin);
+    CHECK(read.terrains[0].size == 1024.0f);
+    CHECK(read.terrains[0].samples == 1025u);
+    CHECK(read.terrains[0].signature == t.signature);
+    CHECK(read.terrains[0].scale_offset == t.scale_offset);
+    std::filesystem::remove_all(folder);
 }

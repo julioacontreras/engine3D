@@ -829,8 +829,8 @@ void read_lightmaps(const Value& v, std::string_view path, Diagnostics& diag, Sc
     Lightmaps c;
     lightmap::LightmapSettings& s = c.settings;
     each_field(v, path,
-               {"enabled", "path", "mode", "intensity", "directional", "bake_probes", "texels_per_unit", "samples",
-                "bounces"},
+               {"enabled", "path", "mode", "intensity", "directional", "bake_probes", "texels_per_unit",
+                "terrain_texels_per_unit", "samples", "bounces"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "enabled") read_bool(f, p, diag, s.enabled);
                    if (key == "path") {
@@ -854,6 +854,9 @@ void read_lightmaps(const Value& v, std::string_view path, Diagnostics& diag, Sc
                    if (key == "directional") read_bool(f, p, diag, s.directional);
                    if (key == "bake_probes") read_bool(f, p, diag, s.bake_probes);
                    if (key == "texels_per_unit") read_number(f, p, diag, s.texels_per_unit, 0.0f, 256.0f, " per metre");
+                   if (key == "terrain_texels_per_unit") {
+                       read_number(f, p, diag, s.terrain_texels_per_unit, 0.0f, 16.0f, " per metre");
+                   }
                    if (key == "samples") read_uint(f, p, diag, s.samples, 0u, 65536u);
                    if (key == "bounces") read_uint(f, p, diag, s.bounces, 0u, 16u);
                });
@@ -2539,6 +2542,9 @@ Value write_entity(const Scene& scene, entt::entity e) {
         if (s.directional != def.directional) j["directional"] = s.directional;
         if (s.bake_probes != def.bake_probes) j["bake_probes"] = s.bake_probes;
         if (s.texels_per_unit != def.texels_per_unit) j["texels_per_unit"] = json::tidy(s.texels_per_unit);
+        if (s.terrain_texels_per_unit != def.terrain_texels_per_unit) {
+            j["terrain_texels_per_unit"] = json::tidy(s.terrain_texels_per_unit);
+        }
         if (s.samples != def.samples) j["samples"] = s.samples;
         if (s.bounces != def.bounces) j["bounces"] = s.bounces;
         out["lightmaps"] = std::move(j);

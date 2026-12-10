@@ -179,6 +179,7 @@ bool RayTracedOutdoor::build_terrain(rhi::Device& device, const terrain::Terrain
     vertex_count_ = static_cast<std::uint32_t>(vertices.size());
     index_count_ = static_cast<std::uint32_t>(indices.size());
     origin_ = origin;
+    cells_ = n;
     geometry_ = {};
     geometry_.first_index = 0;
     geometry_.index_count = index_count_;
@@ -240,7 +241,7 @@ void RayTracedOutdoor::select_vegetation(const RenderVegetation& veg,
     glm::vec3 centre(0.0f);
     std::size_t total = 0;
     for (const RenderVegetationLayer& layer : veg.layers) {
-        if (!layer.instances) continue;
+        if (!layer.instances || !layer.desc.casts_shadows) continue;  // small plants that cast no shadow are not traced
         for (const vegetation::Instance& i : *layer.instances) centre += i.position;
         total += layer.instances->size();
     }
@@ -248,7 +249,7 @@ void RayTracedOutdoor::select_vegetation(const RenderVegetation& veg,
     centre_ = centre / static_cast<float>(total);
     candidates_.reserve(total);
     for (const RenderVegetationLayer& layer : veg.layers) {
-        if (!layer.instances) continue;
+        if (!layer.instances || !layer.desc.casts_shadows) continue;  // small plants that cast no shadow are not traced
         const std::uint32_t model = model_index(layer.model);
         if (model == ~0u) continue;
         sources_.push_back(layer.instances);

@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <limits>
 #include <thread>
 
@@ -433,11 +435,12 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
     if (!uploads_.init(*device_, kStagingRingBytes)) return false;
     if (!ibl_.create(*device_)) return false;
     // Light probes (Phase 10a): ray tracing pipelines; inactive without hardware ray tracing.
-    if (!probes_.init(*device_, pipelines_, ibl_, hdr_format_, depth_format_)) {
+    if (!probes_.init(*device_, pipelines_, ibl_, hdr_format_, depth_format_,
+                      bake_mode_ ? RayTracedScene::kMaxBakeInstances : RayTracedScene::kMaxInstances)) {
         ENGINE_LOG_ERROR("Light probes: initialization failed");
         return false;
     }
-    probe_instances_.reserve(RayTracedScene::kMaxInstances);
+    probe_instances_.reserve(probes_.instance_capacity());
     if (!create_lightmap_defaults()) return false;
     if (!auto_exposure_.init(*device_, pipelines_)) {
         ENGINE_LOG_ERROR("Automatic exposure: initialization failed");
@@ -1180,8 +1183,11 @@ bool Renderer::prepare_model_tables(const RenderModelAsset& asset, StagedModel& 
     // Ray tracing geometry (README "Ray tracing scene"): the unskinned items at level 0.
     out.vertex_count = static_cast<std::uint32_t>(model.vertices.size());
     out.index_count = static_cast<std::uint32_t>(model.indices.size());
-    for (const DrawItem& d : out.items) {
+    std::vector<std::uint32_t> item_geometry(out.items.size(), ~0u);  // item -> rt_geometries index
+    for (std::size_t ii = 0; ii < out.items.size(); ++ii) {
+        const DrawItem& d = out.items[ii];
         if (d.skinned || d.index_count < 3) continue;
+        item_geometry[ii] = static_cast<std::uint32_t>(out.rt_geometries.size());
         RayTracedScene::Geometry g;
         g.first_index = d.first_index;
         g.index_count = d.index_count;
@@ -1217,6 +1223,16 @@ bool Renderer::prepare_model_tables(const RenderModelAsset& asset, StagedModel& 
             }
         }
         mi.item_count = static_cast<std::uint32_t>(out.mesh_items.size()) - mi.first_item;
+        // Its geometries in the ray tracing scene (README "Ray tracing scene"; generated models'
+        // chunks move with their bodies and are never traced).
+        if (!out.generated) {
+            out.rt_mesh_geometries.resize(model.meshes.size());
+            for (std::uint32_t j = 0; j < mi.item_count; ++j) {
+                const std::uint32_t g = item_geometry[out.mesh_items[mi.first_item + j]];
+                if (g != ~0u) out.rt_mesh_geometries[k].push_back(g);
+            }
+            std::sort(out.rt_mesh_geometries[k].begin(), out.rt_mesh_geometries[k].end());
+        }
         const glm::mat4& node = src.node_world;
         mi.valid = mi.item_count > 0 && std::abs(glm::determinant(glm::mat3(node))) > 1e-12f;
         if (mi.valid) mi.unbake = glm::inverse(node);
@@ -1439,6 +1455,7 @@ void Renderer::unload_model(GpuModel& model) {
         for (rhi::TextureHandle& t : model.textures) destroy(t);
     }
     destroy(model.rt_blas);
+    for (rhi::AccelerationStructureHandle& b : model.rt_mesh_blas) destroy(b);
     destroy(model.vertex_buffer);
     destroy(model.skin_buffer);
     destroy(model.morph_vertex_buffer);
@@ -1687,6 +1704,25 @@ bool Renderer::advance_scene_upload(bool blocking) {
                                                                     m.model.index_buffer, m.model.rt_geometries,
                                                                     m.model.label);
                 if (m.model.rt_blas.valid()) uploads_.commands().build_bottom_level(m.model.rt_blas);
+                // Meshes drawn on their own (mesh_renderer.mesh) that are only part of the model:
+                // a structure of their geometries (a model with a single mesh needs none).
+                GpuModel& g = m.model;
+                g.rt_mesh_blas.assign(g.rt_mesh_geometries.size(), {});
+                if (!g.rt_blas.valid()) continue;
+                for (std::size_t k = 0; k < g.rt_mesh_geometries.size(); ++k) {
+                    const std::vector<std::uint32_t>& list = g.rt_mesh_geometries[k];
+                    if (list.empty() || list.size() == g.rt_geometries.size() || k >= g.meshes.size() ||
+                        !g.meshes[k].valid) {
+                        continue;
+                    }
+                    std::vector<RayTracedScene::Geometry> subset;
+                    subset.reserve(list.size());
+                    for (const std::uint32_t gi : list) subset.push_back(g.rt_geometries[gi]);
+                    g.rt_mesh_blas[k] = RayTracedScene::create_model_blas(
+                        *device_, g.vertex_buffer, g.vertex_count, g.index_buffer, subset,
+                        std::format("{} mesh {}", g.label, k));
+                    if (g.rt_mesh_blas[k].valid()) uploads_.commands().build_bottom_level(g.rt_mesh_blas[k]);
+                }
             }
         }
     }
@@ -1820,6 +1856,10 @@ void Renderer::commit_models_only() {
         if (m.rt_committed && m.rt_blas.valid()) {
             rt_retired_blas_.push_back(m.rt_blas);  // still listed by the top level until the next commit_probes
             m.rt_blas = {};
+            for (rhi::AccelerationStructureHandle& b : m.rt_mesh_blas) {
+                if (b.valid()) rt_retired_blas_.push_back(b);
+                b = {};
+            }
         }
         unload_model(m);
         ++released;
@@ -2698,6 +2738,19 @@ void Renderer::update_frame_data(float aspect) {
         ti.shadows = shadows;
         ti.time = static_cast<float>(frame_counter_ % 3600000) / 60.0f;
         ti.reset_history = !had_previous_view;
+        // Baked lightmap of the main terrain (README "Baked lightmaps", terrain).
+        glm::uvec4 lm_info(0u);
+        if (terrain_lightmap_ >= 0 && lightmap_pages_.valid() && settings_.lightmaps && lightmap_control_.enabled &&
+            !warming_up_) {
+            const lightmap::TerrainRecord& r = lightmap_pages_.bundle->terrains[static_cast<std::size_t>(terrain_lightmap_)];
+            const std::uint32_t flags = (lightmap_pages_.bundle->mode == lightmap::Mode::Full ? 1u : 0u) |
+                                        (settings_.lightmap_directional ? 2u : 0u);
+            const float intensity = settings_.lightmap_intensity * lightmap_control_.intensity;
+            lm_info = glm::uvec4(r.layer + 1u, flags, std::bit_cast<std::uint32_t>(intensity), lightmap_pages_.size);
+            terrain_.set_lightmap(r.scale_offset, lm_info);
+        } else {
+            terrain_.set_lightmap(glm::vec4(0.0f), lm_info);
+        }
         terrain_.prepare(uniforms_, ti);
         for (TerrainRenderer& t : more_terrains_) t.prepare(uniforms_, ti);
     }

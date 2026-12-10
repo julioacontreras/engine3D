@@ -464,15 +464,28 @@ std::vector<GameSession::LightmapInstance> GameSession::lightmap_instances() con
     std::vector<LightmapInstance> out;
     const auto& reg = scene_->registry();
     for (auto [e, m, t, id] : reg.view<const MeshRenderer, const Transform, const EntityId>().each()) {
-        if (!m.visible || m.mesh_index != MeshRenderer::kWholeModel || !m.mesh_name.empty()) continue;
+        if (!m.visible) continue;
         if (!static_geometry(*scene_, e)) continue;
-        out.push_back({id.value, normalize_game_path(m.model), t.world()});
+        out.push_back({id.value, normalize_game_path(m.model), t.world(),
+                       m.mesh_index == MeshRenderer::kWholeModel ? -1 : m.mesh_index, m.mesh_name});
     }
     // File order, so a bake packs the same way every time.
     std::sort(out.begin(), out.end(), [&](const LightmapInstance& a, const LightmapInstance& b) {
         const entt::entity ea = scene_->find(a.entity), eb = scene_->find(b.entity);
         return reg.get<const EntityId>(ea).order < reg.get<const EntityId>(eb).order;
     });
+    return out;
+}
+
+GameSession::LightmapTerrain GameSession::lightmap_terrain() const {
+    LightmapTerrain out;
+    const SceneTerrain::Build* t = terrain_.active();
+    if (t == nullptr || !t->heights) return out;
+    const entt::entity e = scene_->find(t->entity);
+    if (e == entt::null || !scene_->registry().all_of<Terrain>(e)) return out;
+    out.entity = t->entity;
+    out.heights = t->heights;
+    out.origin = SceneTerrain::origin_of(*scene_, e, t->heights->size);
     return out;
 }
 

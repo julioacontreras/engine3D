@@ -42,6 +42,9 @@ public:
         std::uint32_t terrain_cells = 256;          // per side (the heightfield's own resolution when finer)
         std::uint32_t vegetation_instances = 2048;  // top-level instances (of RayTracedScene::kMaxInstances)
     };
+    // Terrain cells per side during a lightmap bake (the terrain's lightmap texels lie on this
+    // surface; LightmapBake.h rasterize_terrain).
+    static constexpr std::uint32_t kBakeTerrainCells = 1024;
     struct Box {
         glm::vec3 min{0.0f}, max{0.0f};
     };
@@ -78,12 +81,14 @@ public:
     std::span<const RayTracedScene::Instance> vegetation() const { return vegetation_; }
     std::uint64_t gpu_bytes() const { return gpu_bytes_; }
     std::uint32_t terrain_triangles() const { return index_count_ / 3; }
+    std::uint32_t terrain_cells() const { return blas_.valid() ? cells_ : 0; }  // per side
 
 private:
     rhi::BufferHandle vertices_, indices_;
     rhi::TextureHandle albedo_;
     rhi::AccelerationStructureHandle blas_;
     std::uint32_t vertex_count_ = 0, index_count_ = 0;
+    std::uint32_t cells_ = 0;
     glm::vec3 origin_{0.0f};
     RayTracedScene::Geometry geometry_;
     RayTracedScene::Material material_;

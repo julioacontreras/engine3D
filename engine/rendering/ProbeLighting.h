@@ -92,8 +92,10 @@ public:
     static constexpr std::uint32_t kCaptureMips = 8;     // 128 .. 1 (prefilter source)
     static constexpr std::uint32_t kReflectionMips = 6;  // 128 .. 4
 
+    // `max_instances`: the ray tracing scene's capacity (RayTracedScene::init).
     bool init(rhi::Device& device, PipelineRegistry& pipelines, const IblShared& ibl, rhi::Format hdr_format,
-              rhi::Format depth_format);
+              rhi::Format depth_format, std::uint32_t max_instances = RayTracedScene::kMaxInstances);
+    std::uint32_t instance_capacity() const { return scene_.capacity(); }
     void shutdown();
 
     // Scene commit: the volume and reflection probes of the new scene, and the ray tracing

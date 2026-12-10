@@ -2354,11 +2354,21 @@ where the probes are simply off (the lit passes keep the sky's light; logged).
   base color texture x factor at the matching mip, alpha kept for the alpha test, then mips;
   emissive and metallic are the mean of their textures x factors). 42 MB for Sponza (the
   structures 21 MB).
-- **Top level, every frame**: the static instances of whole models (`RenderMeshInstance::
-  static_geometry`: no dynamic or kinematic body, character or animator on the entity or its
-  parents; `mesh_renderer.mesh` instances are not traced) with their transforms, and per instance
-  the rows of its normal matrix (Upload ring). Rebuilding it every frame (a few hundred
-  instances, tens of microseconds) means a scripted mover is seen at once.
+- **Top level, every frame**: the static instances (`RenderMeshInstance::static_geometry`: no
+  dynamic or kinematic body, character or animator on the entity or its parents) of whole models
+  and of `mesh_renderer.mesh` parts, with their transforms, and per instance the rows of its normal
+  matrix (Upload ring). Rebuilding it every frame (a few hundred instances, tens of microseconds)
+  means a scripted mover is seen at once. At most `RayTracedScene::kMaxInstances` (16384, was 4096:
+  1.5 MB more of instance ring; the build cost follows the instances actually listed).
+- **Mesh parts** (`mesh_renderer.mesh`, 2026-12-10): a model whose glTF meshes are placed one by
+  one (a level kit) gets, at the upload and on the same background queue as its own structure, one
+  bottom-level structure per mesh that is only part of the model (the mesh's unskinned items; a
+  single-mesh model needs none: the part is the whole model's structure). They read the model's own
+  vertex and index buffers, and the commit adds one record per part geometry pointing into the same
+  combined buffers (no geometry is copied); a part's instance is the entity's transform with the
+  mesh's node transform removed, as drawn. Generated models (fracture chunks) get none: they move.
+  Cost: the parts' structures (about the model's own structure again for a kit whose meshes are all
+  parts).
 - **Hits**: closest hit with the candidates of alpha-tested geometry accepted by their albedo
   layer's alpha (so leaves and chains let light through where their texture is transparent),
   geometric normal from the triangle (no reliance on winding conventions), back faces of one-sided
@@ -2482,9 +2492,8 @@ interleaved, off / on x 3:
 
 ### Not done (10a)
 
-Terrain and vegetation in the ray tracing scene (they receive the probes' light but do not shade
-or bounce it); `mesh_renderer.mesh` instances in it; several probe volumes per scene (one, the
-first); probe-lit grass, impostors, particles, ocean and fluid; probe scrolling around the camera
+Terrain and vegetation in the ray tracing scene (done in wave 2); `mesh_renderer.mesh` instances in
+it (done 2026-12-10: "Mesh parts" above); several probe volumes per scene (done in wave 2); probe-lit grass, impostors, particles, ocean and fluid; probe scrolling around the camera
 for very large open worlds; probe update prioritisation near the camera (round robin); automatic
 exposure (done in 10b: "Automatic exposure"; the +1 EV of 10a was reverted); baked lightmaps (done in
 10b: "Baked lightmaps").
@@ -2567,6 +2576,67 @@ Debug views 16 "Lightmap only", 17 "Lightmap UV checker" (4-texel squares), 18 "
 density" (red < 4, green ~8-11, blue > 16 texels per metre); overlay "Baked lightmaps": on / off,
 directional, intensity, the bake's pages and how many instances use it.
 
+### Mesh parts, terrain and vegetation
+
+- **Mesh parts** (`mesh_renderer.mesh`). UV2 generation groups the primitives by glTF mesh (the
+  mesh's first node, like the renderer's mesh items; other primitives form one more group). Each
+  group is its own xatlas atlas at the same texels per metre, and the blocks are shelf-placed into
+  one square UV2 space (`LightmapUv.cpp`, `place_groups`). A model with one mesh (Sponza) gets the
+  same layout as before. A static entity that draws one mesh gets a page rect sized to that mesh's
+  UV2 bounds (`mesh_uv2_bounds`, plus 2 texels). Its `scale_offset` maps those bounds onto the
+  rect. `rasterize_instance(..., mesh)` keeps only that mesh's primitives, with the part's world
+  matrix (the entity's world x the inverse of the mesh node's world, as the renderer draws it). The
+  record keeps `mesh_index` and `mesh_name`, and loading matches on both. The forward pass needs no
+  change: a part reads the model's UV2 buffer like a whole model.
+- **Terrain** (the main terrain only). A page rect of `texels + 2 x 2` border texels at
+  `terrain_texels_per_unit` (scene key, default per quality: low 0.5, medium 1, high 2 texels per
+  metre; clamped to the page). `rasterize_terrain` puts each texel on the surface the path tracer
+  hits: the coarse ray-traced copy of the heightfield, split along the same diagonal. This avoids
+  self-shadowing where the fine and coarse surfaces differ. The shading normal comes from the full
+  heightfield. A bake traces the terrain at `RayTracedOutdoor::kBakeTerrainCells` (1024 x 1024
+  cells) whatever the probe budget is. The record (`LightmapBundle::terrains`) stores origin, size,
+  samples and a signature (FNV over size, height range and a 65 x 65 height grid). A changed
+  terrain loses its lightmap with a warning. At run time `TerrainRenderer::set_lightmap` puts the UV
+  transform and info (page, full / directional flags, intensity) in the terrain uniforms. Then
+  `terrain.slang` samples t16 / t17 at the local XZ position (directional ratio against the macro
+  normal), uses that instead of the probe gather and the sky, and drops the direct diffuse in full
+  mode. Debug views 12, 16 and 17 show it.
+- **Grass** samples the terrain page at the blade's root as its indirect light (t16, forward pass
+  only). This applies in indirect mode only; in full mode the grass keeps the probes, because a full
+  page has the ground's direct sun in it.
+- **Vegetation layers stay probe- and sky-lit: they are not baked.** They are instanced by the
+  thousands, sway in the wind, have alpha-tested foliage and impostors, and have no UV2. A page for
+  each would cost more than the terrain's. They do shape the bake: the bake traces up to
+  `RayTracedScene::kMaxBakeInstances` (131072) vegetation instances, against 2048 by default at run
+time (`ENGINE_RT_VEGETATION`, at most `kMaxInstances`, now 16384, was 4096).
+  Layers without shadows (ferns) are not traced, so the terrain page holds the trees' occlusion.
+  Trees placed as `mesh_renderer` entities are ordinary static models and bake like any model.
+- **Ray tracing.** `mesh_renderer.mesh` instances are in the ray tracing scene (probes and bake),
+  through per-mesh bottom-level structures (see "Ray tracing scene", "Mesh parts").
+
+Measured on an M4 Pro (Release, 2026-12-10; scratch copies of the examples, bakes not committed):
+
+- examples/vegetation with a `lightmaps` component, medium quality: the 4096 m terrain at 2044^2
+  texels (2 m) in one 2048 page. The bake traces 2.1 M terrain triangles (1024^2 cells) and all
+  75883 shadow-casting vegetation instances. 4.18 M texels x 256 paths in 59.6 s (58.6 s GPU; 13.4
+  s with 16384 instances traced), GPU filter 29 ms, BC6H 16 -> 4 MB, 60.5 s in all. At run time,
+  2560 x 1440, headless, medians of 3 interleaved 600-frame runs: forward pass 2.88-2.89 ms
+  against 2.77-2.80 ms without the component (+0.1 ms: terrain and grass sampling); busy time
+  7.85-7.87 against 7.75-7.80 (one more outlier run: 9.69).
+- A modular kit (courtyard.gltf as 17 `mesh_renderer.mesh` entities, against one whole-model
+  entity): 17 parts in 2 pages of 1024, against 1 page of 1408; 0.4 s each. Images 49.9 dB PSNR
+  apart (the same light). Forward 1.39 ms (parts) against 1.59-1.88 ms (whole).
+- Sponza rebaked: the layout is unchanged (one model, one mesh: one 1792 page). Busy 9.14-9.92 ms
+  baked against 10.58-11.09 ms without the component (dynamic probes).
+- Metal against Vulkan (MoltenVK, no ray tracing: the baked path only): kit 74 dB, Sponza 60 dB,
+  vegetation 43 dB (41 dB lightmap-only view; TAA and wind noise).
+
+Tests: `tests/rendering/LightmapBakeTests.cpp` ("a mesh part rasterizes only its own
+primitives", "texels lie on the traced copy of the heightfield", "mesh part and terrain records
+round trip"), `tests/assets/LightmapUvTests.cpp` ("each glTF mesh of a model gets its own block of
+the atlas"), `tests/rendering/ChunkRenderGpuTests.cpp` ("mesh_renderer.mesh parts are in the ray
+tracing scene").
+
 ### Measurements (2026-12-04)
 
 Sponza (`examples/sponza`, medium quality), M3 Pro: bake 23.6 s (xatlas charting 15.8 s
@@ -2596,7 +2666,10 @@ indirect bake with the real-time sun (the baked sun's units agree).
 
 ### Not done (10b)
 
-Lightmaps for terrain, vegetation and `mesh_renderer.mesh` parts; skinned models (never baked);
+Terrains other than the main one (probe-lit); terrain holes (texels over a hole are baked on the
+traced surface, which has no holes); the grass in full mode; vegetation layers (by choice, see above);
+packing of mesh parts (one rect per part's UV2 bounds: a 17-part kit takes 2 pages of 1024 where the
+whole model takes one of 1408); skinned models (never baked);
 BC6H compression (RGB9E5 is uncompressed: 4 bytes per texel); a GPU denoiser (the CPU a-trous
 takes 0.5 s per 1792 page); multi-threaded xatlas (deterministic only single-threaded here: most
 of a Sponza bake); per-instance texel density overrides; the gather is still computed for the
@@ -2639,10 +2712,10 @@ recorded only while the chunks are visible (before the fracture they are not in 
 RenderWorld and cost nothing).
 
 **Static geometry, ray tracing, lightmaps.** The ray tracing scene's top level is rebuilt every
-frame from that frame's static whole-model instances (`prepare_probes`), so hiding the intact
+frame from that frame's static instances (`prepare_probes`), so hiding the intact
 model (its MeshRenderer invisible after the fracture) drops it on the next frame; chunks never
-enter it (they select a mesh and are dynamic). A lightmap applies only to whole-model instances
-with a lightmap record, so chunks are lit by the probe volume. Checked in
+enter it (they are dynamic, and generated models get no per-mesh structures). A lightmap applies
+only to instances with a lightmap record (static, baked), so chunks are lit by the probe volume. Checked in
 `tests/rendering/ChunkRenderGpuTests.cpp` (`traced_instance_count()`: 2 with the wall, 1 after).
 Probes still hold the intact model's light: the optional `ProbeControl::changed_serial` (+ world
 box `changed_min/max`) recaptures the reflection probes whose box overlaps the region and makes

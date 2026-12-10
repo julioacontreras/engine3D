@@ -53,6 +53,7 @@ bool bake_lighting(GameSession& session, Renderer& renderer, const std::filesyst
     if (settings.texels_per_unit > 0.0f) bake.texels_per_unit = settings.texels_per_unit;
     if (settings.samples > 0) bake.samples = settings.samples;
     if (settings.bounces > 0) bake.bounces = settings.bounces;
+    if (settings.terrain_texels_per_unit > 0.0f) bake.terrain_texels_per_unit = settings.terrain_texels_per_unit;
     const std::string folder = session.lightmap_folder();
     ENGINE_LOG_INFO("Lightmap bake of {} into {}: {} quality, {:.1f} texels per metre, {} paths per texel, {} "
                     "bounces, {} mode, pages up to {}",
@@ -61,8 +62,9 @@ bool bake_lighting(GameSession& session, Renderer& renderer, const std::filesyst
 
     // 1. Lightmap UVs per model.
     const std::vector<GameSession::LightmapInstance> instances = session.lightmap_instances();
-    if (instances.empty()) {
-        ENGINE_LOG_ERROR("Lightmap bake: the scene has no static whole-model instance to lightmap");
+    const GameSession::LightmapTerrain terrain = session.lightmap_terrain();
+    if (instances.empty() && !terrain.heights) {
+        ENGINE_LOG_ERROR("Lightmap bake: the scene has no static instance and no terrain to lightmap");
         return false;
     }
     std::map<std::string, BakeModel> models;
@@ -112,22 +114,81 @@ bool bake_lighting(GameSession& session, Renderer& renderer, const std::filesyst
         m.ok = true;
     }
 
-    // 2. Rects and pages.
+    // 2. Rects and pages. A whole model's rect is its lightmap UV atlas at the instance's scale; a
+    // mesh_renderer.mesh part's only that mesh's rectangle of the atlas (generate_uv2 packs each
+    // mesh of a model in a block of its own); the main terrain one rect over the heightfield.
     struct Placed {
-        const GameSession::LightmapInstance* inst = nullptr;
+        const GameSession::LightmapInstance* inst = nullptr;  // null: the terrain
         const BakeModel* model = nullptr;
         float scale = 1.0f;
+        std::int32_t mesh = -1;          // resolved glTF mesh index (-1: whole model)
+        glm::mat4 world{1.0f};           // the drawn transform (a part's node transform removed)
+        glm::vec2 uv_min{0.0f}, uv_extent{1.0f};  // the rectangle of the model's lightmap UVs
+        std::uint32_t terrain_texels = 0;
     };
     std::vector<Placed> placed;
     std::vector<lightmap::PackRect> rects;
+    std::size_t parts = 0;
     for (const GameSession::LightmapInstance& inst : instances) {
         const auto it = models.find(inst.model);
         if (it == models.end() || !it->second.ok) continue;
-        const float s = max_scale(inst.world);
-        const auto side = static_cast<std::uint32_t>(
-            std::clamp(std::ceil(static_cast<float>(it->second.remap.resolution) * s), 8.0f, static_cast<float>(bake.max_size)));
-        placed.push_back({&inst, &it->second, s});
+        const ModelData& data = *it->second.data;
+        Placed pl;
+        pl.inst = &inst;
+        pl.model = &it->second;
+        pl.world = inst.world;
+        if (inst.mesh_index >= 0 || !inst.mesh_name.empty()) {
+            // The renderer's selection (Renderer::build_frame_instances): by index, else by name.
+            std::int32_t mesh = inst.mesh_index;
+            if (mesh < 0) {
+                for (std::size_t k = 0; k < data.meshes.size(); ++k) {
+                    if (data.meshes[k].name == inst.mesh_name) {
+                        mesh = static_cast<std::int32_t>(k);
+                        break;
+                    }
+                }
+            }
+            const bool known = mesh >= 0 && static_cast<std::size_t>(mesh) < data.meshes.size() &&
+                               data.meshes[static_cast<std::size_t>(mesh)].first_node != ~0u;
+            glm::vec2 lo(0.0f), hi(1.0f);
+            if (!known || !lightmap::mesh_uv2_bounds(data, mesh, lo, hi)) {
+                ENGINE_LOG_WARN("Lightmap bake: entity '{}': model {} has no lightmappable mesh {}; not baked",
+                                inst.entity, inst.model,
+                                inst.mesh_name.empty() ? std::to_string(inst.mesh_index) : "'" + inst.mesh_name + "'");
+                continue;
+            }
+            const glm::mat4& node = data.meshes[static_cast<std::size_t>(mesh)].node_world;
+            const float det = glm::determinant(glm::mat3(node));
+            if (det > 1e-12f) pl.world = inst.world * glm::inverse(node);  // mirrored nodes stay in place (renderer)
+            // The charts' padding around the rectangle (bilinear filtering and dilation).
+            const float pad = 2.0f / static_cast<float>(std::max(it->second.remap.resolution, 1u));
+            lo = glm::max(lo - pad, glm::vec2(0.0f));
+            hi = glm::min(hi + pad, glm::vec2(1.0f));
+            pl.mesh = mesh;
+            pl.uv_min = lo;
+            pl.uv_extent = hi - lo;
+            ++parts;
+        }
+        pl.scale = max_scale(pl.world);
+        const float res = static_cast<float>(it->second.remap.resolution) * pl.scale;
+        const auto side = [&](float extent) {
+            return static_cast<std::uint32_t>(std::clamp(std::ceil(res * extent), 8.0f, static_cast<float>(bake.max_size)));
+        };
+        rects.push_back({side(pl.uv_extent.x), side(pl.uv_extent.y)});
+        placed.push_back(pl);
+    }
+    const std::uint32_t terrain_cells = renderer.ray_traced_terrain_cells();
+    if (terrain.heights) {
+        Placed pl;
+        pl.terrain_texels = lightmap::terrain_lightmap_texels(*terrain.heights, bake.terrain_texels_per_unit, bake.max_size);
+        const std::uint32_t side = pl.terrain_texels + 2 * lightmap::kTerrainBorder;
         rects.push_back({side, side});
+        placed.push_back(pl);
+        ENGINE_LOG_INFO("Lightmap bake: terrain '{}' ({:.0f} m) at {} x {} texels ({:.2f} m each){}", terrain.entity,
+                        terrain.heights->size, pl.terrain_texels, pl.terrain_texels,
+                        terrain.heights->size / static_cast<float>(pl.terrain_texels),
+                        terrain_cells > 0 ? std::format(", on its {}-cell ray-traced copy", terrain_cells)
+                                          : std::string(" (not in the ray tracing scene: nothing shades it from below)"));
     }
     if (placed.empty()) {
         ENGINE_LOG_ERROR("Lightmap bake: no model could be lightmapped");
@@ -135,8 +196,9 @@ bool bake_lighting(GameSession& session, Renderer& renderer, const std::filesyst
     }
     std::uint32_t page_size = 0, layers = 0;
     lightmap::pack_rects(rects, bake.max_size, page_size, layers);
-    ENGINE_LOG_INFO("Lightmap bake: {} instances of {} models in {} page(s) of {} x {}", placed.size(), models.size(),
-                    layers, page_size, page_size);
+    ENGINE_LOG_INFO("Lightmap bake: {} instances ({} mesh parts) of {} models{} in {} page(s) of {} x {}",
+                    placed.size() - (terrain.heights ? 1u : 0u), parts, models.size(),
+                    terrain.heights ? " and the terrain" : "", layers, page_size, page_size);
 
     lightmap::LightmapBundle bundle;
     bundle.mode = settings.mode;
@@ -151,16 +213,39 @@ bool bake_lighting(GameSession& session, Renderer& renderer, const std::filesyst
     bundle.irradiance.assign(page_texels * layers, 0u);
     bundle.direction.assign(page_texels * layers, 0u);
     const float fs = static_cast<float>(page_size);
+    std::vector<glm::vec4> scale_offsets(placed.size());
     for (std::size_t i = 0; i < placed.size(); ++i) {
         const lightmap::PackRect& r = rects[i];
+        const Placed& pl = placed[i];
+        if (pl.inst == nullptr) {
+            // The terrain: its texels inside the border.
+            const float b = static_cast<float>(lightmap::kTerrainBorder);
+            const float n = static_cast<float>(pl.terrain_texels);
+            lightmap::TerrainRecord t;
+            t.entity = terrain.entity;
+            t.origin = terrain.origin;
+            t.size = terrain.heights->size;
+            t.samples = terrain.heights->samples;
+            t.signature = lightmap::terrain_signature(*terrain.heights);
+            t.layer = r.layer;
+            t.scale_offset = glm::vec4(n / fs, n / fs, (static_cast<float>(r.x) + b) / fs, (static_cast<float>(r.y) + b) / fs);
+            scale_offsets[i] = t.scale_offset;
+            bundle.terrains.push_back(std::move(t));
+            continue;
+        }
         lightmap::InstanceRecord rec;
-        rec.entity = placed[i].inst->entity;
-        rec.model = placed[i].inst->model;
-        rec.geometry_hash = placed[i].model->geometry_hash;
-        rec.world = placed[i].inst->world;
+        rec.entity = pl.inst->entity;
+        rec.model = pl.inst->model;
+        rec.mesh_index = pl.inst->mesh_index;
+        rec.mesh_name = pl.inst->mesh_name;
+        rec.geometry_hash = pl.model->geometry_hash;
+        rec.world = pl.inst->world;
         rec.layer = r.layer;
-        rec.scale_offset = glm::vec4(static_cast<float>(r.width) / fs, static_cast<float>(r.height) / fs,
-                                     static_cast<float>(r.x) / fs, static_cast<float>(r.y) / fs);
+        // page UV = (uv2 - uv_min) / uv_extent * rect + rect origin.
+        const glm::vec2 scale = glm::vec2(static_cast<float>(r.width), static_cast<float>(r.height)) / fs / pl.uv_extent;
+        const glm::vec2 offset = glm::vec2(static_cast<float>(r.x), static_cast<float>(r.y)) / fs - pl.uv_min * scale;
+        rec.scale_offset = glm::vec4(scale, offset);
+        scale_offsets[i] = rec.scale_offset;
         bundle.instances.push_back(std::move(rec));
     }
 
@@ -169,14 +254,20 @@ bool bake_lighting(GameSession& session, Renderer& renderer, const std::filesyst
     for (std::uint32_t layer = 0; layer < layers; ++layer) {
         std::vector<lightmap::Texel> gbuffer(page_texels);
         for (std::size_t i = 0; i < placed.size(); ++i) {
-            if (bundle.instances[i].layer != layer) continue;
-            const BakeModel& m = *placed[i].model;
-            const float wanted = static_cast<float>(m.remap.resolution) * placed[i].scale;
-            const float texels_per_metre = m.remap.texels_per_unit * placed[i].scale *
+            if (rects[i].layer != layer) continue;
+            const Placed& pl = placed[i];
+            if (pl.inst == nullptr) {
+                lightmap::rasterize_terrain(*terrain.heights, terrain.origin, terrain_cells, pl.terrain_texels,
+                                            scale_offsets[i], page_size, static_cast<std::uint32_t>(i), gbuffer);
+                continue;
+            }
+            const BakeModel& m = *pl.model;
+            const float wanted = static_cast<float>(m.remap.resolution) * pl.scale * pl.uv_extent.x;
+            const float texels_per_metre = m.remap.texels_per_unit * pl.scale *
                                            (wanted > 0.0f ? static_cast<float>(rects[i].width) / wanted : 1.0f);
-            lightmap::rasterize_instance(*m.data, placed[i].inst->world, bundle.instances[i].scale_offset, page_size,
+            lightmap::rasterize_instance(*m.data, pl.world, scale_offsets[i], page_size,
                                          1.0f / std::max(texels_per_metre, 1e-3f), static_cast<std::uint32_t>(i),
-                                         gbuffer);
+                                         gbuffer, pl.mesh);
         }
         std::vector<std::uint32_t> index;
         std::vector<lightmap::Texel> compact;
@@ -318,8 +409,9 @@ bool bake_lighting(GameSession& session, Renderer& renderer, const std::filesyst
         ENGINE_LOG_ERROR("Lightmap bake: {}", error);
         return false;
     }
-    ENGINE_LOG_INFO("Lightmap bake done in {:.1f} s: {} ({} page(s), {} instances){}", ns_to_seconds(Clock::now_ns() - start),
+    ENGINE_LOG_INFO("Lightmap bake done in {:.1f} s: {} ({} page(s), {} instances{}){}", ns_to_seconds(Clock::now_ns() - start),
                     (game_folder / folder).string(), layers, bundle.instances.size(),
+                    bundle.terrains.empty() ? "" : " and the terrain",
                     session.lightmap_settings() == nullptr ? "; add a `lightmaps` component to the scene to use it" : "");
     return true;
 }

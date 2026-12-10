@@ -24,6 +24,8 @@ constexpr double kNormalNsPerTexel = 0.6;
 // TerrainUniforms in include/terrain_common.slang.
 struct TerrainUniformsGpu {
     glm::vec4 origin, size, camera, prev_camera, grid, material0, material1, grass, dirt, rock, snow, sun_shadow;
+    glm::vec4 lightmap;
+    glm::uvec4 lightmap_info;
 };
 // TerrainSunShadowParams in terrain_normals.slang.
 struct SunShadowParamsGpu {
@@ -565,6 +567,8 @@ void TerrainRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
         u.sun_shadow.x = sun_shadow_ready_ ? 1.0f : 0.0f;
     }
     u.sun_shadow.y = active_.holes.valid() ? 1.0f : 0.0f;  // terrainHoles is bound (terrain_common.slang)
+    u.lightmap = lightmap_;
+    u.lightmap_info = lightmap_info_;
     uniforms_alloc_ = uniforms.push(u);
     previous_camera_ = camera;
     have_previous_ = true;
@@ -642,6 +646,8 @@ void TerrainRenderer::record_forward(rhi::CommandList& cmd, const UniformRing::A
     if (l.probes) cmd.set_uniform_buffer(5, l.probes.buffer, l.probes.offset);
     if (l.local_shadow_map.valid()) cmd.set_texture(18, l.local_shadow_map);
     if (l.local_shadows) cmd.set_uniform_buffer(6, l.local_shadows.buffer, l.local_shadows.offset);
+    if (l.lightmap_irradiance.valid()) cmd.set_texture(16, l.lightmap_irradiance);
+    if (l.lightmap_direction.valid()) cmd.set_texture(17, l.lightmap_direction);
     cmd.set_sampler(0, base().material_sampler_);
     cmd.set_sampler(1, l.linear_clamp);
     cmd.set_sampler(2, l.shadow);

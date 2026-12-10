@@ -33,12 +33,13 @@ struct BakeSettings {
     std::uint32_t samples = 256;   // paths per texel
     std::uint32_t bounces = 3;
     std::uint32_t max_size = 2048; // atlas page size (texels)
+    float terrain_texels_per_unit = 1.0f;  // the terrain's lightmap (at most a page minus its border)
 };
 inline BakeSettings bake_settings(Quality q) {
     switch (q) {
-        case Quality::Low: return {6.0f, 64, 2, 2048};
-        case Quality::Medium: return {12.0f, 256, 3, 2048};
-        case Quality::High: return {20.0f, 1024, 4, 4096};
+        case Quality::Low: return {6.0f, 64, 2, 2048, 0.5f};
+        case Quality::Medium: return {12.0f, 256, 3, 2048, 1.0f};
+        case Quality::High: return {20.0f, 1024, 4, 4096, 2.0f};
     }
     return {};
 }
@@ -53,6 +54,7 @@ struct LightmapSettings {
     bool bake_probes = true;       // the bake also stores the light probe volume: frozen at run time
     // 0 = the bake quality's value (BakeSettings).
     float texels_per_unit = 0.0f;
+    float terrain_texels_per_unit = 0.0f;
     std::uint32_t samples = 0;
     std::uint32_t bounces = 0;
     friend bool operator==(const LightmapSettings&, const LightmapSettings&) = default;
@@ -66,14 +68,33 @@ struct LightmapControl {
 
 inline const char* mode_name(Mode m) { return m == Mode::Full ? "full" : "indirect"; }
 
-// One lightmapped instance of a bake: a scene entity's whole model at the transform it was baked at.
+// One lightmapped instance of a bake: a scene entity's model (or the glTF mesh its mesh_renderer
+// selects) at the transform it was baked at.
 struct InstanceRecord {
     std::string entity;              // scene entity id
     std::string model;               // game-relative model path
+    // mesh_renderer.mesh as the scene had it (README "Baked lightmaps", mesh parts): -1 and no
+    // name = the whole model. The bake's rect covers that mesh's part of the model's lightmap UVs.
+    std::int32_t mesh_index = -1;
+    std::string mesh_name;
     std::uint64_t geometry_hash = 0; // the model it was baked for (ModelData::geometry_hash)
     glm::mat4 world{1.0f};
     std::uint32_t layer = 0;         // page (texture array layer)
     glm::vec4 scale_offset{1.0f, 1.0f, 0.0f, 0.0f};  // lightmap UV = uv2 * xy + zw
+};
+
+// The scene's main terrain in a bake (README "Baked lightmaps", terrain): one rect of a page over
+// the whole heightfield, terrain UV (local x, z / size, in [0, 1]) -> page UV = uv * xy + zw. Used
+// while the terrain's placement and heights are the ones baked (`signature`:
+// lightmap::terrain_signature of the heights).
+struct TerrainRecord {
+    std::string entity;               // the terrain entity's id
+    glm::vec3 origin{0.0f};           // world position of local (0, 0, 0)
+    float size = 0.0f;                // metres per side
+    std::uint32_t samples = 0;        // height samples per side
+    std::uint64_t signature = 0;
+    std::uint32_t layer = 0;
+    glm::vec4 scale_offset{1.0f, 1.0f, 0.0f, 0.0f};
 };
 
 // The probe volume's state after a bake (the DDGI atlas, RGBA16F), for the grid it was baked on.
@@ -123,6 +144,7 @@ struct LightmapBundle {
     std::vector<std::uint32_t> irradiance;
     std::vector<std::uint32_t> direction;   // size * size * layers RGBA8 texels
     std::vector<InstanceRecord> instances;
+    std::vector<TerrainRecord> terrains;  // at most one (the main terrain)
     BakedProbes probes;
     BakedReflections reflections;
     std::string folder;        // game-relative, for messages
