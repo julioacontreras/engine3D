@@ -1,6 +1,8 @@
 #pragma once
 
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -10,10 +12,11 @@
 #include "editor/ChatController.h"
 #include "editor/ChatPanel.h"
 #include "editor/Markdown.h"
+#include "editor/ReferenceStore.h"
 
 // The right panel: the tabs Game (the running game, drawn by the renderer underneath), Design
-// (the game's design document, rendered markdown) and Code (a read-only view of the game
-// folder). The Design and Code views follow the files on disk, so they update while Claude
+// (the game's design document, rendered markdown or a plain-markdown textarea to edit it) and Code (a read-only view of the game
+// folder) and Reference (a table of named prompts with reference images). The Design and Code views follow the files on disk, so they update while Claude
 // Code writes.
 namespace engine::editor {
 
@@ -28,7 +31,7 @@ struct ToolPanelFlags {
 
 class GamePanel {
 public:
-    enum class Tab { Game, Design, Code };
+    enum class Tab { Game, Design, Code, Reference };
 
     GamePanel(ChatController& controller, ChatPanel&) : controller_(controller) {}
 
@@ -51,6 +54,8 @@ private:
     void refresh_design(double now);
     void refresh_tree(double now);
     void refresh_file(double now);
+    void draw_references(ImVec2 pos, ImVec2 size, double now);
+    void refresh_references(double now);
 
     ChatController& controller_;
     Tab tab_ = Tab::Game;
@@ -62,6 +67,13 @@ private:
     std::vector<MdBlock> design_blocks_;
     double design_checked_ = -10.0;
     bool design_exists_ = false;
+    // The plain-markdown textarea: shown instead of the rendered document in the Markdown view, and
+    // always while there is no design file. "Create" writes design.md; "Save" the existing file.
+    bool design_editing_ = false;
+    std::string design_text_;
+    bool design_dirty_ = false;
+    bool design_active_ = false;  // the textarea has focus: changes on disk do not replace the text
+    void save_design(double now);
 
     // Code tab.
     struct TreeEntry {
@@ -81,6 +93,24 @@ private:
     double file_checked_ = -10.0;
     std::string file_note_;
     float file_widest_ = 0.0f;
+
+    // Reference tab. Edits are saved shortly after the last keystroke; the file is reloaded when
+    // assets.json changes on disk (Claude marking a row resolved) unless an edit is pending.
+    ReferenceStore refs_;
+    bool refs_loaded_ = false;
+    bool refs_dirty_ = false;
+    double refs_edited_ = 0.0;
+    double refs_checked_ = -10.0;
+    std::filesystem::file_time_type refs_time_{};
+    std::string refs_error_;
+    std::size_t refs_path_row_ = 0;  // the row the "add by path" popup adds to
+    std::string refs_path_;
+    // Files chosen in the system dialog, handed over from the dialog's thread.
+    struct PendingUploads {
+        std::mutex mutex;
+        std::vector<std::pair<std::size_t, std::vector<std::string>>> items;  // row, paths
+    };
+    std::shared_ptr<PendingUploads> uploads_ = std::make_shared<PendingUploads>();
 };
 
 }  // namespace engine::editor

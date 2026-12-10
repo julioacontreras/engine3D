@@ -537,6 +537,20 @@ std::string Platform::clipboard_text() {
 
 void Platform::set_clipboard_text(const std::string& text) { SDL_SetClipboardText(text.c_str()); }
 
+void Platform::show_open_image_dialog(std::function<void(std::vector<std::string>)> done, bool allow_many) {
+    static const SDL_DialogFileFilter kFilters[] = {{"Images", "png;jpg;jpeg;webp;gif;bmp;tga"}};
+    auto* holder = new std::function<void(std::vector<std::string>)>(std::move(done));
+    SDL_ShowOpenFileDialog(
+        [](void* userdata, const char* const* files, int) {
+            auto* cb = static_cast<std::function<void(std::vector<std::string>)>*>(userdata);
+            std::vector<std::string> paths;
+            for (const char* const* f = files; f != nullptr && *f != nullptr; ++f) paths.emplace_back(*f);
+            (*cb)(std::move(paths));
+            delete cb;
+        },
+        holder, nullptr, kFilters, 1, nullptr, allow_many);
+}
+
 void Platform::sleep_precise(std::int64_t ns) {
     if (ns > 0) SDL_DelayPrecise(static_cast<Uint64>(ns));
 }

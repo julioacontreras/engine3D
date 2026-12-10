@@ -2,8 +2,10 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "platform/InputTypes.h"
 
@@ -63,6 +65,11 @@ public:
     // System clipboard text (UTF-8); needs the video subsystem (Interactive or Background).
     static std::string clipboard_text();
     static void set_clipboard_text(const std::string& text);
+
+    // Opens the system's "open file" dialog for images (png, jpg, webp, gif, bmp, tga) and returns
+    // at once. `done` gets the chosen paths (empty when cancelled or on error); it may be called on
+    // another thread, during a later pump_events. Needs the video subsystem.
+    static void show_open_image_dialog(std::function<void(std::vector<std::string>)> done, bool allow_many = true);
 
 private:
     struct GamepadSlot {

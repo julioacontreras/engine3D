@@ -14,6 +14,7 @@ add_library(engine_editor STATIC
     MarkdownView.cpp
     ProjectContext.cpp
     ProjectList.cpp
+    ReferenceStore.cpp
     SessionStore.cpp
     StartPage.cpp
     ToolPanels.cpp

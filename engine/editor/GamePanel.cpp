@@ -7,6 +7,7 @@
 
 #include "editor/EditorUi.h"
 #include "editor/MarkdownView.h"
+#include "platform/Platform.h"
 
 namespace engine::editor {
 namespace fs = std::filesystem;
@@ -32,6 +33,15 @@ float label_width(const std::string& text, float size, bool bold = false) {
     return w;
 }
 
+int resize_callback(ImGuiInputTextCallbackData* data) {
+    if (data->EventFlag == ImGuiInputTextFlags_CallbackResize) {
+        auto* s = static_cast<std::string*>(data->UserData);
+        s->resize(static_cast<std::size_t>(data->BufTextLen));
+        data->Buf = s->data();
+    }
+    return 0;
+}
+
 }  // namespace
 
 // ---- Tabs --------------------------------------------------------------------------------------
@@ -46,7 +56,8 @@ void GamePanel::draw_tabs(ImVec2 pos, float width, ToolPanelFlags& tools) {
     };
     static constexpr TabInfo kTabs[] = {{Tab::Game, "Game", ui::Icon::Game},
                                         {Tab::Design, "Design", ui::Icon::Document},
-                                        {Tab::Code, "Code", ui::Icon::Code}};
+                                        {Tab::Code, "Code", ui::Icon::Code},
+                                        {Tab::Reference, "Reference", ui::Icon::Image}};
     float x = pos.x + 12.0f;
     const float y = pos.y + 10.0f, h = 38.0f;
     for (const TabInfo& ti : kTabs) {
@@ -123,6 +134,7 @@ GamePanel::Result GamePanel::draw(ImVec2 pos, ImVec2 size, double now, ToolPanel
     draw_tabs(pos, size.x, tools);
     if (tab_ == Tab::Design) draw_design(ImVec2(pos.x, pos.y + kTabBarHeight), ImVec2(size.x, size.y - kTabBarHeight), now);
     if (tab_ == Tab::Code) draw_code(ImVec2(pos.x, pos.y + kTabBarHeight), ImVec2(size.x, size.y - kTabBarHeight), now);
+    if (tab_ == Tab::Reference) draw_references(ImVec2(pos.x, pos.y + kTabBarHeight), ImVec2(size.x, size.y - kTabBarHeight), now);
     ImGui::End();
     return result;
 }
@@ -145,6 +157,7 @@ void GamePanel::refresh_design(double now) {
     if (!design_exists_) {
         design_file_.clear();
         design_blocks_.clear();
+        if (!design_dirty_ && !design_active_) design_text_.clear();
         return;
     }
     const fs::file_time_type time = fs::last_write_time(found, ec);
@@ -155,42 +168,149 @@ void GamePanel::refresh_design(double now) {
     std::stringstream ss;
     ss << in.rdbuf();
     design_blocks_ = parse_markdown(ss.str());
+    // Changes on disk (Claude writing) replace the textarea's text unless the user is typing in it.
+    if (!design_dirty_ && !design_active_) design_text_ = ss.str();
+}
+
+void GamePanel::save_design(double now) {
+    if (!design_dirty_) return;
+    const fs::path path = design_file_.empty() ? controller_.game_folder() / "design.md" : design_file_;
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return;  // stays dirty: retried on the next save
+    out << design_text_;
+    out.close();
+    std::error_code ec;
+    design_dirty_ = false;
+    design_file_ = path;
+    design_time_ = fs::last_write_time(path, ec);
+    design_exists_ = true;
+    design_blocks_ = parse_markdown(design_text_);
+    design_checked_ = now;
 }
 
 void GamePanel::draw_design(ImVec2 pos, ImVec2 size, double now) {
     const ui::Theme& t = ui::theme();
     refresh_design(now);
+    ImDrawList* panel_dl = ImGui::GetWindowDrawList();
+
+    // Preview | Markdown switch, top right.
+    constexpr float kBarHeight = 44.0f;
+    {
+        static constexpr const char* kModes[] = {"Preview", "Markdown"};
+        float w[2];
+        for (int i = 0; i < 2; ++i) w[i] = label_width(kModes[i], 13.0f, true) + 24.0f;
+        const float h = 30.0f;
+        float x = pos.x + size.x - 16.0f - (w[0] + w[1] + 4.0f);
+        const float y = pos.y + 4.0f;
+        panel_dl->AddRectFilled(ImVec2(x - 2.0f, y - 2.0f), ImVec2(x + w[0] + w[1] + 6.0f, y + h + 2.0f), t.bubble, 10.0f);
+        for (int i = 0; i < 2; ++i) {
+            const bool selected = (i == 1) == (design_editing_ || !design_exists_);
+            ImGui::SetCursorScreenPos(ImVec2(x, y));
+            ImGui::PushID(kModes[i]);
+            ImGui::InvisibleButton("##design_mode", ImVec2(w[i], h));
+            const bool hovered = ImGui::IsItemHovered();
+            if (ImGui::IsItemClicked() && !selected) {
+                design_editing_ = i == 1;
+            }
+            ImGui::PopID();
+            if (selected) {
+                panel_dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w[i], y + h), t.panel, 8.0f);
+            } else if (hovered) {
+                panel_dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w[i], y + h), t.hover, 8.0f);
+            }
+            draw_label(panel_dl, ImVec2(x + 12.0f, y + 7.0f), selected ? t.text : t.muted, kModes[i], 13.0f, true);
+            x += w[i] + 4.0f;
+        }
+        if ((design_editing_ || !design_exists_) && design_dirty_) {
+            const std::string note = "Unsaved";
+            draw_label(panel_dl, ImVec2(pos.x + size.x - 16.0f - (w[0] + w[1] + 4.0f) - label_width(note, 13.0f) - 14.0f, y + 7.0f),
+                       t.faint, note, 13.0f);
+        }
+    }
+    pos.y += kBarHeight;
+    size.y -= kBarHeight;
+
+    // With no design file yet the tab opens on the textarea, so there is somewhere to write it.
+    const bool editing = design_editing_ || !design_exists_;
+    if (editing) {
+        // Plain markdown: the raw text of the design file. "Create" (or "Save") writes it to disk.
+        const float width = std::min(size.x - 48.0f, 860.0f);
+        const ImVec2 at(pos.x + (size.x - width) * 0.5f, pos.y);
+        constexpr float kButtonRow = 56.0f;
+        const ImVec2 box(width, size.y - 16.0f - kButtonRow);
+        panel_dl->AddRectFilled(at, ImVec2(at.x + box.x, at.y + box.y), t.code_bg, 12.0f);
+        ImGui::SetCursorScreenPos(ImVec2(at.x + 6.0f, at.y + 6.0f));
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_Text, t.text);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 10.0f));
+        ui::push_font(ui::regular(), 15.0f);
+        if (ImGui::InputTextMultiline("##design_md", design_text_.data(), design_text_.capacity() + 1,
+                                      ImVec2(box.x - 12.0f, box.y - 12.0f),
+                                      ImGuiInputTextFlags_CallbackResize | ImGuiInputTextFlags_AllowTabInput |
+                                          ImGuiInputTextFlags_WordWrap,
+                                      resize_callback, &design_text_)) {
+            design_dirty_ = true;
+        }
+        design_active_ = ImGui::IsItemActive();
+        if (design_text_.empty() && !design_active_) {
+            panel_dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(at.x + 18.0f, at.y + 16.0f), t.faint,
+                              "Paste or write the design document in plain markdown");
+        }
+        ui::pop_font();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor(2);
+
+        // Buttons: Create (Save once the file exists), and asking Claude when there is nothing yet.
+        float bx = at.x;
+        const float by = at.y + box.y + 12.0f, bh = 34.0f;
+        auto button = [&](const char* id, const std::string& label, bool enabled, bool primary) {
+            const float bw = label_width(label, 14.0f, true) + 32.0f;
+            ImGui::SetCursorScreenPos(ImVec2(bx, by));
+            ImGui::InvisibleButton(id, ImVec2(bw, bh));
+            const bool hovered = enabled && ImGui::IsItemHovered();
+            const bool clicked = enabled && ImGui::IsItemClicked();
+            ImU32 bg = primary ? (hovered ? t.send_active : IM_COL32(60, 60, 66, 255)) : (hovered ? t.selected : t.bubble);
+            if (!enabled) bg = primary ? t.send_idle : t.bubble;
+            const ImU32 fg = primary ? IM_COL32(255, 255, 255, 255) : (enabled ? t.text : t.faint);
+            panel_dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bw, by + bh), bg, 17.0f);
+            draw_label(panel_dl, ImVec2(bx + 16.0f, by + 8.0f), fg, label, 14.0f, true);
+            bx += bw + 8.0f;
+            return clicked;
+        };
+        const bool has_text = design_text_.find_first_not_of(" \t\r\n") != std::string::npos;
+        if (!design_exists_) {
+            if (button("##create_design", "Create", has_text, true)) {
+                design_dirty_ = true;
+                save_design(now);
+                if (design_exists_) design_editing_ = false;  // show the created document
+            }
+            const bool can_ask = controller_.claude_available() && !controller_.chat().running();
+            if (button("##write_design", "Ask Claude to write it", can_ask, false)) {
+                controller_.send("Write design.md for this game: what it is, how it plays, what exists now and what could come next. "
+                                 "Keep it short and plain.",
+                                 {}, now);
+            }
+        } else {
+            if (button("##save_design", "Save", design_dirty_, true)) save_design(now);
+            if (button("##revert_design", "Discard changes", design_dirty_, false)) {
+                design_dirty_ = false;
+                design_time_ = {};  // reload from disk on the next refresh
+                design_checked_ = -10.0;
+            }
+        }
+        return;
+    }
+    design_active_ = false;
+
     ImGui::SetCursorScreenPos(pos);
     ImGui::BeginChild("##design", size, 0, ImGuiWindowFlags_NoBackground);
     const float width = std::min(size.x - 80.0f, 760.0f);
-    const ImVec2 origin(ImGui::GetCursorScreenPos().x + std::max((size.x - width) * 0.5f, 24.0f), ImGui::GetCursorScreenPos().y + 24.0f);
+    const ImVec2 origin(ImGui::GetCursorScreenPos().x + std::max((size.x - width) * 0.5f, 24.0f), ImGui::GetCursorScreenPos().y + 8.0f);
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    float used = 0.0f;
-    if (design_exists_) {
-        MarkdownStyle style = default_markdown_style();
-        style.size = 16.0f;
-        used = layout_markdown(design_blocks_, origin, width, style, true, nullptr, dl->GetClipRectMin().y - 50.0f,
-                               dl->GetClipRectMax().y + 50.0f);
-    } else {
-        const std::vector<MdBlock> blocks = parse_markdown(
-            "## No design document yet\n\nThe Design tab shows `design.md` from the game folder: what the game is, how it plays, "
-            "what is done and what comes next. Ask Claude to write it and keep it up to date.");
-        used = layout_markdown(blocks, origin, width, default_markdown_style(), true);
-        const std::string label = "Ask Claude to write the design document";
-        const float bw = label_width(label, 14.0f, true) + 32.0f;
-        ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + used + 16.0f));
-        ImGui::InvisibleButton("##write_design", ImVec2(bw, 34.0f));
-        const bool hovered = ImGui::IsItemHovered();
-        if (ImGui::IsItemClicked() && controller_.claude_available() && !controller_.chat().running()) {
-            controller_.send("Write design.md for this game: what it is, how it plays, what exists now and what could come next. "
-                             "Keep it short and plain.",
-                             {}, now);
-        }
-        dl->AddRectFilled(ImVec2(origin.x, origin.y + used + 16.0f), ImVec2(origin.x + bw, origin.y + used + 50.0f),
-                          hovered ? t.send_active : IM_COL32(60, 60, 66, 255), 17.0f);
-        draw_label(dl, ImVec2(origin.x + 16.0f, origin.y + used + 16.0f + 8.0f), IM_COL32(255, 255, 255, 255), label, 14.0f, true);
-        used += 60.0f;
-    }
+    MarkdownStyle style = default_markdown_style();
+    style.size = 16.0f;
+    const float used = layout_markdown(design_blocks_, origin, width, style, true, nullptr, dl->GetClipRectMin().y - 50.0f,
+                                       dl->GetClipRectMax().y + 50.0f);
     ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + used + 24.0f));
     ImGui::Dummy(ImVec2(1.0f, 1.0f));
     ImGui::EndChild();
@@ -390,6 +510,226 @@ void GamePanel::draw_code(ImVec2 pos, ImVec2 size, double now) {
         ImGui::SetCursorScreenPos(ImVec2(start.x, start.y + static_cast<float>(count) * lh + 12.0f));
         ImGui::Dummy(ImVec2(gutter + file_widest_ + 24.0f, 1.0f));
         ui::pop_font();
+    }
+    ImGui::EndChild();
+}
+
+// ---- Reference ------------------------------------------------------------------------------------
+
+void GamePanel::refresh_references(double now) {
+    std::error_code ec;
+    if (!refs_loaded_) {
+        refs_loaded_ = true;
+        refs_.load(controller_.game_folder());
+        refs_time_ = fs::last_write_time(refs_.file(), ec);
+        refs_checked_ = now;
+    }
+    // Files picked in the system dialog: copied in on the UI thread.
+    {
+        std::lock_guard<std::mutex> lock(uploads_->mutex);
+        for (auto& [row, paths] : uploads_->items) {
+            for (const std::string& p : paths) {
+                const std::string err = refs_.add_image(row, p);
+                if (!err.empty()) refs_error_ = fs::path(p).filename().string() + ": " + err;
+                else refs_dirty_ = true;
+            }
+        }
+        uploads_->items.clear();
+    }
+    if (refs_dirty_ && now - refs_edited_ > 0.6) {
+        if (refs_.save()) {
+            refs_dirty_ = false;
+            refs_time_ = fs::last_write_time(refs_.file(), ec);
+        } else {
+            refs_error_ = "Could not save assets.json.";
+            refs_edited_ = now;  // retried later
+        }
+    }
+    // Changes made on disk (by Claude) are picked up while nothing is waiting to be saved.
+    if (!refs_dirty_ && now - refs_checked_ > 1.0 && !ImGui::IsAnyItemActive()) {
+        refs_checked_ = now;
+        const fs::file_time_type time = fs::last_write_time(refs_.file(), ec);
+        if (!ec && time != refs_time_) {
+            refs_time_ = time;
+            refs_.load(controller_.game_folder());
+        }
+    }
+}
+
+void GamePanel::draw_references(ImVec2 pos, ImVec2 size, double now) {
+    const ui::Theme& t = ui::theme();
+    refresh_references(now);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    auto& rows = refs_.rows();
+    auto edited = [&] {
+        refs_dirty_ = true;
+        refs_edited_ = now;
+    };
+
+    // Header: the count and "Add row".
+    const float x0 = pos.x + 24.0f;
+    std::size_t resolved = 0;
+    for (const ReferenceRow& r : rows) resolved += r.resolved ? 1 : 0;
+    const std::string count = std::to_string(rows.size()) + (rows.size() == 1 ? " reference" : " references") + ", " +
+                              std::to_string(resolved) + " resolved";
+    draw_label(dl, ImVec2(x0, pos.y + 10.0f), t.muted, count, 13.0f);
+    {
+        const std::string label = "Add row";
+        const float bw = label_width(label, 14.0f, true) + 44.0f, bh = 32.0f;
+        const ImVec2 b(pos.x + size.x - 24.0f - bw, pos.y + 2.0f);
+        ImGui::SetCursorScreenPos(b);
+        ImGui::InvisibleButton("##add_ref_row", ImVec2(bw, bh));
+        const bool hovered = ImGui::IsItemHovered();
+        if (ImGui::IsItemClicked()) {
+            refs_.add_row();
+            edited();
+        }
+        dl->AddRectFilled(b, ImVec2(b.x + bw, b.y + bh), hovered ? t.send_active : IM_COL32(60, 60, 66, 255), 16.0f);
+        ui::draw_icon(dl, ui::Icon::Plus, ImVec2(b.x + 18.0f, b.y + bh * 0.5f), 12.0f, IM_COL32(255, 255, 255, 255), 1.6f);
+        draw_label(dl, ImVec2(b.x + 30.0f, b.y + 7.0f), IM_COL32(255, 255, 255, 255), label, 14.0f, true);
+    }
+    if (!refs_error_.empty()) {
+        draw_label(dl, ImVec2(x0 + label_width(count, 13.0f) + 16.0f, pos.y + 10.0f), t.error_text, refs_error_, 13.0f);
+    }
+    constexpr float kHeader = 44.0f;
+    pos.y += kHeader;
+    size.y -= kHeader;
+
+    ImGui::SetCursorScreenPos(ImVec2(pos.x + 16.0f, pos.y));
+    ImGui::BeginChild("##references", ImVec2(size.x - 32.0f, size.y - 12.0f), 0, ImGuiWindowFlags_NoBackground);
+    if (rows.empty()) {
+        ImDrawList* cdl = ImGui::GetWindowDrawList();
+        const ImVec2 at = ImGui::GetCursorScreenPos();
+        draw_label(cdl, ImVec2(at.x + 8.0f, at.y + 12.0f), t.muted,
+                   "No references yet. \"Add row\" starts one: a name, the prompt, and images to upload.", 14.0f);
+        ImGui::EndChild();
+        return;
+    }
+
+    ui::push_font(ui::regular(), 14.0f);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, t.code_bg);
+    ImGui::PushStyleColor(ImGuiCol_Text, t.text);
+    ImGui::PushStyleColor(ImGuiCol_TableHeaderBg, t.bubble);
+    ImGui::PushStyleColor(ImGuiCol_TableBorderLight, t.border);
+    ImGui::PushStyleColor(ImGuiCol_TableBorderStrong, t.border);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f, 6.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f, 8.0f));
+    const ImGuiTableFlags table_flags = ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_Resizable |
+                                        ImGuiTableFlags_SizingStretchProp;
+    std::size_t remove_row = rows.size();
+    if (ImGui::BeginTable("##ref_table", 5, table_flags)) {
+        ImGui::TableSetupColumn("Resolved", ImGuiTableColumnFlags_WidthFixed, 72.0f);
+        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+        ImGui::TableSetupColumn("Prompt", ImGuiTableColumnFlags_WidthStretch, 2.2f);
+        ImGui::TableSetupColumn("Reference images", ImGuiTableColumnFlags_WidthStretch, 1.6f);
+        ImGui::TableSetupColumn("##actions", ImGuiTableColumnFlags_WidthFixed, 96.0f);
+        ImGui::TableHeadersRow();
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            ReferenceRow& row = rows[i];
+            ImGui::PushID(static_cast<int>(i));
+            ImGui::TableNextRow();
+
+            ImGui::TableSetColumnIndex(0);
+            if (ImGui::Checkbox("##resolved", &row.resolved)) edited();
+
+            ImGui::TableSetColumnIndex(1);
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            if (ImGui::InputTextWithHint("##name", "Name", row.name.data(), row.name.capacity() + 1, ImGuiInputTextFlags_CallbackResize,
+                                         resize_callback, &row.name)) {
+                edited();
+            }
+
+            ImGui::TableSetColumnIndex(2);
+            if (ImGui::InputTextMultiline("##prompt", row.prompt.data(), row.prompt.capacity() + 1, ImVec2(-FLT_MIN, 84.0f),
+                                          ImGuiInputTextFlags_CallbackResize | ImGuiInputTextFlags_WordWrap, resize_callback,
+                                          &row.prompt)) {
+                edited();
+            }
+            if (row.prompt.empty() && !ImGui::IsItemActive()) {
+                const ImVec2 m = ImGui::GetItemRectMin();
+                ImGui::GetWindowDrawList()->AddText(ImVec2(m.x + 8.0f, m.y + 6.0f), t.faint, "Prompt");
+            }
+
+            ImGui::TableSetColumnIndex(3);
+            std::size_t remove_image = row.images.size();
+            for (std::size_t k = 0; k < row.images.size(); ++k) {
+                ImGui::PushID(static_cast<int>(k));
+                const std::string name = fs::path(row.images[k]).filename().string();
+                ImGui::TextUnformatted(name.c_str());
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", row.images[k].c_str());
+                ImGui::SameLine();
+                if (ui::icon_button("##rm_img", ui::Icon::Close, 20.0f, 10.0f, t.muted, 10.0f)) remove_image = k;
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Remove this image");
+                ImGui::PopID();
+            }
+            if (remove_image < row.images.size()) {
+                refs_.remove_image(i, remove_image);
+                edited();
+            }
+            if (ImGui::SmallButton("Upload...")) {
+                std::weak_ptr<PendingUploads> weak = uploads_;
+                Platform::show_open_image_dialog([weak, i](std::vector<std::string> paths) {
+                    if (paths.empty()) return;
+                    if (auto p = weak.lock()) {
+                        std::lock_guard<std::mutex> lock(p->mutex);
+                        p->items.emplace_back(i, std::move(paths));
+                    }
+                });
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Path...")) {
+                refs_path_row_ = i;
+                refs_path_.clear();
+                ImGui::OpenPopup("##ref_path");
+            }
+            if (ImGui::BeginPopup("##ref_path")) {
+                ImGui::TextUnformatted("Add an image by its path");
+                ImGui::SetNextItemWidth(320.0f);
+                if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+                const bool go = ImGui::InputTextWithHint("##p", "/path/to/image.png", refs_path_.data(), refs_path_.capacity() + 1,
+                                                         ImGuiInputTextFlags_CallbackResize | ImGuiInputTextFlags_EnterReturnsTrue,
+                                                         resize_callback, &refs_path_);
+                if (go || ImGui::Button("Add")) {
+                    std::string p = refs_path_;
+                    while (!p.empty() && (p.back() == ' ' || p.back() == '\n')) p.pop_back();
+                    if (p.size() >= 2 && (p.front() == '\'' || p.front() == '"') && p.back() == p.front()) p = p.substr(1, p.size() - 2);
+                    const std::string err = refs_.add_image(refs_path_row_, p);
+                    if (err.empty()) {
+                        edited();
+                        refs_error_.clear();
+                        ImGui::CloseCurrentPopup();
+                    } else {
+                        refs_error_ = err;
+                    }
+                }
+                ImGui::EndPopup();
+            }
+
+            ImGui::TableSetColumnIndex(4);
+            const bool can_ask = controller_.claude_available() && !controller_.chat().running() &&
+                                 row.prompt.find_first_not_of(" \t\r\n") != std::string::npos;
+            ImGui::BeginDisabled(!can_ask);
+            if (ImGui::SmallButton("Ask Claude")) {
+                std::vector<std::string> attachments;
+                for (const std::string& rel : row.images) attachments.push_back((controller_.game_folder() / rel).string());
+                std::string text = row.prompt;
+                if (!row.name.empty()) text = "Reference \"" + row.name + "\" (assets.json, row " + std::to_string(i + 1) +
+                                              "):\n\n" + row.prompt;
+                controller_.send(text, attachments, now);
+            }
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Send the prompt and its images to the chat");
+            if (ImGui::SmallButton("Delete")) remove_row = i;
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(5);
+    ui::pop_font();
+    if (remove_row < rows.size()) {
+        refs_.remove_row(remove_row);
+        edited();
     }
     ImGui::EndChild();
 }

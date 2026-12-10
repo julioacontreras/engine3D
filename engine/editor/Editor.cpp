@@ -78,6 +78,7 @@ public:
         game_ = std::make_unique<GamePanel>(*controller_, *chat_);
         if (initial_tab_ == "design") game_->set_tab(GamePanel::Tab::Design);
         if (initial_tab_ == "code") game_->set_tab(GamePanel::Tab::Code);
+        if (initial_tab_ == "reference") game_->set_tab(GamePanel::Tab::Reference);
         tools_ = std::make_unique<ToolPanels>(app, *controller_);
         ChatController* c = controller_.get();
         log::set_callback([c](log::Level level, std::string_view text) { c->on_log(level, text); });
@@ -251,7 +252,7 @@ private:
     bool leaving_ = false;              // another project was chosen: the window closes
     ToolPanelFlags tool_flags_;
     std::string autosend_;
-    std::string initial_tab_;   // ENGINE_EDITOR_TAB: design | code
+    std::string initial_tab_;   // ENGINE_EDITOR_TAB: design | code | reference
     double stop_after_ = 0.0;   // ENGINE_EDITOR_STOP_AFTER: seconds after the autosend, then stop
     double sent_at_ = -1.0;
     int frames_ = 0;
