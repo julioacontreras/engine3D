@@ -96,10 +96,15 @@ class SceneDestruction final : public fracture::DestructionControl {
 public:
     static constexpr float kShrinkSeconds = 0.5f;
     static constexpr std::uint8_t kDebrisLayer = 4;  // "debris" (kPhysicsLayerNames)
-    // Fixed steps (60 Hz: 67 ms) an impact fracture may wait for its run-time pieces (worker cut,
-    // model finishing, GPU upload) before the load-time pieces break the entity instead. The
-    // effect covers the wait; much longer and the hit visibly does nothing.
-    static constexpr std::uint32_t kImpactDeadlineSteps = 4;
+    // Fixed steps (60 Hz: 100 ms of game time) an impact fracture may wait for its run-time pieces
+    // before the load-time pieces break the entity instead. The wait is frame-bound, not
+    // time-bound: worker cut (4-8 ms) -> registered, model finished on the job system -> models-only
+    // upload -> resident one frame later: 4 frames from the hit at 45, 60 and 120 Hz (headless paced,
+    // 2026-12-10; 5 on a 7-object detonation unpaced, 9 once at 120 Hz). That is 4 steps at 45 Hz,
+    // 3 at 60 Hz and 1-2 at 120 Hz: the former 4 left no margin at 45 Hz and one step at 60 Hz (a
+    // single late frame made the hit fall back). 6 keeps the run-time pieces down to ~40 fps and
+    // still bounds the delay the dust has to hide (README rendering "Hitch around the detonation").
+    static constexpr std::uint32_t kImpactDeadlineSteps = 6;
 
     // One fracture result, shared by the entities that break the same way.
     struct Template {
