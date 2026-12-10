@@ -40,6 +40,7 @@
 #include "rendering/AutoExposure.h"
 #include "rendering/Camera.h"
 #include "rendering/CloudRenderer.h"
+#include "rendering/GrassTrail.h"
 #include "rendering/DebugLineRenderer.h"
 #include "rendering/DebugOverlay.h"
 #include "rendering/DrawBatching.h"
@@ -910,6 +911,9 @@ private:
 
     // ---- Clouds and weather (Phase 9c; README "Volumetric clouds", "Weather") ---------------------
     CloudRenderer clouds_;
+    GrassTrail grass_trail_;  // grass interaction (README "Grass interaction")
+    bool grass_trail_off_ = false;  // development override ENGINE_GRASS_TRAIL=0
+    std::vector<glm::vec4> grass_benders_;  // this frame's (apply_world)
     bool clouds_scene_ = false;   // the committed scene has a cloud layer (SceneRenderAssets::clouds)
     bool weather_scene_ = false;  // ... a weather component (the fog volume stays in the graph)
     bool force_clouds_ = false;   // ENGINE_CLOUDS=1: a default layer in any atmosphere scene

@@ -374,6 +374,11 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
         ENGINE_LOG_INFO("ENGINE_CLOUDS=1 (development override)");
     }
     if (!clouds_.init_composite(*device_, pipelines_, hdr_format_)) return false;
+    if (!grass_trail_.init(*device_, pipelines_)) return false;
+    if (const char* g = std::getenv("ENGINE_GRASS_TRAIL"); g != nullptr && g[0] == '0') {
+        grass_trail_off_ = true;  // development override: no grass interaction (A/B measurements)
+        ENGINE_LOG_INFO("ENGINE_GRASS_TRAIL=0 (development override)");
+    }
     if (!ssr_.init(*device_, pipelines_, hdr_format_)) return false;
     {
         TerrainRenderer::Formats tf;
@@ -549,6 +554,7 @@ void Renderer::shutdown() {
     atmosphere_.shutdown(*device_);
     fog_volume_.shutdown(*device_);
     clouds_.shutdown(*device_);
+    grass_trail_.shutdown(*device_);
     ssr_.shutdown(*device_);
     for (TerrainRenderer& t : more_terrains_) t.shutdown(*device_);
     terrain_.shutdown(*device_);
@@ -2297,6 +2303,7 @@ void Renderer::apply_world(const RenderWorld& world, const Input& input, float d
     frame_dt_ = std::max(dt, 0.0f);
     world_clouds_ = world.clouds;
     weather_ = world.weather;
+    grass_benders_.assign(world.grass_benders.begin(), world.grass_benders.end());
     if (force_clouds_ && !world.clouds.enabled) {
         // ENGINE_CLOUDS=1: the default layer, drifting with the wind at the camera.
         world_clouds_ = {};
@@ -2552,6 +2559,11 @@ void Renderer::update_frame_data(float aspect) {
     // Clouds (README "Volumetric clouds"): lit by the sun above them, before the weather's
     // multiplier; then the sky's IBL, which captures them, is rebuilt when they changed.
     prepare_clouds(sun_dir);
+    // Grass interaction: the push texture around the camera (README "Grass interaction").
+    grass_trail_.prepare(uniforms_, grass_benders_, view_.position, frame_dt_,
+                         graph_built_.vegetation && settings_.grass && !grass_trail_off_);
+    f.grass_trail = grass_trail_.frame_params();
+    vegetation_.set_grass_trail(grass_trail_.texture());
     if (atmosphere_mode_) update_atmosphere_ibl();
     f.sun_color *= weather_.sun;
 

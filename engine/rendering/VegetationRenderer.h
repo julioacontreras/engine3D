@@ -145,6 +145,8 @@ public:
     // ---- Per frame -------------------------------------------------------------------------
     void prepare(UniformRing& uniforms, const FrameInputs& in, const TerrainRenderer& terrain);
     void record_cull(rhi::CommandList& cmd, std::uint32_t timing_slot, const TerrainRenderer& terrain);
+    // Grass interaction (GrassTrail.h): the push texture the grass draws read (t3) this frame.
+    void set_grass_trail(rhi::TextureHandle texture) { grass_trail_ = texture; }
     void record_depth(rhi::CommandList& cmd, const UniformRing::Allocation& frame, const TerrainRenderer& terrain);
     void record_forward(rhi::CommandList& cmd, const UniformRing::Allocation& frame, const LightingBindings& lighting,
                         bool ssr, const TerrainRenderer& terrain);
@@ -154,6 +156,7 @@ public:
                        const TerrainRenderer& terrain);
 
 private:
+    rhi::TextureHandle grass_trail_;  // set per frame (set_grass_trail)
     struct Impostor {
         std::filesystem::path path;
         std::uint64_t version = 0;

@@ -1469,6 +1469,65 @@ void GameSession::build_render_world(RenderWorld& out) const {
         r.emit = emit;
         r.emit_mesh = effect_emit_mesh(*scene_, *slot->effect, pc, e, out.meshes);
     }
+    // Grass interaction (README "Grass interaction"): characters and dynamic bodies on the ground
+    // within the grass texture's reach of the camera push the blades over.
+    if (out.has_camera && vegetation_.active() != nullptr) {
+        const glm::vec3 eye(out.camera.world[3]);
+        constexpr float kReach = 40.0f;
+        constexpr std::size_t kMaxBenders = 64;
+        const SceneTerrain::BuildList grounds = terrain_.active_all();
+        auto ground_at = [&](float x, float z, float& h) {
+            bool found = false;
+            for (const SceneTerrain::Build* b : grounds) {
+                if (b == nullptr || !b->heights) continue;
+                const entt::entity te = scene_->find(b->entity);
+                if (te == entt::null) continue;
+                const glm::vec3 o = SceneTerrain::origin_of(*scene_, te, b->heights->size);
+                const float lx = x - o.x, lz = z - o.z;
+                if (lx < 0.0f || lz < 0.0f || lx > b->heights->size || lz > b->heights->size) continue;
+                const float g = o.y + b->heights->height_at(lx, lz);
+                if (!found || g > h) h = g;
+                found = true;
+            }
+            return found;
+        };
+        for (auto [e, cc, t] : reg.view<const CharacterController, const Transform>().each()) {
+            (void)e;
+            const glm::vec3 p = t.world_position();
+            if (out.grass_benders.size() == kMaxBenders || glm::length(glm::vec2(p.x - eye.x, p.z - eye.z)) > kReach) continue;
+            float g = p.y;
+            if (ground_at(p.x, p.z, g) && p.y - g > 0.5f) continue;  // jumping: above the blades
+            out.grass_benders.emplace_back(p.x, p.y, p.z, std::max(2.0f * cc.radius, 0.45f));  // legs and body
+        }
+        for (auto [e, rb, col, t] : reg.view<const RigidBody, const Collider, const Transform>().each()) {
+            (void)e;
+            if (rb.type != RigidBodyType::Dynamic || out.grass_benders.size() == kMaxBenders) continue;
+            const glm::vec3 p = t.world_position();
+            if (glm::length(glm::vec2(p.x - eye.x, p.z - eye.z)) > kReach) continue;
+            const glm::mat4 wm = t.world();
+            const glm::vec3 s(glm::length(glm::vec3(wm[0])), glm::length(glm::vec3(wm[1])), glm::length(glm::vec3(wm[2])));
+            float r = 0.0f, half_y = 0.0f;
+            switch (col.shape) {
+                case ColliderShape::Box:
+                    r = 0.5f * std::max(col.size.x * s.x, col.size.z * s.z);
+                    half_y = 0.5f * col.size.y * s.y;
+                    break;
+                case ColliderShape::Sphere:
+                    r = half_y = col.radius * std::max({s.x, s.y, s.z});
+                    break;
+                case ColliderShape::Capsule:
+                    r = col.radius * std::max(s.x, s.z);
+                    half_y = 0.5f * col.height * s.y;
+                    break;
+                default:
+                    r = half_y = 0.5f * std::max({s.x, s.y, s.z});
+                    break;
+            }
+            float g = p.y - half_y;
+            if (!ground_at(p.x, p.z, g) || p.y - half_y - g > 0.6f) continue;  // in the air
+            out.grass_benders.emplace_back(p.x, g, p.z, std::max(r, 0.15f));
+        }
+    }
     // Collision "shapes": the physics shapes nearest to the camera (fixed budget, no allocation).
     if (!out.effects.empty()) {
         const glm::vec3 eye = out.has_camera ? glm::vec3(out.camera.world[3]) : glm::vec3(0.0f);

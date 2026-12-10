@@ -273,6 +273,8 @@ bool Renderer::build_frame_graph() {
         g.add_pass("Vegetation culling", [this](rhi::CommandList& cmd) {
             vegetation_.record_cull(cmd, kTimingVegetationCull, terrain_);
         }, true);
+        // Grass interaction: the push texture (scroll, relax, stamp; transitions its own textures).
+        g.add_pass("Grass trail", [this](rhi::CommandList& cmd) { grass_trail_.record(cmd); }, true);
     }
     if (key.ocean) {
         // Waves of this frame: FFT (or Gerstner), foam, mips (writes the ocean's own textures,

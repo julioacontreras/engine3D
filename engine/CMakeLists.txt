@@ -78,6 +78,7 @@ add_library(engine STATIC
     rendering/UniformRing.cpp
     rendering/VegetationRenderer.cpp
     rendering/CloudRenderer.cpp
+    rendering/GrassTrail.cpp
     rendering/VolumetricFog.cpp
     rendering/rhi/Device.cpp
     rendering/rhi/Types.cpp
@@ -364,6 +365,7 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/fog_inject.slang
     rendering/shaders/gpu_cull.slang
     rendering/shaders/grass.slang
+    rendering/shaders/grass_trail.slang
     rendering/shaders/grass_cull.slang
     rendering/shaders/fog_integrate.slang
     rendering/shaders/ibl_equirect.slang

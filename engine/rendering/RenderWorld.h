@@ -373,6 +373,9 @@ struct RenderEffectInstance {
 struct RenderWorld {
     std::vector<RenderMeshInstance> meshes;
     std::vector<RenderLight> lights;
+    // Grass interaction (README "Grass interaction"): what pushes the grass over this frame,
+    // xyz centre at the ground (world), w radius (m): characters and moving bodies near the camera.
+    std::vector<glm::vec4> grass_benders;
     bool has_camera = false;  // false = the renderer keeps its own (orbit) camera
     RenderCamera camera;
     // Text that scripts put on screen this frame (hud.text); lines separated by '\n'.
@@ -420,6 +423,7 @@ struct RenderWorld {
     void clear() {  // keeps capacity
         meshes.clear();
         lights.clear();
+        grass_benders.clear();
         has_camera = false;
         overlay_text = {};
         debug_lines = {};

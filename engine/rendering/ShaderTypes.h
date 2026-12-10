@@ -52,6 +52,7 @@ struct FrameData {
     // Rain occlusion (README "Weather"; pbr_lighting.slang rainExposure): xy grid corner (world
     // x z), z 1 / cell size (0 = off), w the heights' base (m); the heights as half floats, two
     // per uint, row-major (x fastest), -inf = open sky.
+    glm::vec4 grass_trail{0.0f};  // grass interaction (GrassTrail.h): xy corner (world x z), z 1 / extent, w on
     glm::vec4 rain_occlusion{0.0f};
     glm::uvec4 rain_heights[kRainOcclusionSize * kRainOcclusionSize / 8];
 };

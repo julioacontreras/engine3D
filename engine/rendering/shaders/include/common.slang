@@ -45,6 +45,7 @@ struct FrameData
     float4 cloudShadow2;        // x the map's plane height (m), y transmittance outside the map, zw unused
     float4 weather;             // x wetness, y snow cover, z lightning flash, w clouds drawn in the sky (0/1)
     Light lights[kMaxLights];
+    float4 grassTrail;          // xy corner (world x z), z 1 / extent, w 1 = on (grass.slang grassTrailPush)
     float4 rainOcclusion;       // xy grid corner (world x z), z 1 / cell size (0 = off), w heights' base (m)
     uint4 rainHeights[kRainOcclusionSize * kRainOcclusionSize / 8];  // half floats, 2 per uint, -inf = open
 };
