@@ -373,6 +373,7 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
         force_clouds_ = true;  // development override: a default cloud layer in any atmosphere scene
         ENGINE_LOG_INFO("ENGINE_CLOUDS=1 (development override)");
     }
+    if (!clouds_.init_composite(*device_, pipelines_, hdr_format_)) return false;
     if (!ssr_.init(*device_, pipelines_, hdr_format_)) return false;
     {
         TerrainRenderer::Formats tf;
@@ -1892,10 +1893,6 @@ void Renderer::commit_scene_upload() {
         if (!clouds_.configure(*device_, render_width_, render_height_, cloud_quality_)) {
             ENGINE_LOG_ERROR("Clouds: history targets could not be created; no clouds");
             clouds_scene_ = false;
-        }
-        if (!atmosphere_mode_ && clouds_scene_) {
-            ENGINE_LOG_WARN("Clouds: the scene's sky is an image (environment.sky \"hdri\"); clouds need \"sky\": "
-                            "\"atmosphere\" and are not drawn");
         }
     }
     // The particle fluid (README "Fluid"): its pool for this scene (part of the graph from now on).

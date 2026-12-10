@@ -8,6 +8,7 @@
 // Output: rgb in-scattered radiance, a transmittance; the transmittance-weighted cloud distance.
 // Bindings: b0 CloudData, b1 AtmosphereData, t0 weather map, t1 base noise, t2 detail noise,
 // t3 scene depth, t4 sky-view LUT, s0 repeat sampler, s1 linear clamp, u5 color, u6 distance.
+// With an image sky (clouds.sky.w = 1) there is no sky-view LUT: the haze fades to clouds.sky.rgb.
 
 #include "include/clouds_common.slang"
 #include "include/atmosphere.slang"
@@ -59,7 +60,9 @@ void computeMain(uint3 id : SV_DispatchThreadID)
     float jitter = frac(interleavedGradientNoise(float2(id.xy)) + clouds.frame.x * 0.61803398875);
     float distance;
     float4 result = cloudMarch(clouds, weatherMap, baseNoise, detailNoise, repeatSampler, dir, limit, jitter, true, distance);
-    float3 sky = skyFromLut(atmosphere, skyViewLut, linearClamp, normalize(float3(dir.x, max(dir.y, 0.0), dir.z)));
+    float3 sky = clouds.sky.w != 0.0  // image sky: its mean luminance (no sky-view LUT)
+                     ? clouds.sky.rgb
+                     : skyFromLut(atmosphere, skyViewLut, linearClamp, normalize(float3(dir.x, max(dir.y, 0.0), dir.z)));
     outColor[id.xy] = cloudHaze(clouds, result, distance, sky);
     outDistance[id.xy] = distance;
 }

@@ -343,6 +343,7 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/atmosphere_transmittance.slang
     rendering/shaders/auto_exposure.slang
     rendering/shaders/bloom.slang
+    rendering/shaders/clouds_composite.slang
     rendering/shaders/clouds_march.slang
     rendering/shaders/clouds_noise.slang
     rendering/shaders/clouds_shadow.slang

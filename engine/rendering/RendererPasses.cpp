@@ -38,7 +38,7 @@ Renderer::GraphKey Renderer::graph_key() const {
     k.atmosphere = atmosphere_mode_;
     // A scene with weather keeps the fog volume: the weather may bring fog in at any time.
     k.fog = settings_.fog && (settings_.fog_density > 0.0f || weather_scene_);
-    k.clouds = (clouds_scene_ || force_clouds_) && atmosphere_mode_ && settings_.clouds;
+    k.clouds = (clouds_scene_ || force_clouds_) && settings_.clouds;  // over the atmosphere or an image sky
     k.cloud_quality = k.clouds ? static_cast<std::uint8_t>(cloud_quality_) : 0u;
     // SSR reflects last frame's resolved image: needs TAA or the upscaler.
     k.terrain = terrain_.active() ||
@@ -371,12 +371,13 @@ bool Renderer::build_frame_graph() {
     if (key.clouds) {
         // Reduced-resolution march (stops at the farthest surface of each block of pixels; the
         // sky-view LUT gives the haze), then the temporal accumulation into the history.
-        P p = g.add_pass("Clouds (march)", [this](rhi::CommandList& cmd) {
-            clouds_.record_march(cmd, cloud_march_, cloud_distance_, depth_, atmosphere_alloc_, sky_view_lut_,
-                                 linear_clamp_, kTimingClouds);
+        const bool lut = key.atmosphere;  // an image sky has no sky-view LUT (the march does not read it)
+        P p = g.add_pass("Clouds (march)", [this, lut](rhi::CommandList& cmd) {
+            clouds_.record_march(cmd, cloud_march_, cloud_distance_, depth_, atmosphere_alloc_,
+                                 lut ? sky_view_lut_ : clouds_.dummy_clouds(), linear_clamp_, kTimingClouds);
         });
         g.read(p, depth, S::DepthRead);
-        g.read(p, sky_view, S::ShaderRead);
+        if (lut) g.read(p, sky_view, S::ShaderRead);
         g.write(p, cloud_march, S::ShaderWrite);
         g.write(p, cloud_distance, S::ShaderWrite);
         p = g.add_pass("Clouds (temporal)", [this](rhi::CommandList& cmd) {
@@ -553,6 +554,17 @@ bool Renderer::build_frame_graph() {
         g.read(p, depth, S::DepthRead);
         if (key.fog) g.read(p, fog_integrated, S::ShaderRead);
         g.write(p, hdr, S::RenderTarget);  // blends onto (loads) the forward result
+    }
+    if (key.clouds) {
+        // The clouds in front of the scene geometry (and over an image sky): after everything that
+        // writes the opaque color and depth, before the particles (README "Volumetric clouds").
+        const P p = g.add_pass("Clouds (composite)", [this](rhi::CommandList& cmd) {
+            clouds_.record_composite(cmd, hdr_color_, cloud_distance_, depth_, linear_clamp_, rhi::kNoTiming);
+        });
+        g.read(p, rg_cloud_out_, S::ShaderRead);
+        g.read(p, cloud_distance, S::ShaderRead);
+        g.read(p, depth, S::ShaderRead);
+        g.write(p, hdr, S::RenderTarget);
     }
     if (key.probe_spheres) {
         // Debug: the probes as spheres, depth-tested against the opaque scene.
