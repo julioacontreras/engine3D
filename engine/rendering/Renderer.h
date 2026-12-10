@@ -224,7 +224,8 @@ public:
     // drawable): what the frame costs the CPU (tests, benchmarks).
     double last_cpu_record_ms() const { return last_cpu_record_ms_; }
     // Instances in the last frame's ray tracing scene (static geometry: RenderMeshInstance::
-    // static_geometry, whole models, unskinned); 0 without ray tracing. Tests.
+    // static_geometry, whole models and mesh_renderer.mesh parts, unskinned; terrain and trees);
+    // 0 without ray tracing. Tests.
     std::size_t traced_instance_count() const { return probe_instances_.size(); }
     // Buffers and lists grown in the frame loop since init (each logged "allocates in the frame
     // loop"); sizing at a scene upload does not count. Tests.
@@ -360,6 +361,13 @@ private:
         rhi::AccelerationStructureHandle rt_blas;
         std::vector<RayTracedScene::Geometry> rt_geometries;
         std::vector<RayTracedScene::Material> rt_materials;  // filled at the commit (resolved textures)
+        // mesh_renderer.mesh in the ray tracing scene: per MeshInfo, the indices of its unskinned
+        // items in rt_geometries (empty: nothing to trace; all of them: the whole model's structure
+        // serves) and its own bottom-level structure otherwise (built with rt_blas; README "Ray
+        // tracing scene"). rt_parts: the commit's views of them (RayTracedScene::Part, by mesh).
+        std::vector<std::vector<std::uint32_t>> rt_mesh_geometries;
+        std::vector<rhi::AccelerationStructureHandle> rt_mesh_blas;
+        std::vector<RayTracedScene::Part> rt_parts;
         std::uint32_t vertex_count = 0, index_count = 0;
         std::uint32_t triangles = 0;
         std::uint64_t texture_bytes = 0;

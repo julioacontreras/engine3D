@@ -36,12 +36,12 @@ float next_random(std::uint32_t& state) {
 }  // namespace
 
 bool ProbeLighting::init(rhi::Device& device, PipelineRegistry& pipelines, const IblShared& ibl, rhi::Format hdr_format,
-                         rhi::Format depth_format) {
+                         rhi::Format depth_format, std::uint32_t max_instances) {
     ENGINE_PROFILE_FUNCTION();
     device_ = &device;
     ibl_ = &ibl;
     supported_ = device.supports_ray_tracing();
-    instances_.reserve(RayTracedScene::kMaxInstances);
+    instances_.reserve(max_instances);
 
     // Stand-ins the lit passes bind when the scene has no volume or reflection probes.
     const std::array<std::uint16_t, 4 * 6> zeros{};
@@ -94,7 +94,7 @@ bool ProbeLighting::init(rhi::Device& device, PipelineRegistry& pipelines, const
                         ok ? "are used" : "are off too (pipelines missing)");
         return true;
     }
-    if (!scene_.init(device, pipelines)) return false;
+    if (!scene_.init(device, pipelines, max_instances)) return false;
     const rhi::ShaderLibraryHandle trace = pipelines.load(device, "probe_trace");
     const rhi::ShaderLibraryHandle blend = pipelines.load(device, "probe_blend");
     const rhi::ShaderLibraryHandle debug = pipelines.load(device, "probe_debug");
