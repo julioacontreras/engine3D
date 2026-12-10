@@ -960,8 +960,10 @@ bool Renderer::create_pipelines() {
     cd.compute = {cull, "cullPhase2"};
     cd.debug_name = "GPU culling (phase 2)";
     ok = r.add(*device_, cd, cull_phase2_pipeline_) && ok;
-    // GPU skinning (Phase 8): in the culling library (per-frame geometry preparation).
-    cd.compute = {cull, "skinVertices"};
+    // GPU skinning and morph targets (Phase 8; skinning.slang).
+    const rhi::ShaderLibraryHandle skinning = r.load(*device_, "skinning");
+    if (!skinning.valid()) return false;
+    cd.compute = {skinning, "skinVertices"};
     cd.debug_name = "Skinning";
     ok = r.add(*device_, cd, skin_pipeline_) && ok;
     rhi::ComputePipelineDesc hd = compute(cull_hiz, "Hi-Z (culling)");
@@ -1233,6 +1235,25 @@ bool Renderer::create_next_model_resource(StagedModel& staged) {
         sb.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::CopyDst;
         sb.debug_name = "Model skin weights";
         if (skinned) out.skin_buffer = device_->create_buffer(sb);
+        // Morph targets: read by the skinning pass with the skin weights.
+        const bool morphed = skinned && !model.morph_vertices.empty() && model.morph_vertices.size() == model.vertices.size() &&
+                             !model.morph_deltas.empty();
+        rhi::BufferDesc mvb;
+        mvb.size = model.morph_vertices.size() * sizeof(MorphVertex);
+        mvb.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::CopyDst;
+        mvb.debug_name = "Model morph vertices";
+        rhi::BufferDesc mdb;
+        mdb.size = model.morph_deltas.size() * sizeof(MorphDelta);
+        mdb.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::CopyDst;
+        mdb.debug_name = "Model morph deltas";
+        if (morphed) {
+            out.morph_vertex_buffer = device_->create_buffer(mvb);
+            out.morph_delta_buffer = device_->create_buffer(mdb);
+            out.morph_weight_count = 0;
+            for (const MorphVertex& m : model.morph_vertices) {
+                if (m.count() > 0) out.morph_weight_count = std::max(out.morph_weight_count, m.weight_base() + m.count());
+            }
+        }
         rhi::BufferDesc ib;
         ib.size = model.indices.size() * sizeof(std::uint32_t);
         ib.usage = rhi::BufferUsage::Index | rhi::BufferUsage::CopyDst | rt;
@@ -1259,6 +1280,12 @@ bool Renderer::create_next_model_resource(StagedModel& staged) {
         }
         out.geometry_hash = model.geometry_hash;
         if (skinned) uploads_.enqueue_buffer(staged.owner, out.skin_buffer, model.skin_vertices.data(), sb.size);
+        if (out.morph_vertex_buffer.valid() && out.morph_delta_buffer.valid()) {
+            uploads_.enqueue_buffer(staged.owner, out.morph_vertex_buffer, model.morph_vertices.data(), mvb.size);
+            uploads_.enqueue_buffer(staged.owner, out.morph_delta_buffer, model.morph_deltas.data(), mdb.size);
+        } else {
+            out.morph_weight_count = 0;  // drawn without morph targets (creation failed)
+        }
         uploads_.enqueue_buffer(staged.owner, out.vertex_buffer, model.vertices.data(), vb.size);
         uploads_.enqueue_buffer(staged.owner, out.index_buffer, model.indices.data(), ib.size);
         uploads_.enqueue_buffer(staged.owner, out.material_buffer, staged.material_data.data(), mb.size);
@@ -1362,6 +1389,8 @@ void Renderer::unload_model(GpuModel& model) {
     destroy(model.rt_blas);
     destroy(model.vertex_buffer);
     destroy(model.skin_buffer);
+    destroy(model.morph_vertex_buffer);
+    destroy(model.morph_delta_buffer);
     destroy(model.uv2_buffer);
     destroy(model.index_buffer);
     destroy(model.material_buffer);

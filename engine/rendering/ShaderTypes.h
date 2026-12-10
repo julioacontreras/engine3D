@@ -67,12 +67,12 @@ struct InstanceData {
     glm::uvec4 lightmap_info{0u};
 };
 
-// GPU skinning (gpu_cull.slang, skinVertices): one skinned instance of a dispatch.
+// GPU skinning (skinning.slang, skinVertices): one skinned instance of a dispatch.
 struct SkinJob {
     std::uint32_t output_first = 0;    // first vertex in the skinned vertex buffer (this frame's region)
     std::uint32_t palette_offset = 0;  // first matrix in the palettes (SkinningFrame offsets)
     std::uint32_t palette_count = 0;   // palette entries (joint indices are clamped below it)
-    std::uint32_t unused = 0;
+    std::uint32_t morph_offset = ~0u;  // first morph weight (SkinningFrame offsets); ~0 = no morph targets
 };
 
 // Uniforms of one skinning dispatch: up to kSkinJobsPerDispatch instances of one model.
@@ -81,6 +81,9 @@ struct SkinDispatch {
     // x job count, y matrices in this frame's palette (the previous palette follows them in
     // the same buffer), z model's first skinned vertex, w skinned vertex count
     glm::uvec4 counts{0u};
+    // Morph targets: x 1 = the model has them, y weights in this frame's array (last frame's
+    // follow them), z the model's weight count (weight indices at or past it are not read).
+    glm::uvec4 morph{0u};
     SkinJob jobs[kSkinJobsPerDispatch];
 };
 
@@ -273,7 +276,7 @@ static_assert(sizeof(CloudData) % 16 == 0);
 static_assert(sizeof(Light) == 64);
 static_assert(sizeof(InstanceData) == 240);
 static_assert(sizeof(SkinJob) == 16);
-static_assert(sizeof(SkinDispatch) == 16 + 16 * kSkinJobsPerDispatch);
+static_assert(sizeof(SkinDispatch) == 32 + 16 * kSkinJobsPerDispatch);
 
 // ---- Light probes (Phase 10a; shaders/include/probe_common.slang, probe_*.slang) --------------
 inline constexpr std::uint32_t kMaxReflectionProbes = 8;

@@ -686,6 +686,10 @@ void Renderer::add_skin_job(std::uint32_t model, const anim::SkinRange& range) {
     SkinWork w;
     w.model = model;
     w.job.output_first = skinned_vertices_used_;
+    // Morph weights for every weight the GPU mesh's targets reference (else drawn unmorphed:
+    // a hot reload in progress).
+    const GpuModel& gm = models_[model];
+    w.job.morph_offset = gm.morph_weight_count > 0 && range.morph_count >= gm.morph_weight_count ? range.morph_offset : ~0u;
     w.job.palette_offset = range.offset;
     w.job.palette_count = range.count;
     skinned_vertices_used_ += models_[model].skin_range.count();
@@ -696,6 +700,7 @@ void Renderer::drop_skinning() {
     skin_jobs_.clear();
     skinned_vertices_used_ = 0;
     skin_palettes_ = {};
+    skin_morph_weights_ = {};
     for (FrameInstance& fi : instances_) {
         fi.skinned = false;
         fi.skin = glm::uvec4(0u);
@@ -717,15 +722,18 @@ void Renderer::ensure_skinning_capacity() {
         }
     }
     const std::size_t matrices = skin_frame_->matrices.size();
-    if (2 * matrices * sizeof(glm::mat4) + 256 > skin_palette_ring_.capacity_per_frame()) {
+    // Morph weights share the ring (in matrix-sized units for the growth below).
+    const std::size_t weight_matrices = (skin_frame_->morph_weights.size() + 15) / 16;
+    if (2 * (matrices + weight_matrices) * sizeof(glm::mat4) + 512 > skin_palette_ring_.capacity_per_frame()) {
         ++frame_loop_growths_;
         ENGINE_LOG_WARN("Renderer: skinning palette ring grows for {} matrices (allocates in the frame loop)", matrices);
-        reserve_skinning(0, matrices);
+        reserve_skinning(0, matrices + weight_matrices);
     }
 }
 
 void Renderer::upload_skin_palettes() {
     skin_palettes_ = {};
+    skin_morph_weights_ = {};
     skinned_vertices_ = skinned_buffers_[device_->frame_index() % skinned_buffers_.size()];
     if (skin_jobs_.empty() || skin_frame_ == nullptr) return;
     ENGINE_PROFILE_SCOPE("Skinning palettes");
@@ -739,6 +747,17 @@ void Renderer::upload_skin_palettes() {
     auto* dst = static_cast<std::uint8_t*>(skin_palettes_.cpu);
     std::memcpy(dst, skin_frame_->matrices.data(), bytes);
     std::memcpy(dst + bytes, skin_frame_->previous_matrices.data(), bytes);
+    // Morph weights: this frame's, then last frame's (motion vectors).
+    const std::size_t weights = skin_frame_->morph_weights.size();
+    if (weights > 0 && skin_frame_->previous_morph_weights.size() == weights) {
+        const std::size_t wbytes = weights * sizeof(float);
+        skin_morph_weights_ = skin_palette_ring_.allocate(2 * wbytes);
+        if (skin_morph_weights_) {
+            auto* w = static_cast<std::uint8_t*>(skin_morph_weights_.cpu);
+            std::memcpy(w, skin_frame_->morph_weights.data(), wbytes);
+            std::memcpy(w + wbytes, skin_frame_->previous_morph_weights.data(), wbytes);
+        }
+    }
     // One dispatch per model (its vertex and weight buffers), up to kSkinJobsPerDispatch instances each.
     std::sort(skin_jobs_.begin(), skin_jobs_.end(), [](const SkinWork& a, const SkinWork& b) {
         return a.model != b.model ? a.model < b.model : a.job.output_first < b.job.output_first;
@@ -763,6 +782,7 @@ bool Renderer::skinning_active() const {
 void Renderer::record_skin_dispatches(rhi::CommandList& cmd) {
     ENGINE_PROFILE_SCOPE("Record skinning");
     const auto matrices = static_cast<std::uint32_t>(skin_frame_->matrices.size());
+    const auto weights = static_cast<std::uint32_t>(skin_frame_->morph_weights.size());
     cmd.set_compute_pipeline(skin_pipeline_);
     cmd.set_storage_buffer(15, skin_palettes_.buffer, skin_palettes_.offset);
     cmd.set_storage_buffer(9, skinned_vertices_, 0);
@@ -776,11 +796,21 @@ void Renderer::record_skin_dispatches(rhi::CommandList& cmd) {
             d.jobs[n++] = skin_jobs_[i++].job;
         }
         d.counts = glm::uvec4(n, matrices, m.skin_range.first, m.skin_range.count());
+        const bool morph = m.morph_weight_count > 0 && skin_morph_weights_;
+        d.morph = glm::uvec4(morph ? 1u : 0u, weights, m.morph_weight_count, 0u);
         const UniformRing::Allocation a = uniforms_.push(d);
         if (!a || !m.skin_buffer.valid()) continue;
         cmd.set_uniform_buffer(1, a.buffer, a.offset);
         cmd.set_storage_buffer(13, m.vertex_buffer, 0);
         cmd.set_storage_buffer(14, m.skin_buffer, 0);
+        // Morph targets (slots 8, 10, 11); without them any valid buffer (not read).
+        cmd.set_storage_buffer(8, morph ? m.morph_vertex_buffer : m.skin_buffer, 0);
+        cmd.set_storage_buffer(10, morph ? m.morph_delta_buffer : m.skin_buffer, 0);
+        if (morph) {
+            cmd.set_storage_buffer(11, skin_morph_weights_.buffer, skin_morph_weights_.offset);
+        } else {
+            cmd.set_storage_buffer(11, skin_palettes_.buffer, skin_palettes_.offset);
+        }
         cmd.dispatch(groups_for(m.skin_range.count(), 64), n);
     }
 }

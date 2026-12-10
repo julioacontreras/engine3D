@@ -375,6 +375,7 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/probe_materials.slang
     rendering/shaders/probe_trace.slang
     rendering/shaders/shadow.slang
+    rendering/shaders/skinning.slang
     rendering/shaders/sky.slang
     rendering/shaders/sky_atmosphere.slang
     rendering/shaders/ssao_blur.slang
