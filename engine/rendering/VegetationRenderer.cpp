@@ -1065,6 +1065,7 @@ void VegetationRenderer::record_grass(rhi::CommandList& cmd, bool forward, bool 
     cmd.set_uniform_buffer(1, t.buffer, t.offset);
     cmd.set_uniform_buffer(2, uniforms_alloc_.buffer, uniforms_alloc_.offset);
     cmd.set_texture(0, terrain.heights_texture());
+    cmd.set_texture(19, terrain.hole_texture());
     cmd.set_texture(1, terrain.normal_map());
     cmd.set_texture(2, terrain.layer_albedo());
     cmd.set_sampler(0, terrain.material_sampler());
@@ -1130,6 +1131,7 @@ void VegetationRenderer::record_shadow(rhi::CommandList& cmd, std::uint32_t casc
     cmd.set_uniform_buffer(2, uniforms_alloc_.buffer, uniforms_alloc_.offset);
     cmd.set_uniform_buffer(3, g.buffer, g.offset);
     cmd.set_texture(0, terrain.heights_texture());
+    cmd.set_texture(19, terrain.hole_texture());
     cmd.set_texture(1, terrain.normal_map());
     cmd.set_texture(2, terrain.layer_albedo());
     cmd.set_sampler(0, terrain.material_sampler());

@@ -122,6 +122,15 @@ GrassVSOutput grassBladeVertex(GrassVSInput input)
     float share = grassDensityShare(d);
     float exist = saturate(share * veg.grass3.x - float(blade));
     if (exist <= 0.0 || d > D) return collapsed();
+    // Terrain holes (README "Terrain holes"): no blades on removed ground.
+    if (terrain.sunShadow.y > 0.5)
+    {
+        int2 c = int2(floor(localXZ / terrain.origin.w));
+        float h = max(max(terrainHoles.Load(int3(c, 0)), terrainHoles.Load(int3(c + int2(1, 0), 0))),
+                      max(terrainHoles.Load(int3(c + int2(0, 1), 0)), terrainHoles.Load(int3(c + int2(1, 1), 0))));
+        if (h > 0.5)
+            return collapsed();
+    }
 
     // Ground and the terrain's layers there.
     float spacing = terrain.origin.w;
