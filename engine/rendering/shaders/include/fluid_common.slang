@@ -3,10 +3,11 @@
 // mirrors simulation/FluidSolver.cpp (the CPU reference) line for line.
 //
 // Buffers (one of each, created at the scene commit):
-//   work  (float4): per particle, two particle arrays (ping-pong across the counting sort) of
-//                   three float4 each (x: position + foam, v: velocity + density, p: position at
-//                   the start of the last step), two predicted-position arrays (Jacobi ping-pong),
-//                   the vorticity and the lambda / density array
+//   work  (float4): two particle arrays (ping-pong across the counting sort), each three arrays
+//                   of `capacity` float4 (structure of arrays: x position + foam, v velocity +
+//                   density, p position at the start of the last step), two predicted-position
+//                   arrays (Jacobi ping-pong; w holds the particle's lambda during the solve), the
+//                   vorticity and the lambda / density array
 //   grid  (uint):   the state block (counts, indirect arguments, body impulses), then per cell
 //                   the counts and starts of the counting sort, the scan's block sums, and per
 //                   particle its cell and rank
@@ -36,7 +37,7 @@ static const float kImpulseScale = 1000.0; // fixed point of the body impulses (
 static const float kVorticityScale = 5.0;  // FluidSolver.h
 static const uint kMaxNeighbours = 48u;    // FluidSolver.h
 
-// Particle array a: x at index a + 3 i, v at a + 3 i + 1, p at a + 3 i + 2.
+// Particle array a: x at index a + i, v at a + capacity + i, p at a + 2 capacity + i.
 struct FluidSimParams
 {
     float4 domainMin;    // xyz world, w particle radius

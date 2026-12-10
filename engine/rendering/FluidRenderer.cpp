@@ -488,7 +488,7 @@ void FluidRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
     const float tw = static_cast<float>(std::max(render_width_ / 2, 1u)), th = static_cast<float>(std::max(render_height_ / 2, 1u));
     dg.thickness = glm::vec4(tw, th, 1.0f / tw, 1.0f / th);
     dg.spray = glm::vec4(fluid::kSprayDensity, 0.8f, kSurfaceSplat, 0.0f);
-    dg.offsets = glm::uvec4(array_offset(final_array), 0u, 0u, 0u);
+    dg.offsets = glm::uvec4(array_offset(final_array), capacity_, 0u, 0u);
     draw_alloc_ = uniforms.push(dg);
     if (!draw_alloc_) visible_ = false;
     // Sun shadows: discs facing the sun (fluid_splat.slang FluidShadowPass).
@@ -625,12 +625,13 @@ void FluidRenderer::record_simulation(rhi::CommandList& cmd, std::uint32_t timin
             p = base;
             p.work = glm::uvec4(array_offset(cur), 0u, pin, pout);
             if (!(a = push(p))) break;
+            // The neighbour search also solves the first iteration's density.
             compute_pass(cmd, "Fluid neighbours", neighbours_, a, 0, true);
             for (std::uint32_t it = 0; it < iterations; ++it) {
                 p = base;
                 p.work = glm::uvec4(array_offset(cur), 0u, pin, pout);
                 if (!(a = push(p))) break;
-                compute_pass(cmd, "Fluid density", lambda_, a, 0, true);
+                if (it > 0) compute_pass(cmd, "Fluid density", lambda_, a, 0, true);
                 compute_pass(cmd, "Fluid position correction", delta_, a, 0, true);
                 std::swap(pin, pout);
             }

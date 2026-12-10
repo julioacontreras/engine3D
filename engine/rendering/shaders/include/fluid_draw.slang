@@ -9,7 +9,7 @@ struct FluidDraw
     float4 scatter;     // rgb light scattered back by the water, w foam amount
     float4 thickness;   // xy thickness target size, zw 1 / size
     float4 spray;       // x density under which a particle is spray, y droplet size (x radius), z depth splat size (x radius), w unused
-    uint4 offsets;      // x particle array (float4 index into work)
+    uint4 offsets;      // x particle array (float4 index into work), y capacity (particles per array)
 };
 
 struct FluidParticle
@@ -22,10 +22,10 @@ struct FluidParticle
 
 FluidParticle loadParticle(StructuredBuffer<float4> work, FluidDraw d, uint i)
 {
-    uint o = d.offsets.x + 3u * i;
+    uint o = d.offsets.x + i;  // structure of arrays: x, v, p arrays of offsets.y float4 each
     float4 x = work[o];
-    float4 v = work[o + 1u];
-    float4 p = work[o + 2u];
+    float4 v = work[o + d.offsets.y];
+    float4 p = work[o + 2u * d.offsets.y];
     FluidParticle f;
     f.position = lerp(p.xyz, x.xyz, d.particle.y);
     f.velocity = v.xyz;

@@ -8,6 +8,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -256,7 +257,7 @@ TEST_CASE("fluid: a light body floats on the GPU water at its waterline and a he
     auto pos = [&](entt::entity e) { return session.scene().registry().get<Transform>(e).world_position(); };
     RenderWorld world;
     constexpr double kDt = 1.0 / 60.0;
-    for (int frame = 0; frame < 480; ++frame) {
+    for (int frame = 0; frame < 960; ++frame) {
         session.fixed_update(kDt);
         session.update(kDt, 1.0);
         session.build_render_world(world);
@@ -290,4 +291,36 @@ TEST_CASE("fluid: a light body floats on the GPU water at its waterline and a he
     renderer.shutdown(*device);
     ring.shutdown(*device);
     pipelines.destroy_all(*device);
+}
+
+// Not run by default (hidden tag): the simulation's GPU time per fixed step at 126k particles,
+// the 2.9 m^3 dam break of the README's measurements (box 3 x 1.6 x 2.4 m, radius 1.4 cm).
+// Wall time of each step's submission and wait, median over steps 240-480 (the wave still
+// running). `engine_tests "[fluid-bench]"`.
+TEST_CASE("fluid: simulation time at 126k particles", "[.][fluid-bench]") {
+    rhi::DeviceDesc dd;
+    dd.shader_dir = ENGINE_SHADER_DIR;
+    dd.frames_in_flight = 1;
+    std::unique_ptr<rhi::Device> device = rhi::create_device(dd);
+    if (!device) SKIP("no GPU device");
+    fluid::FluidDesc desc;
+    desc.bounds_min = glm::vec3(0.0f);
+    desc.bounds_max = glm::vec3(3.0f, 1.6f, 2.4f);
+    desc.particle_radius = 0.014f;
+    desc.max_particles = 131072;
+    desc.blocks.push_back({glm::vec3(0.0f), glm::vec3(1.5f, 0.8f, 2.4f), glm::vec3(0.0f)});
+    GpuFluid gpu(*device);
+    REQUIRE(gpu.start(desc));
+    std::vector<double> ms;
+    for (int frame = 0; frame < 960; ++frame) {
+        const auto t0 = std::chrono::steady_clock::now();
+        gpu.step(1.0f / 60.0f);
+        const double t = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (frame >= 240) ms.push_back(t);
+    }
+    std::sort(ms.begin(), ms.end());
+    const std::size_t n = gpu.particles().size();
+    WARN("126k dam break: " << n << " particles, step median " << ms[ms.size() / 2] << " ms, p10 " << ms[ms.size() / 10]
+                            << " ms, p90 " << ms[ms.size() * 9 / 10] << " ms");
+    CHECK(n > 120000u);
 }
