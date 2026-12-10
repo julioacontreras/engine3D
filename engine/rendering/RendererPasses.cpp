@@ -1099,7 +1099,19 @@ void Renderer::record_output_pass(rhi::CommandList& cmd) {
     pass.timing_slot = kTimingOutput;
     pass.color_count = 1;
     pass.colors[0] = {backbuffer, rhi::LoadOp::DontCare, rhi::StoreOp::Store, {}};
+    const PixelRect vp = applied_viewport_;
+    if (vp.active) {
+        // Editor: the game fills a rectangle; the rest of the window is the UI's background.
+        auto linear = [](float c) { return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); };
+        pass.colors[0].load = rhi::LoadOp::Clear;
+        pass.colors[0].clear = {linear(background_.r), linear(background_.g), linear(background_.b), 1.0f};
+    }
     cmd.begin_render_pass(pass);
+    if (vp.active) {
+        cmd.set_viewport({static_cast<float>(vp.x), static_cast<float>(vp.y), static_cast<float>(vp.w),
+                          static_cast<float>(vp.h), 0.0f, 1.0f});
+        cmd.set_scissor({static_cast<std::int32_t>(vp.x), static_cast<std::int32_t>(vp.y), vp.w, vp.h});
+    }
     const bool bloom = graph_built_.bloom;
     gpu::TonemapParams tp;
     tp.values = glm::vec4(std::exp2(exposure_ev()), settings_.punchy_look ? 1.0f : 0.0f,
@@ -1109,7 +1121,7 @@ void Renderer::record_output_pass(rhi::CommandList& cmd) {
     tp.texel = glm::vec4(1.0f / static_cast<float>(resolved_width_), 1.0f / static_cast<float>(resolved_height_),
                          1.0f / static_cast<float>(output_width_), 1.0f / static_cast<float>(output_height_));
     const UniformRing::Allocation params = uniforms_.push(tp);
-    if (params && resolved_.valid()) {
+    if (params && resolved_.valid() && !game_hidden_) {
         cmd.set_pipeline(tonemap_pipeline_);
         cmd.set_uniform_buffer(0, params.buffer, params.offset);
         cmd.set_texture(0, resolved_);
@@ -1120,9 +1132,15 @@ void Renderer::record_output_pass(rhi::CommandList& cmd) {
     }
     // Physics view lines over the tone-mapped image, under the overlay. The resolved image is
     // unjittered, so the lines use the unjittered view-projection.
-    debug_lines_.record(cmd, uniforms_, frame_.unjittered_view_proj, output_width_, output_height_, depth_,
+    if (!game_hidden_) debug_lines_.record(cmd, uniforms_, frame_.unjittered_view_proj, output_width_, output_height_, depth_,
                         render_width_, render_height_, graph_built_.lines_depth,
                         settings_.physics_line_width * content_scale_);
+    if (vp.active) {
+        // The UI is laid out over the whole window.
+        cmd.set_viewport({0.0f, 0.0f, static_cast<float>(device_->swapchain_width()),
+                          static_cast<float>(device_->swapchain_height()), 0.0f, 1.0f});
+        cmd.set_scissor({0, 0, device_->swapchain_width(), device_->swapchain_height()});
+    }
     overlay_.record(cmd);
     cmd.end_render_pass();
 }

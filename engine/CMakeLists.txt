@@ -31,6 +31,7 @@ add_library(engine STATIC
     platform/FileSystem.cpp
     platform/FileWatcher.cpp
     platform/Input.cpp
+    platform/Process.cpp
     platform/InputTypes.cpp
     platform/Platform.cpp
     physics/CollisionMeshCache.cpp
@@ -392,3 +393,11 @@ target_compile_definitions(engine PRIVATE
     $<$<CONFIG:Debug>:ENGINE_SHADER_HOT_RELOAD>
     $<$<CONFIG:Debug>:ENGINE_SHADER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders">
     $<$<CONFIG:Debug>:ENGINE_SLANGC_PATH="${ENGINE_SLANGC}">)
+
+# ---- Editor (Phase 12) ----------------------------------------------------------------
+# Its own library, linked into the executable only (engine/editor/CMakeLists.txt).
+add_subdirectory(editor)
+# Inter (SIL OFL 1.1, see THIRD_PARTY_NOTICES.md) next to the executable.
+add_custom_command(TARGET engine_runtime POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/editor/fonts $<TARGET_FILE_DIR:engine_runtime>/fonts
+    COMMENT "Copying the editor fonts")

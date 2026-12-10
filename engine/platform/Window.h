@@ -65,6 +65,8 @@ public:
     // Makes a hidden window visible and brings it to the front; a quiet window is shown
     // behind every other window without activating.
     void show();
+    // Brings the window to the front (not in the quiet modes, which never take focus).
+    void raise();
     bool has_focus() const;
 
     // Copies the title (allocates); not for per-frame use.
@@ -72,6 +74,10 @@ public:
 
     // Hides the cursor and reports unbounded relative motion (mouse-look).
     bool set_relative_mouse_mode(bool enabled);
+
+    // Starts or stops text input (Input::text_input(), TextInputEvent). Off by default: games
+    // read physical keys, and on macOS text input has a start-up cost (see Application.cpp).
+    void set_text_input(bool enabled);
 
     // Platform-neutral id used to route OS events to this window.
     std::uint32_t id() const;

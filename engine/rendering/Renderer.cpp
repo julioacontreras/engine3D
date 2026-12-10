@@ -408,12 +408,13 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
         return false;
     }
     if (!create_render_targets(sd.width, sd.height)) return false;
-    if (!overlay_.init(*device_, output_format_, rhi::Format::Undefined, scale)) {
+    if (!overlay_.init(*device_, output_format_, rhi::Format::Undefined, scale, desc.ui_fonts)) {
         ENGINE_LOG_ERROR("Debug overlay initialization failed");
         return false;
     }
     if (!debug_lines_.init(*device_, pipelines_, output_format_)) return false;
     content_scale_ = scale;
+    overlay_.set_keyboard_enabled(desc.ui_keyboard);
 
     const rhi::DeviceInfo info = device_->info();
     overlay_info_.backend = info.backend.data();
@@ -2684,6 +2685,23 @@ void Renderer::bind_material(rhi::CommandList& cmd, const GpuModel& model, const
     cmd.set_texture(4, m.emissive);
 }
 
+Renderer::PixelRect Renderer::viewport_pixels() const {
+    PixelRect r;
+    if (game_viewport_.w <= 0.0f || game_viewport_.h <= 0.0f) return r;
+    const float sw = static_cast<float>(device_->swapchain_width()), sh = static_cast<float>(device_->swapchain_height());
+    const float s = content_scale_;
+    const float x0 = std::clamp(std::round(game_viewport_.x * s), 0.0f, sw - 1.0f);
+    const float y0 = std::clamp(std::round(game_viewport_.y * s), 0.0f, sh - 1.0f);
+    const float x1 = std::clamp(std::round((game_viewport_.x + game_viewport_.w) * s), x0 + 1.0f, sw);
+    const float y1 = std::clamp(std::round((game_viewport_.y + game_viewport_.h) * s), y0 + 1.0f, sh);
+    r.x = static_cast<std::uint32_t>(x0);
+    r.y = static_cast<std::uint32_t>(y0);
+    r.w = std::max(static_cast<std::uint32_t>(x1 - x0), 16u);
+    r.h = std::max(static_cast<std::uint32_t>(y1 - y0), 16u);
+    r.active = true;
+    return r;
+}
+
 void Renderer::render(const RenderWorld& world, const Input& input, float dt, float cpu_frame_ms) {
     ENGINE_PROFILE_SCOPE("Renderer::render");
     if (!device_) return;
@@ -2707,8 +2725,15 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
         overlay_.begin_frame(input, dt, static_cast<float>(pt.width), static_cast<float>(pt.height),
                              static_cast<float>(device_->swapchain_width()),
                              static_cast<float>(device_->swapchain_height()));
-        if (input.key_pressed(Key::F1)) show_debug_overlay_ = !show_debug_overlay_;
-        apply_world(world, input, dt);
+        const Input& game_input = game_input_ != nullptr ? *game_input_ : input;
+        if (ui_callback_) ui_callback_();  // the editor builds its panels and sets the game viewport
+        if (game_viewport_.w > 0.0f) {
+            overlay_.set_game_rect(game_viewport_.x, game_viewport_.y, game_viewport_.w, game_viewport_.h);
+        } else {
+            overlay_.set_game_rect(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        if (game_input.key_pressed(Key::F1)) show_debug_overlay_ = !show_debug_overlay_;
+        apply_world(world, game_input, dt);
         overlay_info_.width = device_->swapchain_width();
         overlay_info_.height = device_->swapchain_height();
         overlay_info_.gpu_memory_mb = static_cast<double>(device_->allocated_memory_bytes()) / (1024.0 * 1024.0);
@@ -2718,7 +2743,7 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
             overlay_.build_stats_window(history_, overlay_info_);
             overlay_.build_settings_window(settings_);
         }
-        overlay_.build_hud(world.overlay_text, show_debug_overlay_);
+        if (!game_hidden_) overlay_.build_hud(world.overlay_text, show_debug_overlay_);
         if (world.physics_debug_view) {
             const std::size_t lines = world.debug_lines.size();
             overlay_.build_physics_label(lines, std::min<std::size_t>(lines, DebugLineRenderer::kMaxLines),
@@ -2764,7 +2789,10 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
     // Physics view lines, plus the particle emitter gizmos when that debug view is on.
     debug_lines_.prepare(*device_, device_->frame_index(), world.debug_lines, particles_.debug_lines());
 
-    const std::uint32_t width = device_->swapchain_width(), height = device_->swapchain_height();
+    // Editor: the game's render targets have the size of its viewport rectangle.
+    applied_viewport_ = viewport_pixels();
+    const std::uint32_t width = applied_viewport_.active ? applied_viewport_.w : device_->swapchain_width();
+    const std::uint32_t height = applied_viewport_.active ? applied_viewport_.h : device_->swapchain_height();
     if (width != output_width_ || height != output_height_ || settings_.anti_aliasing != applied_aa_ ||
         settings_.render_scale != applied_scale_ || settings_.taa_render_scale != applied_taa_scale_) {
         // Window resized or anti-aliasing changed in the overlay: not steady state, so

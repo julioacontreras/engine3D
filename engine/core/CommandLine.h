@@ -14,7 +14,7 @@ namespace engine {
 //
 //   engine [game-folder] [--frames N] [--screenshot PATH.png] [--headless [--size WxH]]
 //          [--background | --foreground] [--fixed-dt DT] [--log-level LEVEL] [--no-frame-limit]
-//          [--scene PATH] [--bake-lighting [--quality low|medium|high]] [--mute] [--help]
+//          [--scene PATH] [--editor] [--bake-lighting [--quality low|medium|high]] [--mute] [--help]
 //
 // Sound: interactive and --foreground runs open the audio device; --headless and quiet-window
 // runs (and --mute) do not: their sounds play silently (audio/AudioEngine.h, "No device").
@@ -47,6 +47,7 @@ struct CommandLineOptions {
     std::uint32_t height = 0;
     double fixed_dt = 0.0;              // --fixed-dt in seconds; 0 = not given
     std::string scene;                  // --scene: start with this scene instead of game.json's
+    bool editor = false;                // --editor: the chat + game window (engine/editor)
     bool bake_lighting = false;         // --bake-lighting: bake and exit (implies --headless)
     std::string quality = "medium";     // --quality for the bake: low, medium, high
     bool mute = false;                  // --mute: no audio device

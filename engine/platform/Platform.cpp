@@ -527,6 +527,15 @@ std::string_view Platform::gamepad_name(std::uint32_t slot) const {
     return name != nullptr ? std::string_view{name} : std::string_view{"unnamed gamepad"};
 }
 
+std::string Platform::clipboard_text() {
+    char* text = SDL_GetClipboardText();
+    std::string out = text != nullptr ? text : "";
+    SDL_free(text);
+    return out;
+}
+
+void Platform::set_clipboard_text(const std::string& text) { SDL_SetClipboardText(text.c_str()); }
+
 void Platform::sleep_precise(std::int64_t ns) {
     if (ns > 0) SDL_DelayPrecise(static_cast<Uint64>(ns));
 }
@@ -592,6 +601,18 @@ void Platform::pump_events(const Window& window, Input& input, EventDispatcher& 
                 k.down = e.key.down;
                 k.repeat = e.key.repeat;
                 deliver(k, input, events);
+                break;
+            }
+
+            case SDL_EVENT_TEXT_INPUT: {
+                TextInputEvent t;
+                std::size_t n = std::strlen(e.text.text);
+                if (n >= sizeof(t.text)) {
+                    n = sizeof(t.text) - 1;
+                    while (n > 0 && (static_cast<unsigned char>(e.text.text[n]) & 0xC0) == 0x80) --n;  // not mid-character
+                }
+                std::memcpy(t.text, e.text.text, n);
+                deliver(t, input, events);
                 break;
             }
 

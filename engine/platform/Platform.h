@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 #include "platform/InputTypes.h"
@@ -58,6 +59,10 @@ public:
     // Sleeps for `ns` nanoseconds with sub-millisecond accuracy (spins for the last
     // part). Used by the frame limiter until a presenting renderer paces frames.
     static void sleep_precise(std::int64_t ns);
+
+    // System clipboard text (UTF-8); needs the video subsystem (Interactive or Background).
+    static std::string clipboard_text();
+    static void set_clipboard_text(const std::string& text);
 
 private:
     struct GamepadSlot {
