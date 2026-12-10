@@ -5,7 +5,11 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <format>
+#include <string>
 
 #include <glm/gtc/packing.hpp>
 
@@ -151,4 +155,44 @@ TEST_CASE("Rain occlusion: a moving shelter is cast again where it was and where
     frames(s, 2);
     CHECK(r.tracked_bodies() == 1);
     CHECK(r.height(new_roof.x, new_roof.y) == RainOcclusion::kOpen);
+}
+
+// Not run by default (hidden tag): the cost of tracking moving shelters. 400 dynamic boxes
+// tumble onto a static floor around the camera, in rain and in dry weather (nothing tracked or cast);
+// prints the session's mean update time of both. Run on a Release build:
+//   engine_tests "[.rain-bench]" -s
+TEST_CASE("Rain occlusion: cost of moving shelters (benchmark)", "[.rain-bench]") {
+    double ms[2] = {0.0, 0.0};
+    for (int wet = 0; wet < 2; ++wet) {
+        std::string entities = R"({ "id": "cam", "camera": {}, "transform": { "position": [0, 30, 0] } },
+            { "id": "floor", "transform": { "position": [0, -0.5, 0] }, "collider": { "shape": "box", "size": [80, 1, 80] } })";
+        entities += wet ? R"(, { "id": "sky", "weather": { "state": "rain", "wetness": 1 } })"
+                        : R"(, { "id": "sky", "weather": { "state": "clear" } })";
+        for (int i = 0; i < 400; ++i) {
+            const float x = static_cast<float>(i % 20) * 3.0f - 30.0f, z = static_cast<float>(i / 20) * 3.0f - 30.0f;
+            entities += std::format(R"(, {{ "id": "box{}", "transform": {{ "position": [{}, {}, {}], "rotation": [{}, {}, 0] }},
+                "rigid_body": {{ "type": "dynamic" }}, "collider": {{ "shape": "box", "size": [1, 1, 1] }} }})",
+                                    i, x, 3.0f + static_cast<float>(i % 7), z, i * 13 % 90, i * 29 % 180);
+        }
+        test::TempGameFolder game;
+        game.write("scenes/main.json", R"({ "format_version": 1, "entities": [)" + entities + "] }");
+        GameSession s;
+        GameSessionDesc d;
+        d.game_folder = game.path();
+        d.start_scene = "scenes/main.json";
+        d.hot_reload = false;
+        REQUIRE(s.init(d));
+        frames(s, 10);
+        const auto t0 = std::chrono::steady_clock::now();
+        constexpr int kFrames = 240;
+        frames(s, kFrames);
+        ms[wet] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / kFrames;
+        if (wet) {
+            const RainOcclusion& r = s.rain_occlusion();
+            CHECK(r.tracked_bodies() == 401);  // and the floor
+            std::printf("rain: %zu bodies tracked, %llu recasts in %d frames, %u stale\n", r.tracked_bodies(),
+                        static_cast<unsigned long long>(r.recasts()), kFrames + 10, static_cast<unsigned>(r.stale()));
+        }
+    }
+    std::printf("session frame (fixed_update + update): dry %.3f ms, rain %.3f ms\n", ms[0], ms[1]);
 }
