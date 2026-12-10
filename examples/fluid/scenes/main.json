@@ -48,6 +48,23 @@
       "rigid_body": { "type": "dynamic", "mass": 1.5, "linear_damping": 0.1, "angular_damping": 0.2 },
       "collider": { "shape": "sphere", "radius": 0.15 } },
 
+    { "id": "crate_1", "tags": ["floater"], "transform": { "position": [-0.8, 0.0, 0.55], "rotation": [0, 20, 0] },
+      "mesh_renderer": { "model": "props/crate.gltf" },
+      "rigid_body": { "type": "dynamic", "mass": 8.1, "linear_damping": 0.05, "angular_damping": 0.1 },
+      "collider": { "shape": "box", "size": [0.3, 0.3, 0.3] } },
+    { "id": "crate_2", "tags": ["floater"], "transform": { "position": [0.85, 0.05, -0.6], "rotation": [0, -35, 0] },
+      "mesh_renderer": { "model": "props/crate.gltf" },
+      "rigid_body": { "type": "dynamic", "mass": 8.1, "linear_damping": 0.05, "angular_damping": 0.1 },
+      "collider": { "shape": "box", "size": [0.3, 0.3, 0.3] } },
+    { "id": "plank", "tags": ["floater"], "transform": { "position": [-0.55, 0.0, -0.65], "rotation": [0, 60, 0] },
+      "mesh_renderer": { "model": "props/plank.gltf" },
+      "rigid_body": { "type": "dynamic", "mass": 6.9, "linear_damping": 0.05, "angular_damping": 0.1 },
+      "collider": { "shape": "box", "size": [0.8, 0.08, 0.24] } },
+    { "id": "stone", "transform": { "position": [0.95, 0.05, 0.7] },
+      "mesh_renderer": { "model": "props/stone.gltf" },
+      "rigid_body": { "type": "dynamic", "mass": 24.7, "angular_damping": 0.2 },
+      "collider": { "shape": "box", "size": [0.24, 0.18, 0.22] } },
+
     { "id": "water",
       "fluid": {
         "bounds": { "min": [-2.3, -0.62, -2.0], "max": [2.3, 2.0, 2.0] },

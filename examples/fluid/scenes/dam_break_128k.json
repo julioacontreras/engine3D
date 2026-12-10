@@ -1,6 +1,6 @@
 {
   "format_version": 1,
-  "name": "Fluid benchmark: 126k-particle dam break",
+  "name": "Fluid: 126k-particle dam break with floating crates",
   "entities": [
     { "id": "sky", "environment": { "sky": "atmosphere", "exposure": 0.6 } },
     { "id": "sun", "transform": { "rotation": [-38, 140, 0] },
@@ -27,6 +27,19 @@
       "mesh_renderer": { "model": "assets/ball.gltf" },
       "rigid_body": { "type": "dynamic", "mass": 1.5, "linear_damping": 0.1, "angular_damping": 0.2 },
       "collider": { "shape": "sphere", "radius": 0.15 } },
+
+    { "id": "crate_1", "tags": ["floater"], "transform": { "position": [0.7, -0.44, 0.5], "rotation": [0, 20, 0] },
+      "mesh_renderer": { "model": "props/crate.gltf" },
+      "rigid_body": { "type": "dynamic", "mass": 8.1, "linear_damping": 0.05, "angular_damping": 0.1 },
+      "collider": { "shape": "box", "size": [0.3, 0.3, 0.3] } },
+    { "id": "crate_2", "tags": ["floater"], "transform": { "position": [1.1, -0.44, -0.5], "rotation": [0, -35, 0] },
+      "mesh_renderer": { "model": "props/crate.gltf" },
+      "rigid_body": { "type": "dynamic", "mass": 8.1, "linear_damping": 0.05, "angular_damping": 0.1 },
+      "collider": { "shape": "box", "size": [0.3, 0.3, 0.3] } },
+    { "id": "plank", "tags": ["floater"], "transform": { "position": [0.6, -0.55, -0.4], "rotation": [0, 60, 0] },
+      "mesh_renderer": { "model": "props/plank.gltf" },
+      "rigid_body": { "type": "dynamic", "mass": 6.9, "linear_damping": 0.05, "angular_damping": 0.1 },
+      "collider": { "shape": "box", "size": [0.8, 0.08, 0.24] } },
 
     { "id": "water",
       "fluid": {
