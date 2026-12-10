@@ -2342,6 +2342,48 @@ In the courtyard example (about 20k particles) the surface with anisotropic spla
 culling costs about the same as before (the interior particles no longer drawn pay for the
 ray-cast), and the shadow pass of the fluid's casters is cheaper.
 
+### Measurements (2026-12-10, second: 128k within budget; M4 Pro)
+
+M4 Pro, Release, headless 2560x1440, TAA, `ENGINE_FRAMES_IN_FLIGHT=1` (with two frames in flight
+the timestamps of overlapping frames inflate the fluid groups), frame-log medians of frames
+900-1300 of `scenes/dam_break_128k.json` (126140 particles), the build before this work (main
+a2ba4b8) and this one run alternately three times each.
+
+| Run | GPU frame | fluid sim | fluid surface | shadows |
+|---|---|---|---|---|
+| before (3 runs) | 24.6 / 18.0 / 19.3 ms | 6.4 / 5.1 / 5.0 ms | 12.6 / 7.7 / 9.2 ms | 0.85-0.97 ms |
+| before, half-resolution surface | 16.4 ms | 6.2 ms | 5.1 ms | 0.89 ms |
+| after (half resolution, the default at this size; 3 runs) | 8.92 / 8.89 / 8.86 ms | 1.78 / 1.79 / 1.79 ms | 2.20 / 2.21 / 2.21 ms | 0.68-0.73 ms |
+| after, full resolution (`ENGINE_FLUID_HALF_RES=0`) | 9.25 ms | 1.80 ms | 2.51 ms | 0.69 ms |
+| after, surface off (`ENGINE_FLUID_DRAW=0`) | 5.46 ms | - | - | 0.19 ms |
+
+The "fluid sim" group now starts at its own timestamp (`kTimingFluidSimStart`): before, it also
+could count untimed work recorded ahead of it (about 2 ms in this scene). The before build has the
+old grouping; its simulation cost is confirmed by the bench below (a whole step 6.5-7 ms of GPU
+time before, 1.75 ms after).
+
+The cause of most of the cost: in the dam break about a quarter of the particles (30k of 126k)
+ended on one exact point in a corner of the tank. The collisions clamp them to the same position,
+the spiky gradient of two coincident particles is zero, so nothing ever separated them; each of
+them then scanned every particle of its cell (7364 candidates per particle on average, the
+neighbour pass about 5 ms) and the surface drew a pillar of overlapping splats. `pairGradient`
+fixes it (test: a block thrown into a corner keeps fewer than 50 coincident particles; before
+24267). The previous per-kernel numbers were measured in that state.
+
+Per pass after the fix (`[fluid-bench]` in `tests/simulation/FluidGpuTests.cpp`, GPU timestamps
+of split submissions, 126k, after 300 or 1000 warm-up steps): a whole step 1.75 ms; neighbours
+0.41-0.47 ms, the three lambdas 0.31 ms together, the four position corrections 0.44 ms, velocity
+0.29 ms, vorticity 0.15 ms, sort and the rest under 0.1 ms. Smaller changes: neighbour lists in
+blocks of 32 (shorter strides), anisotropy folded into the last finish (one neighbour walk less),
+shape culling and bounding radii (~0.1 ms in the courtyard), conservative depth on the ellipsoid
+splats and the interior cull before the particle load (depth 1.05 ms at half resolution, 1.23 ms
+full; the fluid's shadow casters 0.3 ms cheaper). The thickness pass is now the largest surface
+cost (about 1.1 ms, geometry-bound: 126k instanced quads). Tried and reverted: staging the
+neighbour lists in threadgroup memory (6.8 ms, slower), quarter-resolution thickness (1.54 vs
+1.29 ms), non-instanced splats from an index buffer (no gain). Still open: the bottom of the pool
+stays compressed with 4 Jacobi iterations (4-11k particles with more than the 48 neighbours kept;
+pre-existing, a quality limit rather than a cost).
+
 ## Light probes (Phase 10a)
 
 `ProbeLighting.h/.cpp`, `RayTracedScene.h/.cpp`, `ProbeGrid.h/.cpp`, `RendererProbes.cpp`,
