@@ -406,6 +406,16 @@ public:
     // has passed since the previous one (VK_EXT_present_timing is not used yet).
     virtual void set_present_min_duration(double seconds) = 0;
 
+    // Development (ENGINE_FRAME_LOG): when presented frames actually appeared on screen. After
+    // enable_present_log(), present_log_id() right after end_frame() names that frame and
+    // presented_seconds(id) gives the time it appeared on screen (seconds on the display's clock;
+    // only differences are meaningful), 0 if the OS never showed it, negative while not known yet
+    // (the last ~500 frames are kept) or when the backend does not report it. Metal:
+    // MTLDrawable presentedTime. Vulkan and offscreen: not reported.
+    virtual void enable_present_log() {}
+    virtual std::uint64_t present_log_id() const { return 0; }
+    virtual double presented_seconds(std::uint64_t /*id*/) const { return -1.0; }
+
     // Blocks until all submitted GPU work has finished (load time, readback, shutdown).
     virtual void wait_idle() = 0;
 

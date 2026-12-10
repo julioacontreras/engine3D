@@ -455,6 +455,16 @@ public:
     double last_gpu_frame_ms() const override { return last_gpu_ms_; }
     double last_gpu_frame_busy_ms() const override { return last_gpu_busy_ms_; }
     void set_present_min_duration(double seconds) override { present_min_duration_ = std::max(seconds, 0.0); }
+    void enable_present_log() override {
+        if (!present_log_) present_log_ = std::make_shared<PresentLog>();
+    }
+    std::uint64_t present_log_id() const override { return present_log_ ? submitted_frames_ : 0; }
+    double presented_seconds(std::uint64_t id) const override {
+        if (!present_log_ || id == 0) return -1.0;
+        const PresentLog::Entry& e = present_log_->entries[id % PresentLog::kSize];
+        if (e.id.load(std::memory_order_acquire) != id) return -1.0;
+        return e.seconds.load(std::memory_order_relaxed);
+    }
     bool read_pass_timings(std::span<double, kMaxTimedPasses> out_ms) const override {
         for (std::size_t i = 0; i < kMaxTimedPasses; ++i) out_ms[i] = pass_ms_[i];
         return timing_supported_;
@@ -534,6 +544,17 @@ private:
     id<CAMetalDrawable> acquired_ = nil;  // handed over by the thread
     std::chrono::steady_clock::time_point acquire_requested_at_{};
     double present_min_duration_ = 0.0;  // set_present_min_duration (0 = next vsync)
+    // enable_present_log (development): presentedTime per frame, written by the drawables'
+    // presented handlers (any thread); shared with the handlers so a late one outlives the device.
+    struct PresentLog {
+        static constexpr std::size_t kSize = 512;
+        struct Entry {
+            std::atomic<std::uint64_t> id{0};
+            std::atomic<double> seconds{-1.0};
+        };
+        std::array<Entry, kSize> entries;
+    };
+    std::shared_ptr<PresentLog> present_log_;
     bool presenting_ = true;  // false while frames are skipped (for logging transitions)
     void acquire_loop();
     void stop_acquire_thread();
@@ -2218,6 +2239,16 @@ void MetalDevice::end_frame() {
         cmd_.finish();
         timing_masks_[frame_index_] = timing_supported_ ? cmd_.timed_mask() : 0;
         if (drawable_ != nil) {
+            if (present_log_) {
+                // Development only (ENGINE_FRAME_LOG): the block is copied to the heap per frame.
+                std::shared_ptr<PresentLog> log = present_log_;
+                const std::uint64_t frame_id = frame_number_;
+                [drawable_ addPresentedHandler:^(id<MTLDrawable> d) {
+                    PresentLog::Entry& e = log->entries[frame_id % PresentLog::kSize];
+                    e.seconds.store(d.presentedTime, std::memory_order_relaxed);
+                    e.id.store(frame_id, std::memory_order_release);
+                }];
+            }
             if (present_min_duration_ > 0.0 && layer_.displaySyncEnabled) {
                 [current_cb_ presentDrawable:drawable_ afterMinimumDuration:present_min_duration_];
             } else {

@@ -1024,8 +1024,13 @@ private:
         std::array<float, kPassGroups> pass_ms{};
         std::uint32_t instances = 0, batches = 0, models = 0;
         std::uint8_t upload = 0, commit = 0;
+        float present_hz = 0.0f;       // the present rate chosen for this frame (0 headless)
+        std::uint64_t present_id = 0;  // Device::present_log_id()
+        double presented_s = -1.0;     // Device::presented_seconds(), filled in a few frames later
     };
     std::vector<FrameLogRow> frame_log_;
+    std::size_t frame_log_presented_ = 0;  // first row whose presented time is not settled yet
+    void fill_presented_times(bool final_pass);
     std::string frame_log_path_;
     std::int64_t frame_log_last_end_ns_ = 0;
     bool committed_this_frame_ = false;
