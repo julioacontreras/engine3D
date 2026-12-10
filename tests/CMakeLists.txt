@@ -53,6 +53,7 @@ add_executable(engine_tests
     rendering/ProbeGridTests.cpp
     rendering/RenderGraphTests.cpp
     rendering/ShadowCascadesTests.cpp
+    rendering/SpatialUpscalerTests.cpp
     rendering/SpirvReflectionTests.cpp
     rendering/StagingRingTests.cpp
     rendering/TemporalJitterTests.cpp

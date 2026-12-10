@@ -45,6 +45,7 @@ add_library(engine STATIC
     platform/Window.cpp
     rendering/Atmosphere.cpp
     rendering/AutoExposure.cpp
+    rendering/SpatialUpscaler.cpp
     rendering/Camera.cpp
     rendering/DebugLineRenderer.cpp
     rendering/DebugOverlay.cpp
@@ -372,6 +373,7 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/fluid_smooth.slang
     rendering/shaders/fluid_splat.slang
     rendering/shaders/fog_inject.slang
+    rendering/shaders/fsr_upscale.slang
     rendering/shaders/gpu_cull.slang
     rendering/shaders/grass.slang
     rendering/shaders/grass_trail.slang
