@@ -57,6 +57,11 @@ struct GraphState {
     std::int32_t blend_parameter = -1;  // float parameter, for blends
     float speed = 1.0f;                 // >= 0
     bool loop = true;
+    // Root motion (docs/animation.md "Root motion"): "root_motion": true / false / "bone name".
+    // -1 = as the animator says, 0 = off in this state, 1 = on (with `root_bone` when not empty,
+    // else the animator's bone).
+    std::int8_t root_motion = -1;
+    std::string root_bone;
 };
 
 struct GraphTransition {

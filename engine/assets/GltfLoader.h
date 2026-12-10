@@ -18,8 +18,22 @@
 // ignores the transform of a skinned mesh's node), with JOINTS_0 / WEIGHTS_0 in
 // ModelData::skin_vertices; the skeleton, inverse bind matrices and animation clips
 // (translation, rotation, scale; step, linear, cubic spline) become an anim::AnimationSet
-// (animation/AnimationData.h). Skinned primitives get no simplified LODs (simplification
-// does not know about joints).
+// (animation/AnimationData.h). Skinned primitives get simplified LODs like the others, with the
+// joints they follow counted in the simplification error (assets/MeshLod.h).
+//
+// Animated nodes that are not skinned (Phase 8: doors, fans, mechanisms): the primitives of a
+// node that an animation moves (the node or one of its ancestors is the target of a
+// translation, rotation or scale channel) become "rigid" skinned primitives: their vertices stay
+// baked at the rest pose, and each such node gets a palette entry of its own (joint = the node,
+// inverse bind = the inverse of its rest transform, weight 1), so the skinning path animates them
+// (ModelPrimitive::skin >= the file's skin count marks them). Morphed meshes that are not skinned
+// are made rigid the same way.
+//
+// Morph targets (blend shapes, Phase 8): POSITION, NORMAL and TANGENT deltas of every target of
+// a primitive, in ModelData::morph_vertices / morph_deltas (in the vertices' space: bind space
+// for skinned meshes, the baked model space otherwise); the weights (node.weights, else
+// mesh.weights) and their "weights" animation channels become anim::MorphGroup / clip weight
+// channels. The GPU adds the weighted deltas before skinning.
 //
 // Missing normals: flat normals, as glTF specifies (the primitive is unwelded).
 //
@@ -30,8 +44,8 @@
 // Not supported yet (logged): materials sampling TEXCOORD_1, KHR_texture_transform, per-texture samplers
 // (every texture uses trilinear + anisotropic repeat), the extensions beyond those above
 // (transmission, clearcoat, ...), which render as plain metallic-roughness, JOINTS_1 /
-// WEIGHTS_1 (more than four joints per vertex), morph targets, and animation of nodes that
-// are not part of a skeleton.
+// WEIGHTS_1 (more than four joints per vertex), more than 255 morph targets per mesh, and morph
+// target names (extras.targetNames: targets are addressed by index).
 
 #include <array>
 #include <atomic>
@@ -71,6 +85,26 @@ struct SkinVertex {
     glm::vec4 weights{0.0f};
 };
 static_assert(sizeof(SkinVertex) == 24);
+
+// One morph target's change of one vertex (ModelData::morph_deltas).
+struct MorphDelta {
+    glm::vec3 position{0.0f};
+    glm::vec3 normal{0.0f};
+    glm::vec3 tangent{0.0f};
+};
+static_assert(sizeof(MorphDelta) == 36);
+
+// The morph targets of a vertex (ModelData::morph_vertices, parallel to `vertices`): its deltas
+// are morph_deltas[first + t] for t < count, and target t's weight is entry weight_base + t of the
+// instance's weights (anim::MorphGroup::first_weight). count 0: the vertex has no targets.
+struct MorphVertex {
+    std::uint32_t first = 0;
+    std::uint32_t packed = 0;  // count (bits 0..7) | weight_base << 8
+    std::uint32_t count() const { return packed & 0xFFu; }
+    std::uint32_t weight_base() const { return packed >> 8; }
+    bool operator==(const MorphVertex&) const = default;
+};
+static_assert(sizeof(MorphVertex) == 8);
 
 enum class AlphaMode : std::uint8_t { Opaque, Mask, Blend };
 
@@ -118,6 +152,8 @@ struct ModelPrimitive {
     // primitive's vertices are in bind space and its bounds are those of the bind pose.
     std::int32_t skin = -1;
     bool skinned() const { return skin >= 0; }
+    // anim::MorphGroup of the node's mesh (its vertices have morph targets); -1 = none.
+    std::int32_t morph = -1;
 };
 
 // A glTF mesh: its name and the first node of the default scene that uses it. The renderer
@@ -149,6 +185,9 @@ struct ModelData {
     std::vector<MeshVertex> vertices;
     // Empty unless the model has a skinned primitive; then one entry per vertex.
     std::vector<SkinVertex> skin_vertices;
+    // Morph targets (empty unless a primitive has some): one entry per vertex, and the deltas.
+    std::vector<MorphVertex> morph_vertices;
+    std::vector<MorphDelta> morph_deltas;
     std::vector<std::uint32_t> indices;  // already offset into `vertices`
     std::vector<ModelPrimitive> primitives;
     std::vector<ModelMesh> meshes;  // one per glTF mesh, in file order
@@ -214,6 +253,6 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
 // step with `vertices`. Exposed for tests.
 bool generate_tangents(std::vector<MeshVertex>& vertices, std::vector<std::uint32_t>& indices,
                        std::uint32_t first_vertex, std::vector<SkinVertex>* skin = nullptr,
-                       std::vector<glm::vec2>* uv2 = nullptr);
+                       std::vector<glm::vec2>* uv2 = nullptr, std::vector<MorphVertex>* morph = nullptr);
 
 }  // namespace engine

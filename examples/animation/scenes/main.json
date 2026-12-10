@@ -19,23 +19,37 @@
     {
       "id": "fox",
       "name": "Fox",
-      "transform": { "position": [-6, 0.05, 0], "rotation": [0, -90, 0] },
+      "transform": { "position": [-6, 0.05, -0.8], "rotation": [0, -90, 0] },
       "character": { "radius": 0.25, "height": 0.8, "step_height": 0.3, "max_slope": 50 },
       "script": {
         "path": "scripts/fox.lua",
-        "properties": { "walk_speed": 1.4, "run_speed": 4.5, "turn_speed": 540, "look_speed": 0.12, "camera_height": 0.6 }
+        "properties": { "walk_speed": 1.2, "run_speed": 1.5, "turn_speed": 540, "look_speed": 0.12, "camera_height": 0.6 }
       }
     },
     {
       "id": "fox_model",
       "parent": "fox",
       "transform": { "rotation": [0, 180, 0], "scale": 0.01 },
-      "mesh_renderer": { "model": "assets/Fox/Fox.gltf" },
-      "animator": { "state_machine": "animations/fox.json" }
+      "mesh_renderer": { "model": "assets/Fox/FoxRootMotion.gltf" },
+      "animator": {
+        "state_machine": "animations/fox.json",
+        "root_motion": { "bone": "b_Hip_01", "rotation": false },
+        "ik": {
+          "chains": {
+            "hind_left": { "bones": ["b_LeftLeg01_015", "b_LeftLeg02_016", "b_LeftFoot01_017"], "ground": true },
+            "hind_right": { "bones": ["b_RightLeg01_019", "b_RightLeg02_020", "b_RightFoot01_021"], "ground": true },
+            "front_left": { "bones": ["b_LeftUpperArm_09", "b_LeftForeArm_010", "b_LeftHand_011"], "ground": true },
+            "front_right": { "bones": ["b_RightUpperArm_06", "b_RightForeArm_07", "b_RightHand_08"], "ground": true }
+          },
+          "pelvis": "b_Hip_01",
+          "max_step": 0.3,
+          "look_at": { "bone": "b_Head_05", "axis": [0.52, 0.17, -0.84], "max_angle": 60 }
+        }
+      }
     },
     {
       "id": "cam_yaw",
-      "transform": { "position": [-6, 0.65, 0], "rotation": [0, -90, 0] }
+      "transform": { "position": [-6, 0.65, -0.8], "rotation": [0, -90, 0] }
     },
     {
       "id": "cam_pitch",
@@ -47,6 +61,34 @@
       "parent": "cam_pitch",
       "transform": { "position": [0, 0, 3.2] },
       "camera": { "fov": 60, "near": 0.05 }
+    },
+    {
+      "id": "ramp_up",
+      "name": "Ramp up",
+      "transform": { "position": [-3.5, 0.17, -0.8], "rotation": [0, 0, 11] },
+      "mesh_renderer": { "model": "assets/props/slab.gltf" },
+      "collider": { "shape": "box", "size": [2, 0.1, 1.5] }
+    },
+    {
+      "id": "ramp_down",
+      "name": "Ramp down",
+      "transform": { "position": [-1.54, 0.17, -0.8], "rotation": [0, 0, -11] },
+      "mesh_renderer": { "model": "assets/props/slab.gltf" },
+      "collider": { "shape": "box", "size": [2, 0.1, 1.5] }
+    },
+    {
+      "id": "side_slope",
+      "name": "Side slope",
+      "transform": { "position": [-3.0, 0.11, 0.75], "rotation": [-12, 0, 0] },
+      "mesh_renderer": { "model": "assets/props/slab.gltf" },
+      "collider": { "shape": "box", "size": [2, 0.1, 1.5] }
+    },
+    {
+      "id": "morph_cube",
+      "name": "Morph cube",
+      "transform": { "position": [3.2, 0.6, -1.3], "scale": 0.3 },
+      "mesh_renderer": { "model": "assets/AnimatedMorphCube/AnimatedMorphCube.gltf" },
+      "animator": {}
     },
     {
       "id": "walker",

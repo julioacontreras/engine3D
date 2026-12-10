@@ -28,10 +28,16 @@ Sources and licenses (recorded for reference; these files are not redistributed)
   armature), same commit, https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/CesiumMan
   CC-BY 4.0, (c) Cesium; the Cesium logo on its texture is a trademark (excluded from the
   license). -> examples/sponza/assets/CesiumMan/
+- AnimatedMorphCube (morph target test model: two targets with position, normal and tangent
+  deltas, one weights clip), same commit,
+  https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/AnimatedMorphCube
+  Model files: CC0 1.0; LICENSE.md and README.md: CC-BY 4.0 (Khronos). -> examples/sponza/assets/AnimatedMorphCube/
 
 The animation models are downloaded next to Sponza (the gitignored download folder). When a
 game folder examples/animation/ exists (it needs a .gitignore with "assets/"), they are copied
-to examples/animation/assets/ as well. The Fox is also copied to examples/terrain/assets/ and
+to examples/animation/assets/ as well, with FoxRootMotion.gltf (the Fox plus WalkForward and
+RunForward clips whose hip moves forward, for root motion; generated here) and a stone slab
+for the ramps (generated). The Fox is also copied to examples/terrain/assets/ and
 examples/ocean/assets/ (the walking character of those games). examples/ocean/assets/props/ also
 gets a crate and a barrel that this script generates (simple glTF meshes with flat materials,
 written here, nothing downloaded).
@@ -83,6 +89,7 @@ SPONZA_DIR = ROOT / "examples/sponza/assets/Sponza"
 SAMPLE_BASE = f"https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/{SPONZA_COMMIT}/Models"
 FOX_DIR = ROOT / "examples/sponza/assets/Fox"
 CESIUM_MAN_DIR = ROOT / "examples/sponza/assets/CesiumMan"
+MORPH_CUBE_DIR = ROOT / "examples/sponza/assets/AnimatedMorphCube"
 POLYHAVEN = "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr"
 
 # (url, destination, sha256)
@@ -184,6 +191,14 @@ ANIMATION_FILES = [
      "35d278c7b7b0b9e22881b2c435e41ce8659f230c776ef8780b4a5087abbefaa1"),
     ("CesiumMan/LICENSE.md", CESIUM_MAN_DIR / "LICENSE.md",
      "709e02749c7c904c480d98f883cae63046f589031b5f22249544b13c159eedf6"),
+    ("AnimatedMorphCube/glTF/AnimatedMorphCube.gltf", MORPH_CUBE_DIR / "AnimatedMorphCube.gltf",
+     "0b910ed4b52fd9fbb565911fc7f9f285edb0f30fa4913a93143466d439d1092e"),
+    ("AnimatedMorphCube/glTF/AnimatedMorphCube.bin", MORPH_CUBE_DIR / "AnimatedMorphCube.bin",
+     "4aba93918adba56c1cc688a38c527bc647e26f2c386802e119b4d01b7250dd23"),
+    ("AnimatedMorphCube/LICENSE.md", MORPH_CUBE_DIR / "LICENSE.md",
+     "158a0614b84cd26077483730bd105ee62d5a8db2a7e4267db911c77a2ee0717c"),
+    ("AnimatedMorphCube/README.md", MORPH_CUBE_DIR / "README.md",
+     "b872b016a274f02a0060117976150b1180f4090aa5042e1b5861d5d178d0971d"),
 ]
 FILES += [(f"{SAMPLE_BASE}/{src}", dest, digest) for src, dest, digest in ANIMATION_FILES]
 
@@ -279,13 +294,70 @@ def place_animation_assets():
         if src.is_file():
             shutil.copy2(src, sponza / src.name)
     shutil.copy2(ROOT / "examples/sponza/assets/kloofendal_48d_partly_cloudy_2k.hdr", game / "assets")
-    for src_dir in (FOX_DIR, CESIUM_MAN_DIR):
+    for src_dir in (FOX_DIR, CESIUM_MAN_DIR, MORPH_CUBE_DIR):
         dest = game / "assets" / src_dir.name
         dest.mkdir(parents=True, exist_ok=True)
         for src in src_dir.iterdir():
             if src.is_file():
                 shutil.copy2(src, dest / src.name)
-    print("placed examples/animation/assets/")
+    write_root_motion_fox(game / "assets" / FOX_DIR.name)
+    props = game / "assets" / "props"
+    props.mkdir(parents=True, exist_ok=True)
+    # Slabs for the ramps of the foot IK demo (the scene tilts them; box colliders of the same size).
+    stone = pbr([0.62, 0.55, 0.45], 0.85)
+    write_prop_gltf(props / "slab.gltf", [box_part("slab", [1.0, 0.05, 0.75], [0, 0, 0], stone)])
+    print("placed examples/animation/assets/ (with FoxRootMotion.gltf and a generated slab)")
+
+
+# Forward speeds of the Fox's Walk and Run, in model units (cm) per second: the speed at which a
+# hind foot slides back while it is planted, measured by sampling the clips (about 1.2 and 1.5 m/s).
+FOX_ROOT_SPEEDS = {"Walk": 120.0, "Run": 150.0}
+
+
+def write_root_motion_fox(fox_dir):
+    """Writes FoxRootMotion.gltf next to Fox.gltf: the Fox with two more clips, WalkForward and
+    RunForward, whose hip (b_Hip_01) moves forward at the speed the feet move (the original clips run
+    in place). The extra keys go to FoxRootMotion.bin; everything else is shared with Fox.bin. These
+    clips are the root motion test of examples/animation (CC-BY 4.0 like the Fox's animation)."""
+    gltf = json.loads((fox_dir / "Fox.gltf").read_text())
+    data = (fox_dir / "Fox.bin").read_bytes()
+    hip = next(i for i, n in enumerate(gltf["nodes"]) if n.get("name") == "b_Hip_01")
+    extra = bytearray()
+    gltf["buffers"].append({"uri": "FoxRootMotion.bin", "byteLength": 0})
+
+    def read(index):
+        a = gltf["accessors"][index]
+        view = gltf["bufferViews"][a["bufferView"]]
+        n = {"SCALAR": 1, "VEC3": 3, "VEC4": 4}[a["type"]]
+        offset = view.get("byteOffset", 0) + a.get("byteOffset", 0)
+        stride = view.get("byteStride", 4 * n)
+        return [struct.unpack_from(f"<{n}f", data, offset + k * stride) for k in range(a["count"])]
+
+    for clip, speed in FOX_ROOT_SPEEDS.items():
+        anim = next(a for a in gltf["animations"] if a["name"] == clip)
+        channel = next(c for c in anim["channels"] if c["target"]["node"] == hip and c["target"]["path"] == "translation")
+        sampler = dict(anim["samplers"][channel["sampler"]])
+        times = [t[0] for t in read(sampler["input"])]
+        keys = read(sampler["output"])
+        # b_Root_00 turns the armature -90 degrees about X: the hip's local -Y is the model's +Z,
+        # the way the fox faces.
+        moved = [(k[0], k[1] - speed * t, k[2]) for k, t in zip(keys, times)]
+        packed = b"".join(struct.pack("<3f", *k) for k in moved)
+        gltf["bufferViews"].append({"buffer": 1, "byteOffset": len(extra), "byteLength": len(packed)})
+        extra.extend(packed)
+        gltf["accessors"].append({"bufferView": len(gltf["bufferViews"]) - 1, "componentType": 5126,
+                                  "count": len(moved), "type": "VEC3",
+                                  "min": [min(k[i] for k in moved) for i in range(3)],
+                                  "max": [max(k[i] for k in moved) for i in range(3)]})
+        sampler["output"] = len(gltf["accessors"]) - 1
+        samplers = [dict(x) for x in anim["samplers"]]
+        samplers.append(sampler)
+        channels = [dict(c) for c in anim["channels"]]
+        channels[anim["channels"].index(channel)] = {"sampler": len(samplers) - 1, "target": dict(channel["target"])}
+        gltf["animations"].append({"name": clip + "Forward", "samplers": samplers, "channels": channels})
+    gltf["buffers"][1]["byteLength"] = len(extra)
+    (fox_dir / "FoxRootMotion.bin").write_bytes(bytes(extra))
+    (fox_dir / "FoxRootMotion.gltf").write_text(json.dumps(gltf))
 
 
 def build_ktx2(ktx):

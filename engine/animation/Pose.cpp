@@ -20,6 +20,13 @@ std::int32_t AnimationSet::find_clip(std::string_view name) const {
     return -1;
 }
 
+std::int32_t AnimationSet::find_morph_group(std::string_view name) const {
+    for (std::size_t i = 0; i < morph_groups.size(); ++i) {
+        if (morph_groups[i].name == name) return static_cast<std::int32_t>(i);
+    }
+    return -1;
+}
+
 namespace {
 
 glm::quat to_quat(const glm::vec4& v) { return glm::quat(v.w, v.x, v.y, v.z); }
@@ -61,62 +68,135 @@ glm::mat4 to_matrix(const JointPose& p) {
     return m;
 }
 
-void sample_clip(const AnimationClip& clip, float time, std::span<JointPose> pose) {
-    const float* times = clip.times.data();
-    const glm::vec4* values = clip.values.data();
-    for (const AnimationChannel& ch : clip.channels) {
-        if (ch.key_count == 0 || ch.joint >= pose.size()) continue;
-        const float* keys = times + ch.first_key;
-        const glm::vec4* vals = values + ch.first_value;
-        const bool cubic = ch.interpolation == Interpolation::CubicSpline;
-        // Value of key k (the middle of the three cubic-spline entries).
-        auto key_value = [&](std::uint32_t k) { return cubic ? vals[3 * k + 1] : vals[k]; };
+namespace {
 
-        glm::vec4 v;
-        bool is_quat_lerp = false;
-        glm::quat qa, qb;
-        float s = 0.0f;
-        if (ch.key_count == 1 || time <= keys[0]) {
-            v = key_value(0);
-        } else if (time >= keys[ch.key_count - 1]) {
-            v = key_value(ch.key_count - 1);
-        } else {
-            // The key interval [k, k + 1) that contains `time`.
-            const float* next = std::upper_bound(keys, keys + ch.key_count, time);
-            const auto k = static_cast<std::uint32_t>(next - keys) - 1;
-            const float t0 = keys[k], t1 = keys[k + 1];
-            const float td = t1 - t0;
-            s = td > 0.0f ? (time - t0) / td : 0.0f;
-            switch (ch.interpolation) {
-                case Interpolation::Step: v = vals[k]; break;
-                case Interpolation::Linear:
-                    if (ch.path == ChannelPath::Rotation) {
-                        is_quat_lerp = true;
-                        qa = to_quat(vals[k]);
-                        qb = to_quat(vals[k + 1]);
-                    } else {
-                        v = glm::mix(vals[k], vals[k + 1], s);
-                    }
-                    break;
-                case Interpolation::CubicSpline: {
-                    const float s2 = s * s, s3 = s2 * s;
-                    const glm::vec4 p0 = vals[3 * k + 1];
-                    const glm::vec4 m0 = vals[3 * k + 2] * td;        // out-tangent of k
-                    const glm::vec4 p1 = vals[3 * (k + 1) + 1];
-                    const glm::vec4 m1 = vals[3 * (k + 1)] * td;      // in-tangent of k + 1
-                    v = (2.0f * s3 - 3.0f * s2 + 1.0f) * p0 + (s3 - 2.0f * s2 + s) * m0 +
-                        (-2.0f * s3 + 3.0f * s2) * p1 + (s3 - s2) * m1;
-                    break;
+// The value of channel `ch` at `time` (translation / scale in xyz; a rotation is returned in
+// `rotation` with is_rotation set).
+void apply_channel(const AnimationChannel& ch, const float* times, const glm::vec4* values, float time, JointPose& j) {
+    const float* keys = times + ch.first_key;
+    const glm::vec4* vals = values + ch.first_value;
+    const bool cubic = ch.interpolation == Interpolation::CubicSpline;
+    // Value of key k (the middle of the three cubic-spline entries).
+    auto key_value = [&](std::uint32_t k) { return cubic ? vals[3 * k + 1] : vals[k]; };
+
+    glm::vec4 v;
+    bool is_quat_lerp = false;
+    glm::quat qa, qb;
+    float s = 0.0f;
+    if (ch.key_count == 1 || time <= keys[0]) {
+        v = key_value(0);
+    } else if (time >= keys[ch.key_count - 1]) {
+        v = key_value(ch.key_count - 1);
+    } else {
+        // The key interval [k, k + 1) that contains `time`.
+        const float* next = std::upper_bound(keys, keys + ch.key_count, time);
+        const auto k = static_cast<std::uint32_t>(next - keys) - 1;
+        const float t0 = keys[k], t1 = keys[k + 1];
+        const float td = t1 - t0;
+        s = td > 0.0f ? (time - t0) / td : 0.0f;
+        switch (ch.interpolation) {
+            case Interpolation::Step: v = vals[k]; break;
+            case Interpolation::Linear:
+                if (ch.path == ChannelPath::Rotation) {
+                    is_quat_lerp = true;
+                    qa = to_quat(vals[k]);
+                    qb = to_quat(vals[k + 1]);
+                } else {
+                    v = glm::mix(vals[k], vals[k + 1], s);
                 }
+                break;
+            case Interpolation::CubicSpline: {
+                const float s2 = s * s, s3 = s2 * s;
+                const glm::vec4 p0 = vals[3 * k + 1];
+                const glm::vec4 m0 = vals[3 * k + 2] * td;        // out-tangent of k
+                const glm::vec4 p1 = vals[3 * (k + 1) + 1];
+                const glm::vec4 m1 = vals[3 * (k + 1)] * td;      // in-tangent of k + 1
+                v = (2.0f * s3 - 3.0f * s2 + 1.0f) * p0 + (s3 - 2.0f * s2 + s) * m0 +
+                    (-2.0f * s3 + 3.0f * s2) * p1 + (s3 - s2) * m1;
+                break;
             }
         }
-        JointPose& j = pose[ch.joint];
-        switch (ch.path) {
-            case ChannelPath::Translation: j.translation = glm::vec3(v); break;
-            case ChannelPath::Scale: j.scale = glm::vec3(v); break;
-            case ChannelPath::Rotation:
-                j.rotation = is_quat_lerp ? slerp_shortest(qa, qb, s) : normalized_or_identity(to_quat(v));
+    }
+    switch (ch.path) {
+        case ChannelPath::Translation: j.translation = glm::vec3(v); break;
+        case ChannelPath::Scale: j.scale = glm::vec3(v); break;
+        case ChannelPath::Rotation:
+            j.rotation = is_quat_lerp ? slerp_shortest(qa, qb, s) : normalized_or_identity(to_quat(v));
+            break;
+        case ChannelPath::Weights: break;  // not a joint channel
+    }
+}
+
+}  // namespace
+
+void sample_clip(const AnimationClip& clip, float time, std::span<JointPose> pose) {
+    for (const AnimationChannel& ch : clip.channels) {
+        if (ch.key_count == 0 || ch.joint >= pose.size()) continue;
+        apply_channel(ch, clip.times.data(), clip.values.data(), time, pose[ch.joint]);
+    }
+}
+
+void sample_joint(const AnimationClip& clip, std::uint32_t joint, float time, JointPose& pose) {
+    for (const AnimationChannel& ch : clip.channels) {
+        if (ch.key_count == 0 || ch.joint != joint) continue;
+        apply_channel(ch, clip.times.data(), clip.values.data(), time, pose);
+    }
+}
+
+void sample_clip_weights(const AnimationClip& clip, std::span<const MorphGroup> groups, float time,
+                         std::span<float> weights) {
+    const float* times = clip.times.data();
+    for (const AnimationChannel& ch : clip.weight_channels) {
+        if (ch.key_count == 0 || ch.joint >= groups.size()) continue;
+        const MorphGroup& g = groups[ch.joint];
+        const std::uint32_t n = g.target_count;
+        if (n == 0 || std::size_t{g.first_weight} + n > weights.size()) continue;
+        const float* keys = times + ch.first_key;
+        const float* vals = clip.weight_values.data() + ch.first_value;
+        const bool cubic = ch.interpolation == Interpolation::CubicSpline;
+        float* out = weights.data() + g.first_weight;
+        // Values of key k: n floats (cubic: in-tangents, values, out-tangents, n each).
+        auto key_values = [&](std::uint32_t k) { return cubic ? vals + (3 * k + 1) * n : vals + k * n; };
+        if (ch.key_count == 1 || time <= keys[0]) {
+            std::copy_n(key_values(0), n, out);
+            continue;
+        }
+        if (time >= keys[ch.key_count - 1]) {
+            std::copy_n(key_values(ch.key_count - 1), n, out);
+            continue;
+        }
+        const float* next = std::upper_bound(keys, keys + ch.key_count, time);
+        const auto k = static_cast<std::uint32_t>(next - keys) - 1;
+        const float td = keys[k + 1] - keys[k];
+        const float s = td > 0.0f ? (time - keys[k]) / td : 0.0f;
+        switch (ch.interpolation) {
+            case Interpolation::Step: std::copy_n(key_values(k), n, out); break;
+            case Interpolation::Linear: {
+                const float* a = key_values(k);
+                const float* b = key_values(k + 1);
+                for (std::uint32_t i = 0; i < n; ++i) out[i] = a[i] + (b[i] - a[i]) * s;
                 break;
+            }
+            case Interpolation::CubicSpline: {
+                const float s2 = s * s, s3 = s2 * s;
+                const float* p0 = vals + (3 * k + 1) * n;
+                const float* m0 = vals + (3 * k + 2) * n;
+                const float* p1 = vals + (3 * (k + 1) + 1) * n;
+                const float* m1 = vals + (3 * (k + 1)) * n;
+                for (std::uint32_t i = 0; i < n; ++i) {
+                    out[i] = (2.0f * s3 - 3.0f * s2 + 1.0f) * p0[i] + (s3 - 2.0f * s2 + s) * m0[i] * td +
+                             (-2.0f * s3 + 3.0f * s2) * p1[i] + (s3 - s2) * m1[i] * td;
+                }
+                break;
+            }
+        }
+    }
+}
+
+void default_morph_weights(std::span<const MorphGroup> groups, std::span<float> weights) {
+    for (const MorphGroup& g : groups) {
+        for (std::uint32_t i = 0; i < g.target_count && std::size_t{g.first_weight} + i < weights.size(); ++i) {
+            weights[g.first_weight + i] = i < g.default_weights.size() ? g.default_weights[i] : 0.0f;
         }
     }
 }

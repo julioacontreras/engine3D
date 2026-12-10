@@ -21,7 +21,17 @@
 //      fires and cross-fades to its target; triggers it tested are reset;
 //   4. samples the clips, blends them by weight into the local pose, computes the
 //      model-space joint matrices and the skinning palette (the previous palette is kept
-//      for motion vectors) and the model-space bounds of the skinned mesh.
+//      for motion vectors) and the model-space bounds of the skinned mesh; samples and
+//      blends the morph target weights the same way (script overrides win).
+//
+// Root motion (animation/RootMotion.h): when on (set_root_motion, or a state's
+// "root_motion"), the root bone's movement between the previous and this update is taken out
+// of every clip that plays and summed over the playing motions by weight (blends and
+// cross-fades blend the motion too; a motion without root motion counts as standing still):
+// root_delta(). The owner moves the entity by it.
+//
+// IK (animation/IkRig.h) edits the evaluated pose afterwards through edit_local_pose(),
+// refresh_model() and refresh_skinning().
 //
 // bind() is the only function that allocates (scene start, spawn, hot reload).
 
@@ -30,12 +40,14 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <glm/glm.hpp>
 
 #include "animation/AnimationData.h"
 #include "animation/AnimationGraph.h"
+#include "animation/RootMotion.h"
 
 namespace engine::anim {
 
@@ -87,6 +99,26 @@ public:
     void set_parameter(std::uint32_t index, float value);
     float parameter(std::uint32_t index) const;
 
+    // Root motion. `bone` empty: the topmost joint that a clip translates. Allocates (the
+    // per-clip setups): call at bind time or from scripts, not every frame. Returns false
+    // (root motion stays off) when the bone is unknown or no bone moves; `message` says why.
+    bool set_root_motion(bool enabled, std::string_view bone, const RootMotionOptions& options, std::string& message);
+    void set_root_motion_enabled(bool enabled) { root_enabled_ = enabled && root_slot_ >= 0; }
+    bool root_motion_enabled() const { return root_enabled_; }
+    // The root bone's name ("" when root motion has no bone).
+    std::string_view root_bone() const;
+    // The motion the last update() extracted (character frame, model units; see RootMotion.h).
+    const RootMotionDelta& root_delta() const { return root_delta_; }
+
+    // Morph target weights (all groups, AnimationSet::morph_groups): the last update's values.
+    std::span<const float> morph_weights() const { return evaluated_ ? std::span<const float>(morph_weights_) : std::span<const float>(); }
+    std::span<const float> previous_morph_weights() const {
+        return evaluated_ ? std::span<const float>(previous_morph_weights_) : std::span<const float>();
+    }
+    // A script's value for weight `index` (overrides the clips until cleared). NaN clears it.
+    void set_morph_weight(std::uint32_t index, float value);
+    void clear_morph_weights();
+
     // Multiplies the time of everything that plays (0 freezes the pose, cross-fades too).
     void set_speed(float speed) { speed_ = speed; }
     float speed() const { return speed_; }
@@ -115,6 +147,12 @@ public:
         return evaluated_ ? std::span<const glm::mat4>(previous_palette_) : std::span<const glm::mat4>();
     }
     std::span<const JointPose> local_pose() const { return local_; }
+    // Pose editing after update() (IK): change the local pose, then refresh_model() (model
+    // matrices from the local pose) and, when done, refresh_skinning() (this frame's palette
+    // and bounds; last frame's palette stays).
+    std::span<JointPose> edit_local_pose() { return local_; }
+    void refresh_model();
+    void refresh_skinning();
     // Model-space box of the skinned mesh in the current pose; false if there is none.
     bool bounds(glm::vec3& out_min, glm::vec3& out_max) const {
         out_min = bounds_min_;
@@ -142,6 +180,12 @@ private:
         std::uint32_t clip_a = kNoClip;
         std::uint32_t clip_b = kNoClip;
         float blend_b = 0.0f;
+        // Root motion: the phase before this update's time step and the wraps it made; the
+        // root slot (index into root_joints_) or -1.
+        float previous_phase = 0.0f;
+        std::uint32_t wraps = 0;
+        bool advanced = false;  // the time step ran for this motion this update
+        std::int32_t root_slot = -1;
     };
 
     void push_playback(const Playback& p, float fade_seconds);
@@ -151,6 +195,13 @@ private:
     void run_state_machine();
     void evaluate_pose();
     void record(AnimationEventType type, std::uint32_t clip);
+    std::int32_t root_slot_of(const Playback& p) const;
+    std::int32_t add_root_joint(std::uint32_t joint);
+    void prepare_root_setups();
+    void extract_root_motion();
+    void sample_into(const Playback& p, std::uint32_t clip, std::span<JointPose> pose) const;
+    void evaluate_morph_weights();
+    void resolve_root_motion(std::vector<std::string>& messages);
 
     std::shared_ptr<const AnimationSet> set_;
     std::shared_ptr<const AnimationGraph> graph_;
@@ -178,6 +229,27 @@ private:
 
     std::array<AnimationEvent, kMaxEventsPerUpdate> events_{};
     std::uint32_t event_count_ = 0;
+
+    // Root motion: the joints in use (the animator's bone, then states' own bones), a setup per
+    // (joint, clip) (root_setups_[slot * clips + clip]), the animator's slot and per-state slots
+    // (-1: as the animator, -2: off).
+    std::vector<std::uint32_t> root_joints_;
+    std::vector<RootMotionSetup> root_setups_;
+    std::vector<std::int32_t> state_root_slots_;
+    std::int32_t root_slot_ = -1;
+    bool root_enabled_ = false;
+    RootMotionOptions root_options_;
+    std::string root_bone_request_;  // as configured (kept over rebinds)
+    bool root_wanted_ = false;       // the animator's switch (scene file / scripts)
+    RootMotionDelta root_delta_;
+
+    // Morph weights (one per AnimationSet morph weight).
+    std::vector<float> morph_weights_;
+    std::vector<float> previous_morph_weights_;
+    std::vector<float> morph_scratch_;
+    std::vector<float> morph_accum_;
+    std::vector<float> morph_overrides_;  // NaN = none
+    bool has_morph_overrides_ = false;
 };
 
 }  // namespace engine::anim

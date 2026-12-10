@@ -29,6 +29,16 @@ glm::mat4 to_matrix(const JointPose& p);
 // it with the rest pose first. Linear rotations use slerp, as glTF specifies; cubic-spline
 // values follow the glTF Hermite formula with tangents scaled by the key interval.
 void sample_clip(const AnimationClip& clip, float time, std::span<JointPose> pose);
+// The same for one joint only (root motion samples its root bone on its own).
+void sample_joint(const AnimationClip& clip, std::uint32_t joint, float time, JointPose& pose);
+
+// Morph target weights (blend shapes): writes the clip's weight channels at `time` into
+// `weights` (one entry per AnimationSet morph weight; groups without a channel keep what
+// `weights` held, so fill it with default_morph_weights first). Step, linear (per-weight
+// lerp, as glTF specifies) and cubic spline.
+void sample_clip_weights(const AnimationClip& clip, std::span<const MorphGroup> groups, float time,
+                         std::span<float> weights);
+void default_morph_weights(std::span<const MorphGroup> groups, std::span<float> weights);
 
 // out = a blended toward b by t (0 = a, 1 = b): translation and scale lerped, rotation
 // nlerp along the shorter arc. `out` may alias `a` or `b`.

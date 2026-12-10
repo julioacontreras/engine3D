@@ -407,6 +407,8 @@ TEST_CASE("instance data carries the skinning word after the matrices", "[skinni
     REQUIRE(offsetof(gpu::InstanceData, skin) == 3 * sizeof(glm::mat4));
     const gpu::InstanceData d = pack_instance(glm::mat4(1.0f), glm::mat4(1.0f));
     REQUIRE(d.skin == glm::uvec4(0u));  // unskinned unless the renderer sets it
-    // shaders/gpu_cull.slang (skinVertices) reads SkinDispatch as uint4 counts then the jobs.
-    REQUIRE(offsetof(gpu::SkinDispatch, jobs) == sizeof(glm::uvec4));
+    // shaders/skinning.slang (skinVertices) reads SkinDispatch as uint4 counts, uint4 morph, then the jobs.
+    REQUIRE(offsetof(gpu::SkinDispatch, morph) == sizeof(glm::uvec4));
+    REQUIRE(offsetof(gpu::SkinDispatch, jobs) == 2 * sizeof(glm::uvec4));
+    REQUIRE(offsetof(gpu::SkinJob, morph_offset) == 3 * sizeof(std::uint32_t));
 }

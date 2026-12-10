@@ -45,8 +45,8 @@ void SceneAnimation::bind(Scene& scene, const AssetManager& assets, entt::entity
         return;
     }
     if (!slot->animation) {
-        report(std::format("the model \"{}\" has no skin, so it cannot be animated (only skeletal animation is "
-                           "supported)",
+        report(std::format("the model \"{}\" has nothing to animate (no skin, no animated node and no morph "
+                           "target)",
                            m->model));
         a.instance.unbind();
         return;
@@ -65,7 +65,15 @@ void SceneAnimation::bind(Scene& scene, const AssetManager& assets, entt::entity
     }
 
     std::vector<std::string> messages;
+    if (!a.started) {
+        // Root motion and IK as the scene file says (scripts may change them later; a rebind
+        // keeps what they set).
+        std::string unused;
+        a.instance.set_root_motion(a.root_motion.enabled, a.root_motion.bone, a.root_motion.options, unused);
+        a.ik_rig.set_desc(a.ik);
+    }
     a.instance.bind(slot->animation, graph, messages);
+    if (!a.ik_rig.desc().empty()) a.ik_rig.bind(*slot->animation, messages);
     for (const std::string& msg : messages) ENGINE_LOG_ERROR("Entity \"{}\": animator: {}", scene.id_of(e), msg);
 
     if (a.started) return;  // a rebind (hot reload) keeps what plays
@@ -107,6 +115,7 @@ void SceneAnimation::start(Scene& scene, const AssetManager& assets) {
     const std::size_t n = scene.registry().view<Animator>().size();
     active_.reserve(n + 16);
     with_events_.reserve(n + 16);
+    root_motions_.reserve(n + 16);
 }
 
 void SceneAnimation::add_entity(Scene& scene, const AssetManager& assets, entt::entity e) {
@@ -118,6 +127,7 @@ void SceneAnimation::update(Scene& scene, const AssetManager& assets, float dt, 
     auto& reg = scene.registry();
     active_.clear();
     with_events_.clear();
+    root_motions_.clear();
     for (auto [e, a] : reg.view<Animator>().each()) {
         // Hot reload of the model or the state machine file: bind again (keeps the state).
         const MeshRenderer* m = reg.try_get<MeshRenderer>(e);
@@ -131,17 +141,40 @@ void SceneAnimation::update(Scene& scene, const AssetManager& assets, float dt, 
             a.reported = false;
             bind(scene, assets, e, a);
         }
-        if (a.instance.bound()) active_.push_back({e, &a.instance});
+        if (a.instance.bound()) active_.push_back({e, &a});
     }
 
     const auto count = static_cast<std::uint32_t>(active_.size());
     if (jobs != nullptr && jobs->running() && count >= kParallelThreshold) {
-        jobs->parallel_for(count, [this, dt](std::uint32_t i) { active_[i].instance->update(dt); }, JobPriority::High);
+        jobs->parallel_for(count, [this, dt](std::uint32_t i) { active_[i].animator->instance.update(dt); },
+                           JobPriority::High);
     } else {
-        for (const Active& x : active_) x.instance->update(dt);
+        for (const Active& x : active_) x.animator->instance.update(dt);
+    }
+    {
+        ENGINE_PROFILE_SCOPE("Animation IK");
+        for (const Active& x : active_) {
+            Animator& a = *x.animator;
+            if (a.ik_rig.active()) {
+                const glm::mat4 world = current_world(scene, x.entity);
+                if (ground_) {
+                    const entt::entity e = x.entity;
+                    // Captures two words: fits std::function's inline storage (no allocation).
+                    const anim::GroundQuery query = [this, e](const glm::vec3& origin, float max_distance, glm::vec3& hit,
+                                                              glm::vec3& normal) {
+                        return ground_(e, origin, max_distance, hit, normal);
+                    };
+                    a.ik_rig.apply(a.instance, world, &query, dt);
+                } else {
+                    a.ik_rig.apply(a.instance, world, nullptr, dt);
+                }
+            }
+            // Every frame while on, standing still too (a character then stops walking).
+            if (a.instance.root_motion_enabled()) root_motions_.push_back({x.entity, a.instance.root_delta()});
+        }
     }
     for (const Active& x : active_) {
-        if (!x.instance->events().empty()) with_events_.push_back(x.entity);
+        if (!x.animator->instance.events().empty()) with_events_.push_back(x.entity);
     }
     update_attachments(scene);
 }
@@ -197,6 +230,20 @@ void SceneAnimation::update_attachments(Scene& scene) {
     }
 }
 
+glm::mat4 SceneAnimation::current_world(const Scene& scene, entt::entity e) {
+    // This frame's local transforms (scripts may have moved the entity since the last transform
+    // update); bone-attached entities keep last frame's world matrix.
+    const auto& reg = scene.registry();
+    glm::mat4 m(1.0f);
+    for (entt::entity x = e; x != entt::null; x = scene.parent(x)) {
+        const Transform* t = reg.try_get<Transform>(x);
+        if (t == nullptr) break;
+        if (t->bone_attached()) return t->world() * m;
+        m = t->local_matrix() * m;
+    }
+    return m;
+}
+
 void SceneAnimation::append_skin(const Animator* animator, anim::SkinningFrame& out) {
     anim::SkinRange& r = out.meshes.emplace_back();
     if (animator == nullptr || !animator->instance.bound()) return;
@@ -208,6 +255,15 @@ void SceneAnimation::append_skin(const Animator* animator, anim::SkinningFrame& 
     out.matrices.insert(out.matrices.end(), current.begin(), current.end());
     out.previous_matrices.insert(out.previous_matrices.end(), previous.begin(), previous.end());
     r.has_bounds = animator->instance.bounds(r.bounds_min, r.bounds_max);
+    const std::span<const float> weights = animator->instance.morph_weights();
+    const std::span<const float> previous_weights = animator->instance.previous_morph_weights();
+    if (!weights.empty() && previous_weights.size() == weights.size()) {
+        r.morph_offset = static_cast<std::uint32_t>(out.morph_weights.size());
+        r.morph_count = static_cast<std::uint32_t>(weights.size());
+        out.morph_weights.insert(out.morph_weights.end(), weights.begin(), weights.end());
+        out.previous_morph_weights.insert(out.previous_morph_weights.end(), previous_weights.begin(),
+                                          previous_weights.end());
+    }
 }
 
 }  // namespace engine

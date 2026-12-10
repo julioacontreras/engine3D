@@ -24,11 +24,33 @@
 //   e:anim_normalized_time() -> number          0..1 in the current cycle
 //   e:anim_duration([clip]) -> number           seconds; the current clip's without an argument
 //   e:anim_clips() -> { names }                 the model's clips, in file order
+//
+// Root motion (docs/animation.md "Root motion"):
+//   e:set_root_motion(on, [bone])               switches root motion (bone: the root bone; default: as configured,
+//                                               else the topmost bone a clip translates)
+//   e:root_motion() -> bool, e:root_motion_bone() -> string | nil
+//   e:root_motion_delta() -> vec3               world metres root motion moved the entity (or its character) last frame
+//   e:root_motion_turn() -> number              degrees it turned it last frame (about +Y)
+// IK (docs/animation.md "IK"; chains are named in the scene file's "ik"):
+//   e:set_ik_target(chain, pos, [weight])       the chain's end reaches for world position pos (weight 0..1, default 1)
+//   e:clear_ik_target(chain)
+//   e:set_foot_ik(on) / e:foot_ik() -> bool     ground chains (feet) on or off
+//   e:foot_ik_offset(chain) -> number           metres the foot was raised (+) or lowered (-) last frame
+//   e:pelvis_ik_offset() -> number              metres the pelvis was lowered (negative)
+//   e:set_look_at(pos, [weight]) / e:clear_look_at()   the look-at bone turns toward world position pos
+// Morph targets (blend shapes):
+//   e:set_morph_weight(i, value, [group])       overrides target i (1-based) of a morph group (default: the first) until
+//                                               cleared; value in [-10, 10]
+//   e:clear_morph_weight(i, [group]) / e:clear_morph_weights()   the clips drive them again
+//   e:morph_weight(i, [group]) -> number        this frame's weight
+//   e:morph_groups() -> { {name =, targets =}, ... }
 // Callback: on_animation_event(self, event, clip): event "loop" (the current clip wrapped) or
 // "end" (a non-looping clip reached its end), after on_update in the frame it happened.
 
 #include <cmath>
 #include <format>
+#include <limits>
+#include <span>
 
 #include "animation/AnimationData.h"
 #include "scripting/bindings/Bindings.h"
@@ -50,8 +72,8 @@ Animator& animator(const LuaEntity& e, const char* method) {
 anim::AnimationInstance& instance(const LuaEntity& e, const char* method) {
     Animator& a = animator(e, method);
     if (!a.instance.bound()) {
-        throw sol::error(std::format("entity:{}(): entity \"{}\" has no animation data (its model has no skin, or did "
-                                     "not load; see the log)",
+        throw sol::error(std::format("entity:{}(): entity \"{}\" has no animation data (its model has no skin, "
+                                     "animated node or morph target, or did not load; see the log)",
                                      method, e.scene->id_of(e.e)));
     }
     return a.instance;
@@ -245,6 +267,128 @@ void bind_animation(ScriptHost::Impl& host) {
         sol::state_view lua(ts);
         sol::table t = lua.create_table(static_cast<int>(inst.set()->clips.size()), 0);
         for (std::size_t i = 0; i < inst.set()->clips.size(); ++i) t[i + 1] = inst.set()->clips[i].name;
+        return t;
+    };
+
+    // ---- Root motion -------------------------------------------------------------------------
+    entity["set_root_motion"] = [](const LuaEntity& e, bool enabled, sol::optional<std::string> bone) {
+        Animator& a = animator(e, "set_root_motion");
+        if (bone) a.root_motion.bone = *bone;
+        a.root_motion.enabled = enabled;
+        std::string message;
+        if (!a.instance.set_root_motion(enabled, a.root_motion.bone, a.root_motion.options, message) && enabled) {
+            throw sol::error(std::format("entity:set_root_motion(): {}", message));
+        }
+    };
+    entity["root_motion"] = [](const LuaEntity& e) { return animator(e, "root_motion").instance.root_motion_enabled(); };
+    entity["root_motion_bone"] = [](sol::this_state ts, const LuaEntity& e) -> sol::object {
+        const std::string_view bone = animator(e, "root_motion_bone").instance.root_bone();
+        if (bone.empty()) return sol::make_object(ts, sol::lua_nil);
+        return sol::make_object(ts, std::string(bone));
+    };
+    // World metres the root motion moved the entity (or its character) last frame, and the turn
+    // in degrees.
+    entity["root_motion_delta"] = [](const LuaEntity& e) { return animator(e, "root_motion_delta").root_motion_moved; };
+    entity["root_motion_turn"] = [](const LuaEntity& e) {
+        return static_cast<double>(animator(e, "root_motion_delta").root_motion_turned) * 57.29577951308232;
+    };
+
+    // ---- IK ------------------------------------------------------------------------------------
+    const auto chain_index = [](Animator& a, const std::string& name, const char* method) {
+        const std::int32_t c = a.ik_rig.find_chain(name);
+        if (c < 0) {
+            std::string names;
+            for (std::uint32_t i = 0; i < a.ik_rig.desc().chains.size(); ++i) {
+                names += (names.empty() ? "\"" : ", \"") + a.ik_rig.desc().chains[i].name + "\"";
+            }
+            throw sol::error(std::format("entity:{}(): the animator has no IK chain \"{}\" (chains: {}; \"ik\" in the "
+                                         "scene file)",
+                                         method, name, names.empty() ? "none" : names));
+        }
+        return static_cast<std::uint32_t>(c);
+    };
+    entity["set_ik_target"] = [chain_index](const LuaEntity& e, const std::string& chain, const glm::vec3& target,
+                                            sol::optional<double> weight) {
+        Animator& a = animator(e, "set_ik_target");
+        const std::uint32_t c = chain_index(a, chain, "set_ik_target");
+        if (!std::isfinite(target.x) || !std::isfinite(target.y) || !std::isfinite(target.z)) {
+            throw sol::error("entity:set_ik_target(): the target must be a finite vec3");
+        }
+        a.ik_rig.set_target(c, target, weight ? number_in(*weight, "entity:set_ik_target(): weight", 0.0, 1.0) : 1.0f);
+    };
+    entity["clear_ik_target"] = [chain_index](const LuaEntity& e, const std::string& chain) {
+        Animator& a = animator(e, "clear_ik_target");
+        a.ik_rig.clear_target(chain_index(a, chain, "clear_ik_target"));
+    };
+    entity["set_foot_ik"] = [](const LuaEntity& e, bool on) { animator(e, "set_foot_ik").ik_rig.set_feet_enabled(on); };
+    entity["foot_ik"] = [](const LuaEntity& e) { return animator(e, "foot_ik").ik_rig.feet_enabled(); };
+    entity["foot_ik_offset"] = [chain_index](const LuaEntity& e, const std::string& chain) {
+        Animator& a = animator(e, "foot_ik_offset");
+        return a.ik_rig.foot_offset(chain_index(a, chain, "foot_ik_offset"));
+    };
+    entity["pelvis_ik_offset"] = [](const LuaEntity& e) { return animator(e, "pelvis_ik_offset").ik_rig.pelvis_offset(); };
+    entity["set_look_at"] = [](const LuaEntity& e, const glm::vec3& target, sol::optional<double> weight) {
+        Animator& a = animator(e, "set_look_at");
+        if (!a.ik_rig.has_look_at()) {
+            throw sol::error("entity:set_look_at(): the animator has no look-at bone (\"ik\": { \"look_at\": { \"bone\": "
+                             "... } } in the scene file)");
+        }
+        a.ik_rig.set_look_target(target, weight ? number_in(*weight, "entity:set_look_at(): weight", 0.0, 1.0) : 1.0f);
+    };
+    entity["clear_look_at"] = [](const LuaEntity& e) { animator(e, "clear_look_at").ik_rig.clear_look_target(); };
+
+    // ---- Morph targets -------------------------------------------------------------------------
+    // Target `index` (1-based) of morph group `group` (name; default: the model's first group).
+    const auto morph_slot = [](const anim::AnimationInstance& inst, double index, const sol::optional<std::string>& group,
+                               const char* method) {
+        const anim::AnimationSet& set = *inst.set();
+        if (set.morph_groups.empty()) {
+            throw sol::error(std::format("entity:{}(): the model has no morph targets", method));
+        }
+        std::int32_t g = 0;
+        if (group) {
+            g = set.find_morph_group(*group);
+            if (g < 0) {
+                std::string names;
+                for (const anim::MorphGroup& mg : set.morph_groups) names += (names.empty() ? "\"" : ", \"") + mg.name + "\"";
+                throw sol::error(std::format("entity:{}(): the model has no morph group \"{}\" (groups: {})", method,
+                                             *group, names));
+            }
+        }
+        const anim::MorphGroup& mg = set.morph_groups[static_cast<std::size_t>(g)];
+        if (!(index >= 1.0) || index > static_cast<double>(mg.target_count) || index != std::floor(index)) {
+            throw sol::error(std::format("entity:{}(): morph target {} out of range: \"{}\" has {} targets (1 to {})",
+                                         method, index, mg.name, mg.target_count, mg.target_count));
+        }
+        return mg.first_weight + static_cast<std::uint32_t>(index) - 1;
+    };
+    entity["set_morph_weight"] = [morph_slot](const LuaEntity& e, double index, double value,
+                                              sol::optional<std::string> group) {
+        anim::AnimationInstance& inst = instance(e, "set_morph_weight");
+        inst.set_morph_weight(morph_slot(inst, index, group, "set_morph_weight"),
+                              number_in(value, "entity:set_morph_weight(): value", -10.0, 10.0));
+    };
+    entity["clear_morph_weight"] = [morph_slot](const LuaEntity& e, double index, sol::optional<std::string> group) {
+        anim::AnimationInstance& inst = instance(e, "clear_morph_weight");
+        inst.set_morph_weight(morph_slot(inst, index, group, "clear_morph_weight"), std::numeric_limits<float>::quiet_NaN());
+    };
+    entity["clear_morph_weights"] = [](const LuaEntity& e) { instance(e, "clear_morph_weights").clear_morph_weights(); };
+    entity["morph_weight"] = [morph_slot](const LuaEntity& e, double index, sol::optional<std::string> group) {
+        const anim::AnimationInstance& inst = instance(e, "morph_weight");
+        const std::uint32_t slot = morph_slot(inst, index, group, "morph_weight");
+        const std::span<const float> w = inst.morph_weights();
+        return slot < w.size() ? w[slot] : 0.0f;
+    };
+    entity["morph_groups"] = [](sol::this_state ts, const LuaEntity& e) {
+        const anim::AnimationInstance& inst = instance(e, "morph_groups");
+        sol::state_view lua(ts);
+        sol::table t = lua.create_table(static_cast<int>(inst.set()->morph_groups.size()), 0);
+        for (std::size_t i = 0; i < inst.set()->morph_groups.size(); ++i) {
+            sol::table g = lua.create_table(0, 2);
+            g["name"] = inst.set()->morph_groups[i].name;
+            g["targets"] = inst.set()->morph_groups[i].target_count;
+            t[i + 1] = g;
+        }
         return t;
     };
 }

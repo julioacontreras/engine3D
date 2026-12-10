@@ -3,7 +3,10 @@
 add_library(engine STATIC
     animation/AnimationGraphJson.cpp
     animation/AnimationInstance.cpp
+    animation/Ik.cpp
+    animation/IkRig.cpp
     animation/Pose.cpp
+    animation/RootMotion.cpp
     animation/SceneAnimation.cpp
     assets/AssetManager.cpp
     assets/EffectFile.cpp
@@ -372,6 +375,7 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/probe_materials.slang
     rendering/shaders/probe_trace.slang
     rendering/shaders/shadow.slang
+    rendering/shaders/skinning.slang
     rendering/shaders/sky.slang
     rendering/shaders/sky_atmosphere.slang
     rendering/shaders/ssao_blur.slang

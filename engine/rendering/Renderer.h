@@ -330,6 +330,10 @@ private:
         // is then also a storage buffer (the pass reads it).
         rhi::BufferHandle skin_buffer;
         SkinnedVertexRange skin_range;
+        // Morph targets (ModelData::morph_vertices / morph_deltas, Storage; invalid = none) and
+        // the number of morph weights their vertices reference.
+        rhi::BufferHandle morph_vertex_buffer, morph_delta_buffer;
+        std::uint32_t morph_weight_count = 0;
         // Baked lightmaps (Phase 10b): lightmap UVs per vertex (ModelData::uv2; invalid = none) and
         // the geometry the bake's records name (ModelData::geometry_hash).
         rhi::BufferHandle uv2_buffer;
@@ -747,6 +751,7 @@ private:
     rhi::BufferHandle skinned_vertices_;           // this frame's (upload_skin_palettes)
     UniformRing skin_palette_ring_;
     UniformRing::Allocation skin_palettes_;
+    UniformRing::Allocation skin_morph_weights_;  // this frame's then last frame's morph weights (same ring)
     rhi::ComputePipelineHandle skin_pipeline_;
     bool warned_stale_skin_ = false;
     bool warned_skin_capacity_ = false;

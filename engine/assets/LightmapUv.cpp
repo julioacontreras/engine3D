@@ -308,6 +308,7 @@ bool apply_uv2(ModelData& model, const Uv2Remap& remap, std::string& error) {
     }
     std::vector<MeshVertex> vertices;
     std::vector<SkinVertex> skin;
+    std::vector<MorphVertex> morph;
     std::vector<glm::vec2> uv2;
     std::vector<std::uint32_t> indices;
     vertices.reserve(vertex_total);
@@ -315,6 +316,8 @@ bool apply_uv2(ModelData& model, const Uv2Remap& remap, std::string& error) {
     indices.reserve(index_total);
     const bool has_skin = !model.skin_vertices.empty();
     if (has_skin) skin.reserve(vertex_total);
+    const bool has_morph = !model.morph_vertices.empty();
+    if (has_morph) morph.reserve(vertex_total);
     for (std::size_t pi = 0; pi < remap.primitives.size(); ++pi) {
         const Uv2Primitive& r = remap.primitives[pi];
         ModelPrimitive& p = model.primitives[pi];
@@ -322,6 +325,7 @@ bool apply_uv2(ModelData& model, const Uv2Remap& remap, std::string& error) {
         for (std::size_t v = 0; v < r.xref.size(); ++v) {
             vertices.push_back(model.vertices[r.xref[v]]);
             if (has_skin) skin.push_back(model.skin_vertices[r.xref[v]]);
+            if (has_morph) morph.push_back(model.morph_vertices[r.xref[v]]);
             uv2.push_back(r.uv[v]);
         }
         p.first_index = static_cast<std::uint32_t>(indices.size());
@@ -332,6 +336,7 @@ bool apply_uv2(ModelData& model, const Uv2Remap& remap, std::string& error) {
     }
     model.vertices = std::move(vertices);
     model.skin_vertices = std::move(skin);
+    model.morph_vertices = std::move(morph);
     model.indices = std::move(indices);
     model.uv2 = std::move(uv2);
     model.uv2_source = ModelData::Uv2Source::Baked;
