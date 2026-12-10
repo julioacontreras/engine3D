@@ -423,6 +423,7 @@ void ParticleSystem::add_debug_gizmos(const InstanceState& st) {
         const float r = em.shape.radius;
         switch (em.shape.type) {
             case fx::EmitterShape::Point:
+            case fx::EmitterShape::Mesh:  // emits over a model's surface; the bounds are not known here
                 line(to_world(o - glm::vec3(0.1f, 0, 0)), to_world(o + glm::vec3(0.1f, 0, 0)), color);
                 line(to_world(o - glm::vec3(0, 0.1f, 0)), to_world(o + glm::vec3(0, 0.1f, 0)), color);
                 line(to_world(o - glm::vec3(0, 0, 0.1f)), to_world(o + glm::vec3(0, 0, 0.1f)), color);
