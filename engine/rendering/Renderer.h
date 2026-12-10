@@ -237,6 +237,10 @@ public:
     // The probe volume's current state (bake); false without a volume.
     bool read_probe_volume(lightmap::BakedProbes& out) { return probes_.read_volume(out); }
     std::uint64_t probe_volume_sweeps() const { return probes_.volume_sweeps(); }
+    // The a-trous denoise of a page on the GPU (LightmapDenoiser; created at the first call). False
+    // when unavailable: the caller filters on the CPU (lightmap::atrous_filter).
+    bool denoise_lightmap_page(std::span<const lightmap::Texel> gbuffer, std::uint32_t size,
+                               std::span<lightmap::FilterTexel> texels, double* gpu_ms = nullptr);
 
 private:
     bool init_impl(Window* window, const RendererDesc& desc);  // window == nullptr: headless
@@ -639,6 +643,7 @@ private:
     // ---- Pipelines, samplers, defaults --------------------------------------------------------
     // Shader libraries and pipelines are registered for hot reloading (debug builds).
     PipelineRegistry pipelines_;
+    std::shared_ptr<class LightmapDenoiser> lightmap_denoiser_;  // bake only (RendererLightmaps.cpp)
     ShaderHotReload hot_reload_;
     std::array<rhi::GraphicsPipelineHandle, static_cast<std::size_t>(PassKind::Count)> pbr_pipelines_{};
     std::array<rhi::GraphicsPipelineHandle, static_cast<std::size_t>(PassKind::Count)> prepass_pipelines_{};
@@ -971,6 +976,7 @@ private:
     std::uint32_t lightmapped_instances_ = 0;  // this frame
     bool warned_lightmap_hash_ = false;
     bool create_lightmap_defaults();
+    void shutdown_lightmap_denoiser();
     void begin_lightmap_upload(const RenderLightmaps& lightmaps);
     void commit_lightmaps(const RenderLightmaps& lightmaps);
     void destroy_lightmap_pages(LightmapPages& pages);

@@ -550,6 +550,7 @@ void Renderer::shutdown() {
     vegetation_.shutdown(*device_);
     ocean_.shutdown(*device_);
     fluid_.shutdown(*device_);
+    shutdown_lightmap_denoiser();
     probes_.shutdown();
     auto_exposure_.shutdown(*device_);
     destroy_lightmap_pages(lightmap_pages_);

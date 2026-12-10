@@ -86,13 +86,18 @@ struct BakedProbes {
     std::vector<std::uint16_t> texels;  // RGBA16F, width x height
 };
 
-// A loaded bake: pages of irradiance (RGB9E5, E / pi) and dominant direction (RGBA8: direction x
-// directionality, * 0.5 + 0.5), the instances and the probes.
+// A loaded bake: pages of irradiance (BC6H or RGB9E5, E / pi) and dominant direction (RGBA8:
+// direction x directionality, * 0.5 + 0.5), the instances and the probes.
 struct LightmapBundle {
     Mode mode = Mode::Indirect;
-    std::uint32_t size = 0;    // page width and height (texels)
+    std::uint32_t size = 0;    // page width and height (texels, a multiple of 4)
     std::uint32_t layers = 0;  // pages
-    std::vector<std::uint32_t> irradiance;  // size * size * layers RGB9E5 texels
+    // Irradiance: BC6H blocks (`irradiance_bc6h`, bc6h::encoded_size(size, size) bytes per page) when
+    // `bc6h`, else RGB9E5 texels (`irradiance`, size * size * layers). The loader decodes BC6H into
+    // RGB9E5 on GPUs without BC texture compression (assets/LightmapFile.h).
+    bool bc6h = false;
+    std::vector<std::uint8_t> irradiance_bc6h;
+    std::vector<std::uint32_t> irradiance;
     std::vector<std::uint32_t> direction;   // size * size * layers RGBA8 texels
     std::vector<InstanceRecord> instances;
     BakedProbes probes;

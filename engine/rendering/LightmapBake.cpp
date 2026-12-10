@@ -159,42 +159,45 @@ void rasterize_instance(const ModelData& model, const glm::mat4& world, glm::vec
     }
 }
 
-void resolve_page(std::span<const Texel> gbuffer, std::span<const Accumulated> sums, std::uint32_t size,
-                  std::span<Resolved> out, std::uint32_t dilate, std::uint32_t threads) {
+void resolve_means(std::span<const Texel> gbuffer, std::span<const Accumulated> sums, std::uint32_t size,
+                   std::span<FilterTexel> out) {
     const std::size_t n = std::size_t{size} * size;
     if (gbuffer.size() < n || sums.size() < n || out.size() < n) return;
     // Means and the noise of each mean (standard deviation of the luminance mean).
-    std::vector<glm::vec3> color(n, glm::vec3(0.0f)), dir(n, glm::vec3(0.0f));
-    std::vector<float> sigma(n, 0.0f);
-    std::vector<std::uint8_t> valid(n, 0);
     for (std::size_t i = 0; i < n; ++i) {
         const Accumulated& a = sums[i];
         const float count = a.radiance.w;
+        out[i] = FilterTexel{};
         if (gbuffer[i].position.w == 0.0f || count <= 0.0f || a.moments.y > 0.5f * count) continue;
-        valid[i] = 1;
-        color[i] = glm::vec3(a.radiance) / count;
-        dir[i] = a.direction.w > 0.0f ? glm::vec3(a.direction) / a.direction.w : glm::vec3(0.0f);
-        const float mean = luminance(color[i]);
+        const glm::vec3 color = glm::vec3(a.radiance) / count;
+        const glm::vec3 dir = a.direction.w > 0.0f ? glm::vec3(a.direction) / a.direction.w : glm::vec3(0.0f);
+        const float mean = luminance(color);
         const float var = std::max(a.moments.x / count - mean * mean, 0.0f);
-        sigma[i] = std::sqrt(var / count);
+        out[i].color = glm::vec4(color, std::sqrt(var / count));
+        out[i].direction = glm::vec4(dir, 1.0f);
     }
-    // A-trous passes.
+}
+
+void atrous_filter(std::span<const Texel> gbuffer, std::uint32_t size, std::span<FilterTexel> texels,
+                   std::uint32_t threads) {
+    const std::size_t n = std::size_t{size} * size;
+    if (gbuffer.size() < n || texels.size() < n) return;
     static constexpr float kKernel[5] = {1.0f / 16.0f, 1.0f / 4.0f, 3.0f / 8.0f, 1.0f / 4.0f, 1.0f / 16.0f};
-    std::vector<glm::vec3> next_color(n), next_dir(n);
+    std::vector<FilterTexel> next(n);
     const int isize = static_cast<int>(size);
-    for (int step : {1, 2, 4, 8}) {
+    float sigma_scale = 1.0f;
+    for (int step : kAtrousSteps) {
         parallel_rows(size, threads, [&](std::uint32_t r0, std::uint32_t r1) {
             for (std::uint32_t y = r0; y < r1; ++y) {
                 for (std::uint32_t x = 0; x < size; ++x) {
                     const std::size_t i = std::size_t{y} * size + x;
-                    next_color[i] = color[i];
-                    next_dir[i] = dir[i];
-                    if (!valid[i]) continue;
+                    next[i] = texels[i];
+                    if (texels[i].direction.w == 0.0f) continue;
                     const glm::vec3 p = glm::vec3(gbuffer[i].position);
                     const glm::vec3 nrm = glm::vec3(gbuffer[i].normal);
                     const float texel = std::max(gbuffer[i].normal.w, 1e-4f);
-                    const float lum = luminance(color[i]);
-                    const float sl = 4.0f * sigma[i] + 0.02f * lum + 1e-5f;
+                    const float lum = luminance(glm::vec3(texels[i].color));
+                    const float sl = 4.0f * texels[i].color.w * sigma_scale + 0.02f * lum + 1e-5f;
                     glm::vec3 cs(0.0f), ds(0.0f);
                     float ws = 0.0f;
                     for (int dy = -2; dy <= 2; ++dy) {
@@ -204,30 +207,44 @@ void resolve_page(std::span<const Texel> gbuffer, std::span<const Accumulated> s
                             const int qx = static_cast<int>(x) + dx * step;
                             if (qx < 0 || qx >= isize) continue;
                             const std::size_t q = static_cast<std::size_t>(qy) * size + static_cast<std::size_t>(qx);
-                            if (!valid[q]) continue;
+                            if (texels[q].direction.w == 0.0f) continue;
                             const glm::vec3 pq = glm::vec3(gbuffer[q].position) - p;
                             const float dist = glm::length(pq);
                             if (dist > 3.0f * texel * static_cast<float>(step) + 1e-4f) continue;  // another chart
                             const float plane = std::abs(glm::dot(nrm, pq)) / texel;
                             const float wn = std::pow(std::max(glm::dot(nrm, glm::vec3(gbuffer[q].normal)), 0.0f), 32.0f);
-                            const float wl = std::exp(-std::abs(luminance(color[q]) - lum) / sl);
+                            const glm::vec3 qc = glm::vec3(texels[q].color);
+                            const float wl = std::exp(-std::abs(luminance(qc) - lum) / sl);
                             const float w = kKernel[dx + 2] * kKernel[dy + 2] * wn * wl * std::exp(-plane);
-                            cs += color[q] * w;
-                            ds += dir[q] * w;
+                            cs += qc * w;
+                            ds += glm::vec3(texels[q].direction) * w;
                             ws += w;
                         }
                     }
                     if (ws > 0.0f) {
-                        next_color[i] = cs / ws;
-                        next_dir[i] = ds / ws;
+                        next[i].color = glm::vec4(cs / ws, texels[i].color.w);
+                        next[i].direction = glm::vec4(ds / ws, 1.0f);
                     }
                 }
             }
         });
-        color.swap(next_color);
-        dir.swap(next_dir);
-        for (float& s : sigma) s *= 0.5f;  // the noise left after each pass
+        std::copy(next.begin(), next.end(), texels.begin());
+        sigma_scale *= 0.5f;  // the noise left after each pass
     }
+}
+
+void finish_resolve(std::span<const FilterTexel> texels, std::uint32_t size, std::span<Resolved> out,
+                    std::uint32_t dilate) {
+    const std::size_t n = std::size_t{size} * size;
+    if (texels.size() < n || out.size() < n) return;
+    std::vector<glm::vec3> color(n), dir(n);
+    std::vector<std::uint8_t> valid(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        color[i] = glm::vec3(texels[i].color);
+        dir[i] = glm::vec3(texels[i].direction);
+        valid[i] = texels[i].direction.w != 0.0f ? 1 : 0;
+    }
+    const int isize = static_cast<int>(size);
     // Dilation into the padding (and texels inside geometry).
     std::vector<std::uint8_t> next_valid(valid);
     for (std::uint32_t pass = 0; pass < dilate; ++pass) {
@@ -264,6 +281,16 @@ void resolve_page(std::span<const Texel> gbuffer, std::span<const Accumulated> s
         const float len = glm::length(dir[i]);
         out[i].direction = len > 1.0f ? dir[i] / len : dir[i];
     }
+}
+
+void resolve_page(std::span<const Texel> gbuffer, std::span<const Accumulated> sums, std::uint32_t size,
+                  std::span<Resolved> out, std::uint32_t dilate, std::uint32_t threads) {
+    const std::size_t n = std::size_t{size} * size;
+    if (gbuffer.size() < n || sums.size() < n || out.size() < n) return;
+    std::vector<FilterTexel> texels(n);
+    resolve_means(gbuffer, sums, size, texels);
+    atrous_filter(gbuffer, size, texels, threads);
+    finish_resolve(texels, size, out, dilate);
 }
 
 void encode_page(std::span<const Resolved> page, std::span<std::uint32_t> irradiance, std::span<std::uint32_t> direction) {

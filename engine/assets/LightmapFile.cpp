@@ -1,6 +1,8 @@
 #include "assets/LightmapFile.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <cmath>
 #include <format>
@@ -9,6 +11,7 @@
 
 #include <ktx.h>
 
+#include "assets/Bc6h.h"
 #include "core/JsonUtil.h"
 #include "core/Log.h"
 
@@ -18,9 +21,17 @@ namespace {
 constexpr std::uint32_t kVkRgb9e5 = 123;     // VK_FORMAT_E5B9G9R9_UFLOAT_PACK32
 constexpr std::uint32_t kVkRgba8 = 37;       // VK_FORMAT_R8G8B8A8_UNORM
 constexpr std::uint32_t kVkRgba16f = 97;     // VK_FORMAT_R16G16B16A16_SFLOAT
+constexpr std::uint32_t kVkBc6h = 143;       // VK_FORMAT_BC6H_UFLOAT_BLOCK
+
+std::atomic<bool> g_bc6h_supported{true};
+
+bool force_bc6h_decode() {
+    const char* v = std::getenv("ENGINE_LIGHTMAP_BC6H_DECODE");
+    return v != nullptr && v[0] == '1';
+}
 
 bool write_ktx2(const std::filesystem::path& file, std::uint32_t vk_format, std::uint32_t width, std::uint32_t height,
-                std::uint32_t layers, const void* data, std::size_t texel_bytes, std::string& error) {
+                std::uint32_t layers, const void* data, std::size_t layer_bytes, std::string& error) {
     ktxTextureCreateInfo ci{};
     ci.vkFormat = vk_format;
     ci.baseWidth = width;
@@ -38,7 +49,6 @@ bool write_ktx2(const std::filesystem::path& file, std::uint32_t vk_format, std:
         error = std::format("{}: {}", file.filename().string(), ktxErrorString(rc));
         return false;
     }
-    const std::size_t layer_bytes = std::size_t{width} * height * texel_bytes;
     for (std::uint32_t l = 0; l < layers && rc == KTX_SUCCESS; ++l) {
         rc = ktxTexture_SetImageFromMemory(ktxTexture(tex), 0, l, 0,
                                            static_cast<const ktx_uint8_t*>(data) + layer_bytes * l, layer_bytes);
@@ -56,7 +66,8 @@ bool write_ktx2(const std::filesystem::path& file, std::uint32_t vk_format, std:
 // Reads a 2D (array) texture of one level into `out` (layers x width x height texels).
 template <typename T>
 bool read_ktx2(const std::filesystem::path& file, std::uint32_t vk_format, std::uint32_t& width, std::uint32_t& height,
-               std::uint32_t& layers, std::vector<T>& out, std::string& error, std::size_t per_texel = 1) {
+               std::uint32_t& layers, std::vector<T>& out, std::string& error, std::size_t per_texel = 1,
+               bool bc6h_blocks = false) {
     ktxTexture2* tex = nullptr;
     KTX_error_code rc = ktxTexture2_CreateFromNamedFile(file.string().c_str(), KTX_TEXTURE_CREATE_LOAD_IMAGE_DATA_BIT,
                                                         &tex);
@@ -69,7 +80,8 @@ bool read_ktx2(const std::filesystem::path& file, std::uint32_t vk_format, std::
         width = tex->baseWidth;
         height = tex->baseHeight;
         layers = std::max(tex->numLayers, 1u);
-        const std::size_t layer_texels = std::size_t{width} * height * per_texel;
+        const std::size_t layer_texels =
+            bc6h_blocks ? bc6h::encoded_size(width, height) / sizeof(T) : std::size_t{width} * height * per_texel;
         out.resize(layer_texels * layers);
         for (std::uint32_t l = 0; l < layers && ok; ++l) {
             ktx_size_t offset = 0;
@@ -123,17 +135,29 @@ glm::vec3 unpack_rgb9e5(std::uint32_t v) {
                      static_cast<float>((v >> 18) & 511u)) * scale;
 }
 
+void set_bc6h_supported(bool supported) { g_bc6h_supported.store(supported, std::memory_order_relaxed); }
+bool bc6h_supported() { return g_bc6h_supported.load(std::memory_order_relaxed) && !force_bc6h_decode(); }
+
 bool write_bundle(const std::filesystem::path& folder, const LightmapBundle& b, const BakeInfo& info,
                   std::string& error) {
     std::error_code ec;
     std::filesystem::create_directories(folder, ec);
     const std::size_t texels = std::size_t{b.size} * b.size * b.layers;
-    if (b.size == 0 || b.layers == 0 || b.irradiance.size() != texels || b.direction.size() != texels) {
+    const std::size_t page_texels = std::size_t{b.size} * b.size;
+    const std::size_t page_blocks = bc6h::encoded_size(b.size, b.size);
+    const bool irradiance_ok = b.bc6h ? b.irradiance_bc6h.size() == page_blocks * b.layers : b.irradiance.size() == texels;
+    if (b.size == 0 || b.layers == 0 || !irradiance_ok || b.direction.size() != texels) {
         error = "the bake has no pages";
         return false;
     }
-    if (!write_ktx2(folder / "irradiance.ktx2", kVkRgb9e5, b.size, b.size, b.layers, b.irradiance.data(), 4, error) ||
-        !write_ktx2(folder / "direction.ktx2", kVkRgba8, b.size, b.size, b.layers, b.direction.data(), 4, error)) {
+    const bool irr_written =
+        b.bc6h ? write_ktx2(folder / "irradiance.ktx2", kVkBc6h, b.size, b.size, b.layers, b.irradiance_bc6h.data(),
+                            page_blocks, error)
+               : write_ktx2(folder / "irradiance.ktx2", kVkRgb9e5, b.size, b.size, b.layers, b.irradiance.data(),
+                            page_texels * 4, error);
+    if (!irr_written ||
+        !write_ktx2(folder / "direction.ktx2", kVkRgba8, b.size, b.size, b.layers, b.direction.data(), page_texels * 4,
+                    error)) {
         return false;
     }
     json::Value m = json::Value::object();
@@ -142,6 +166,7 @@ bool write_bundle(const std::filesystem::path& folder, const LightmapBundle& b, 
     m["size"] = b.size;
     m["layers"] = b.layers;
     m["irradiance"] = "irradiance.ktx2";
+    m["irradiance_format"] = b.bc6h ? "bc6h" : "rgb9e5";
     m["direction"] = "direction.ktx2";
     json::Value bake = json::Value::object();
     bake["quality"] = info.quality;
@@ -163,8 +188,8 @@ bool write_bundle(const std::filesystem::path& folder, const LightmapBundle& b, 
     }
     m["instances"] = std::move(list);
     if (b.probes.valid) {
-        if (!write_ktx2(folder / "probes.ktx2", kVkRgba16f, b.probes.width, b.probes.height, 1, b.probes.texels.data(), 8,
-                        error)) {
+        if (!write_ktx2(folder / "probes.ktx2", kVkRgba16f, b.probes.width, b.probes.height, 1, b.probes.texels.data(),
+                        std::size_t{b.probes.width} * b.probes.height * 8, error)) {
             return false;
         }
         json::Value p = json::Value::object();
@@ -206,11 +231,28 @@ bool read_bundle(const std::filesystem::path& folder, LightmapBundle& out, std::
     }
     out.mode = m.value("mode", std::string("indirect")) == "full" ? Mode::Full : Mode::Indirect;
     std::uint32_t w = 0, h = 0, layers = 0, w2 = 0, h2 = 0, layers2 = 0;
-    if (!read_ktx2(folder / m.value("irradiance", std::string("irradiance.ktx2")), kVkRgb9e5, w, h, layers,
-                   out.irradiance, error) ||
-        !read_ktx2(folder / m.value("direction", std::string("direction.ktx2")), kVkRgba8, w2, h2, layers2,
-                   out.direction, error)) {
+    const std::filesystem::path irr_file = folder / m.value("irradiance", std::string("irradiance.ktx2"));
+    out.bc6h = m.value("irradiance_format", std::string("rgb9e5")) == "bc6h";
+    const bool irr_read = out.bc6h ? read_ktx2(irr_file, kVkBc6h, w, h, layers, out.irradiance_bc6h, error, 1, true)
+                                   : read_ktx2(irr_file, kVkRgb9e5, w, h, layers, out.irradiance, error);
+    if (!irr_read || !read_ktx2(folder / m.value("direction", std::string("direction.ktx2")), kVkRgba8, w2, h2, layers2,
+                                out.direction, error)) {
         return false;
+    }
+    if (out.bc6h && !bc6h_supported()) {
+        // The uncompressed fallback: this GPU has no BC6H (or ENGINE_LIGHTMAP_BC6H_DECODE=1).
+        const std::size_t page_texels = std::size_t{w} * h;
+        const std::size_t page_blocks = bc6h::encoded_size(w, h);
+        std::vector<glm::vec3> rgb(page_texels);
+        out.irradiance.resize(page_texels * layers);
+        for (std::uint32_t l = 0; l < layers; ++l) {
+            bc6h::decode_image(std::span(out.irradiance_bc6h).subspan(page_blocks * l, page_blocks), w, h, rgb);
+            for (std::size_t t = 0; t < page_texels; ++t) out.irradiance[page_texels * l + t] = pack_rgb9e5(rgb[t]);
+        }
+        out.bc6h = false;
+        out.irradiance_bc6h = {};
+        ENGINE_LOG_INFO("Lightmaps {}: BC6H pages decoded to RGB9E5 (no BC6H on this GPU{})", folder.string(),
+                        force_bc6h_decode() ? ", or ENGINE_LIGHTMAP_BC6H_DECODE=1" : "");
     }
     if (w != h || w != w2 || h != h2 || layers != layers2) {
         error = "the lightmap textures do not match";

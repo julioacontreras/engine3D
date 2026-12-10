@@ -13,6 +13,7 @@ add_library(engine STATIC
     assets/EnvironmentImage.cpp
     assets/GeneratedModel.cpp
     assets/GltfLoader.cpp
+    assets/Bc6h.cpp
     assets/LightmapFile.cpp
     assets/LightmapUv.cpp
     assets/Image.cpp
@@ -50,6 +51,7 @@ add_library(engine STATIC
     rendering/Environment.cpp
     rendering/Impostor.cpp
     rendering/LightmapBake.cpp
+    rendering/LightmapDenoiser.cpp
     rendering/LocalShadows.cpp
     rendering/RendererLocalShadows.cpp
     rendering/ParticleLibrary.cpp
@@ -366,6 +368,7 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/imgui.slang
     rendering/shaders/impostor.slang
     rendering/shaders/impostor_bake.slang
+    rendering/shaders/lightmap_denoise.slang
     rendering/shaders/ocean.slang
     rendering/shaders/ocean_copy.slang
     rendering/shaders/ocean_local.slang

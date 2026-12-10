@@ -24,6 +24,7 @@ VkFormat to_vk(Format f) {
         case Format::D32Float: return VK_FORMAT_D32_SFLOAT;
         case Format::BC7Unorm: return VK_FORMAT_BC7_UNORM_BLOCK;
         case Format::BC7Srgb: return VK_FORMAT_BC7_SRGB_BLOCK;
+        case Format::BC6HUfloat: return VK_FORMAT_BC6H_UFLOAT_BLOCK;
         case Format::ASTC4x4Unorm: return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
         case Format::ASTC4x4Srgb: return VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
         case Format::RGB9E5Float: return VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;

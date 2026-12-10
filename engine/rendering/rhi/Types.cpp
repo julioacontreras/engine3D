@@ -24,6 +24,7 @@ FormatBlock format_block(Format format) {
         case Format::RGBA32Float: return {1, 1, 16};
         case Format::BC7Unorm:
         case Format::BC7Srgb:
+        case Format::BC6HUfloat:
         case Format::ASTC4x4Unorm:
         case Format::ASTC4x4Srgb: return {4, 4, 16};
     }
@@ -75,6 +76,7 @@ std::string_view format_name(Format format) {
         case Format::ASTC4x4Unorm: return "ASTC4x4Unorm";
         case Format::ASTC4x4Srgb: return "ASTC4x4Srgb";
         case Format::RGB9E5Float: return "RGB9E5Float";
+        case Format::BC6HUfloat: return "BC6HUfloat";
     }
     return "?";
 }

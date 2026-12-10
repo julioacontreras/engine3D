@@ -5,13 +5,17 @@
 #include <bit>
 #include <cstring>
 
+#include "assets/LightmapFile.h"
 #include "core/Log.h"
 #include "core/Profiler.h"
+#include "rendering/LightmapDenoiser.h"
 #include "rendering/Renderer.h"
 
 namespace engine {
 
 bool Renderer::create_lightmap_defaults() {
+    // Bakes store BC6H pages; the loader decodes them where the GPU cannot sample BC6H.
+    lightmap::set_bc6h_supported(device_->supports_format(rhi::Format::BC6HUfloat));
     rhi::TextureDesc td;
     td.type = rhi::TextureType::Texture2DArray;
     td.format = rhi::Format::RGBA8Unorm;
@@ -27,6 +31,22 @@ bool Renderer::create_lightmap_defaults() {
     bd.debug_name = "Lightmap UVs (none)";
     dummy_uv2_ = device_->create_buffer(bd, uv.data());
     return dummy_lightmap_.valid() && dummy_uv2_.valid();
+}
+
+bool Renderer::denoise_lightmap_page(std::span<const lightmap::Texel> gbuffer, std::uint32_t size,
+                                     std::span<lightmap::FilterTexel> texels, double* gpu_ms) {
+    if (!lightmap_denoiser_) {
+        lightmap_denoiser_ = std::make_shared<LightmapDenoiser>();
+        if (!lightmap_denoiser_->init(*device_, pipelines_)) {
+            ENGINE_LOG_WARN("Lightmap bake: the GPU denoiser is unavailable; denoising on the CPU");
+        }
+    }
+    return lightmap_denoiser_->ready() && lightmap_denoiser_->filter(gbuffer, size, texels, gpu_ms);
+}
+
+void Renderer::shutdown_lightmap_denoiser() {
+    if (lightmap_denoiser_) lightmap_denoiser_->shutdown();
+    lightmap_denoiser_.reset();
 }
 
 void Renderer::destroy_lightmap_pages(LightmapPages& pages) {
@@ -51,7 +71,9 @@ void Renderer::begin_lightmap_upload(const RenderLightmaps& lm) {
     td.width = td.height = b.size;
     td.array_layers = b.layers;
     td.usage = rhi::TextureUsage::Sampled;
-    td.format = rhi::Format::RGB9E5Float;
+    // BC6H pages when the bake has them (the loader decoded them to RGB9E5 if this GPU lacks BC6H).
+    const rhi::Format irr_format = b.bc6h ? rhi::Format::BC6HUfloat : rhi::Format::RGB9E5Float;
+    td.format = irr_format;
     td.debug_name = "Lightmap irradiance";
     LightmapPages& p = staged_lightmap_pages_;
     p.irradiance = device_->create_texture(td);
@@ -70,15 +92,19 @@ void Renderer::begin_lightmap_upload(const RenderLightmaps& lm) {
     p.bundle = lm.bundle;
     const std::uint32_t owner = next_owner_++;
     const std::size_t layer_texels = std::size_t{b.size} * b.size;
+    const std::size_t irr_layer_bytes = rhi::texture_level_bytes(irr_format, b.size, b.size);
     for (std::uint32_t l = 0; l < b.layers; ++l) {
-        const void* irr = b.irradiance.data() + layer_texels * l;
+        const void* irr = b.bc6h ? static_cast<const void*>(b.irradiance_bc6h.data() + irr_layer_bytes * l)
+                                 : static_cast<const void*>(b.irradiance.data() + layer_texels * l);
         const void* dir = b.direction.data() + layer_texels * l;
-        uploads_.enqueue_texture(owner, p.irradiance, rhi::Format::RGB9E5Float, b.size, b.size, std::span(&irr, 1), l);
+        uploads_.enqueue_texture(owner, p.irradiance, irr_format, b.size, b.size, std::span(&irr, 1), l);
         uploads_.enqueue_texture(owner, p.direction, rhi::Format::RGBA8Unorm, b.size, b.size, std::span(&dir, 1), l);
     }
-    ENGINE_LOG_INFO("Lightmaps: uploading {} page(s) of {} x {} ({:.1f} MB), {} instances, {} mode", b.layers, b.size,
-                    b.size, static_cast<double>(layer_texels * b.layers * 8) / (1024.0 * 1024.0), b.instances.size(),
-                    lightmap::mode_name(b.mode));
+    ENGINE_LOG_INFO("Lightmaps: uploading {} page(s) of {} x {} ({:.1f} MB: irradiance {} {:.1f} MB), {} instances, {} mode",
+                    b.layers, b.size, b.size,
+                    static_cast<double>((irr_layer_bytes + layer_texels * 4) * b.layers) / (1024.0 * 1024.0),
+                    rhi::format_name(irr_format), static_cast<double>(irr_layer_bytes * b.layers) / (1024.0 * 1024.0),
+                    b.instances.size(), lightmap::mode_name(b.mode));
 }
 
 void Renderer::commit_lightmaps(const RenderLightmaps& lm) {

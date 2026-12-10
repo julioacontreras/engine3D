@@ -69,6 +69,22 @@ struct Resolved {
 void resolve_page(std::span<const Texel> gbuffer, std::span<const Accumulated> sums, std::uint32_t size,
                   std::span<Resolved> out, std::uint32_t dilate = 4, std::uint32_t threads = 0);
 
+// The steps of resolve_page, for the GPU denoiser (LightmapDenoiser.h) to replace the filter:
+// per texel the mean (rgb) and its noise (w: standard deviation of the luminance mean), the
+// dominant direction (xyz) and whether the texel is valid (w 1 / 0).
+struct FilterTexel {
+    glm::vec4 color{0.0f};
+    glm::vec4 direction{0.0f};
+};
+static_assert(sizeof(FilterTexel) == 32);
+inline constexpr int kAtrousSteps[4] = {1, 2, 4, 8};  // the noise estimate halves after each pass
+void resolve_means(std::span<const Texel> gbuffer, std::span<const Accumulated> sums, std::uint32_t size,
+                   std::span<FilterTexel> out);
+void atrous_filter(std::span<const Texel> gbuffer, std::uint32_t size, std::span<FilterTexel> texels,
+                   std::uint32_t threads = 0);
+void finish_resolve(std::span<const FilterTexel> texels, std::uint32_t size, std::span<Resolved> out,
+                    std::uint32_t dilate = 4);
+
 // Encodes into the bundle's formats (LightmapBundle: RGB9E5 irradiance, RGBA8 direction).
 void encode_page(std::span<const Resolved> page, std::span<std::uint32_t> irradiance, std::span<std::uint32_t> direction);
 
