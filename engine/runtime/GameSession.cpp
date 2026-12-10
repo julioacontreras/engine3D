@@ -983,6 +983,42 @@ void GameSession::handle_file_changes() {
     }
 }
 
+std::span<const RenderOceanWake> GameSession::ocean_wake_sources(const glm::vec3& eye) const {
+    // Floating bodies and characters at the waterline near the camera push the ocean's local
+    // wave simulation (the renderer keeps those within its 64 m grid).
+    std::size_t n = 0;
+    const auto& reg = scene_->registry();
+    const ScenePhysics* physics = physics_.get();
+    auto add = [&](const glm::vec3& p, float radius, const glm::vec3& v) {
+        if (n == ocean_wakes_.size()) return;
+        const glm::vec2 d(p.x - eye.x, p.z - eye.z);
+        if (glm::dot(d, d) > 40.0f * 40.0f) return;
+        const float surface = ocean_.height(p.x, p.z);
+        if (std::abs(p.y - surface) > radius + 0.3f) return;  // not touching the water
+        ocean_wakes_[n++] = RenderOceanWake{glm::vec3(p.x, surface, p.z), radius, v, 1.0f};
+    };
+    for (auto [e, b, c, pb, t] : reg.view<const Buoyancy, const Collider, const PhysicsBody, const Transform>().each()) {
+        (void)e;
+        (void)b;
+        const glm::mat4 w = t.world();
+        const float scale = std::max({glm::length(glm::vec3(w[0])), glm::length(glm::vec3(w[1])), glm::length(glm::vec3(w[2]))});
+        const float radius = c.shape == ColliderShape::Box ? 0.5f * std::max(c.size.x, c.size.z) * scale : c.radius * scale;
+        glm::vec3 v(0.0f);
+        if (physics != nullptr && physics->world().valid(pb.body)) v = physics->world().linear_velocity(pb.body);
+        add(glm::vec3(w[3]), std::max(radius, 0.2f), v);
+    }
+    for (auto [e, cc, pb, t] : reg.view<const CharacterController, const PhysicsBody, const Transform>().each()) {
+        (void)e;
+        glm::vec3 v(0.0f);
+        if (physics != nullptr && pb.character.valid()) v = physics->world().character_velocity(pb.character);
+        const glm::vec3 feet = t.world_position();
+        const float surface = ocean_.height(feet.x, feet.z);
+        if (feet.y > surface || feet.y + cc.height < surface) continue;  // wading: the waterline crosses the body
+        add(glm::vec3(feet.x, surface, feet.z), cc.radius * 1.3f, v);
+    }
+    return {ocean_wakes_.data(), n};
+}
+
 bool GameSession::effects_use_image(std::string_view rel) const {
     if (!rel.ends_with(".png") && !rel.ends_with(".ktx2")) return false;
     for (auto [e, pc] : scene_->registry().view<const Particles>().each()) {
@@ -1322,6 +1358,7 @@ void GameSession::build_render_world(RenderWorld& out) const {
             const glm::vec3 eye(out.camera.world[3]);
             o.camera_underwater = eye.y < ocean_.height(eye.x, eye.z);
         }
+        o.wakes = ocean_wake_sources(out.has_camera ? glm::vec3(out.camera.world[3]) : glm::vec3(0.0f));
     }
     // The particle fluid (Phase 9d): the controller's work, the bodies the water meets.
     fluid_.fill(out.fluid, *scene_, physics_.get(), alpha_);

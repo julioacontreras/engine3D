@@ -62,6 +62,7 @@ add_library(engine STATIC
     rendering/RenderGraph.cpp
     rendering/FluidRenderer.cpp
     rendering/OceanRenderer.cpp
+    rendering/OceanRendererLocal.cpp
     rendering/Renderer.cpp
     rendering/RendererAtmosphere.cpp
     rendering/RendererDraws.cpp
@@ -367,6 +368,7 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/impostor_bake.slang
     rendering/shaders/ocean.slang
     rendering/shaders/ocean_copy.slang
+    rendering/shaders/ocean_local.slang
     rendering/shaders/ocean_simulate.slang
     rendering/shaders/ocean_textures.slang
     rendering/shaders/particle_emit_mesh.slang

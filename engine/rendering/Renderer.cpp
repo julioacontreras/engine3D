@@ -20,6 +20,7 @@
 #include "assets/GltfLoader.h"
 #include "assets/Image.h"
 #include "rendering/TemporalJitter.h"
+#include "simulation/TerrainHeightfield.h"
 
 namespace engine {
 namespace {
@@ -2661,6 +2662,12 @@ void Renderer::update_frame_data(float aspect) {
         oi.reset_history = !had_previous_view;
         oi.refraction_width = std::max(render_width_ / 2, 1u);
         oi.refraction_height = std::max(render_height_ / 2, 1u);
+        if (const terrain::TerrainHeightfield* h = terrain_.heights()) {  // shore waves, shallow water
+            oi.terrain_heights = terrain_.heights_texture();
+            oi.terrain_origin = terrain_.origin();
+            oi.terrain_spacing = h->spacing;
+            oi.terrain_samples = h->samples;
+        }
         ocean_.prepare(uniforms_, oi);
     }
     {

@@ -479,7 +479,7 @@ void read_ocean(const Value& v, std::string_view path, Diagnostics& diag, Scene&
     each_field(v, path,
                {"wind_speed", "wind_direction", "fetch", "wave_scale", "choppiness", "spread", "seed", "waves", "quality",
                 "deep_color", "shallow_color", "clarity", "foam_amount", "shore_foam", "foam_color", "subsurface",
-                "refraction"},
+                "refraction", "wakes", "shore_waves", "caustics", "light_shafts"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "wind_speed") read_number(f, p, diag, w.wind_speed, 0.0f, 40.0f, " of m/s");
                    if (key == "wind_direction") read_number(f, p, diag, w.wind_direction, -360.0f, 360.0f, " of degrees");
@@ -519,6 +519,10 @@ void read_ocean(const Value& v, std::string_view path, Diagnostics& diag, Scene&
                    if (key == "shore_foam") read_number(f, p, diag, l.shore_foam, 0.0f, 1.0f, "");
                    if (key == "subsurface") read_number(f, p, diag, l.subsurface, 0.0f, 2.0f, "");
                    if (key == "refraction") read_number(f, p, diag, l.refraction, 0.0f, 2.0f, "");
+                   if (key == "wakes") read_number(f, p, diag, l.wakes, 0.0f, 2.0f, "");
+                   if (key == "shore_waves") read_number(f, p, diag, l.shore_waves, 0.0f, 2.0f, "");
+                   if (key == "caustics") read_number(f, p, diag, l.caustics, 0.0f, 2.0f, "");
+                   if (key == "light_shafts") read_number(f, p, diag, l.light_shafts, 0.0f, 2.0f, "");
                });
     for (auto [other, existing, id] : scene.registry().view<const Ocean, const EntityId>().each()) {
         (void)other;
@@ -2264,6 +2268,10 @@ Value write_entity(const Scene& scene, entt::entity e) {
         if (l.foam_color != d.desc.look.foam_color) oj["foam_color"] = vec3_json(l.foam_color);
         if (l.subsurface != d.desc.look.subsurface) oj["subsurface"] = json::tidy(l.subsurface);
         if (l.refraction != d.desc.look.refraction) oj["refraction"] = json::tidy(l.refraction);
+        if (l.wakes != d.desc.look.wakes) oj["wakes"] = json::tidy(l.wakes);
+        if (l.shore_waves != d.desc.look.shore_waves) oj["shore_waves"] = json::tidy(l.shore_waves);
+        if (l.caustics != d.desc.look.caustics) oj["caustics"] = json::tidy(l.caustics);
+        if (l.light_shafts != d.desc.look.light_shafts) oj["light_shafts"] = json::tidy(l.light_shafts);
         out["ocean"] = std::move(oj);
     }
     if (const Wind* wc = reg.try_get<Wind>(e)) {

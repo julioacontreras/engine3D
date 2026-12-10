@@ -4,7 +4,8 @@
 -- `glide` > 0 it moves forward by itself at that speed (m/s), keeping its height: for checking
 -- the water in a moving view without input (headless runs). With `coast` set, `start` is
 -- ignored and the camera starts at the island's beach in that direction (degrees), facing out.
--- Properties: start {x, z}, coast, eye_height, yaw, pitch, speed, look_speed, glide.
+-- Properties: start {x, z}, coast, offshore (m past the beach along `coast`; with a negative
+-- eye_height the camera starts under water), eye_height, yaw, pitch, speed, look_speed, glide.
 
 local function surface(x, z)
   local ground = terrain.height(x, z)
@@ -25,6 +26,7 @@ function on_start(self)
       if not h or h < (ocean.sea_level() or 0) + 1.0 then break end
       beach = p
     end
+    beach = beach + dir * (self.offshore or 0)
     x, z = beach.x, beach.z
   end
   self.entity:set_position(vec3(x, surface(x, z) + self.eye_height, z))

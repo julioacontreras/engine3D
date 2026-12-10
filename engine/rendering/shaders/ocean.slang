@@ -23,8 +23,9 @@
 //
 // Bindings: b0 FrameData, b1 OceanUniforms; t0 displacement, t1 derivatives, t2 foam texture,
 // t3 refraction color (half res), t4 refraction depth (half res, view depth), t5..t12 lighting
-// (pbr_lighting.slang), t13 last frame's displacement; s0 ocean sampler, s1 linear clamp,
-// s2 shadow, s3 data sampler; storage slot 8 nodes.
+// (pbr_lighting.slang), t13 last frame's displacement, t15 wakes, t16 water depth, t17 caustics
+// (ocean_common.slang, ocean_local.slang); s0 ocean sampler, s1 linear clamp, s2 shadow, s3 data
+// sampler; storage slot 8 nodes.
 
 #include "include/common.slang"
 #include "include/fog_apply.slang"
@@ -101,6 +102,43 @@ float waterShadow(float3 world, float viewDepth, out uint cascade)
     return lerp(s, 1.0, saturate((viewDepth - last * 0.9) / (last * 0.1)));
 }
 
+// The light the waves focus on a floor `depth` metres under the surface at world xz (the point
+// where the sun's refracted ray entered the water): 1 = no caustics. Deeper floors see a softer,
+// weaker pattern (blurrier mips, then it fades out).
+float causticsAt(float2 entryXz, float depth)
+{
+    if (ocean.caustics.y <= 0.0 || depth <= 0.0) return 1.0;
+    float2 uv = oceanUv(entryXz - ocean.anchor.xy, 2u);
+    float lod = log2(1.0 + depth * 0.2);
+    float4 c = oceanCaustics.SampleLevel(oceanSampler, uv, lod);
+    float focus = lerp(c.r, c.g, saturate((depth - ocean.caustics.z) / max(ocean.caustics.w - ocean.caustics.z, 0.1)));
+    float fade = saturate(depth / 0.3) * exp(-depth / 14.0);
+    return max(1.0 + ocean.caustics.y * (focus - 1.0) * fade, 0.0);
+}
+
+// The sun's direction of travel under the surface (refracted at the calm surface).
+float3 sunUnderwater()
+{
+    float3 T = refract(normalize(frame.sunDirection.xyz), float3(0.0, 1.0, 0.0), 1.0 / 1.33);
+    if (dot(T, T) < 1e-4 || T.y > -0.05) T = normalize(float3(frame.sunDirection.x, -1.0, frame.sunDirection.z));
+    return T;
+}
+
+// Where the refracted sun ray that reaches `p` (under the surface) entered the water.
+float2 sunEntry(float3 p, float3 T)
+{
+    float depth = max(ocean.grid.z - p.y, 0.0);
+    return p.xz - T.xz * (depth / max(-T.y, 0.05));
+}
+
+// Height of the local detail (shore waves and wakes) at world xz (finite differences: normal).
+float localHeight(float2 xz)
+{
+    float4 depthInfo = oceanDepth(xz);
+    float foam;
+    return oceanShoreWave(xz, depthInfo).offset.y + oceanWakeHeight(xz, foam);
+}
+
 struct WaterShading
 {
     float4 color;          // premultiplied: rgb, a coverage
@@ -170,6 +208,18 @@ WaterShading shadeWater(OceanVSOutput input)
         variance += lostVariance(3u, lod);
     }
     float2 slope = deriv.xy / max(1.0 + deriv.zw, 0.25);
+    // Local detail: the open-sea waves calm down in shallow water; shore waves and wakes add
+    // their own slope (finite differences) and foam.
+    float2 xz = input.local + ocean.anchor.xy;
+    float4 depthInfo = oceanDepth(xz);
+    slope *= oceanShallowScale(depthInfo.r);
+    ShoreWave shoreWave = oceanShoreWave(xz, depthInfo);
+    float wakeFoam;
+    float h0 = shoreWave.offset.y + oceanWakeHeight(xz, wakeFoam);
+    {
+        const float e = 0.2;
+        slope += float2(localHeight(xz + float2(e, 0.0)) - h0, localHeight(xz + float2(0.0, e)) - h0) / e;
+    }
     float3 N = normalize(float3(-slope.x, 1.0, -slope.y));
     float jacobian = (1.0 + deriv.z) * (1.0 + deriv.w);
 
@@ -239,6 +289,9 @@ WaterShading shadeWater(OceanVSOutput input)
     float3 floorPoint = frame.cameraPosition.xyz - V * (refrDepth * rayScale);
     float depthBelow = refrDepth > 1e5 ? 1e4 : max(world.y - floorPoint.y, 0.0);
     float3 transmittance = exp(-ocean.absorption.rgb * (path + depthBelow));
+    // Caustics on the floor (where the sun reaches it).
+    if (refrDepth <= 1e5 && L.y > 0.0)
+        behind *= lerp(1.0, causticsAt(sunEntry(floorPoint, sunUnderwater()), depthBelow), shadow);
     // Light scattered back by the water body (single scattering, isotropic): the deep color
     // under the sun (refracted in, so not cut off at grazing sun) and the sky.
     float3 scattered = ocean.deepColor.rgb * (sun * (0.35 + 0.65 * saturate(L.y)) + skyIrradiance) / PI;
@@ -259,7 +312,7 @@ WaterShading shadeWater(OceanVSOutput input)
     float4 pattern = foamTexture.Sample(oceanSampler, input.local * 0.35 + float2(0.0, ocean.anchor.z * 0.01));
     float4 pattern2 = foamTexture.Sample(oceanSampler, input.local * 0.11 - float2(ocean.anchor.z * 0.006, 0.0));
     float foamDetail = saturate(pattern.r * 0.7 + pattern2.g * 0.5);
-    float crestFoam = saturate((ocean.foam.x - jacobian) * ocean.foam.y) * 0.6 + whitecap;
+    float crestFoam = saturate((ocean.foam.x - jacobian) * ocean.foam.y) * 0.6 + whitecap + (shoreWave.foam + wakeFoam) * (0.4 + 0.6 * pattern2.g);
     float coverage = saturate(crestFoam);
     // Little coverage shows only the brightest lines of the foam texture (old, thinning foam),
     // full coverage the whole patch with holes.
@@ -374,7 +427,48 @@ UnderwaterVSOutput oceanUnderwaterVertex(uint id : SV_VertexID)
     return o;
 }
 
-void underwaterTerms(UnderwaterVSOutput input, out float3 transmittance, out float3 inscatter)
+float underwaterNoise(float2 pixel)
+{
+    float2 p = pixel + frac(frame.jitter.xy * 517.0) * 64.0;
+    return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
+}
+
+// Sunlight scattered toward the camera along the view ray under the surface: light shafts. The
+// ray is marched in `shafts.y` steps; at each the sun reaches the point through the water above
+// it (absorbed), the waves' caustics (where it entered: the shafts flicker with the surface) and
+// the shadow map (rocks and hulls cut dark gaps). Forward-scattering phase (Henyey-Greenstein,
+// g 0.6): bright toward the sun.
+float3 lightShafts(float3 dir, float forward, float distance, float2 pixel)
+{
+    if (ocean.shafts.x <= 0.0) return 0.0;
+    float3 L = -frame.sunDirection.xyz;
+    if (L.y <= 0.0) return 0.0;
+    float3 T = sunUnderwater();
+    uint steps = clamp(uint(ocean.shafts.y), 4u, 48u);
+    float marched = min(distance, ocean.shafts.z);
+    float dt = marched / float(steps);
+    float jitter = underwaterNoise(pixel);
+    float3 sum = 0.0;
+    for (uint i = 0u; i < steps; ++i)
+    {
+        float t = (float(i) + jitter) * dt;
+        float3 p = frame.cameraPosition.xyz + dir * t;
+        float depth = ocean.grid.z - p.y;
+        if (depth <= 0.0) continue;
+        uint cascade;
+        float shadow = waterShadow(p, t * forward, cascade);
+        float focus = causticsAt(sunEntry(p, T), depth);
+        float3 down = exp(-ocean.absorption.rgb * (depth / max(-T.y, 0.05) + t));
+        sum += down * (shadow * focus);
+    }
+    const float g = 0.6;
+    float cosTheta = dot(T, -dir);
+    float phase = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * cosTheta, 1e-3), 1.5));
+    float3 albedo = ocean.deepColor.rgb / max(max(ocean.deepColor.r, max(ocean.deepColor.g, ocean.deepColor.b)), 1e-3);
+    return frame.sunColor.rgb * saturate(L.y * 4.0) * sum * dt * phase * albedo * (ocean.shafts.x * 0.5);
+}
+
+void underwaterTerms(UnderwaterVSOutput input, out float3 transmittance, out float3 inscatter, bool scatterPass)
 {
     float2 ndc = float2(input.uv.x * 2.0 - 1.0, 1.0 - input.uv.y * 2.0);
     float4 far = mul(frame.invViewProj, float4(ndc, 1e-4, 1.0));
@@ -394,13 +488,23 @@ void underwaterTerms(UnderwaterVSOutput input, out float3 transmittance, out flo
     float3 skyIrradiance = irradianceMap.SampleLevel(linearClamp, float3(0.0, 1.0, 0.0), 0).rgb * frame.iblParams.x * down;
     float3 scattered = ocean.deepColor.rgb * (sun * (0.35 + 0.65 * saturate(L.y)) + skyIrradiance) / PI;
     inscatter = scattered * 1.5 * (1.0 - transmittance);
+    if (scatterPass) inscatter += lightShafts(dir, forward, d, input.position.xy);
+    // Caustics on what is seen under the water (multiplied in with the transmittance).
+    if (!scatterPass && sceneDistance < surfaceDistance && sceneDistance < 400.0 && L.y > 0.0)
+    {
+        float3 p = frame.cameraPosition.xyz + dir * sceneDistance;
+        float below = ocean.grid.z - p.y;
+        uint cascade;
+        float shadow = waterShadow(p, sceneDistance * forward, cascade);
+        transmittance *= lerp(1.0, causticsAt(sunEntry(p, sunUnderwater()), below), shadow);
+    }
 }
 
 [shader("fragment")]
 float4 oceanUnderwaterTransmittance(UnderwaterVSOutput input) : SV_Target0
 {
     float3 t, s;
-    underwaterTerms(input, t, s);
+    underwaterTerms(input, t, s, false);
     return float4(t, 1.0);
 }
 
@@ -408,6 +512,6 @@ float4 oceanUnderwaterTransmittance(UnderwaterVSOutput input) : SV_Target0
 float4 oceanUnderwaterScatter(UnderwaterVSOutput input) : SV_Target0
 {
     float3 t, s;
-    underwaterTerms(input, t, s);
+    underwaterTerms(input, t, s, true);
     return float4(s, 0.0);
 }

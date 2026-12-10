@@ -61,6 +61,11 @@ struct OceanLook {
     glm::vec3 foam_color{0.85f, 0.88f, 0.9f};
     float subsurface = 1.0f;        // light through the wave crests (0..2)
     float refraction = 1.0f;        // distortion of what is seen under the surface (0..2)
+    // Local detail (0 = off, 1 = default, up to 2).
+    float wakes = 1.0f;             // ripples and wakes of floating bodies and wading characters
+    float shore_waves = 1.0f;       // waves that run up and break on the terrain's beaches
+    float caustics = 1.0f;          // light the waves focus on the floor of shallow water
+    float light_shafts = 1.0f;      // sunbeams under water
     friend bool operator==(const OceanLook&, const OceanLook&) = default;
 };
 

@@ -11,8 +11,11 @@
 //     set()                 the RenderWorld's ocean (enabled, waves, look, time)
 //     prepare()             CPU selection of the camera-centred CDLOD nodes, frustum culling,
 //                           this frame's uniforms (a few hundred nodes, no allocation)
-//     record_simulation()   GPU waves: FFT (or Gerstner) into the displacement and derivative
-//                           arrays of the three cascades, foam accumulation, mips
+//     record_simulation()   local detail first (OceanRendererLocal.cpp, ocean_local.slang: the
+//                           wake simulation, the water depth from the terrain, the caustics of
+//                           last frame's waves), then the GPU waves: FFT (or Gerstner) into the
+//                           displacement and derivative arrays of the three cascades, foam
+//                           accumulation, mips
 //     record_refraction()   after the opaque forward pass: half-resolution copy of the scene
 //                           color and view depth (what is behind the water)
 //     record_draw()         the surface, inside the Renderer's "Ocean" render pass (color
@@ -54,7 +57,19 @@ public:
         bool frustum_culling = true;
         bool reset_history = false;     // no previous camera (first frame, scene switch)
         std::uint32_t refraction_width = 1, refraction_height = 1;
+        float dt = 1.0f / 60.0f;        // frame time (s): set by prepare() from the wave clock
+        // The terrain's heights (shore waves, breaking, shallow water): invalid = none.
+        rhi::TextureHandle terrain_heights;
+        glm::vec3 terrain_origin{0.0f};  // world position of the heights' local (0, 0, 0)
+        float terrain_spacing = 1.0f;    // m between samples
+        std::uint32_t terrain_samples = 0;
     };
+
+    // Local detail (ocean_local.slang): grids of kLocalSize texels around the camera.
+    static constexpr std::uint32_t kLocalSize = 256;
+    static constexpr float kWakeTexel = 0.25f;   // 64 m of wakes
+    static constexpr float kShoreTexel = 4.0f;   // 1 km of water depth
+    static constexpr std::uint32_t kMaxWakeSources = 32;
 
     static constexpr std::uint32_t kMaxNodes = 2048;
     static constexpr std::uint32_t kDisplacementRing = 3;
@@ -94,6 +109,12 @@ public:
     // This frame's displacement array (layer c = cascade c; rgb dx, dy, dz, a foam), in
     // ShaderRead state after record_simulation. For tests and debugging.
     rhi::TextureHandle displacement_texture() const { return displacement_[current_]; }
+    // Local detail textures (ShaderRead after record_simulation): wake state (r height, g last
+    // height, b foam), water depth (r depth, gb gradient, a depth), caustics (r, g at two depths).
+    rhi::TextureHandle wake_texture() const { return wake_[wake_current_]; }
+    rhi::TextureHandle depth_texture() const { return shore_; }
+    rhi::TextureHandle caustics_texture() const { return caustics_; }
+    std::uint32_t wake_sources() const { return wake_source_count_; }
 
 private:
     struct NodeGpu {
@@ -102,6 +123,15 @@ private:
     };
     void update_waves();
     void select_nodes(const FrameInputs& in, float lod, float node0);
+    // OceanRendererLocal.cpp.
+    bool init_local(rhi::Device& device, PipelineRegistry& pipelines);
+    void shutdown_local(rhi::Device& device);
+    rhi::BufferHandle initialize_local(rhi::CommandList& cmd);  // load time: defined contents (destroy the buffer after the submit)
+    struct LocalUniforms {
+        glm::vec4 wake{0.0f}, shore_frame{0.0f}, shore_wave{0.0f}, caustics{0.0f}, shafts{0.0f};
+    };
+    LocalUniforms prepare_local(UniformRing& uniforms, const FrameInputs& in);
+    void record_local(rhi::CommandList& cmd);
 
     rhi::Device* device_ = nullptr;
     rhi::GraphicsPipelineHandle draw_pipeline_, draw_ssr_pipeline_, refraction_pipeline_;
@@ -136,6 +166,23 @@ private:
     std::uint32_t previous_ = 0;        // last frame's (== current_ after a reset)
     double last_time_ = 0.0;
     bool foam_reset_ = true;
+
+    // Local detail (OceanRendererLocal.cpp).
+    rhi::ComputePipelineHandle wake_pipeline_, shore_pipeline_, caustics_pipeline_;
+    std::array<rhi::TextureHandle, 2> wake_{};
+    rhi::TextureHandle shore_, caustics_, caustics_mip0_, dummy_heights_;
+    rhi::SamplerHandle local_clamp_;
+    std::uint32_t wake_current_ = 0;
+    bool wake_reset_ = true;
+    bool have_wake_origin_ = false;
+    std::int64_t wake_origin_x_ = 0, wake_origin_z_ = 0;    // texel coordinates of the grid's corner
+    std::int64_t shore_origin_x_ = 0, shore_origin_z_ = 0;
+    bool shore_due_ = true;                                  // recompute the depth this frame
+    std::uint64_t shore_terrain_id_ = ~0ull;                 // terrain the depth was computed from
+    float shore_sea_level_ = 0.0f;
+    rhi::TextureHandle terrain_heights_;
+    std::uint32_t wake_source_count_ = 0;
+    UniformRing::Allocation local_alloc_;
 
     // This frame.
     UniformRing::Allocation nodes_alloc_, sim_alloc_, uniforms_alloc_;

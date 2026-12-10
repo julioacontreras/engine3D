@@ -124,6 +124,14 @@ struct RenderTerrain {
     std::shared_ptr<const terrain::TerrainHeightfield> data;
 };
 
+// Something moving through the ocean's surface (a floating body, a wading character).
+struct RenderOceanWake {
+    glm::vec3 position{0.0f};  // world, at the waterline
+    float radius = 0.5f;       // m
+    glm::vec3 velocity{0.0f};  // m/s
+    float strength = 1.0f;
+};
+
 // The scene's ocean (Phase 9b; README "Ocean"), every frame: at most one per scene. The
 // renderer simulates the waves on the GPU at `time` from desc.waves (the same spectrum as the
 // session's CPU waves), so a wind that scripts change applies on the next frame.
@@ -137,6 +145,9 @@ struct RenderOcean {
     // The camera is below the surface (the session's CPU height at the camera): the view
     // gets the underwater tint.
     bool camera_underwater = false;
+    // Bodies and characters moving through the surface near the camera: they push the local
+    // wave simulation (wakes, ripples). Points into the session's fixed array.
+    std::span<const RenderOceanWake> wakes;
 };
 
 // The scene's vegetation (Phase 9c; README "Vegetation"): grass settings and the scattered
