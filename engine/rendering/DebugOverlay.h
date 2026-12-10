@@ -147,6 +147,7 @@ struct RenderSettings {
     bool lod = true;                // levels of detail (generated at load)
     float lod_bias = 0.0f;          // log2 of the error threshold in pixels (game.json render.lod_bias)
     float lod_hysteresis = 0.25f;   // fraction of the threshold an object must undercut to coarsen
+    bool lod_crossfade = false;     // dithered cross-fade between levels (LodCrossFade.h)
     // Phase 6b shadows.
     bool shadow_cache = true;       // far cascades (2, 3) update on alternate frames
     bool contact_shadows = true;    // screen-space short rays toward the sun

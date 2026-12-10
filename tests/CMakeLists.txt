@@ -38,6 +38,7 @@ add_executable(engine_tests
     rendering/CameraTests.cpp
     rendering/ChunkRenderGpuTests.cpp
     rendering/DrawBatchingTests.cpp
+    rendering/LodCrossFadeTests.cpp
     rendering/ImpostorTests.cpp
     rendering/LightmapBakeTests.cpp
     rendering/LocalShadowsTests.cpp

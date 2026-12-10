@@ -574,6 +574,8 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::Checkbox("Occlusion", &s.occlusion_culling);
         ImGui::SameLine();
         ImGui::Checkbox("LOD", &s.lod);
+        ImGui::SameLine();
+        ImGui::Checkbox("LOD cross-fade", &s.lod_crossfade);
         ImGui::SliderFloat("LOD bias", &s.lod_bias, -3.0f, 4.0f, "%.1f");
         ImGui::SliderFloat("LOD hysteresis", &s.lod_hysteresis, 0.0f, 0.75f, "%.2f");
         ImGui::SeparatorText("Debug");

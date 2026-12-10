@@ -28,7 +28,7 @@ void read_render(const json::Value& render, GameConfig& cfg, json::Diagnostics& 
         return;
     }
     json::warn_unknown_keys(render, "render", {"anti_aliasing", "render_scale", "vsync", "show_debug_overlay", "lod_bias", "present_rate",
-                                         "taa_render_scale"}, diag);
+                                         "taa_render_scale", "lod_crossfade"}, diag);
     if (const auto it = render.find("anti_aliasing"); it != render.end()) {
         const std::string v = it->is_string() ? it->get<std::string>() : std::string();
         if (v == "taa") {
@@ -86,6 +86,14 @@ void read_render(const json::Value& render, GameConfig& cfg, json::Diagnostics& 
         } else {
             diag.warn("render.lod_bias", std::format("expected a number in [-4, 6], got {}; using the default",
                                                      it->is_number() ? it->dump() : json::describe(*it)));
+        }
+    }
+    if (const auto it = render.find("lod_crossfade"); it != render.end()) {
+        if (it->is_boolean()) {
+            cfg.lod_crossfade = it->get<bool>();
+        } else {
+            diag.warn("render.lod_crossfade", std::format("expected true or false, got {}; using the default",
+                                                          json::describe(*it)));
         }
     }
     if (const auto it = render.find("vsync"); it != render.end()) {

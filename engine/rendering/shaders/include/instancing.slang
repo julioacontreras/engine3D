@@ -3,7 +3,8 @@
 // Every scene draw is one instanced draw of a batch (model, draw item, LOD). Its instances
 // are entries of a visible list, written by the GPU culling passes (gpu_cull.slang) or by
 // the CPU fallback; the draw's first instance is where the batch's entries start. An entry
-// packs the instance index (low 24 bits, into instanceData) and the LOD (bits 24..27).
+// packs the instance index (low 24 bits, into instanceData), the LOD (bits 24..25) and the
+// LOD cross-fade (bits 26..30, include/lod_dither.slang).
 //
 // Bindings (storage buffer slots, engine/rendering/rhi/Types.h):
 //   slot 8  instanceData    (this frame's InstanceData array)
@@ -49,7 +50,7 @@ InstanceData entryInstance(uint entry)
 
 uint entryLod(uint entry)
 {
-    return (entry >> 24) & 0xFu;
+    return (entry >> 24) & 0x3u;  // bits 26..30: LOD cross-fade (include/lod_dither.slang)
 }
 
 // ---- Skinning ----------------------------------------------------------------------------------

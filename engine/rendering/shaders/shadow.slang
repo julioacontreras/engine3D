@@ -10,6 +10,7 @@
 // sampler.
 
 #include "include/instancing.slang"
+#include "include/lod_dither.slang"
 
 struct ShadowPassData
 {
@@ -74,6 +75,60 @@ MaskedOutput vertexMasked(MaskedInput input)
 [shader("fragment")]
 void fragmentMasked(MaskedOutput input)
 {
+    float alpha = baseColorTexture.Sample(materialSampler, input.uv).a * material.baseColorFactor.a;
+    if (alpha < material.emissiveFactor.w) discard;
+}
+
+// LOD cross-fade (include/lod_dither.slang): batches with a fading level this frame. The
+// masks are not shifted per frame (phase 0), so the shadow stays still; PCF blurs them.
+struct DitherOutput
+{
+    float4 position : SV_Position;
+    nointerpolation uint entry : TEXCOORD1;
+};
+
+[shader("vertex")]
+DitherOutput vertexDepthDither(DepthInput input)
+{
+    DitherOutput output;
+    uint entry = drawEntry(input.instanceId, input.baseInstance);
+    InstanceData instance = entryInstance(entry);
+    float3 position = instancePosition(instance, input.vertexId, input.position);
+    output.position = mul(pass.lightViewProj, mul(instance.model, float4(position, 1.0)));
+    output.entry = entry;
+    return output;
+}
+
+[shader("fragment")]
+void fragmentDepthDither(DitherOutput input)
+{
+    if (!lodDitherKeep(input.entry, uint2(input.position.xy), 0u)) discard;
+}
+
+struct MaskedDitherOutput
+{
+    float4 position : SV_Position;
+    float2 uv       : TEXCOORD0;
+    nointerpolation uint entry : TEXCOORD1;
+};
+
+[shader("vertex")]
+MaskedDitherOutput vertexMaskedDither(MaskedInput input)
+{
+    MaskedDitherOutput output;
+    uint entry = drawEntry(input.instanceId, input.baseInstance);
+    InstanceData instance = entryInstance(entry);
+    float3 position = instancePosition(instance, input.vertexId, input.position);
+    output.position = mul(pass.lightViewProj, mul(instance.model, float4(position, 1.0)));
+    output.uv = input.uv;
+    output.entry = entry;
+    return output;
+}
+
+[shader("fragment")]
+void fragmentMaskedDither(MaskedDitherOutput input)
+{
+    if (!lodDitherKeep(input.entry, uint2(input.position.xy), 0u)) discard;
     float alpha = baseColorTexture.Sample(materialSampler, input.uv).a * material.baseColorFactor.a;
     if (alpha < material.emissiveFactor.w) discard;
 }

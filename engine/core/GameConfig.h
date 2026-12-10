@@ -60,6 +60,9 @@ struct GameConfig {
     // Level-of-detail bias: log2 of the screen-space error threshold in pixels (0 = 1 px,
     // +1 = coarser levels at half the distance). "render": { "lod_bias": 0.5 }, in [-4, 6].
     std::optional<float> lod_bias;
+    // Dithered cross-fade between levels of detail (engine/rendering/LodCrossFade.h), off by
+    // default. "render": { "lod_crossfade": true }.
+    std::optional<bool> lod_crossfade;
     // Present rate with vsync: Auto (default) drops to a steady divisor of the display rate
     // (120 -> 60 Hz) while the GPU cannot hold it; Display presents at every refresh; Fixed
     // presents at present_fixed_hz (the display rate divided down to at most that).

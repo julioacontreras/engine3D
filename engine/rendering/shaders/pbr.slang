@@ -14,7 +14,8 @@
 // SSAO (ssao_*.slang, computed from the prepass depth) multiplies indirect light only:
 // the sun and punctual lights are occluded by shadows, not by ambient occlusion.
 //
-// Entry points: vertexMain, fragmentForward, fragmentDepthMasked (prepass alpha test).
+// Entry points: vertexMain, fragmentForward, fragmentDepthMasked (prepass alpha test),
+// fragmentDepthDither / fragmentDepthMaskedDither (prepass with a LOD cross-fade).
 // Bindings (engine/rendering/README.md):
 //   b0 FrameData, b1 MaterialData; storage slots 8 instanceData, 9 drawEntries, 10 skinned
 //   vertices (include/instancing.slang: each draw is an instanced batch; skinned instances
@@ -34,6 +35,7 @@
 #include "include/common.slang"
 #include "include/fog_apply.slang"
 #include "include/instancing.slang"
+#include "include/lod_dither.slang"
 #include "include/pbr_lighting.slang"
 
 struct MaterialData
@@ -79,6 +81,7 @@ struct VSOutput
     nointerpolation uint lod : TEXCOORD4;  // level of detail (LOD debug view)
     float2 lightmapUv    : TEXCOORD5;
     nointerpolation uint4 lightmapInfo : TEXCOORD6;  // InstanceData::lightmapInfo (x 0 = none)
+    nointerpolation uint entry : TEXCOORD7;  // visible-list entry (LOD cross-fade bits)
 };
 
 struct ForwardOutput
@@ -96,6 +99,7 @@ VSOutput vertexMain(VSInput input)
     uint entry = drawEntry(input.instanceId, input.baseInstance);
     InstanceData instance = entryInstance(entry);
     output.lod = entryLod(entry);
+    output.entry = entry;
     float3 position = input.position;
     float3 previousPosition = input.position;
     float3 normal = input.normal;
@@ -310,6 +314,23 @@ ForwardSsrOutput fragmentForwardSsr(VSOutput input, bool frontFacing : SV_IsFron
 [shader("fragment")]
 void fragmentDepthMasked(VSOutput input)
 {
+    float alpha = baseColorTexture.SampleBias(materialSampler, input.uv, frame.ssrParams.z).a * material.baseColorFactor.a;
+    if (alpha < material.emissiveFactor.w) discard;
+}
+
+// Depth prepass of batches with a LOD cross-fade this frame (include/lod_dither.slang): the
+// fading levels' screen-door masks, shifted every frame (frame.debug.w) for TAA. The forward
+// pass needs no test: its depth Equal test only passes where the prepass kept the fragment.
+[shader("fragment")]
+void fragmentDepthDither(VSOutput input)
+{
+    if (!lodDitherKeep(input.entry, uint2(input.position.xy), frame.debug.w & 15u)) discard;
+}
+
+[shader("fragment")]
+void fragmentDepthMaskedDither(VSOutput input)
+{
+    if (!lodDitherKeep(input.entry, uint2(input.position.xy), frame.debug.w & 15u)) discard;
     float alpha = baseColorTexture.SampleBias(materialSampler, input.uv, frame.ssrParams.z).a * material.baseColorFactor.a;
     if (alpha < material.emissiveFactor.w) discard;
 }

@@ -125,11 +125,13 @@ private:
     std::uint32_t total_ = 0;
 };
 
-// A visible-list entry: instance index (low 24 bits) and LOD (bits 24..27, for the LOD
-// debug view). Same packing in shaders/include/instancing.slang.
+// A visible-list entry: instance index (low 24 bits) and LOD (bits 24..25, for the LOD
+// debug view; levels are below kMaxDrawLods). Bits 26..30 carry the LOD cross-fade
+// (LodCrossFade.h), bit 31 the cull object's shadow flag. Same packing in
+// shaders/include/instancing.slang.
 inline constexpr std::uint32_t kEntryInstanceMask = 0xFFFFFFu;
 inline std::uint32_t pack_draw_entry(std::uint32_t instance, std::uint32_t lod) {
-    return (instance & kEntryInstanceMask) | ((lod & 0xFu) << 24);
+    return (instance & kEntryInstanceMask) | ((lod & 0x3u) << 24);
 }
 
 // Shadow casters use their own level per cascade: the coarsest level whose error stays

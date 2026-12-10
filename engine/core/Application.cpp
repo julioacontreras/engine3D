@@ -167,6 +167,7 @@ bool Application::init_renderer() {
     }
     if (game_config_.render_scale) desc.render_scale = *game_config_.render_scale;
     if (game_config_.lod_bias) desc.lod_bias = *game_config_.lod_bias;
+    if (game_config_.lod_crossfade) desc.lod_crossfade = *game_config_.lod_crossfade;
     if (game_config_.taa_render_scale) desc.taa_render_scale = *game_config_.taa_render_scale;
     switch (game_config_.present_rate) {
         case GameConfig::PresentRate::Default: break;  // the renderer's default (auto)
