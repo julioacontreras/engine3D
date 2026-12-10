@@ -3,8 +3,9 @@
 // A bake on disk (Phase 10b; engine/rendering/README.md "Baked lightmaps"): a folder in the game
 // (`lightmaps.path`, default baked/<scene file name>/) with
 //   lightmap.json     manifest: mode, page size and count, bake settings, the lightmapped instances
-//                     (entity, model, geometry hash, transform, page, UV scale and offset) and the
-//                     probe grid when the volume was baked
+//                     (entity, model, mesh_renderer.mesh selection, geometry hash, transform, page, UV
+//                     scale and offset), the main terrain (entity, placement, heights signature, page,
+//                     UV scale and offset) and the probe grid when the volume was baked
 //   irradiance.ktx2   texture array, VK_FORMAT_BC6H_UFLOAT_BLOCK (compressed HDR, 1 byte per texel), or
 //                     VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 (shared-exponent HDR, 4 bytes) for bakes made
 //                     with ENGINE_LIGHTMAP_BC6H=0; Zstd

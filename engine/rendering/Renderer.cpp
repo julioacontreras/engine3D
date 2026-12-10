@@ -2738,6 +2738,19 @@ void Renderer::update_frame_data(float aspect) {
         ti.shadows = shadows;
         ti.time = static_cast<float>(frame_counter_ % 3600000) / 60.0f;
         ti.reset_history = !had_previous_view;
+        // Baked lightmap of the main terrain (README "Baked lightmaps", terrain).
+        glm::uvec4 lm_info(0u);
+        if (terrain_lightmap_ >= 0 && lightmap_pages_.valid() && settings_.lightmaps && lightmap_control_.enabled &&
+            !warming_up_) {
+            const lightmap::TerrainRecord& r = lightmap_pages_.bundle->terrains[static_cast<std::size_t>(terrain_lightmap_)];
+            const std::uint32_t flags = (lightmap_pages_.bundle->mode == lightmap::Mode::Full ? 1u : 0u) |
+                                        (settings_.lightmap_directional ? 2u : 0u);
+            const float intensity = settings_.lightmap_intensity * lightmap_control_.intensity;
+            lm_info = glm::uvec4(r.layer + 1u, flags, std::bit_cast<std::uint32_t>(intensity), lightmap_pages_.size);
+            terrain_.set_lightmap(r.scale_offset, lm_info);
+        } else {
+            terrain_.set_lightmap(glm::vec4(0.0f), lm_info);
+        }
         terrain_.prepare(uniforms_, ti);
         for (TerrainRenderer& t : more_terrains_) t.prepare(uniforms_, ti);
     }

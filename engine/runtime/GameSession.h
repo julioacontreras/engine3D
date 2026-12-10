@@ -202,15 +202,24 @@ public:
     // reflection_probe.*, handed to the renderer every frame.
     const probes::ProbeControl& probe_control() const { return probe_control_; }
 
-    // Baked lightmaps (Phase 10b): the running scene's static whole-model instances (what a bake
-    // lightmaps), its `lightmaps` settings (null without the component) and the bake's folder
+    // Baked lightmaps (Phase 10b): the running scene's static instances (whole models and
+    // mesh_renderer.mesh parts: what a bake lightmaps), its main terrain (null heights without
+    // one), its `lightmaps` settings (null without the component) and the bake's folder
     // (game-relative: lightmaps.path, or baked/<scene file name>).
     struct LightmapInstance {
         std::string entity;
         std::string model;
         glm::mat4 world{1.0f};
+        std::int32_t mesh_index = -1;  // MeshRenderer::mesh_index (-1: whole model, or by name)
+        std::string mesh_name;
     };
     std::vector<LightmapInstance> lightmap_instances() const;
+    struct LightmapTerrain {
+        std::string entity;
+        std::shared_ptr<const terrain::TerrainHeightfield> heights;
+        glm::vec3 origin{0.0f};
+    };
+    LightmapTerrain lightmap_terrain() const;
     const SceneLightmaps& scene_lightmaps() const { return lightmaps_; }
     lightmap::LightmapControl& lightmap_control() { return lightmap_control_; }
     const lightmap::LightmapSettings* lightmap_settings() const;

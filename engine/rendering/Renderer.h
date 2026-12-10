@@ -239,6 +239,9 @@ public:
     // logs progress. Needs RendererDesc::bake_lighting and a GPU with ray tracing.
     bool bake_lightmap_texels(std::span<const lightmap::Texel> texels, const lightmap::BakeSettings& settings,
                               bool full, std::vector<lightmap::Accumulated>& sums);
+    // Cells per side of the main terrain's copy in the ray tracing scene (0: not traced). The
+    // terrain's lightmap texels are placed on that surface (lightmap::rasterize_terrain).
+    std::uint32_t ray_traced_terrain_cells() const { return rt_terrain_model_ != ~0u ? rt_outdoor_.terrain_cells() : 0u; }
     // The probe volume's current state (bake); false without a volume.
     bool read_probe_volume(lightmap::BakedProbes& out) { return probes_.read_volume(out); }
     std::uint64_t probe_volume_sweeps() const { return probes_.volume_sweeps(); }
@@ -1002,6 +1005,9 @@ private:
     rhi::TextureHandle dummy_lightmap_;    // 1x1 array bound when there is no bake
     rhi::BufferHandle dummy_uv2_;          // bound for models without lightmap UVs
     std::uint32_t lightmapped_instances_ = 0;  // this frame
+    // The bake's record of the main terrain (LightmapBundle::terrains), matched at the commit by
+    // placement and heights; -1 = the terrain is not lightmapped.
+    std::int32_t terrain_lightmap_ = -1;
     bool warned_lightmap_hash_ = false;
     bool create_lightmap_defaults();
     void shutdown_lightmap_denoiser();

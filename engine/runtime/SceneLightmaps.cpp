@@ -86,7 +86,9 @@ void SceneLightmaps::activate(const Scene& scene) {
         const lightmap::InstanceRecord& r = b.instances[i];
         const entt::entity e = scene.find(r.entity);
         const MeshRenderer* m = e != entt::null ? scene.registry().try_get<MeshRenderer>(e) : nullptr;
-        if (m == nullptr || normalize_game_path(m->model) != r.model) {
+        const std::int32_t mesh_index = m != nullptr && m->mesh_index != MeshRenderer::kWholeModel ? m->mesh_index : -1;
+        if (m == nullptr || normalize_game_path(m->model) != r.model || mesh_index != r.mesh_index ||
+            m->mesh_name != r.mesh_name) {
             ++missing;
             continue;
         }

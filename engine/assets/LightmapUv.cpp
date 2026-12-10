@@ -237,9 +237,34 @@ bool generate_uv2(const ModelData& model, const Uv2Options& options, Uv2Remap& o
     }
 
     // Stage 2: the charts of every primitive (UV islands at kReferenceTpu) packed into one atlas, in
-    // primitive order.
-    xatlas::Atlas* atlas = xatlas::Create();
-    for (const ChartedPrimitive& job : jobs) {
+    // primitive order. A model with several glTF meshes packs each mesh (the primitives of its first
+    // node: what mesh_renderer.mesh draws) into an atlas of its own, then those atlases side by side
+    // (shelves, tallest first), so a mesh drawn on its own has a compact rectangle of the lightmap
+    // (README "Baked lightmaps", mesh parts). Other primitives (further nodes of a mesh) form one
+    // more group.
+    std::vector<std::uint32_t> group_of(jobs.size());
+    std::vector<std::uint32_t> group_keys;  // in order of first use
+    for (std::size_t j = 0; j < jobs.size(); ++j) {
+        const ModelPrimitive& p = model.primitives[jobs[j].primitive];
+        const std::uint32_t key =
+            p.mesh < model.meshes.size() && model.meshes[p.mesh].first_node == p.node ? p.mesh : ~0u;
+        const auto it = std::find(group_keys.begin(), group_keys.end(), key);
+        group_of[j] = static_cast<std::uint32_t>(it - group_keys.begin());
+        if (it == group_keys.end()) group_keys.push_back(key);
+    }
+    const auto group_count = static_cast<std::uint32_t>(group_keys.size());
+    std::vector<xatlas::Atlas*> atlases(group_count, nullptr);
+    std::vector<std::uint32_t> mesh_in_group(jobs.size());  // the job's mesh index in its group's atlas
+    const auto destroy_all = [&] {
+        for (xatlas::Atlas*& a : atlases) {
+            if (a != nullptr) xatlas::Destroy(a);
+            a = nullptr;
+        }
+    };
+    for (std::uint32_t g = 0; g < group_count; ++g) atlases[g] = xatlas::Create();
+    std::vector<std::uint32_t> group_meshes(group_count, 0);
+    for (std::size_t j = 0; j < jobs.size(); ++j) {
+        const ChartedPrimitive& job = jobs[j];
         xatlas::UvMeshDecl d;
         d.vertexUvData = job.uv.data();
         d.vertexStride = sizeof(glm::vec2);
@@ -247,15 +272,16 @@ bool generate_uv2(const ModelData& model, const Uv2Options& options, Uv2Remap& o
         d.indexData = job.indices.data();
         d.indexCount = static_cast<std::uint32_t>(job.indices.size());
         d.indexFormat = xatlas::IndexFormat::UInt32;
-        const xatlas::AddMeshError e = xatlas::AddUvMesh(atlas, d);
+        const xatlas::AddMeshError e = xatlas::AddUvMesh(atlases[group_of[j]], d);
         if (e != xatlas::AddMeshError::Success) {
-            xatlas::Destroy(atlas);
+            destroy_all();
             error = std::format("xatlas could not add the charts of primitive {} (error {})", job.primitive,
                                 static_cast<int>(e));
             return false;
         }
+        mesh_in_group[j] = group_meshes[group_of[j]]++;
     }
-    xatlas::ComputeCharts(atlas);  // UV meshes: one chart per island
+    for (xatlas::Atlas* a : atlases) xatlas::ComputeCharts(a);  // UV meshes: one chart per island
     // Texel density from the surface area; packed again smaller when the atlas comes out larger
     // than the maximum.
     const double area = static_surface_area(model);
@@ -267,40 +293,89 @@ bool generate_uv2(const ModelData& model, const Uv2Options& options, Uv2Remap& o
     pack.bilinear = true;
     pack.blockAlign = false;
     pack.rotateCharts = true;
+    std::vector<glm::uvec2> offsets(group_count, glm::uvec2(0u));
+    std::uint32_t size = 0;
+    bool split = false;  // some group needed more than one xatlas atlas
+    // The groups' atlases side by side in the smallest square (grown 5% at a time) their shelves fit.
+    const auto place_groups = [&]() -> std::uint32_t {
+        if (group_count == 1) return std::max(atlases[0]->width, atlases[0]->height);
+        std::vector<std::uint32_t> order(group_count);
+        std::iota(order.begin(), order.end(), 0u);
+        std::stable_sort(order.begin(), order.end(),
+                         [&](std::uint32_t a, std::uint32_t b) { return atlases[a]->height > atlases[b]->height; });
+        const std::uint32_t gap = options.padding;
+        std::uint64_t total = 0;
+        std::uint32_t widest = 0;
+        for (const xatlas::Atlas* a : atlases) {
+            total += std::uint64_t{a->width + gap} * (a->height + gap);
+            widest = std::max({widest, a->width, a->height});
+        }
+        auto side = std::max<std::uint32_t>(widest, static_cast<std::uint32_t>(std::ceil(std::sqrt(static_cast<double>(total)))));
+        for (int tries = 0; tries < 200; ++tries) {
+            std::uint32_t x = 0, y = 0, shelf = 0;
+            bool fits = true;
+            for (const std::uint32_t g : order) {
+                const std::uint32_t w = atlases[g]->width, h = atlases[g]->height;
+                if (x + w > side) {
+                    x = 0;
+                    y += shelf + gap;
+                    shelf = 0;
+                }
+                if (x + w > side || y + h > side) {
+                    fits = false;
+                    break;
+                }
+                offsets[g] = glm::uvec2(x, y);
+                x += w + gap;
+                shelf = std::max(shelf, h);
+            }
+            if (fits) return side;
+            side = std::max(side + 4u, side + side / 20u);
+        }
+        return ~0u;
+    };
     for (int attempt = 0; attempt < 12; ++attempt) {
         pack.texelsPerUnit = tpu / kReferenceTpu;  // texels per UV unit of the islands
         pack.resolution = 0;
-        xatlas::PackCharts(atlas, pack);
-        const std::uint32_t size = std::max(atlas->width, atlas->height);
-        ENGINE_LOG_DEBUG("xatlas: {:.3f} texels per unit -> {} x {} ({} atlases, {} charts)", tpu, atlas->width,
-                         atlas->height, atlas->atlasCount, atlas->chartCount);
-        if (atlas->atlasCount <= 1 && size <= options.max_resolution) break;
+        split = false;
+        for (xatlas::Atlas* a : atlases) {
+            xatlas::PackCharts(a, pack);
+            split = split || a->atlasCount > 1;
+        }
+        size = place_groups();
+        ENGINE_LOG_DEBUG("xatlas: {:.3f} texels per unit -> {} texels ({} mesh groups)", tpu, size, group_count);
+        if (!split && size <= options.max_resolution) break;
         // The charts' padding does not shrink with them: shrink faster than the size ratio.
-        tpu *= 0.95f * std::pow(static_cast<float>(options.max_resolution) / static_cast<float>(std::max(size, 1u)), 1.5f);
+        tpu *= 0.95f * std::pow(static_cast<float>(options.max_resolution) /
+                                    static_cast<float>(size == ~0u ? options.max_resolution * 4u : std::max(size, 1u)),
+                                1.5f);
     }
-    const std::uint32_t size = std::max(atlas->width, atlas->height);
-    if (atlas->atlasCount > 1 || size == 0 || size > options.max_resolution || atlas->meshCount != jobs.size()) {
-        xatlas::Destroy(atlas);
+    bool meshes_ok = true;
+    for (std::uint32_t g = 0; g < group_count; ++g) meshes_ok = meshes_ok && atlases[g]->meshCount == group_meshes[g];
+    if (split || size == 0 || size > options.max_resolution || !meshes_ok) {
+        destroy_all();
         error = std::format("xatlas could not pack the charts into one {}-texel atlas", options.max_resolution);
         return false;
     }
     out.resolution = size;
-    out.texels_per_unit = atlas->texelsPerUnit * kReferenceTpu;
+    out.texels_per_unit = atlases[0]->texelsPerUnit * kReferenceTpu;
     out.primitives.resize(model.primitives.size());
     const float inv = 1.0f / static_cast<float>(size);
-    for (std::uint32_t m = 0; m < jobs.size(); ++m) {
-        const xatlas::Mesh& mesh = atlas->meshes[m];
-        const ChartedPrimitive& job = jobs[m];
+    for (std::size_t j = 0; j < jobs.size(); ++j) {
+        const xatlas::Atlas* atlas = atlases[group_of[j]];
+        const glm::vec2 offset(offsets[group_of[j]]);
+        const xatlas::Mesh& mesh = atlas->meshes[mesh_in_group[j]];
+        const ChartedPrimitive& job = jobs[j];
         Uv2Primitive& p = out.primitives[job.primitive];
         p.xref.resize(mesh.vertexCount);
         p.uv.resize(mesh.vertexCount);
         for (std::uint32_t v = 0; v < mesh.vertexCount; ++v) {
             p.xref[v] = job.first_vertex + job.xref[mesh.vertexArray[v].xref];
-            p.uv[v] = glm::vec2(mesh.vertexArray[v].uv[0], mesh.vertexArray[v].uv[1]) * inv;
+            p.uv[v] = (glm::vec2(mesh.vertexArray[v].uv[0], mesh.vertexArray[v].uv[1]) + offset) * inv;
         }
         p.indices.assign(mesh.indexArray, mesh.indexArray + mesh.indexCount);
     }
-    xatlas::Destroy(atlas);
+    destroy_all();
     // Skinned and degenerate primitives keep their vertices (UV 0: never lightmapped).
     for (std::uint32_t pi = 0; pi < model.primitives.size(); ++pi) {
         if (std::none_of(jobs.begin(), jobs.end(), [&](const ChartedPrimitive& job) { return job.primitive == pi; })) {
