@@ -41,7 +41,8 @@ Renderer::GraphKey Renderer::graph_key() const {
     k.clouds = (clouds_scene_ || force_clouds_) && atmosphere_mode_ && settings_.clouds;
     k.cloud_quality = k.clouds ? static_cast<std::uint8_t>(cloud_quality_) : 0u;
     // SSR reflects last frame's resolved image: needs TAA or the upscaler.
-    k.terrain = terrain_.active();
+    k.terrain = terrain_.active() ||
+                std::any_of(more_terrains_.begin(), more_terrains_.end(), [](const TerrainRenderer& t) { return t.active(); });
     k.ocean = ocean_.active();
     k.fluid = fluid_.active();
     k.vegetation = vegetation_.active() && (settings_.vegetation || settings_.grass);
@@ -262,7 +263,8 @@ bool Renderer::build_frame_graph() {
     if (key.terrain) {
         // Frustum and cascade culling of this frame's LOD nodes (writes the terrain's indirect
         // arguments and visible lists: side effect).
-        g.add_pass("Terrain culling", [this](rhi::CommandList& cmd) { terrain_.record_cull(cmd, kTimingTerrainCull); },
+        g.add_pass("Terrain culling", [this](rhi::CommandList& cmd) { terrain_.record_cull(cmd, kTimingTerrainCull);
+            for (TerrainRenderer& t : more_terrains_) t.record_cull(cmd, rhi::kNoTiming); },
                    true);
     }
     if (key.vegetation) {
@@ -768,6 +770,9 @@ void Renderer::record_shadow_cascade(rhi::CommandList& cmd, std::uint32_t c) {
     if (frame_.shadow_params.w != 0.0f && shadow_allocs_[c]) {
         record_batches(cmd, kSetShadow0 + c, BatchPass::Shadow, c);
         terrain_.record_shadow(cmd, c, shadow_allocs_[c], settings_.depth_bias, settings_.slope_bias);
+        for (TerrainRenderer& t : more_terrains_) {
+            t.record_shadow(cmd, c, shadow_allocs_[c], settings_.depth_bias, settings_.slope_bias);
+        }
         if (graph_built_.vegetation) {
             vegetation_.record_shadow(cmd, c, shadow_allocs_[c], settings_.depth_bias, settings_.slope_bias, frame_alloc_,
                                       terrain_);
@@ -786,6 +791,7 @@ void Renderer::record_depth_prepass(rhi::CommandList& cmd) {
     cmd.begin_render_pass(pass);
     record_batches(cmd, kSetPrepass1, BatchPass::Depth, 0);
     terrain_.record_depth(cmd, frame_alloc_);
+    for (TerrainRenderer& t : more_terrains_) t.record_depth(cmd, frame_alloc_);
     if (graph_built_.vegetation) vegetation_.record_depth(cmd, frame_alloc_, terrain_);
     cmd.end_render_pass();
 }
@@ -883,6 +889,7 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
         lb.local_shadows = local_shadow_alloc_;
         lb.local_shadow_map = local_shadow_map_;
         terrain_.record_forward(cmd, frame_alloc_, lb, ssr_targets);
+        for (TerrainRenderer& t : more_terrains_) t.record_forward(cmd, frame_alloc_, lb, ssr_targets);
     }
     if (graph_built_.vegetation) {
         const Environment& env = lighting_environment();

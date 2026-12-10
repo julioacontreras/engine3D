@@ -155,12 +155,21 @@ void GameSession::start_scripts() {
         animation_.add_entity(*scene_, assets_, e);
     };
     ctx.physics = physics_.get();
-    if (const SceneTerrain::Build* t = terrain_.active()) {
-        ctx.terrain = t->heights.get();
-        for (auto [e, tc] : scene_->registry().view<const Terrain>().each()) {
-            ctx.terrain_origin = SceneTerrain::origin_of(*scene_, e, t->heights->size);
-            break;
+    {
+        // Every terrain (several terrains): the first is also ctx.terrain.
+        const SceneTerrain::BuildList all = terrain_.active_all();
+        std::size_t k = 0;
+        for (const SceneTerrain::Build* t : all) {
+            if (t == nullptr) continue;
+            const entt::entity e = scene_->find(t->entity);
+            if (e == entt::null) continue;
+            ScriptContext::TerrainRef& ref = ctx.terrains[k++];
+            ref.heights = t->heights.get();
+            ref.origin = SceneTerrain::origin_of(*scene_, e, t->heights->size);
+            ref.id = t->entity;
         }
+        ctx.terrain = ctx.terrains[0].heights;
+        ctx.terrain_origin = ctx.terrains[0].origin;
     }
     read_scene_wind();
     read_scene_weather();
@@ -245,15 +254,17 @@ void GameSession::start_physics() {
         });
     }
     // The terrain's height field (cooked on a worker while the scene loaded).
+    // Several terrains: one static height field body each (the first owns the vegetation trunks).
+    for (const SceneTerrain::Build* extra : terrain_.active_all()) {
+        if (extra == nullptr || !extra->shape_ref || extra == terrain_.active()) continue;
+        const entt::entity e = scene_->find(extra->entity);
+        if (e == entt::null || !scene_->registry().all_of<Terrain>(e)) continue;
+        physics_->add_terrain(e, extra->shape_ref, SceneTerrain::origin_of(*scene_, e, extra->heights->size),
+                              scene_->registry().get<const Terrain>(e).friction);
+    }
     if (const SceneTerrain::Build* t = terrain_.active(); t != nullptr && t->shape_ref) {
-        std::uint64_t first = ~0ull;
-        entt::entity owner = entt::null;
-        for (auto [e, tc, id] : scene_->registry().view<const Terrain, const EntityId>().each()) {
-            if (id.order < first) {
-                first = id.order;
-                owner = e;
-            }
-        }
+        entt::entity owner = scene_->find(t->entity);
+        if (owner != entt::null && !scene_->registry().all_of<Terrain>(owner)) owner = entt::null;
         if (owner != entt::null) {
             const Terrain& tc = scene_->registry().get<const Terrain>(owner);
             physics_->add_terrain(owner, t->shape_ref, SceneTerrain::origin_of(*scene_, owner, t->heights->size),
@@ -535,8 +546,22 @@ bool GameSession::prepare_vegetation() {
         water.has_sea = true;
         water.sea_level = world[3].y;
     }
+    // The other terrains (several terrains): the layers are scattered on each of them too.
+    std::vector<SceneVegetation::Ground> more;
+    for (const SceneTerrain::Build* extra : terrain_.prepared_all()) {
+        if (extra == nullptr || extra == t) continue;
+        const entt::entity e = scene.find(extra->entity);
+        if (e == entt::null || !scene.registry().all_of<Terrain>(e)) continue;
+        const Terrain& tc = scene.registry().get<const Terrain>(e);
+        SceneVegetation::Ground& g = more.emplace_back();
+        g.heights = extra->heights;
+        g.version = extra->version;
+        g.material = tc.desc.material;
+        g.origin = SceneTerrain::origin_of(scene, e, extra->heights->size);
+        g.beach_height = tc.desc.material.beach_height;
+    }
     return vegetation_.prepare(scene, t != nullptr ? t->heights : nullptr, t != nullptr ? t->version : 0, material, origin,
-                               water, desc_.jobs);
+                               water, desc_.jobs, std::move(more));
 }
 
 void GameSession::acquire_effects(Scene& scene, std::string_view file, std::vector<EffectHandle>& preload) {
@@ -1501,17 +1526,17 @@ SceneRenderAssets GameSession::render_assets() const {
     a.lightmaps.version = pending ? lightmaps_.prepared_version() : lightmaps_.version();
     a.lightmaps.enabled = a.lightmaps.bundle != nullptr && a.lightmaps.settings.enabled;
     // The terrain (Phase 9a): its CPU heights; the renderer builds the GPU heights itself.
-    if (const SceneTerrain::Build* t = pending ? terrain_.prepared() : terrain_.active()) {
-        std::uint64_t first_terrain = ~0ull;
-        for (auto [e, tc, id] : scene.registry().view<const Terrain, const EntityId>().each()) {
-            if (id.order >= first_terrain) continue;
-            first_terrain = id.order;
-            a.terrain.enabled = true;
-            a.terrain.desc = tc.desc;
-            a.terrain.origin = SceneTerrain::origin_of(scene, e, t->heights->size);
-            a.terrain.version = t->version;
-            a.terrain.data = t->heights;
-        }
+    // Several terrains: the first is a.terrain, the others a.more_terrains (file order).
+    for (const SceneTerrain::Build* t : pending ? terrain_.prepared_all() : terrain_.active_all()) {
+        if (t == nullptr) continue;
+        const entt::entity e = scene.find(t->entity);
+        if (e == entt::null || !scene.registry().all_of<Terrain>(e)) continue;
+        RenderTerrain& rt = a.terrain.enabled ? a.more_terrains.emplace_back() : a.terrain;
+        rt.enabled = true;
+        rt.desc = scene.registry().get<const Terrain>(e).desc;
+        rt.origin = SceneTerrain::origin_of(scene, e, t->heights->size);
+        rt.version = t->version;
+        rt.data = t->heights;
     }
     // The particle fluid (Phase 9d): its pool is created with the scene; the ground under it
     // comes from the terrain's heights.

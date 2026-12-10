@@ -383,6 +383,9 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
         tf.ssr_normal = ScreenSpaceReflections::kNormalFormat;
         tf.ssr_reflection = ScreenSpaceReflections::kReflectionFormat;
         if (!terrain_.init(*device_, pipelines_, tf)) return false;
+        for (TerrainRenderer& t : more_terrains_) {
+            if (!t.init_secondary(*device_, terrain_)) return false;
+        }
         if (!vegetation_.init(*device_, pipelines_, tf)) return false;
         OceanRenderer::Formats of;
         of.hdr = hdr_format_;
@@ -546,6 +549,7 @@ void Renderer::shutdown() {
     fog_volume_.shutdown(*device_);
     clouds_.shutdown(*device_);
     ssr_.shutdown(*device_);
+    for (TerrainRenderer& t : more_terrains_) t.shutdown(*device_);
     terrain_.shutdown(*device_);
     vegetation_.shutdown(*device_);
     ocean_.shutdown(*device_);
@@ -1506,6 +1510,11 @@ void Renderer::begin_scene_upload(const SceneRenderAssets& assets) {
     begin_lightmap_upload(assets.lightmaps);
     // Terrain: new heights are generated (or copied) on the background queue in bands.
     terrain_.begin_upload(*device_, uploads_, assets.terrain, next_owner_++);
+    for (std::size_t k = 0; k < more_terrains_.size(); ++k) {
+        static const RenderTerrain kNone{};
+        more_terrains_[k].begin_upload(*device_, uploads_, k < assets.more_terrains.size() ? assets.more_terrains[k] : kNone,
+                                       next_owner_++);
+    }
     // Vegetation (Phase 9c): the scattered instances; impostors are baked once the models exist.
     vegetation_.begin_upload(*device_, uploads_, assets.vegetation, next_owner_++);
     u.bakes_started = false;
@@ -1620,6 +1629,13 @@ bool Renderer::advance_scene_upload(bool blocking) {
     if (terrain_.upload_pending()) {
         const double headroom = smoothed_interval_ms_ - smoothed_gpu_ms_ - kIblMarginMs;
         terrain_.record_upload(uploads_, blocking ? -1.0 : std::clamp(headroom, kIblMinGpuMs, kIblMaxGpuMs));
+    } else {
+        for (TerrainRenderer& t : more_terrains_) {  // one terrain at a time
+            if (!t.upload_pending()) continue;
+            const double headroom = smoothed_interval_ms_ - smoothed_gpu_ms_ - kIblMarginMs;
+            t.record_upload(uploads_, blocking ? -1.0 : std::clamp(headroom, kIblMinGpuMs, kIblMaxGpuMs));
+            break;
+        }
     }
     const bool models_ready = std::all_of(u.staged.begin(), u.staged.end(),
                                           [](const StagedModel& m) { return m.prepared || m.failed; });
@@ -1689,6 +1705,9 @@ bool Renderer::advance_scene_upload(bool blocking) {
         return false;
     }
     if (terrain_.upload_pending()) return false;
+    for (const TerrainRenderer& t : more_terrains_) {
+        if (t.upload_pending()) return false;
+    }
     if (!u.bakes_started || vegetation_.bakes_pending()) return false;
     if (!uploads_.idle()) return false;
     if (u.has_env) u.env.finish(*device_);
@@ -1962,6 +1981,10 @@ void Renderer::commit_scene_upload() {
         warned_stale_skin_ = false;
     }
     terrain_.commit(*device_, assets.terrain);
+    for (std::size_t k = 0; k < more_terrains_.size(); ++k) {
+        static const RenderTerrain kNone{};
+        more_terrains_[k].commit(*device_, k < assets.more_terrains.size() ? assets.more_terrains[k] : kNone);
+    }
     commit_lightmaps(assets.lightmaps);
     commit_probes(assets.probes, lightmap_pages_.bundle && lightmap_settings_.bake_probes && lightmap_pages_.bundle->probes.valid
                                      ? &lightmap_pages_.bundle->probes
@@ -2149,6 +2172,13 @@ void Renderer::resolve_instances(const RenderWorld& world) {
         bmin = have_bounds ? glm::min(bmin, tmin) : tmin;
         bmax = have_bounds ? glm::max(bmax, tmax) : tmax;
         have_bounds = true;
+    }
+    for (const TerrainRenderer& t : more_terrains_) {
+        if (glm::vec3 tmin, tmax; t.world_bounds(tmin, tmax)) {
+            bmin = have_bounds ? glm::min(bmin, tmin) : tmin;
+            bmax = have_bounds ? glm::max(bmax, tmax) : tmax;
+            have_bounds = true;
+        }
     }
     if (glm::vec3 vmin, vmax; vegetation_.world_bounds(vmin, vmax)) {
         bmin = have_bounds ? glm::min(bmin, vmin) : vmin;
@@ -2622,6 +2652,7 @@ void Renderer::update_frame_data(float aspect) {
         ti.time = static_cast<float>(frame_counter_ % 3600000) / 60.0f;
         ti.reset_history = !had_previous_view;
         terrain_.prepare(uniforms_, ti);
+        for (TerrainRenderer& t : more_terrains_) t.prepare(uniforms_, ti);
     }
     {
         // Vegetation (README "Vegetation"): this frame's lists, wind and grass tiles.

@@ -27,6 +27,22 @@ void SceneVegetation::run(Build& b) {
     b.instances.resize(b.layers.size());
     for (std::size_t i = 0; i < b.layers.size(); ++i) {
         vegetation::LayerResult r = vegetation::scatter_layer(in, b.layers[i], static_cast<std::uint32_t>(i));
+        // The other terrains: same rules, another seed per terrain, appended to the list.
+        for (std::size_t k = 0; k < b.more.size(); ++k) {
+            const Ground& g = b.more[k];
+            vegetation::ScatterInput gi = in;
+            gi.heights = g.heights.get();
+            gi.material = g.material;
+            gi.origin = g.origin;
+            gi.water.beach_height = g.beach_height;
+            gi.seed = in.seed * 0x9E3779B9u + static_cast<std::uint32_t>(k + 1) * 0x85EBCA6Bu;
+            vegetation::LayerResult more = vegetation::scatter_layer(gi, b.layers[i], static_cast<std::uint32_t>(i));
+            const std::size_t room = vegetation::kMaxInstancesPerLayer - std::min<std::size_t>(r.instances.size(),
+                                                                                                vegetation::kMaxInstancesPerLayer);
+            r.truncated = r.truncated || more.truncated || more.instances.size() > room;
+            r.instances.insert(r.instances.end(), more.instances.begin(),
+                               more.instances.begin() + static_cast<std::ptrdiff_t>(std::min(room, more.instances.size())));
+        }
         if (r.truncated) {
             ENGINE_LOG_WARN("Vegetation layer \"{}\": more than {} instances pass the rules; the rest are dropped (lower "
                             "the density or narrow the rules)",
@@ -80,7 +96,8 @@ void SceneVegetation::build_colliders(Build& b) {
 
 bool SceneVegetation::prepare(const Scene& scene, std::shared_ptr<const terrain::TerrainHeightfield> heights,
                               std::uint64_t terrain_version, const terrain::TerrainMaterial& material,
-                              const glm::vec3& origin, const vegetation::WaterLine& water, JobSystem* jobs) {
+                              const glm::vec3& origin, const vegetation::WaterLine& water, JobSystem* jobs,
+                              std::vector<Ground> more) {
     const Vegetation* found = nullptr;
     std::uint64_t first = ~0ull;
     for (auto [e, v, id] : scene.registry().view<const Vegetation, const EntityId>().each()) {
@@ -98,7 +115,7 @@ bool SceneVegetation::prepare(const Scene& scene, std::shared_ptr<const terrain:
         return b && b->layers == found->desc.layers && b->seed == found->desc.seed && b->terrain_version == terrain_version &&
                b->heights == heights && b->material == material && b->origin == origin &&
                b->water.has_sea == water.has_sea && b->water.sea_level == water.sea_level &&
-               b->water.beach_height == water.beach_height;
+               b->water.beach_height == water.beach_height && b->more == more;
     };
     auto settle = [&](const std::shared_ptr<Build>& b) {
         if (!b->done.load(std::memory_order_acquire)) return false;
@@ -130,6 +147,7 @@ bool SceneVegetation::prepare(const Scene& scene, std::shared_ptr<const terrain:
     b->origin = origin;
     b->water = water;
     b->heights = std::move(heights);
+    b->more = std::move(more);
     b->version = next_version_++;
     building_ = prepared_ = b;
     if (jobs != nullptr && jobs->worker_count() > 0) {

@@ -897,6 +897,9 @@ private:
 
     // ---- Terrain (Phase 9a; README "Terrain", TerrainRenderer.h) ---------------------------------
     TerrainRenderer terrain_;
+    // Several terrains (README "Several terrains"): the scene's other terrains, sharing
+    // terrain_'s pipelines and material layers. Drawn in the same passes, right after it.
+    std::array<TerrainRenderer, terrain::kMaxTerrains - 1> more_terrains_;
 
     // ---- Vegetation (Phase 9c; README "Vegetation", VegetationRenderer.h) ------------------------------
     VegetationRenderer vegetation_;

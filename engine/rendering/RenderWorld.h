@@ -229,6 +229,10 @@ struct SceneRenderAssets {
     RenderEnvironment environment;
     std::vector<RenderEffectAsset> effects;  // each effect once
     RenderTerrain terrain;
+    // Several terrains (README "Several terrains"): the scene's other terrains, drawn like
+    // `terrain` (which stays the main one: grass, ocean shore, fluid ground). At most
+    // terrain::kMaxTerrains - 1.
+    std::vector<RenderTerrain> more_terrains;
     RenderVegetation vegetation;
     RenderFluidAsset fluid;
     // The scene has a cloud layer (a `clouds` or `weather` component; README "Volumetric

@@ -12,6 +12,7 @@
 
 #include "core/JobSystem.h"
 #include "simulation/TerrainErosion.h"
+#include "physics/PhysicsTypes.h"
 #include "simulation/TerrainHeightfield.h"
 
 using namespace engine;
@@ -162,17 +163,19 @@ TEST_CASE("terrain holes: mask from shapes, triangle rule, physics data", "[terr
     CHECK(same_bits(p->heights, h->heights));
 }
 
-TEST_CASE("terrain erosion: debug", "[.erosion-debug]") {
-    TerrainShape s = eroded_shape();
-    for (int mode = 0; mode < 2; ++mode) {
-        TerrainErosion e = s.erosion_sim;
-        if (mode == 0) e.thermal_iterations = 0; else e.droplets_per_km2 = 0;
-        TerrainShape p = s;
-        p.erosion_sim = TerrainErosion{};
-        std::string error;
-        auto base = build_heightfield(p, nullptr, error);
-        std::vector<float> h = base->heights;
-        ErosionStats st = erode(h, base->samples, base->spacing, e, 11, nullptr);
-        std::printf("mode %d: lowered %g raised %g mean %g\n", mode, st.max_lowered, st.max_raised, st.mean_change);
-    }
+TEST_CASE("terrain physics: height fields of any power-of-two size cook, with holes", "[terrain][holes]") {
+    // Regression: Jolt's bits-per-sample estimate read past the samples of a 1025^2 island.
+    TerrainShape s;
+    s.size = 1024.0f;
+    s.resolution = 1024;
+    s.height = 300.0f;
+    s.seed = 3;
+    s.feature_size = 500.0f;
+    s.island = 0.6f;
+    s.holes = {TerrainHole{}};
+    std::string error;
+    auto h = build_heightfield(s, nullptr, error);
+    REQUIRE(h != nullptr);
+    CHECK(cook_heightfield(h->heights, h->samples, h->spacing, 0.01f, error, h->holes) != nullptr);
+    CHECK(cook_heightfield(h->heights, h->samples, h->spacing, 0.01f, error) != nullptr);
 }
