@@ -7,8 +7,9 @@
 // in the water a sphere; positions are pulled toward their neighbours' weighted mean (Laplacian
 // smoothing), so the surface drawn from the splats is flat where the water is.
 //
-// This is the CPU reference of the GPU kernel `fluidAnisotropy` (shaders/fluid_simulate.slang),
-// which runs the same steps once per frame after the simulation; tests check the math here.
+// This is the CPU reference of the GPU's `writeAnisotropy` (shaders/fluid_simulate.slang), which
+// runs the same steps once per frame in the last substep's fluidFinish (from sums gathered in one
+// pass over the neighbours: the covariance as E[d d^T] - m m^T); tests check the math here.
 //
 // Per particle i with neighbours j within the kernel radius h (and itself):
 //   w_ij   = 1 - (|x_i - x_j| / h)^3

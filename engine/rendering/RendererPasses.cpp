@@ -289,7 +289,7 @@ bool Renderer::build_frame_graph() {
     }
     if (key.fluid) {
         // Spawns, the substeps' solver passes, statistics (writes the fluid's own buffers: side effect).
-        g.add_pass("Fluid simulation", [this](rhi::CommandList& cmd) { fluid_.record_simulation(cmd, kTimingFluidSim); },
+        g.add_pass("Fluid simulation", [this](rhi::CommandList& cmd) { fluid_.record_simulation(cmd, kTimingFluidSim, kTimingFluidSimStart); },
                    true);
     }
     if (key.probes) {

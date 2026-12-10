@@ -9,10 +9,12 @@
 //   fluidScanBlocks / fluidScanSums / fluidScanAdd   exclusive prefix sum of the counts: starts
 //   fluidReorder      particles and predictions into cell order (the other array)
 //   fluidCount        live count = start of the removed cell; dispatch and draw arguments
-//   fluidLambda, fluidDelta (x iterations)   density constraint (Jacobi), collisions
-//   fluidVorticity    velocity from the positions, its curl
-//   fluidFinish       vorticity confinement, XSPH viscosity, foam, positions committed
-// After the last step: fluidStats (counts and body impulses into the frame's readback slot).
+//   fluidNeighbours   each particle's neighbour list, and the first iteration's lambda
+//   fluidDelta, fluidLambda (x iterations)   density constraint (Jacobi), collisions
+//   fluidVorticity    velocity from the positions (kept for fluidFinish), its curl
+//   fluidFinish       vorticity confinement, XSPH viscosity, foam, positions committed; in the
+//                     frame's last substep also the surface's ellipsoids (writeAnisotropy)
+// After the last step: fluidStats, fluidColumns, fluidOccupancy (the frame's readback slot).
 //
 // Bindings: b0 FluidSimParams; t0 ground heights (R32F); storage 8 work (float4, RW),
 // 9 grid (uint, RW), 10 input (float4), 11 statistics (uint, RW, CPU-readable).
@@ -108,13 +110,18 @@ bool collide(inout float3 x, float3 previous, bool coupling)
     for (uint s = 0u; s < sim.counts.y; ++s)
     {
         uint o = sim.input.x + s * 5u;
-        float4 s0 = input[o], s1 = input[o + 1u], s2 = input[o + 2u];
+        // s4.w: the shape's bounding radius (FluidRenderer::prepare); far particles skip it.
+        float4 s0 = input[o], s4 = input[o + 4u];
+        float3 dp = x - s0.xyz;
+        float reach = s4.w + r;
+        if (dot(dp, dp) >= reach * reach) continue;
+        float4 s1 = input[o + 1u], s2 = input[o + 2u];
         float3 n;
         float d = shapeDistance(s0, s1, s2, x, n) - r;
         if (d >= 0.0) continue;
         float3 push = -n * d;
         x += push;
-        float4 s3 = input[o + 3u], s4 = input[o + 4u];
+        float4 s3 = input[o + 3u];
         float3 surfaceV = s3.xyz + cross(s4.xyz, x - s0.xyz);
         float3 rel = (x - previous) - surfaceV * dt;
         float3 t = rel - n * dot(n, rel);
@@ -371,12 +378,20 @@ void fluidCount(uint3 id : SV_DispatchThreadID)
 // Each particle's neighbours within h, once per substep after the sort (Macklin and Mueller keep
 // them for the substep): the density solve and the velocity passes read the list instead of
 // scanning the 27 cells' ~200 candidates again.
+// Lists in blocks of 32 particles (one SIMD group): entry k of particle i at
+// (i / 32) x 32 x 48 + k x 32 + i % 32. The solve's reads stay coalesced (the 32 threads read 32
+// consecutive words for each k, as with a fully transposed layout), and the search's writes of one
+// SIMD group land in its own 6 KB block, which stays in cache until it is complete; fully
+// transposed (k x capacity + i), every write went to a different cache line of a 24 MB array and
+// the search cost about 5 ms at 126k particles instead of about 1.
+uint neighbourBase(uint i) { return sim.scan.z + (i & ~31u) * kMaxNeighbours + (i & 31u); }
+
 #define NEIGHBOURS(I, J)                                                                            \
     uint nn_ = grid[sim.scan.w + (I)];                                                             \
-    uint nb_ = sim.scan.z + (I);                                                                   \
+    uint nb_ = neighbourBase(I);                                                                   \
     for (uint k_ = 0u; k_ < nn_; ++k_)                                                             \
     {                                                                                              \
-        uint J = grid[nb_ + k_ * sim.counts.x];
+        uint J = grid[nb_ + k_ * 32u];
 
 // Neighbour rows: the 3 x 3 rows of cells around p, each a contiguous range of sorted particles.
 #define FOR_NEIGHBOURS(P, J)                                                                       \
@@ -403,18 +418,24 @@ void writeLambda(uint i, float rho, float3 gi, float g2)
     work[sim.work2.y + i] = float4(lambda, rho, 0.0, 0.0);
 }
 
+// The search keeps each thread's list in group memory and writes it out after the loop: a store to
+// the grid buffer inside the loop (which also holds the cell starts the loop reads) kept the
+// compiler from overlapping the candidates' loads with it, and the pass cost about 5 ms at 126k
+// particles instead of under 1.
+
 [shader("compute")]
 [numthreads(128, 1, 1)]
-void fluidNeighbours(uint3 id : SV_DispatchThreadID)
+void fluidNeighbours(uint3 id : SV_DispatchThreadID, uint3 tid : SV_GroupThreadID)
 {
     uint i = id.x;
+    uint t = tid.x;
     if (i >= alive()) return;
     float h2 = sim.solver.x * sim.solver.x;
     float3 xi = work[sim.work.z + i].xyz;
-    // Neighbour k of particle i at k x capacity + i: the threads of a group read consecutive
-    // words (the list per particle, i x 48 + k, made every read of the solve a scattered one).
-    uint base = sim.scan.z + i;
-    uint stride = sim.counts.x;
+    // Blocks of 32 particles (neighbourBase): the threads of a SIMD group read consecutive words
+    // (the list per particle, i x 48 + k, made every read of the solve a scattered one).
+    uint base = neighbourBase(i);
+    uint stride = 32u;
     uint c = 0u;
     // The first iteration's density and lambda come with the search (fluidLambda's sums over
     // the same neighbours): one pass over the particles less per substep.
@@ -431,7 +452,7 @@ void fluidNeighbours(uint3 id : SV_DispatchThreadID)
         {
             grid[base + stride * c++] = j;
             rho += poly6(r2, h);
-            float3 g = spikyGradient(r, sqrt(r2), h) * invW0;
+            float3 g = pairGradient(r, r2, i, j, h) * invW0;
             gi += g;
             g2 += dot(g, g);
         }
@@ -457,7 +478,7 @@ void fluidLambda(uint3 id : SV_DispatchThreadID)
         float r2 = dot(r, r);
         if (r2 >= h2) continue;
         rho += poly6(r2, h);
-        float3 g = spikyGradient(r, sqrt(r2), h) * invW0;
+        float3 g = pairGradient(r, r2, i, j, h) * invW0;
         gi += g;
         g2 += dot(g, g);
     }
@@ -482,7 +503,7 @@ void fluidDelta(uint3 id : SV_DispatchThreadID)
         if (r2 >= h2) continue;
         float w = poly6(r2, h) / sim.solver2.x;
         float scorr = -sim.solver.w * (w * w) * (w * w);
-        d += (li + pj.w + scorr) * spikyGradient(r, sqrt(r2), h);
+        d += (li + pj.w + scorr) * pairGradient(r, r2, i, j, h);
     }
     float3 x = xi + d * sim.solver.y;
     // No body impulses here: the density solve pushes the same particles back against a body
@@ -510,74 +531,16 @@ void fluidVorticity(uint3 id : SV_DispatchThreadID)
         float3 vj = (xj - particleX(sim.work.x, j).xyz) * invDt;
         w += cross(vj - vi, -spikyGradient(r, len, h));
     }
-    work[sim.work2.x + i] = float4(w * sim.solver.y, 0.0);
+    w *= sim.solver.y;
+    work[sim.work2.x + i] = float4(w, length(w));
+    // The velocity for fluidFinish, in the solve's spare prediction array (the finish pass
+    // overwrites the particle array the velocities are computed from, so it must not read it).
+    work[sim.work.w + i] = float4(vi, 0.0);
 }
 
-[shader("compute")]
-[numthreads(128, 1, 1)]
-void fluidFinish(uint3 id : SV_DispatchThreadID)
-{
-    uint i = id.x;
-    if (i >= alive()) return;
-    float h = sim.solver.x, h2 = h * h, invW0 = sim.solver.y;
-    float dt = sim.step.x, invDt = 1.0 / dt;
-    float3 xi = work[sim.work.z + i].xyz;
-    float4 x0 = particleX(sim.work.x, i);
-    float3 vi = (xi - x0.xyz) * invDt;
-    float3 eta = 0.0, visc = 0.0;
-    float trapped = 0.0;
-    NEIGHBOURS(i, j)
-        float3 xj = work[sim.work.z + j].xyz;
-        float3 r = xi - xj;
-        float r2 = dot(r, r);
-        if (r2 >= h2) continue;
-        float len = sqrt(r2);
-        eta += length(work[sim.work2.x + j].xyz) * spikyGradient(r, len, h);
-        float3 vij = (xj - particleX(sim.work.x, j).xyz) * invDt - vi;
-        visc += vij * poly6(r2, h);
-        float vlen = length(vij);
-        if (vlen > 1e-4 && len > 1e-6) trapped += vlen * (1.0 - dot(vij / vlen, -r / len)) * (1.0 - len / h);
-    }
-    float3 v = vi + visc * (sim.solver2.z * invW0);
-    float etaLen = length(eta);
-    float3 omega = work[sim.work2.x + i].xyz;
-    float density = work[sim.work2.y + i].y;
-    if (sim.solver2.w > 0.0 && etaLen > 1e-6)
-    {
-        float fade = saturate(density);
-        float3 dv = cross(eta / etaLen, omega) * (sim.solver2.w * kVorticityScale * h * fade * fade * dt);
-        float cap = 0.25 * length(v) + 1e-3;
-        float dl = length(dv);
-        if (dl > cap) dv *= cap / dl;
-        v += dv;
-    }
-    float speed = length(v);
-    if (speed > sim.gravity.w) v *= sim.gravity.w / speed;
-    float gen = saturate((trapped - 2.0) / 6.0) * saturate((speed - 0.8) / 2.0);
-    float foam = min(1.0, x0.w * sim.foam.x + gen * dt * sim.foam.y);
-    uint o = sim.work.x + i;
-    work[o] = float4(xi, foam);
-    work[o + capacity()] = float4(v, density);
-    if (density < sim.foam.z) InterlockedAdd(grid[kStateSpray], 1u);
-    InterlockedMax(grid[kStateTop], asuint(max(xi.y - sim.domainMin.y, 0.0)));
-    // Water columns, once per frame (the last substep of the last step): the settled water's
-    // surface height and mean velocity under each x / z cell, for the bodies that float.
-    if ((sim.counts.w & 2u) != 0u && density >= kColumnDensity)
-    {
-        int3 c = cellCoord(xi);
-        uint col = sim.columns.x + (uint(c.z) * sim.gridDims.x + uint(c.x)) * kColumnStride;
-        InterlockedMax(grid[col], asuint(max(xi.y - sim.domainMin.y, 0.0)));
-        InterlockedAdd(grid[col + 1u], 1u);
-        int3 q = int3(clamp(v * kColumnVelScale, -1.0e5, 1.0e5));
-        InterlockedAdd(grid[col + 2u], asuint(q.x));
-        InterlockedAdd(grid[col + 3u], asuint(q.y));
-        InterlockedAdd(grid[col + 4u], asuint(q.z));
-    }
-}
-
-// ---- Anisotropic splats (once per frame, after the last substep) -----------------------------
+// ---- Anisotropic splats (once per frame, in the last substep's fluidFinish) -------------------
 // simulation/FluidAnisotropy.cpp, the CPU reference: the weighted mean and covariance of each
-// particle's neighbourhood (the last substep's lists, which index the final array), its eigen
+// particle's neighbourhood (the last substep's lists, over the final positions), its eigen
 // decomposition (cyclic Jacobi) and the drawn ellipsoid. Writes three float4 per particle at
 // sim.work2.z: (axis 0, scale 0), (axis 1, scale 1), (offset of the drawn centre, scale 2);
 // scale 0 = 0: a sphere (too few neighbours); scale 2 negative: inside the water (not drawn
@@ -620,40 +583,18 @@ float anisoWeight(float r, float h)
     return 1.0 - q * q * q;
 }
 
-[shader("compute")]
-[numthreads(128, 1, 1)]
-void fluidAnisotropy(uint3 id : SV_DispatchThreadID)
+// The ellipsoid of particle i from its neighbourhood's weighted sums (fluidFinish of the frame's
+// last substep, which walks the same neighbours): with d = x_j - x_i and weights w_j (the particle
+// itself: weight 1, d = 0), wsum = sum w, s1 = sum w d, s2 = sum w d d^T; the weighted mean is
+// x_i + s1 / wsum and the covariance s2 / wsum - m m^T with m = s1 / wsum (FluidAnisotropy.cpp
+// computes the same about the mean in two passes).
+void writeAnisotropy(uint i, uint n, float wsum, float3 s1, float3x3 s2)
 {
-    uint i = id.x;
-    if (i >= alive()) return;
-    float h = sim.solver.x;
     float spacing = 2.0 * radius();
-    float3 xi = particleX(sim.work.x, i).xyz;
-    uint n = grid[sim.scan.w + i];
-    float wsum = 1.0;
-    float3 mean = xi;
-    {
-        NEIGHBOURS(i, j)
-            float3 xj = particleX(sim.work.x, j).xyz;
-            float w = anisoWeight(length(xj - xi), h);
-            wsum += w;
-            mean += w * xj;
-        }
-    }
-    mean /= wsum;
-    float3 d0 = xi - mean;
-    float3x3 c = float3x3(d0.x * d0, d0.y * d0, d0.z * d0);
-    {
-        NEIGHBOURS(i, j)
-            float3 xj = particleX(sim.work.x, j).xyz;
-            float w = anisoWeight(length(xj - xi), h);
-            float3 d = xj - mean;
-            c += w * float3x3(d.x * d, d.y * d, d.z * d);
-        }
-    }
-    c /= wsum;
-    bool interior = n >= kInteriorNeighbours && length(mean - xi) < kInteriorOffset * spacing;
-    float3 offset = kAnisoSmoothing * (mean - xi);
+    float3 m = s1 / wsum;
+    float3x3 c = s2 / wsum - float3x3(m.x * m, m.y * m, m.z * m);
+    bool interior = n >= kInteriorNeighbours && length(m) < kInteriorOffset * spacing;
+    float3 offset = kAnisoSmoothing * m;
     uint o = sim.work2.z + i, cap = capacity();
     if (n < kAnisoMinNeighbours)
     {
@@ -677,12 +618,89 @@ void fluidAnisotropy(uint3 id : SV_DispatchThreadID)
     if (e.x < e.y) { e.xy = e.yx; float3 t = a0; a0 = a1; a1 = t; }
     if (e.y < e.z) { e.yz = e.zy; float3 t = a1; a1 = a2; a2 = t; }
     if (e.x < e.y) { e.xy = e.yx; float3 t = a0; a0 = a1; a1 = t; }
-    float s1 = max(e.x, 1e-12);
-    float3 sv = float3(s1, max(e.y, s1 / kAnisoMaxRatio), max(e.z, s1 / kAnisoMaxRatio));
+    float sv1 = max(e.x, 1e-12);
+    float3 sv = float3(sv1, max(e.y, sv1 / kAnisoMaxRatio), max(e.z, sv1 / kAnisoMaxRatio));
     float3 scale = clamp(sv / pow(sv.x * sv.y * sv.z, 1.0 / 3.0), kAnisoMinScale, kAnisoMaxScale);
     work[o] = float4(a0, scale.x);
     work[o + cap] = float4(a1, scale.y);
     work[o + 2u * cap] = float4(offset, interior ? -scale.z : scale.z);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void fluidFinish(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= alive()) return;
+    float h = sim.solver.x, h2 = h * h, invW0 = sim.solver.y;
+    float dt = sim.step.x, invDt = 1.0 / dt;
+    float3 xi = work[sim.work.z + i].xyz;
+    float4 x0 = particleX(sim.work.x, i);
+    float3 vi = work[sim.work.w + i].xyz;
+    float3 eta = 0.0, visc = 0.0;
+    float trapped = 0.0;
+    // The frame's last substep also gathers the anisotropy's sums (writeAnisotropy).
+    bool aniso = (sim.counts.w & 4u) != 0u;
+    float wsum = 1.0;
+    float3 s1 = 0.0;
+    float3x3 s2 = float3x3(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    NEIGHBOURS(i, j)
+        float3 xj = work[sim.work.z + j].xyz;
+        float3 r = xi - xj;
+        float r2 = dot(r, r);
+        if (r2 >= h2) continue;
+        float len = sqrt(r2);
+        eta += work[sim.work2.x + j].w * spikyGradient(r, len, h);
+        float3 vij = work[sim.work.w + j].xyz - vi;
+        visc += vij * poly6(r2, h);
+        float vlen = length(vij);
+        if (vlen > 1e-4 && len > 1e-6) trapped += vlen * (1.0 - dot(vij / vlen, -r / len)) * (1.0 - len / h);
+        if (aniso)
+        {
+            float q = len / h;
+            float w = 1.0 - q * q * q;
+            float3 d = -r;
+            wsum += w;
+            s1 += w * d;
+            s2 += w * float3x3(d.x * d, d.y * d, d.z * d);
+        }
+    }
+    if (aniso) writeAnisotropy(i, nn_, wsum, s1, s2);
+    float3 v = vi + visc * (sim.solver2.z * invW0);
+    float etaLen = length(eta);
+    float3 omega = work[sim.work2.x + i].xyz;
+    float density = work[sim.work2.y + i].y;
+    if (sim.solver2.w > 0.0 && etaLen > 1e-6)
+    {
+        float fade = saturate(density);
+        float3 dv = cross(eta / etaLen, omega) * (sim.solver2.w * kVorticityScale * h * fade * fade * dt);
+        float cap = 0.25 * length(v) + 1e-3;
+        float dl = length(dv);
+        if (dl > cap) dv *= cap / dl;
+        v += dv;
+    }
+    float speed = length(v);
+    if (speed > sim.gravity.w) v *= sim.gravity.w / speed;
+    float gen = saturate((trapped - 2.0) / 6.0) * saturate((speed - 0.8) / 2.0);
+    float foam = min(1.0, x0.w * sim.foam.x + gen * dt * sim.foam.y);
+    uint o = sim.work.x + i;
+    work[o] = float4(xi, foam);
+    work[o + capacity()] = float4(v, density);
+    if (density < sim.foam.z) InterlockedAdd(grid[kStateSpray], 1u);
+    InterlockedMax(grid[kStateTop], asuint(max(xi.y - sim.domainMin.y, 0.0)));
+    // Water columns, once per frame (the last substep of the last step): the settled water's
+    // surface height and mean velocity under each x / z cell, for the bodies that float.
+    if ((sim.counts.w & 2u) != 0u && density >= kColumnDensity)
+    {
+        int3 c = cellCoord(xi);
+        uint col = sim.columns.x + (uint(c.z) * sim.gridDims.x + uint(c.x)) * kColumnStride;
+        InterlockedMax(grid[col], asuint(max(xi.y - sim.domainMin.y, 0.0)));
+        InterlockedAdd(grid[col + 1u], 1u);
+        int3 q = int3(clamp(v * kColumnVelScale, -1.0e5, 1.0e5));
+        InterlockedAdd(grid[col + 2u], asuint(q.x));
+        InterlockedAdd(grid[col + 3u], asuint(q.y));
+        InterlockedAdd(grid[col + 4u], asuint(q.z));
+    }
 }
 
 // The water per coarse cell into the readback slot (FluidFeedback::occupancy, for the buoyancy of

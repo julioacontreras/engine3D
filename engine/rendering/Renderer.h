@@ -1091,6 +1091,9 @@ private:
     static constexpr std::uint32_t kTimingParticleProbe = kShadowCascades + 30;
     static constexpr std::uint32_t kTimingParticleRest = kShadowCascades + 31;
     static constexpr std::uint32_t kTimingOceanLocal = kShadowCascades + 32;  // wakes, depth, caustics (in "ocean_sim")
+    // Not reported: the fluid's first pass ends this slot, so the untimed work before the fluid
+    // simulation (about 2 ms in the 126k dam break) is not counted as "fluid sim".
+    static constexpr std::uint32_t kTimingFluidSimStart = kShadowCascades + 33;
     // shadows, depth, SSAO, forward, resolve, bloom, output, volumetrics (sky-view LUT + fog), SSR,
     // culling (GPU culling + Hi-Z), contact shadows, particle simulation, particle draws, skinning,
     // terrain culling, ocean simulation, ocean, vegetation culling, clouds, fluid sim, fluid, probe
