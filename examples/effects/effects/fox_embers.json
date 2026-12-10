@@ -1,0 +1,15 @@
+{
+  "name": "fox_embers",
+  "emitters": [
+    { "name": "embers",
+      "shape": { "type": "mesh", "normal_offset": 0.01 },
+      "spawn": { "rate": 500, "max_particles": 1500 },
+      "motion": { "lifetime": [0.5, 1.1], "speed": [0.05, 0.25], "gravity": -0.08, "drag": 1.5,
+                  "turbulence": 0.8, "turbulence_frequency": 3 },
+      "appearance": { "size": [0.015, 0.03],
+                      "color": [[0, [1.0, 0.7, 0.3]], [0.5, [1.0, 0.35, 0.08]], [1, [0.6, 0.1, 0.02]]],
+                      "opacity": [[0, 1], [0.7, 0.8], [1, 0]],
+                      "emissive_intensity": 10 },
+      "render": { "texture": "soft_circle", "soft_fade": 0 } }
+  ]
+}

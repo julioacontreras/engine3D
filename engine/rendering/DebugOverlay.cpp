@@ -365,6 +365,10 @@ void DebugOverlay::build_stats_window(const FrameHistory& history, const Overlay
         if (info.particle_effects > 0) {
             ImGui::Text("Particles %u / %u | %u effects, %u emitters | %u dropped", info.particles_alive,
                         info.particle_pool, info.particle_instances, info.particle_emitters, info.particle_dropped);
+            if (!info.particle_profile.empty()) {
+                ImGui::TextUnformatted("Particle GPU time per effect (draw measured, sim by alive share):");
+                ImGui::TextUnformatted(info.particle_profile.data(), info.particle_profile.data() + info.particle_profile.size());
+            }
         }
         if (info.generated_models > 0) {
             ImGui::Text("Destruction: %u chunks drawn | %u generated models (%.1f MB)", info.chunk_instances,
@@ -498,6 +502,8 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::Checkbox("Particles", &s.particles);
         ImGui::SameLine();
         ImGui::Checkbox("Emitter gizmos", &s.particle_gizmos);
+        ImGui::SameLine();
+        ImGui::Checkbox("GPU time per effect", &s.particle_profile);
         ImGui::Checkbox("Vegetation", &s.vegetation);
         ImGui::SameLine();
         ImGui::Checkbox("Grass", &s.grass);

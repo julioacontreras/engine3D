@@ -74,6 +74,8 @@ struct OverlayInfo {
     // Particles (Phase 6c): GPU counts are 2-3 frames old.
     std::uint32_t particles_alive = 0, particle_pool = 0, particle_instances = 0, particle_emitters = 0;
     std::uint32_t particle_dropped = 0, particle_effects = 0;
+    // Per-effect GPU time (Settings::particle_profile): one line per effect, most expensive first.
+    std::string_view particle_profile;
     // Destruction (Phase 11): instances of chunk meshes of generated models this frame, and the
     // generated models the renderer holds (their vertex + index MB).
     std::uint32_t chunk_instances = 0, generated_models = 0;
@@ -182,6 +184,7 @@ struct RenderSettings {
     // Particles (Phase 6c; README "Particles").
     bool particles = true;          // off: nothing spawns or draws (state is kept)
     bool particle_gizmos = false;   // emitter shapes and weather volumes as lines
+    bool particle_profile = false;  // per-effect GPU time (README "Per-effect GPU time")
     float physics_line_width = 1.5f;  // output pixels
     // Vegetation (Phase 9c; README "Vegetation").
     bool vegetation = true;         // model layers and impostors

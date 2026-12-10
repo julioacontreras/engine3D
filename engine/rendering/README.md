@@ -1567,17 +1567,42 @@ particles and fog see the water):
   from below: the water's scattered light and the sky through Snell's window.
 - Camera under water (the session's CPU height at the camera): after the surface, two full-screen
   draws multiply the scene by the water's transmittance along each view ray (to the scene, or the
-  calm surface for rays going up; capped at 400 m) and add the light it scatters. A simple tint: no
-  light shafts or caustics.
+  calm surface for rays going up; capped at 400 m) and add the light it scatters, with caustics on
+  the scene and light shafts (below, "Local detail").
 
 **Debug views** (overlay): 2 normals, 3 roughness, 5 shadow, 8 motion vectors, 9 SSR only.
 
-**Not done.** No interaction (wakes, objects pushing water), no depth-dependent waves (shoaling,
-breaking waves; the waves run straight into the beach, where the edge fade and shore foam hide the
-intersection), no caustics or light shafts under water, no planar reflection fallback when SSR is
+**Local detail (2026-12-10)**: `OceanRendererLocal.cpp`, `shaders/ocean_local.slang`, run after
+the waves in the simulation pass (timed into "ocean_sim", slot +32):
+
+- Wakes: a 256^2 grid at 0.25 m (64 m) centred on the camera, scrolled by whole texels; a damped
+  wave equation (speed 2.2 m/s, damping) plus foam, pushed by up to 32 sources
+  (`RenderOcean::wakes`: buoyancy bodies and wading characters within 40 m, from the session)
+  by their speed. Height added to the displacement, foam to the crest foam.
+- Shore waves: a 256^2 water-depth grid at 4 m (1 km) from the terrain heights, recomputed when it
+  moves or the terrain / sea level changes. In the vertex shader the FFT waves are scaled down in
+  shallow water and a breaking wave train (period 6 s, from 7 m depth) grows (capped at
+  0.32 x depth), leans toward the shore and turns to foam where it breaks.
+- Caustics: a 256^2 texture from the cascade-2 wave slopes (refraction focus at 1.5 m and 4 m),
+  with mips; sampled on what is seen through the surface and, underwater, on the scene (lod grows
+  with depth so deep floors get soft caustics), masked by the sun's shadow.
+- Light shafts: in the underwater scatter pass, a jittered 8-step march over 30 m: shadow map x
+  caustics at the sun's entry point x absorption, Henyey-Greenstein g = 0.6.
+
+**Not done.** No planar reflection fallback when SSR is
 off (the sky's reflection stays), the ocean is not drawn into the shadow maps (it receives, it does
 not cast), one ocean per scene, quality does not change the FFT size (always 256^2).
 Vulkan: no new RHI calls; the simulation records its own texture and buffer barriers.
+
+### Measurements (2026-12-10, local detail)
+
+M4 Pro, Release, headless 2560x1440, unpaced, frames 300-900 (copies of examples/ocean with each
+feature off). Above the water: frame interval 5.55 ms all off, 5.42 ms all on (within noise);
+"ocean" 0.96 -> 1.01 ms. Under the water (`scenes/underwater.json`): all off 4.63 ms interval,
+"ocean" 0.65 ms; all on 5.58 / 1.56 ms; without shafts 4.65 / 0.67 ms; without caustics 5.31 /
+1.31 ms. So light shafts cost about 0.9 ms (only while the camera is under water), caustics
+about 0.25 ms underwater and too little to measure above it, wakes and shore waves too little to
+measure. The "ocean_sim" group is noisy (it is charged from the end of the previous timed pass).
 
 ### Measurements (2026-12-02)
 
@@ -3022,10 +3047,71 @@ understood; keep timing samples off tiny compute encoders that end a group of pa
 (counters ShaderWrite <-> IndirectArgument, lists and pool ShaderWrite -> ShaderRead) are
 the ones Vulkan needs; Metal tracks them. Threadgroup memory of the sort: 16 KB.
 
+### Mesh emitters (2026-12-10)
+
+`ParticleMesh.h/.cpp`: at model upload every model gets an emission table (CPU-visible storage
+buffer, 16 B per level-0 triangle: three vertex indices and the running sum of the areas,
+grouped by glTF mesh; `GpuModel::emission_meshes` gives each mesh's range). Each frame
+`Renderer::resolve_particle_meshes` finds the frame instance a spawning mesh emitter samples
+(`RenderEffectInstance::emit_mesh`, the index of a `RenderWorld::meshes` entry, filled by the
+session from `Particles::emit_from` or the effect's entity / nearest ancestor with a
+MeshRenderer) and hands
+the system the table range, the world matrix (with the mesh unbake for a named mesh) and the
+vertex buffer: the model's own, or `skinned_vertices_` at the instance's skin offset when it is
+skinned this frame (embers follow the pose). Mesh emitters spawn in their own dispatch
+(`particle_emit_mesh.slang` = `particle_sim.slang` with `PARTICLE_EMIT_MESH`, which binds the
+table and the vertices at t14/t15 in place of the stats and ribbon buffers: the RHI's storage
+buffer slots are 8..15 only). Sampling: binary search of u x area in the range's running sums
+(area-weighted), square-root barycentrics, interpolated normal; the target is clamped below the
+last sum so u = 1 never picks a trailing zero-area triangle. The CPU mirror
+(`fx::pick_triangle`, `fx::sample_barycentric`) is tested for the area distribution and the
+uniform barycentrics (`tests/rendering/ParticleMeshTests.cpp`).
+
+### Physics shape collision (2026-12-10)
+
+`runtime/EffectColliders.h/.cpp` (session side, engine/physics public API only): each frame the
+box, sphere and capsule colliders of rigid bodies (not triggers or model colliders) and the
+characters' capsules within 60 m of the camera go into a fixed array of 1024 candidates, and
+`fx::select_colliders` keeps the 64 nearest (partial sort in place; no allocation, tested).
+`RenderWorld::effect_colliders` -> `ParticleSystem::set_colliders` -> appended to the frame's
+lists buffer (16 uints each, `kListColliders`). The simulation tests particles of emitters with
+`collision.shapes` against them (bounding sphere, then the signed distance of the box /
+sphere / capsule), pushes them out, and applies the same response as depth hits relative to the
+body's velocity: bounce, friction, kill, splash requests.
+
+### Custom flipbooks (2026-12-10)
+
+`render.texture` may name a PNG / KTX2 file of the game folder; `load_effect` decodes it
+(RGBA8 or Basis -> RGBA8, up to 8192^2) with the effect, in the background. At the scene upload the
+particle system puts up to 16 distinct images (shared by path) into one RGBA8 sRGB 2D array
+with mips, sized to the largest image (power of two, at most 2048; every image is resampled to it,
+so non-square atlases keep their grid); an emitter's record carries its layer and grid. Changing the set waits for the GPU once
+(scene upload / hot reload only). The session's
+asset watcher reloads every effect that uses a changed image.
+
+### Per-effect GPU time (2026-12-10)
+
+Overlay "GPU time per effect" (`Settings::particle_profile`) or `ENGINE_PARTICLE_PROFILE=1`
+(logged every 600 frames). Instances take turns of 12 frames (`kProfileWindow`): the measured
+instance's draws go into a render pass of their own after the others ("Particles (probe)",
+timing slot +30; the remaining work +31), so its time is exclusive. The first frames of a turn
+are skipped (timings return frames-in-flight later), then one calibration turn per round times
+the probe pass empty and that overhead is subtracted. The simulation is one set of dispatches
+for all particles: each instance gets the measured simulation time x its share of the alive
+particles (per-slot GPU counts). Averaged per effect name (exponential). Cost of the table:
+about 0.03 ms (examples/effects, 1440p, M4 Pro). Measured there: campfire 0.092 ms draw,
+spark_fountain 0.018 draw / 0.032 sim, statue_aura 0.012 / 0.012, fox_embers 0.007 / 0.013.
+
+### Measurements (2026-12-10, M4 Pro, Release, headless 2560x1440, unpaced, frames 300-900)
+
+examples/effects, same binary: old scene particles 0.261 ms, particle sim 0.033 ms, frame
+interval 5.77 ms; new scene (statue aura with the rune flipbook, fox embers on the walking Fox,
+spark fountain bouncing off crates) particles 0.270 ms, particle sim 0.068 ms, interval 5.83 ms.
+
 ### Not done
 
-Mesh-surface emission; collision against physics shapes; custom flipbooks from PNG/KTX2;
-per-effect GPU timing in the overlay (only totals); reactive mask for MetalFX; warm-up does
+Mesh and model colliders are not exported (boxes, spheres, capsules only); a particle collides
+with one shape per frame; mesh emitters use LOD 0 only; reactive mask for MetalFX; warm-up does
 not draw a particle (pipelines are created at init, but their first GPU use is in the loop).
 
 ## Shaders

@@ -5,6 +5,9 @@
 //   particleBegin    reset this frame's per-slot draw counts and the output alive count
 //   particleEmit     new particles (CPU-computed counts per slot): pop the dead list,
 //                    initialize, append to the input alive list (simulated this frame)
+//   particleEmitMesh the same for one mesh emitter instance: area-weighted triangles of its
+//                    mesh (rendering/ParticleMesh.h), skinned meshes from this frame's posed
+//                    vertices (one dispatch per instance)
 //   particleArgs     the simulate dispatch size from the input alive count
 //   particleSimulate age, forces (gravity, drag toward the wind, curl-noise turbulence),
 //                    collision (scene depth or the top-down height map), lighting of lit
@@ -22,7 +25,8 @@
 // t2 irradiance cube, t3 top-down occlusion map; s0 linear clamp, s1 shadow comparison;
 // storage 8 table (descriptions + curves), 9 emitter records, 10 frame lists,
 // 11 particles (RW), 12 index lists (RW), 13 counters + draw arguments (RW),
-// 14 statistics (RW, CPU-readable), 15 ribbon points (RW).
+// 14 statistics (RW, CPU-readable), 15 ribbon points (RW); b2 MeshEmitParams, storage 4
+// collider shapes, 5 emission table, 6 mesh vertices (particleEmitMesh).
 
 #include "include/common.slang"
 #include "include/particle_common.slang"
@@ -36,12 +40,22 @@ struct SimParams
     uint4 counts;       // x pool size, y alive list read this frame, z emitter slots, w sort count
     uint4 counts2;      // x ribbon count, y spawn list count, z frame index, w flags (1 occlusion map valid)
     float4 depth;       // xy render size, z proj[2][2], w proj[3][2]
-    float4 occlusion;   // x map bottom (m), y map top (m), z resolution
+    float4 occlusion;   // x map bottom (m), y map top (m), z resolution, w collider shapes
     float4 forward;     // xyz camera forward, w sort distance range
 };
 
 [[vk::binding(0)]] ConstantBuffer<FrameData> frame : register(b0);
 [[vk::binding(1)]] ConstantBuffer<SimParams> sim : register(b1);
+
+struct MeshEmitParams
+{
+    float4x4 world;  // model space -> world (the mesh instance's, with its unbake)
+    uint4 info;      // x slot, y first triangle, z triangle count, w flags (1 skinned)
+    uint4 skin;      // x posed vertex offset (skinned: index = x + vertex)
+};
+#if PARTICLE_EMIT_MESH
+[[vk::binding(2)]] ConstantBuffer<MeshEmitParams> meshEmit : register(b2);
+#endif
 [[vk::binding(16)]] Texture2D<float> sceneDepth : register(t0);
 [[vk::binding(17)]] Texture2DArray<float> shadowMap : register(t1);
 [[vk::binding(18)]] TextureCube irradianceMap : register(t2);
@@ -55,8 +69,16 @@ struct SimParams
 [[vk::binding(75)]] RWStructuredBuffer<Particle> particles : register(u11, space1);
 [[vk::binding(76)]] RWStructuredBuffer<uint> indices : register(u12, space1);
 [[vk::binding(77)]] RWStructuredBuffer<uint> counters : register(u13, space1);
+#if PARTICLE_EMIT_MESH
+// particle_emit_mesh.slang (this file with PARTICLE_EMIT_MESH): the mesh emitter kernel takes the
+// slots of the stats and ribbon buffers, which it does not use, for its triangle table and the
+// mesh's vertex buffer (storage slots are 8..15 on both backends).
+[[vk::binding(78)]] StructuredBuffer<uint4> emissionTable : register(t14, space1);
+[[vk::binding(79)]] StructuredBuffer<float4> meshVertices : register(t15, space1);
+#else
 [[vk::binding(78)]] RWStructuredBuffer<uint> stats : register(u14, space1);
 [[vk::binding(79)]] RWStructuredBuffer<RibbonPoint> ribbons : register(u15, space1);
+#endif
 
 uint pool() { return sim.counts.x; }
 uint deadBase() { return 0u; }
@@ -272,6 +294,7 @@ void appendAlive(uint list, uint index)
 }
 
 // ---- Kernels --------------------------------------------------------------------------------------
+#if !PARTICLE_EMIT_MESH
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void particleInit(uint3 id : SV_DispatchThreadID)
@@ -282,6 +305,7 @@ void particleInit(uint3 id : SV_DispatchThreadID)
     if (i == kCounterDead) counters[i] = pool();
     if (i < kMaxRibbons * kRibbonPoints) ribbons[i].lifetime = -1.0;
 }
+#endif
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -326,6 +350,90 @@ void particleEmit(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID)
     appendAlive(listIn(), index);
     InterlockedAdd(counters[kCounterSpawned], 1u);
 }
+
+#if PARTICLE_EMIT_MESH
+// ---- Mesh emission (rendering/ParticleMesh.h: the same search as fx::sample_emission_triangle) ----
+uint sampleTriangle(uint first, uint count, float u)
+{
+    float before = first > 0u ? asfloat(emissionTable[first - 1u].w) : 0.0;
+    float area = asfloat(emissionTable[first + count - 1u].w) - before;
+    float last = asfloat(emissionTable[first + count - 1u].w);
+    float target = min(before + saturate(u) * area, asfloat(asuint(last) - 1u));  // below the total (fx::sample_emission_triangle)
+    uint lo = first, hi = first + count - 1u;
+    [loop]
+    while (lo < hi)
+    {
+        uint mid = lo + (hi - lo) / 2u;
+        if (asfloat(emissionTable[mid].w) > target) hi = mid; else lo = mid + 1u;
+    }
+    return lo;
+}
+
+// Model-space position and normal of vertex v: MeshVertex (pos, normal, tangent, uv) or the
+// skinning pass's posed vertex (pos + previous x, previous yz + normal xy, normal z + tangent).
+void meshVertex(uint v, bool skinned, out float3 position, out float3 normal)
+{
+    uint base = skinned ? (meshEmit.skin.x + v) * 3u : v * 3u;
+    float4 a = meshVertices[base];
+    float4 b = meshVertices[base + 1u];
+    float4 c = meshVertices[base + 2u];
+    position = a.xyz;
+    normal = skinned ? float3(b.zw, c.x) : float3(a.w, b.xy);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void particleEmitMesh(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = meshEmit.info.x;
+    EmitterRecord e = emitters[slot];
+    uint i = id.x;
+    uint count = e.info.y;
+    if (i >= count || meshEmit.info.z == 0u) return;
+    if (!reserveBudget(slot, e.info2.x))
+    {
+        InterlockedAdd(counters[kCounterDropped], 1u);
+        return;
+    }
+    uint index;
+    if (!popDead(index))
+    {
+        InterlockedAdd(counters[kCounterSlotAlive + slot], 0xFFFFFFFFu);
+        InterlockedAdd(counters[kCounterDropped], 1u);
+        return;
+    }
+    EmitterDesc d = loadDesc(table, e.info.x);
+    uint seed = pcgHash((e.info.z + i) * 0x2545F491u ^ pcgHash(slot * 0x68E31DA4u + 1u));
+    Particle p = newParticle(e, d, slot, seed, 1.0);
+    uint4 tri = emissionTable[sampleTriangle(meshEmit.info.y, meshEmit.info.z, random01(seed, 30u))];
+    bool skinned = (meshEmit.info.w & 1u) != 0u;
+    float3 p0, p1, p2, n0, n1, n2;
+    meshVertex(tri.x, skinned, p0, n0);
+    meshVertex(tri.y, skinned, p1, n1);
+    meshVertex(tri.z, skinned, p2, n2);
+    // Uniform point in the triangle (fx::sample_barycentric).
+    float r = sqrt(random01(seed, 31u));
+    float u2 = random01(seed, 32u);
+    float3 bary = float3(1.0 - r, r * (1.0 - u2), r * u2);
+    float3 local = p0 * bary.x + p1 * bary.y + p2 * bary.z;
+    float3 nLocal = n0 * bary.x + n1 * bary.y + n2 * bary.z;
+    if (dot(nLocal, nLocal) < 1e-8) nLocal = cross(p1 - p0, p2 - p0);
+    float3 world = mul(meshEmit.world, float4(local, 1.0)).xyz;
+    // Normals with the inverse transpose (non-uniform scale): for the 3x3 part, cofactors.
+    float3x3 m = (float3x3)meshEmit.world;
+    float3 c0 = cross(m[1], m[2]), c1 = cross(m[2], m[0]), c2 = cross(m[0], m[1]);
+    float3 n = float3(dot(c0, nLocal), dot(c1, nLocal), dot(c2, nLocal));
+    n = dot(n, n) > 1e-12 ? normalize(n) : float3(0.0, 1.0, 0.0);
+    if (determinant(m) < 0.0) n = -n;
+    float speed = lerp(d.speedLife.x, d.speedLife.y, random01(seed, 1u));
+    p.position = world + n * d.shape.z;
+    p.velocity = n * speed + mul(e.world, float4(d.velocity.xyz, 0.0)).xyz + e.velocity.xyz * d.offset.w;
+    if (d.lighting.x != 0.0) storeLight(p, particleLight(p.position));
+    particles[index] = p;
+    appendAlive(listIn(), index);
+    InterlockedAdd(counters[kCounterSpawned], 1u);
+}
+#endif
 
 [shader("compute")]
 [numthreads(1, 1, 1)]
@@ -425,6 +533,97 @@ void queueSplash(float3 position, float3 normal, uint target, uint count)
     indices[b + 3u] = target | (min(count, 63u) << 10u) | (packNormal16(normal) << 16u);
 }
 
+// ---- Physics shapes ----------------------------------------------------------------------------------
+float3 rotateByQuat(float4 q, float3 v)
+{
+    float3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+// Signed distance from p to the shape (negative inside) and the outward normal.
+float colliderDistance(ColliderShape s, float3 p, out float3 normal)
+{
+    float3 rel = p - s.position;
+    if (s.type == kColliderSphere)
+    {
+        float len = length(rel);
+        normal = len > 1e-6 ? rel / len : float3(0.0, 1.0, 0.0);
+        return len - s.size.x;
+    }
+    float4 inv = float4(-s.rotation.xyz, s.rotation.w);
+    float3 local = rotateByQuat(inv, rel);
+    float3 nLocal;
+    float dist;
+    if (s.type == kColliderBox)
+    {
+        float3 q = abs(local) - s.size;
+        float outside = length(max(q, 0.0));
+        float inside = min(max(q.x, max(q.y, q.z)), 0.0);
+        dist = outside + inside;
+        if (outside > 0.0)
+        {
+            nLocal = normalize(max(q, 0.0) * sign(local + 1e-9));
+        }
+        else
+        {
+            nLocal = q.x > q.y && q.x > q.z ? float3(sign(local.x), 0.0, 0.0)
+                   : (q.y > q.z ? float3(0.0, sign(local.y), 0.0) : float3(0.0, 0.0, sign(local.z)));
+        }
+    }
+    else  // capsule along local Y
+    {
+        float3 closest = float3(0.0, clamp(local.y, -s.size.y, s.size.y), 0.0);
+        float3 d = local - closest;
+        float len = length(d);
+        nLocal = len > 1e-6 ? d / len : float3(1.0, 0.0, 0.0);
+        dist = len - s.size.x;
+    }
+    normal = rotateByQuat(s.rotation, nLocal);
+    return dist;
+}
+
+// The collider shapes follow the frame lists (ParticleSystemFrame.cpp kListColliders), 16 uints each.
+static const uint kListColliders = kListRibbon + 4u * kMaxRibbons + 64u;
+ColliderShape loadCollider(uint i)
+{
+    uint b = kListColliders + i * 16u;
+    ColliderShape c;
+    c.position = asfloat(uint3(lists[b], lists[b + 1u], lists[b + 2u]));
+    c.type = lists[b + 3u];
+    c.rotation = asfloat(uint4(lists[b + 4u], lists[b + 5u], lists[b + 6u], lists[b + 7u]));
+    c.size = asfloat(uint3(lists[b + 8u], lists[b + 9u], lists[b + 10u]));
+    c.bound = asfloat(lists[b + 11u]);
+    c.velocity = asfloat(uint3(lists[b + 12u], lists[b + 13u], lists[b + 14u]));
+    c.pad = 0.0;
+    return c;
+}
+
+// The first shape the particle (radius r) is inside of: pushes it out, returns the contact
+// point, normal and the shape's velocity.
+bool shapeCollision(inout float3 position, float r, out float3 hit, out float3 normal, out float3 shapeVelocity)
+{
+    hit = position;
+    normal = float3(0.0, 1.0, 0.0);
+    shapeVelocity = 0.0;
+    uint count = min(uint(sim.occlusion.w), 64u);
+    for (uint i = 0u; i < count; ++i)
+    {
+        ColliderShape s = loadCollider(i);
+        float3 toShape = position - s.position;
+        float reach = s.bound + r;
+        if (dot(toShape, toShape) > reach * reach) continue;
+        float3 n;
+        float dist = colliderDistance(s, position, n);
+        if (dist >= r) continue;
+        hit = position - n * dist;
+        normal = n;
+        shapeVelocity = s.velocity;
+        position = hit + n * (r + 0.005);
+        return true;
+    }
+    return false;
+}
+
 void appendDraw(uint slot, EmitterRecord e, uint index)
 {
     uint k;
@@ -479,7 +678,8 @@ void particleSimulate(uint3 id : SV_DispatchThreadID)
             if (rel.y < -d.volume.y) dead = true;
         }
         // Collision.
-        uint mode = uint(d.collision.x);
+        uint mode = uint(d.collision.x) & 3u;
+        bool shapes = (uint(d.collision.x) & 4u) != 0u;
         bool hit = false;
         float3 hitPoint = position, normal = float3(0.0, 1.0, 0.0);
         if (!dead && mode == kCollisionDepth)
@@ -495,6 +695,17 @@ void particleSimulate(uint3 id : SV_DispatchThreadID)
                 hitPoint = float3(position.x, h, position.z);
             }
         }
+        float3 surfaceVelocity = 0.0;
+        if (!dead && !hit && shapes)
+        {
+            float3 pushed = position;
+            if (shapeCollision(pushed, max(p.size * 0.25, 0.01), hitPoint, normal, surfaceVelocity))
+            {
+                hit = true;
+                position = pushed;
+                hitPoint = pushed - normal * 0.01;  // the response below puts it 1 cm above the contact
+            }
+        }
         if (hit)
         {
             if (e.info2.y != 0xFFFFFFFFu && e.info2.z > 0u) queueSplash(hitPoint, normal, e.info2.y, e.info2.z);
@@ -504,11 +715,13 @@ void particleSimulate(uint3 id : SV_DispatchThreadID)
             }
             else
             {
-                float vn = dot(v, normal);
+                // Response relative to the surface (moving bodies carry what they hit).
+                float3 rel = v - surfaceVelocity;
+                float vn = dot(rel, normal);
                 if (vn < 0.0)
                 {
-                    float3 vt = v - vn * normal;
-                    v = vt * (1.0 - d.collision.z) - vn * normal * d.collision.y;
+                    float3 vt = rel - vn * normal;
+                    v = vt * (1.0 - d.collision.z) - vn * normal * d.collision.y + surfaceVelocity;
                 }
                 position = hitPoint + normal * 0.01;
             }
@@ -573,6 +786,7 @@ void particleSplash(uint3 id : SV_DispatchThreadID)
     }
 }
 
+#if !PARTICLE_EMIT_MESH
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void particleFinish(uint3 id : SV_DispatchThreadID)
@@ -600,6 +814,7 @@ void particleFinish(uint3 id : SV_DispatchThreadID)
         stats[4] = counters[kCounterSplash];
     }
 }
+#endif
 
 // ---- Sorting: bitonic sort of up to kSortCapacity draw entries in threadgroup memory -------------
 groupshared uint sortKeys[kSortCapacity];
@@ -666,6 +881,7 @@ void particleSort(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID)
     }
 }
 
+#if !PARTICLE_EMIT_MESH
 // ---- Ribbons: one thread group per ribbon, one thread per ring point ------------------------------
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -719,3 +935,4 @@ void particleRibbon(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID)
     }
     ribbons[index] = pt;
 }
+#endif

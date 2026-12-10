@@ -104,6 +104,14 @@
       "rigid_body": { "type": "dynamic", "mass": 120, "linear_damping": 0.05, "angular_damping": 0.1 },
       "buoyancy": {},
       "collider": { "shape": "convex_hull", "mesh": true }
+    },
+    { "id": "skiff", "transform": { "position": [0, 0, 0], "scale": 1.2 },
+      "mesh_renderer": { "model": "assets/props/crate.gltf" },
+      "rigid_body": { "type": "dynamic", "mass": 180, "linear_damping": 0.05, "angular_damping": 0.6 },
+      "buoyancy": {},
+      "collider": { "shape": "box", "size": [1, 1, 1] },
+      "script": { "path": "scripts/skiff.lua",
+                  "properties": { "coast_direction": 20, "distance": 14, "radius": 6, "speed": 3.5 } }
     }
   ]
 }

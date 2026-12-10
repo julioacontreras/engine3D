@@ -29,6 +29,7 @@ struct UniformsGpu {
     glm::vec4 anchor, deep_color, absorption, foam_color, shore;
     glm::vec4 variance[12];
     glm::vec4 refraction, shallow_color, wind, foam;
+    glm::vec4 wake, shore_frame, shore_wave, caustics, shafts;
 };
 static_assert(sizeof(SimParamsGpu) % 16 == 0);
 static_assert(sizeof(UniformsGpu) % 16 == 0);
@@ -121,7 +122,7 @@ bool OceanRenderer::init(rhi::Device& device, PipelineRegistry& r, const Formats
     c.compute = {textures, "generateFoam"};
     c.debug_name = "Ocean foam texture";
     ok = r.add(device, c, foam_pipeline_) && ok;
-    if (!ok) return false;
+    if (!ok || !init_local(device, r)) return false;
 
     // The node grid: kCells x kCells cells, split along the diagonal (i, j) -> (i + 1, j + 1).
     std::vector<std::uint16_t> indices;
@@ -255,9 +256,11 @@ bool OceanRenderer::init(rhi::Device& device, PipelineRegistry& r, const Formats
             cmd.barrier(t, S::CopyDst, S::ShaderRead);
         }
     }
+    const rhi::BufferHandle local_params = initialize_local(cmd);
     double ms = 0.0;
     const bool submitted = device.submit_immediate(&ms);
     device.destroy(params);
+    if (local_params.valid()) device.destroy(local_params);
     device.destroy(foam0);
     ENGINE_LOG_INFO("Ocean: foam texture and wave textures initialized, {:.1f} ms GPU; {:.1f} MB of ocean GPU memory", ms,
                     static_cast<double>(gpu_bytes_) / (1024.0 * 1024.0));
@@ -267,6 +270,7 @@ bool OceanRenderer::init(rhi::Device& device, PipelineRegistry& r, const Formats
 void OceanRenderer::shutdown(rhi::Device& device) {
     if (device_ == nullptr) return;
     node_ring_.shutdown(device);
+    shutdown_local(device);
     auto release = [&](auto& h) {
         if (h.valid()) device.destroy(h);
         h = {};
@@ -461,6 +465,14 @@ void OceanRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
     u.shallow_color = glm::vec4(shallow, 0.0f);
     u.wind = glm::vec4(spectrum_.wind, ocean::kDetailScale, 0.0f);
     u.foam = glm::vec4(foam_.total_threshold, foam_.total_gain, 0.0f, 0.0f);
+    FrameInputs local_in = in;
+    local_in.dt = static_cast<float>(dt);
+    const LocalUniforms lu = prepare_local(uniforms, local_in);
+    u.wake = lu.wake;
+    u.shore_frame = lu.shore_frame;
+    u.shore_wave = lu.shore_wave;
+    u.caustics = lu.caustics;
+    u.shafts = lu.shafts;
     uniforms_alloc_ = uniforms.push(u);
     previous_camera_ = camera;
     have_previous_ = true;
@@ -468,7 +480,7 @@ void OceanRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
     if (!sim_alloc_ || !uniforms_alloc_) visible_ = 0;
 }
 
-void OceanRenderer::record_simulation(rhi::CommandList& cmd, std::uint32_t timing_slot) {
+void OceanRenderer::record_simulation(rhi::CommandList& cmd, std::uint32_t timing_slot, std::uint32_t local_slot) {
     if (!enabled_ || !sim_alloc_) return;
     ENGINE_PROFILE_SCOPE("Record ocean simulation");
     using S = rhi::ResourceState;
@@ -504,6 +516,8 @@ void OceanRenderer::record_simulation(rhi::CommandList& cmd, std::uint32_t timin
         cmd.generate_mips(t);
         cmd.barrier(t, S::CopyDst, S::ShaderRead);
     }
+    // Local detail after the waves (the caustics read this frame's derivatives).
+    record_local(cmd, local_slot);
 }
 
 void OceanRenderer::record_refraction(rhi::CommandList& cmd, const UniformRing::Allocation& frame, rhi::TextureHandle hdr,
@@ -548,6 +562,9 @@ void OceanRenderer::record_draw(rhi::CommandList& cmd, const UniformRing::Alloca
     cmd.set_texture(12, l.contact);
     cmd.set_texture(14, l.cloud_shadow);
     cmd.set_texture(13, displacement_[previous_]);
+    cmd.set_texture(15, wake_[wake_current_]);
+    cmd.set_texture(16, shore_);
+    cmd.set_texture(17, caustics_);
     cmd.set_sampler(0, ocean_sampler_);
     cmd.set_sampler(1, l.linear_clamp);
     cmd.set_sampler(2, l.shadow);
@@ -564,7 +581,11 @@ void OceanRenderer::record_draw(rhi::CommandList& cmd, const UniformRing::Alloca
             cmd.set_texture(4, refraction_depth);
             cmd.set_texture(5, l.irradiance);
             cmd.set_texture(6, l.prefiltered);
+            cmd.set_texture(8, l.shadow_map);
+            cmd.set_texture(17, caustics_);
+            cmd.set_sampler(0, ocean_sampler_);
             cmd.set_sampler(1, l.linear_clamp);
+            cmd.set_sampler(2, l.shadow);
             cmd.draw(3);
         }
     }

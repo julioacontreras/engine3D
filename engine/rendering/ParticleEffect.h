@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -137,8 +138,11 @@ enum class EmitterShape : std::uint8_t {
     Cone,    // apex at the origin, axis +Y local, half angle `angle`; base disk of `radius`
     Box,     // half extents; direction +Y local
     Disc,    // radius in the local XZ plane; direction +Y local
+    // The surface of a mesh drawn by a mesh_renderer (the effect's own entity, an ancestor, or
+    // the entity named by `emit_from`): area-weighted triangles, direction = surface normal.
+    // Skinned meshes emit from this frame's posed vertices. See ShapeDesc::mesh_name.
+    Mesh,
 };
-// Not implemented yet: mesh surface emission (needs mesh data on the GPU).
 
 enum class RenderMode : std::uint8_t {
     Billboard,  // camera-facing quad, rotated by the particle's rotation
@@ -179,6 +183,15 @@ enum class BuiltinTexture : std::uint8_t {
     Count,
 };
 
+// A texture from the game folder (PNG or KTX2), decoded when the effect file loads
+// (fx::load_effect). Uploaded into the particle system's custom texture array at the scene
+// commit; a hot-reloaded file gives the effect a new version. RGBA8, sRGB color, top row first.
+struct TextureImage {
+    std::string path;  // game-relative, as the effect file wrote it
+    std::uint32_t width = 0, height = 0;
+    std::vector<std::uint8_t> rgba;  // width * height * 4
+};
+
 struct FlipbookDesc {
     std::uint32_t columns = 1;
     std::uint32_t rows = 1;
@@ -214,6 +227,10 @@ struct ShapeDesc {
     float angle_degrees = 25.0f;     // cone half angle
     glm::vec3 box_half_extents{0.5f};
     glm::vec3 offset{0.0f};          // local
+    // Mesh: the glTF mesh to emit from (empty = what the mesh_renderer draws), and how far
+    // above the surface particles start (m, along the normal).
+    std::string mesh_name;
+    float normal_offset = 0.01f;
 };
 
 struct MotionDesc {
@@ -256,6 +273,10 @@ struct RenderDesc {
     RenderMode mode = RenderMode::Billboard;
     BlendMode blend = BlendMode::Additive;
     BuiltinTexture texture = BuiltinTexture::SoftCircle;
+    // A custom texture (flipbook atlas) from the game folder replaces `texture` when set; its
+    // grid is `flipbook` (columns, rows, frames, frame_rate). Null after a failed load (the
+    // built-in texture is drawn and the loader reported the error).
+    std::shared_ptr<const TextureImage> custom_texture;
     FlipbookDesc flipbook;
     float stretch = 0.05f;       // Stretched: extra length per m/s of screen-space velocity (s)
     float soft_fade = 0.3f;      // m: fade against scene depth (soft particles); 0 = off
@@ -277,7 +298,43 @@ struct CollisionDesc {
     // usually 0) at the hit point: `splash_count` each hit.
     std::int32_t splash_emitter = -1;
     std::uint32_t splash_count = 1;
+    // Also collide with the simple physics shapes near the camera (spheres, boxes, capsules
+    // of rigid bodies and characters; RenderWorld::effect_colliders), any mode. Bounce,
+    // friction, kill and the splash emitter apply as for the depth buffer.
+    bool shapes = false;
 };
+
+// A simple physics shape particles collide with (RenderWorld::effect_colliders), world space.
+// 64 bytes, mirrored in particle_common.slang (ColliderShape).
+enum class ColliderType : std::uint32_t { Sphere = 0, Box = 1, Capsule = 2 };
+struct ColliderShape {
+    glm::vec3 position{0.0f};
+    ColliderType type = ColliderType::Sphere;
+    glm::vec4 rotation{0.0f, 0.0f, 0.0f, 1.0f};  // quaternion xyzw (box, capsule axis = local Y)
+    glm::vec3 size{0.5f};  // box: half extents; sphere: x radius; capsule: x radius, y half segment length
+    float bound = 0.5f;    // bounding sphere radius
+    glm::vec3 velocity{0.0f};  // m/s (bounces off moving bodies)
+    float pad = 0.0f;
+};
+static_assert(sizeof(ColliderShape) == 64);
+inline constexpr std::size_t kMaxColliderShapes = 64;  // per frame (fixed budget)
+
+// Picks the `budget` shapes nearest to `center` (by the distance to their bounding sphere)
+// among `candidates`, within `radius`, into `out` (capacity >= budget). Returns how many.
+// Partial selection in place on `candidates` (no allocation). The session's per-frame export.
+inline std::size_t select_colliders(ColliderShape* candidates, std::size_t count, const glm::vec3& center, float radius,
+                                    std::size_t budget, ColliderShape* out) {
+    auto distance = [&](const ColliderShape& s) { return glm::length(s.position - center) - s.bound; };
+    std::size_t n = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (distance(candidates[i]) <= radius) candidates[n++] = candidates[i];
+    }
+    const std::size_t k = std::min(n, budget);
+    std::partial_sort(candidates, candidates + k, candidates + n,
+                      [&](const ColliderShape& a, const ColliderShape& b) { return distance(a) < distance(b); });
+    std::copy(candidates, candidates + k, out);
+    return k;
+}
 
 // Weather: a volume that follows the camera. Particles spawn at its top (at the shape's
 // random XZ position inside the box) and wrap around horizontally when the camera moves,

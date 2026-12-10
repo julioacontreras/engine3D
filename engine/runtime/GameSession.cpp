@@ -102,7 +102,7 @@ bool GameSession::init(const GameSessionDesc& desc) {
         FileWatcher::Config wc;
         wc.folders = {desc.game_folder / "scenes", desc.game_folder / "scripts", desc.game_folder / "effects",
                       desc.game_folder / "animations"};
-        wc.extensions = {".json", ".lua"};
+        wc.extensions = {".json", ".lua", ".png", ".ktx2"};  // images: effects' custom flipbooks
         wc.interval_ms = 250;
         watcher_.start(std::move(wc));
         FileWatcher::Config ac;
@@ -411,6 +411,28 @@ bool static_geometry(const Scene& scene, entt::entity e) {
         if (reg.all_of<CharacterController>(x)) return false;
     }
     return true;
+}
+
+// The mesh instance (index into `meshes`) an effect's "mesh" emitters sample: the entity named
+// by emit_from, else the effect's entity or its nearest ancestor with a mesh_renderer. The
+// first instance of that entity; the emitter's "mesh" key picks a glTF mesh of its model.
+std::uint32_t effect_emit_mesh(const Scene& scene, const fx::EffectDesc& effect, const Particles& pc, entt::entity e,
+                               std::span<const RenderMeshInstance> meshes) {
+    const bool uses_mesh = std::any_of(effect.emitters.begin(), effect.emitters.end(), [](const fx::EmitterDesc& d) {
+        return d.shape.type == fx::EmitterShape::Mesh;
+    });
+    if (!uses_mesh) return ~0u;
+    const auto& reg = scene.registry();
+    entt::entity source = pc.emit_from.empty() ? e : scene.find(pc.emit_from);
+    if (pc.emit_from.empty()) {
+        while (source != entt::null && !reg.all_of<MeshRenderer>(source)) source = scene.parent(source);
+    }
+    if (source == entt::null) return ~0u;
+    const auto id = static_cast<std::uint32_t>(entt::to_integral(source));
+    for (std::size_t i = 0; i < meshes.size(); ++i) {
+        if (meshes[i].entity == id) return static_cast<std::uint32_t>(i);
+    }
+    return ~0u;
 }
 
 }  // namespace
@@ -916,8 +938,10 @@ void GameSession::handle_file_changes() {
                 const std::size_t n = assets_.reload_animation_graphs();
                 ENGINE_LOG_INFO("Hot reload: {} changed; reloading {} animation state machine{} in the background", rel, n,
                                 n == 1 ? "" : "s");
-            } else if (rel.starts_with("effects/") && rel.ends_with(".json")) {
-                // An effect file may extend another one: reload every effect in use.
+            } else if (rel.starts_with("effects/") &&
+                       (rel.ends_with(".json") || rel.ends_with(".png") || rel.ends_with(".ktx2"))) {
+                // An effect file may extend another one, or use a flipbook image: reload every
+                // effect in use (the images are decoded again with them).
                 const std::size_t n = assets_.reload_effects();
                 ENGINE_LOG_INFO("Hot reload: {} changed; reloading {} effect{} in the background", rel, n, n == 1 ? "" : "s");
             } else if (rel.ends_with(".lua")) {
@@ -943,6 +967,12 @@ void GameSession::handle_file_changes() {
                 ENGINE_LOG_INFO("Hot reload: {} changed; reloading it in the background", rel);
                 continue;
             }
+            if (effects_use_image(rel)) {
+                // A custom flipbook of an effect: the effects decode their images again.
+                const std::size_t n = assets_.reload_effects();
+                ENGINE_LOG_INFO("Hot reload: {} changed; reloading {} effect{} in the background", rel, n, n == 1 ? "" : "s");
+                continue;
+            }
             // A texture or .bin next to a glTF file: reload the models of that folder.
             targets.clear();
             assets_.find_in_folder(std::filesystem::path(rel).parent_path().generic_string(), targets);
@@ -951,6 +981,56 @@ void GameSession::handle_file_changes() {
             }
         }
     }
+}
+
+std::span<const RenderOceanWake> GameSession::ocean_wake_sources(const glm::vec3& eye) const {
+    // Floating bodies and characters at the waterline near the camera push the ocean's local
+    // wave simulation (the renderer keeps those within its 64 m grid).
+    std::size_t n = 0;
+    const auto& reg = scene_->registry();
+    const ScenePhysics* physics = physics_.get();
+    auto add = [&](const glm::vec3& p, float radius, const glm::vec3& v) {
+        if (n == ocean_wakes_.size()) return;
+        const glm::vec2 d(p.x - eye.x, p.z - eye.z);
+        if (glm::dot(d, d) > 40.0f * 40.0f) return;
+        const float surface = ocean_.height(p.x, p.z);
+        if (std::abs(p.y - surface) > radius + 0.3f) return;  // not touching the water
+        ocean_wakes_[n++] = RenderOceanWake{glm::vec3(p.x, surface, p.z), radius, v, 1.0f};
+    };
+    for (auto [e, b, c, pb, t] : reg.view<const Buoyancy, const Collider, const PhysicsBody, const Transform>().each()) {
+        (void)e;
+        (void)b;
+        const glm::mat4 w = t.world();
+        const float scale = std::max({glm::length(glm::vec3(w[0])), glm::length(glm::vec3(w[1])), glm::length(glm::vec3(w[2]))});
+        const float radius = c.shape == ColliderShape::Box ? 0.5f * std::max(c.size.x, c.size.z) * scale : c.radius * scale;
+        glm::vec3 v(0.0f);
+        if (physics != nullptr && physics->world().valid(pb.body)) v = physics->world().linear_velocity(pb.body);
+        add(glm::vec3(w[3]), std::max(radius, 0.2f), v);
+    }
+    for (auto [e, cc, pb, t] : reg.view<const CharacterController, const PhysicsBody, const Transform>().each()) {
+        (void)e;
+        glm::vec3 v(0.0f);
+        if (physics != nullptr && pb.character.valid()) v = physics->world().character_velocity(pb.character);
+        const glm::vec3 feet = t.world_position();
+        const float surface = ocean_.height(feet.x, feet.z);
+        if (feet.y > surface || feet.y + cc.height < surface) continue;  // wading: the waterline crosses the body
+        add(glm::vec3(feet.x, surface, feet.z), cc.radius * 1.3f, v);
+    }
+    return {ocean_wakes_.data(), n};
+}
+
+bool GameSession::effects_use_image(std::string_view rel) const {
+    if (!rel.ends_with(".png") && !rel.ends_with(".ktx2")) return false;
+    for (auto [e, pc] : scene_->registry().view<const Particles>().each()) {
+        (void)e;
+        const AssetSlot* slot = assets_.effect(pc.handle);
+        if (slot == nullptr || !slot->effect) continue;
+        for (const fx::EmitterDesc& d : slot->effect->emitters) {
+            const auto& img = d.render.custom_texture;
+            if (img && std::filesystem::path(img->path).lexically_normal().generic_string() == rel) return true;
+        }
+    }
+    return false;
 }
 
 std::vector<std::pair<std::uint32_t, std::uint64_t>> GameSession::asset_versions(
@@ -1259,6 +1339,12 @@ void GameSession::build_render_world(RenderWorld& out) const {
         r.tint = pc.tint;
         r.intensity = pc.intensity;
         r.emit = emit;
+        r.emit_mesh = effect_emit_mesh(*scene_, *slot->effect, pc, e, out.meshes);
+    }
+    // Collision "shapes": the physics shapes nearest to the camera (fixed budget, no allocation).
+    if (!out.effects.empty()) {
+        const glm::vec3 eye = out.has_camera ? glm::vec3(out.camera.world[3]) : glm::vec3(0.0f);
+        out.effect_colliders = effect_colliders_.fill(*scene_, physics_.get(), eye);
     }
     if (has_ocean_) {
         RenderOcean& o = out.ocean;
@@ -1272,6 +1358,7 @@ void GameSession::build_render_world(RenderWorld& out) const {
             const glm::vec3 eye(out.camera.world[3]);
             o.camera_underwater = eye.y < ocean_.height(eye.x, eye.z);
         }
+        o.wakes = ocean_wake_sources(out.has_camera ? glm::vec3(out.camera.world[3]) : glm::vec3(0.0f));
     }
     // The particle fluid (Phase 9d): the controller's work, the bodies the water meets.
     fluid_.fill(out.fluid, *scene_, physics_.get(), alpha_);

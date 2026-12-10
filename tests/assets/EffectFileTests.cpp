@@ -8,6 +8,7 @@
 #include "TempGameFolder.h"
 #include "assets/AssetManager.h"
 #include "assets/EffectFile.h"
+#include "assets/Image.h"
 #include "rendering/ParticleLibrary.h"
 
 using namespace engine;
@@ -286,4 +287,79 @@ TEST_CASE("docs/effects.md: the example effects load with no errors or warnings"
         }
     }
     REQUIRE(count >= 8);
+}
+
+TEST_CASE("Effect file: mesh emitters, emit_from and collision shapes", "[effects]") {
+    const auto r = fx::parse_effect(R"({ "emitters": [
+        { "name": "surface", "shape": { "type": "mesh", "mesh": "Body", "normal_offset": 0.05 } },
+        { "name": "from", "shape": { "type": "sphere" }, "emit_from": { "mesh": "Head", "normal_offset": 0.02 } },
+        { "name": "plain", "emit_from": "mesh" },
+        { "name": "back", "shape": { "type": "mesh" }, "emit_from": "shape",
+          "collision": { "mode": "none", "shapes": true, "bounce": 0.6, "friction": 0.1 } },
+        { "name": "bad", "emit_from": 3 } ] })",
+                                    "effects/mesh.json", {});
+    REQUIRE(r.ok());
+    const fx::EffectDesc& d = *r.effect;
+    const fx::EmitterDesc* surface = find_emitter(d, "surface");
+    REQUIRE(surface->shape.type == fx::EmitterShape::Mesh);
+    REQUIRE(surface->shape.mesh_name == "Body");
+    REQUIRE(surface->shape.normal_offset == 0.05f);
+    const fx::EmitterDesc* from = find_emitter(d, "from");
+    REQUIRE(from->shape.type == fx::EmitterShape::Mesh);
+    REQUIRE(from->shape.mesh_name == "Head");
+    REQUIRE(from->shape.normal_offset == 0.02f);
+    REQUIRE(find_emitter(d, "plain")->shape.type == fx::EmitterShape::Mesh);
+    REQUIRE(find_emitter(d, "plain")->shape.mesh_name.empty());
+    const fx::EmitterDesc* back = find_emitter(d, "back");
+    REQUIRE(back->shape.type != fx::EmitterShape::Mesh);
+    REQUIRE(back->collision.shapes);
+    REQUIRE(back->collision.mode == fx::CollisionMode::None);
+    REQUIRE(back->collision.bounce == 0.6f);
+    REQUIRE_FALSE(find_emitter(d, "surface")->collision.shapes);
+    REQUIRE(r.errors.size() == 1);  // "bad": emit_from must be "mesh", "shape" or an object
+    REQUIRE(has_message(r.errors, "emitters[4].emit_from"));
+}
+
+TEST_CASE("Effect file: a custom flipbook image from the game folder", "[effects]") {
+    test::TempGameFolder game;
+    // A 4 x 2 atlas of 8 x 8 frames: each frame a different gray.
+    std::vector<std::uint8_t> px(32 * 16 * 4);
+    for (std::uint32_t y = 0; y < 16; ++y) {
+        for (std::uint32_t x = 0; x < 32; ++x) {
+            const std::uint8_t v = static_cast<std::uint8_t>(((y / 8) * 4 + x / 8) * 30);
+            std::uint8_t* p = &px[(y * 32 + x) * 4];
+            p[0] = p[1] = p[2] = v;
+            p[3] = 255;
+        }
+    }
+    std::string error;
+    std::filesystem::create_directories(game.path() / "effects/textures");
+    REQUIRE(write_png_rgba8(game.path() / "effects/textures/atlas.png", 32, 16, px.data(), 32 * 4, error));
+    game.write("effects/custom.json", R"({ "emitters": [ { "name": "a",
+        "render": { "texture": "effects/textures/atlas.png",
+                    "flipbook": { "columns": 4, "rows": 2, "frame_rate": 8 } } },
+        { "name": "b", "render": { "texture": "effects/textures/atlas.png" } } ] })");
+    game.write("effects/missing.json", R"({ "emitters": [ { "render": { "texture": "effects/textures/nope.png" } } ] })");
+
+    const auto r = fx::load_effect(game.path(), "effects/custom.json");
+    REQUIRE(r.ok());
+    REQUIRE(r.errors.empty());
+    const fx::EmitterDesc* a = find_emitter(*r.effect, "a");
+    REQUIRE(a->render.custom_texture);
+    REQUIRE(a->render.custom_texture->width == 32);
+    REQUIRE(a->render.custom_texture->height == 16);
+    REQUIRE(a->render.custom_texture->rgba.size() == 32 * 16 * 4);
+    REQUIRE(a->render.custom_texture->rgba[(8 * 32 + 8) * 4] == 150);  // frame 5
+    REQUIRE(a->render.flipbook.columns == 4);
+    REQUIRE(a->render.flipbook.rows == 2);
+    REQUIRE(a->render.flipbook.frame_count == 8);
+    REQUIRE(a->render.flipbook.frame_rate == 8.0f);
+    // Both emitters share one decoded image (one layer of the GPU array).
+    REQUIRE(find_emitter(*r.effect, "b")->render.custom_texture == a->render.custom_texture);
+
+    // A missing file: an error, and the emitter keeps a built-in texture.
+    const auto m = fx::load_effect(game.path(), "effects/missing.json");
+    REQUIRE(m.ok());
+    REQUIRE(has_message(m.errors, "nope.png"));
+    REQUIRE_FALSE(m.effect->emitters[0].render.custom_texture);
 }

@@ -124,6 +124,14 @@ struct RenderTerrain {
     std::shared_ptr<const terrain::TerrainHeightfield> data;
 };
 
+// Something moving through the ocean's surface (a floating body, a wading character).
+struct RenderOceanWake {
+    glm::vec3 position{0.0f};  // world, at the waterline
+    float radius = 0.5f;       // m
+    glm::vec3 velocity{0.0f};  // m/s
+    float strength = 1.0f;
+};
+
 // The scene's ocean (Phase 9b; README "Ocean"), every frame: at most one per scene. The
 // renderer simulates the waves on the GPU at `time` from desc.waves (the same spectrum as the
 // session's CPU waves), so a wind that scripts change applies on the next frame.
@@ -137,6 +145,9 @@ struct RenderOcean {
     // The camera is below the surface (the session's CPU height at the camera): the view
     // gets the underwater tint.
     bool camera_underwater = false;
+    // Bodies and characters moving through the surface near the camera: they push the local
+    // wave simulation (wakes, ripples). Points into the session's fixed array.
+    std::span<const RenderOceanWake> wakes;
 };
 
 // The scene's vegetation (Phase 9c; README "Vegetation"): grass settings and the scattered
@@ -336,6 +347,9 @@ struct RenderEffectInstance {
     glm::vec4 tint{1.0f};       // rgb multiplies the color, a the opacity
     float intensity = 1.0f;     // multiplies emissive intensity and the effect's light
     std::uint32_t emit = 0;     // extra particles this frame on every non-ribbon emitter (e:emit(n))
+    // Mesh emitters (fx::EmitterShape::Mesh): index into RenderWorld::meshes of the mesh instance
+    // they emit from (~0 = none: mesh emitters spawn nothing).
+    std::uint32_t emit_mesh = ~0u;
 };
 
 struct RenderWorld {
@@ -361,6 +375,9 @@ struct RenderWorld {
     // follow by their emitters' `wind` factor: the scene's wind field at the camera (Phase 9c).
     std::vector<RenderEffectInstance> effects;
     glm::vec3 wind{0.0f};
+    // Simple physics shapes near the camera that particles with collision.shapes collide with
+    // (at most fx::kMaxColliderShapes, nearest first). Owned by the session; valid until the next frame.
+    std::span<const fx::ColliderShape> effect_colliders;
     // The wind field (Phase 9c): vegetation sways with it.
     RenderWind wind_field;
     // Skeletal animation (Phase 8): this frame's joint palettes, parallel to `meshes`
@@ -394,6 +411,7 @@ struct RenderWorld {
         debug_line_stats = {};
         effects.clear();
         wind = glm::vec3(0.0f);
+        effect_colliders = {};
         wind_field = {};
         skinning = nullptr;
         ocean.enabled = false;

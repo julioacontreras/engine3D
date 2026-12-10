@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <format>
 
 #include "core/Log.h"
 #include "core/Profiler.h"
@@ -23,6 +24,15 @@ constexpr std::uint32_t kListCount = kListRibbon + 4 * ParticleSystem::kMaxRibbo
 constexpr std::uint32_t kEmitterActive = 1, kEmitterRibbon = 2;
 constexpr std::uint32_t kMaxRibbonPointsPerFrame = 16;
 constexpr float kSortRange = 200.0f;  // m: depth range of the sort keys
+constexpr std::uint32_t kListColliders = kListCount + 64;  // uint offset of the collider shapes in the list ring
+constexpr std::uint32_t kProfileWindow = 12;  // frames one instance is measured (the first ones are discarded)
+
+// b2 of particleEmitMesh (particle_sim.slang MeshEmitParams).
+struct MeshEmitParams {
+    glm::mat4 world;
+    glm::uvec4 info;  // x slot, y first triangle, z triangle count, w flags (1 skinned)
+    glm::uvec4 skin;  // x posed vertex offset
+};
 
 std::uint32_t groups_for(std::uint32_t n, std::uint32_t group) { return (n + group - 1) / group; }
 
@@ -204,8 +214,9 @@ void ParticleSystem::step_instance(std::uint32_t index, const RenderEffectInstan
 
 void ParticleSystem::update(std::span<const RenderEffectInstance> instances,
                             std::span<const RenderEffectInstance> extra, const glm::vec3& wind, float dt,
-                            const ViewInfo& view, std::uint64_t frame) {
+                            const ViewInfo& view, std::uint64_t frame, std::span<const RenderMeshInstance> meshes) {
     ENGINE_PROFILE_SCOPE("Particles update");
+    mesh_request_count_ = 0;
     frame_ = frame;
     dt_ = std::clamp(dt, 0.0f, 0.1f);  // a long hitch must not teleport particles
     time_ = std::fmod(time_ + dt_, 3600.0f);
@@ -218,6 +229,7 @@ void ParticleSystem::update(std::span<const RenderEffectInstance> instances,
             const std::uint32_t i = acquire_instance(in);
             if (i == kNone || instances_[i].seen) continue;  // duplicate ids: first wins
             instances_[i].seen = true;
+            instances_[i].emit_entity = in.emit_mesh < meshes.size() ? meshes[in.emit_mesh].entity : 0u;
             step_instance(i, &in, dt_);
         }
     };
@@ -239,6 +251,7 @@ void ParticleSystem::update(std::span<const RenderEffectInstance> instances,
         ++live;
     }
 
+    for (InstanceState& st : instances_) st.mesh_request = ~0u;
     // Budgets: draw ranges of the pool for every emitter instance this frame.
     budget_request_.clear();
     budget_slots_.clear();
@@ -269,7 +282,23 @@ void ParticleSystem::update(std::span<const RenderEffectInstance> instances,
         const EffectEntry& e = effects_[st.entry];
         const std::uint16_t d = e.desc_slots[slot.emitter];
         const fx::EmitterDesc& em = e.desc->emitters[slot.emitter];
-        if (slot.spawn > 0) {
+        if (slot.spawn > 0 && em.shape.type == fx::EmitterShape::Mesh) {
+            // Mesh emitters spawn in their own dispatch once the Renderer gave the mesh.
+            InstanceState& ist = instances_[slot.instance];
+            if (ist.emit_entity == 0) {
+                slot.spawn = 0;
+            } else if (ist.mesh_request == ~0u || ist.mesh_request >= mesh_request_count_ ||
+                       mesh_requests_[ist.mesh_request].entity != ist.emit_entity) {
+                if (mesh_request_count_ < mesh_requests_.size()) {
+                    ist.mesh_request = mesh_request_count_;
+                    mesh_requests_[mesh_request_count_] = {ist.emit_entity, em.shape.mesh_name};
+                    mesh_resolved_[mesh_request_count_] = false;
+                    ++mesh_request_count_;
+                } else {
+                    slot.spawn = 0;
+                }
+            }
+        } else if (slot.spawn > 0) {
             spawn_list_.push_back(budget_slots_[i]);
             max_spawn_ = std::max(max_spawn_, slot.spawn);
         }
@@ -419,6 +448,101 @@ void ParticleSystem::add_debug_gizmos(const InstanceState& st) {
     }
 }
 
+void ParticleSystem::set_mesh_source(std::uint32_t request, const MeshSource& source) {
+    if (request >= mesh_request_count_) return;
+    mesh_sources_[request] = source;
+    mesh_resolved_[request] = source.vertices.valid() && source.table.valid() && source.count > 0;
+}
+
+void ParticleSystem::set_colliders(std::span<const fx::ColliderShape> shapes) {
+    collider_count_ = static_cast<std::uint32_t>(std::min(shapes.size(), colliders_.size()));
+    std::copy_n(shapes.begin(), collider_count_, colliders_.begin());
+}
+
+// ---- Per-effect GPU time ------------------------------------------------------------------------
+
+void ParticleSystem::add_profile_sample(double probe_ms, double sim_ms) {
+    if (!profile) return;
+    // The timings are of the frame frames_in_flight_ ago; the measured instance stays the same
+    // for kProfileWindow frames and the first frames of a window are skipped, so the sample
+    // belongs to `profile_instance_` without bookkeeping per frame.
+    const std::uint32_t age = profile_frames_ % kProfileWindow;
+    const bool settled = age > frames_in_flight_ + 1;
+    auto entry_of = [&](const InstanceState& st) -> ProfileEntry* {
+        const std::string& name = effects_[st.entry].desc->name.empty() ? effects_[st.entry].name : effects_[st.entry].desc->name;
+        for (ProfileEntry& e : profile_entries_) {
+            if (e.name == name) return &e;
+        }
+        if (profile_entries_.size() == profile_entries_.capacity()) return nullptr;
+        profile_entries_.push_back({name});
+        return &profile_entries_.back();
+    };
+    if (profile_instance_ == kProfileCalibrate && settled && probe_ms >= 0.0) {
+        profile_overhead_ms_ = profile_overhead_ms_ > 0.0 ? profile_overhead_ms_ * 0.7 + probe_ms * 0.3 : probe_ms;
+    }
+    for (ProfileEntry& e : profile_entries_) e.instances = 0;
+    for (std::uint32_t i = 0; i < kMaxInstances; ++i) {
+        const InstanceState& st = instances_[i];
+        if (st.id == 0) continue;
+        ProfileEntry* e = entry_of(st);
+        if (e == nullptr) continue;
+        ++e->instances;
+        // Simulation: the instance's share of the alive particles.
+        if (sim_ms >= 0.0 && profile_alive_total_ > 0) {
+            const double share = sim_ms * static_cast<double>(profile_alive_[i]) / static_cast<double>(profile_alive_total_);
+            e->sim_ms = e->measured || e->sim_ms > 0.0 ? e->sim_ms * 0.9 + share * 0.1 : share;
+        }
+        if (i == profile_instance_ && settled && probe_ms >= 0.0) {
+            const double cost = std::max(probe_ms - profile_overhead_ms_, 0.0);
+            e->draw_ms = e->measured ? e->draw_ms * 0.8 + cost * 0.2 : cost;
+            e->measured = true;
+        }
+    }
+    build_profile_text();
+    if (profile_forced_ && profile_frames_ % 600 == 0 && profile_text_length_ > 0) {
+        ENGINE_LOG_INFO("Particles: GPU time per effect (draw measured, sim by alive share):\n{}", profile_text());
+    }
+}
+
+void ParticleSystem::build_profile_text() {
+    // Most expensive first (draw + simulation per instance x instances).
+    std::array<const ProfileEntry*, kProfileLines> top{};
+    std::size_t n = 0;
+    auto cost = [](const ProfileEntry* e) { return (e->draw_ms + e->sim_ms) * e->instances; };
+    for (const ProfileEntry& e : profile_entries_) {
+        if (e.instances == 0) continue;
+        std::size_t at = n < top.size() ? n : top.size();
+        while (at > 0 && cost(top[at - 1]) < cost(&e)) {
+            if (at < top.size()) top[at] = top[at - 1];
+            --at;
+        }
+        if (at < top.size()) {
+            top[at] = &e;
+            if (n < top.size()) ++n;
+        }
+    }
+    std::size_t len = 0;
+    auto append = [&](std::string_view text) {
+        const std::size_t k = std::min(text.size(), profile_text_.size() - len);
+        std::copy_n(text.data(), k, profile_text_.data() + len);
+        len += k;
+    };
+    std::array<char, 160> line{};
+    {
+        const auto r = std::format_to_n(line.data(), line.size(), "(pass overhead {:.3f} ms subtracted)", profile_overhead_ms_);
+        append(std::string_view(line.data(), static_cast<std::size_t>(r.size)));
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        const ProfileEntry& e = *top[i];
+        const auto r = std::format_to_n(line.data(), line.size(), "\n{} x{}: draw {} ms, sim {:.3f} ms{}",
+                                        e.name, e.instances,
+                                        e.measured ? std::format("{:.3f}", e.draw_ms * e.instances) : std::string("-"),
+                                        e.sim_ms * e.instances, "");
+        append(std::string_view(line.data(), static_cast<std::size_t>(r.size)));
+    }
+    profile_text_length_ = len;
+}
+
 // ---- Frame (GPU data) ------------------------------------------------------------------------------
 
 void ParticleSystem::prepare(rhi::Device& device, UniformRing& uniforms, const PrepareInfo& info) {
@@ -433,6 +557,15 @@ void ParticleSystem::prepare(rhi::Device& device, UniformRing& uniforms, const P
         stats_.spawned = s[2];
         stats_.dropped = s[3];
         stats_.splashes = s[4];
+        if (profile) {
+            profile_alive_.fill(0u);
+            profile_alive_total_ = 0;
+            for (std::uint32_t k = 0; k < slot_high_; ++k) {
+                if (!slots_[k].used) continue;
+                profile_alive_[slots_[k].instance] += s[16 + k];
+                profile_alive_total_ += s[16 + k];
+            }
+        }
         if (info.frame % 120 == 0 && slot_high_ > 0 && log_slots_) {
             for (std::uint32_t k = 0; k < slot_high_; ++k) {
                 if (!slots_[k].used) continue;
@@ -447,7 +580,8 @@ void ParticleSystem::prepare(rhi::Device& device, UniformRing& uniforms, const P
     if (!initialized_gpu_ || slot_high_ == 0) return;
 
     emitters_alloc_ = emitter_ring_.allocate(std::size_t{slot_high_} * sizeof(gpu::ParticleEmitter));
-    lists_alloc_ = list_ring_.allocate(std::size_t{kListCount} * sizeof(std::uint32_t));
+    lists_alloc_ = list_ring_.allocate(std::size_t{kListColliders} * sizeof(std::uint32_t) +
+                                       fx::kMaxColliderShapes * sizeof(fx::ColliderShape));
     if (!emitters_alloc_ || !lists_alloc_) {
         emitters_alloc_ = lists_alloc_ = {};
         return;
@@ -486,6 +620,57 @@ void ParticleSystem::prepare(rhi::Device& device, UniformRing& uniforms, const P
         std::memcpy(&records[s], &r, sizeof(r));
     }
     auto* lists = static_cast<std::uint32_t*>(lists_alloc_.cpu);
+    // Physics shapes (after the lists in the same allocation).
+    std::memcpy(lists + kListColliders, colliders_.data(), std::size_t{collider_count_} * sizeof(fx::ColliderShape));
+    // Mesh emitters with a resolved mesh: one dispatch each.
+    mesh_job_count_ = 0;
+    for (std::uint32_t s = 0; s < slot_high_; ++s) {
+        const SlotState& slot = slots_[s];
+        if (!slot.used || slot.spawn == 0) continue;
+        const InstanceState& st = instances_[slot.instance];
+        if (effects_[st.entry].desc->emitters[slot.emitter].shape.type != fx::EmitterShape::Mesh) continue;
+        if (st.mesh_request >= mesh_request_count_ || !mesh_resolved_[st.mesh_request]) continue;
+        if (mesh_job_count_ == kMaxMeshJobs) {
+            if (!warned_mesh_jobs_) {
+                warned_mesh_jobs_ = true;
+                ENGINE_LOG_WARN("Particles: more than {} mesh emitters spawn in one frame; the rest wait", kMaxMeshJobs);
+            }
+            break;
+        }
+        const MeshSource& m = mesh_sources_[st.mesh_request];
+        MeshEmitParams mp{};
+        mp.world = m.world;
+        mp.info = glm::uvec4(s, m.first, m.count, m.skinned ? 1u : 0u);
+        mp.skin = glm::uvec4(m.skin_offset, 0u, 0u, 0u);
+        const UniformRing::Allocation a = uniforms.push(mp);
+        if (!a) break;
+        mesh_job_params_[mesh_job_count_] = a;
+        mesh_jobs_[mesh_job_count_++] = {static_cast<std::uint16_t>(s), st.mesh_request};
+    }
+    // Per-effect GPU time: the instance measured this window (round robin over live instances).
+    profile_instance_ = kNone;
+    if (profile) {
+        if (profile_frames_ % kProfileWindow == 0) {
+            // The next live instance after the cursor; past the last one, a calibration window.
+            std::uint32_t next = kProfileCalibrate;
+            for (std::uint32_t i = profile_cursor_; i < kMaxInstances; ++i) {
+                if (instances_[i].id != 0 && instances_[i].seen) {
+                    next = i;
+                    break;
+                }
+            }
+            profile_history_[0] = next;
+            profile_cursor_ = next == kProfileCalibrate ? 0u : next + 1;
+        }
+        profile_instance_ = profile_history_[0];
+        if (profile_instance_ != kProfileCalibrate && instances_[profile_instance_].id == 0) profile_instance_ = kNone;
+        if (ribbon_list_.size() < kMaxRibbons) {
+            // The no-pixel draw's ribbon entry (calibration, empty passes): no points.
+            const std::size_t b = kListRibbon + std::size_t{kMaxRibbons - 1} * 4;
+            lists[b] = lists[b + 1] = lists[b + 2] = lists[b + 3] = 0u;
+        }
+        ++profile_frames_;
+    }
     std::copy(spawn_list_.begin(), spawn_list_.end(), lists);
     std::copy(sort_list_.begin(), sort_list_.end(), lists + kListSort);
     for (std::size_t r = 0; r < ribbon_list_.size(); ++r) {
@@ -536,7 +721,8 @@ void ParticleSystem::prepare(rhi::Device& device, UniformRing& uniforms, const P
                            static_cast<std::uint32_t>(info.frame), (occlusion_valid_ || occlusion_due_) ? 1u : 0u);
     p.depth = glm::vec4(static_cast<float>(info.render_width), static_cast<float>(info.render_height), info.proj[2][2],
                         info.proj[3][2]);
-    p.occlusion = glm::vec4(occlusion_y_.x, occlusion_y_.y, static_cast<float>(kOcclusionResolution), 0.0f);
+    p.occlusion = glm::vec4(occlusion_y_.x, occlusion_y_.y, static_cast<float>(kOcclusionResolution),
+                            uses_shapes_ ? static_cast<float>(collider_count_) : 0.0f);
     p.forward = glm::vec4(view_.forward, kSortRange);
     sim_alloc_ = uniforms.push(p);
     gpu::ParticleRenderParams rp{};
@@ -595,6 +781,17 @@ void ParticleSystem::record_simulate(rhi::CommandList& cmd, const UniformRing::A
         cmd.end_compute_pass();
         cmd.buffer_barrier(counters_, S::ShaderWrite, S::ShaderWrite);
     }
+    // Mesh emitters: one dispatch per instance (its triangle table and vertices bound).
+    for (std::uint32_t j = 0; j < mesh_job_count_; ++j) {
+        const MeshSource& m = mesh_sources_[mesh_jobs_[j].request];
+        pass("Particles: emit (mesh)", emit_mesh_pipeline_, rhi::kNoTiming);
+        cmd.set_uniform_buffer(2, mesh_job_params_[j].buffer, mesh_job_params_[j].offset);
+        cmd.set_storage_buffer(14, m.table, 0);  // particle_emit_mesh.slang: in place of stats, ribbons
+        cmd.set_storage_buffer(15, m.vertices, 0);
+        cmd.dispatch(groups_for(slots_[mesh_jobs_[j].slot].spawn, 64));
+        cmd.end_compute_pass();
+        cmd.buffer_barrier(counters_, S::ShaderWrite, S::ShaderWrite);
+    }
     pass("Particles: arguments", args_pipeline_, rhi::kNoTiming);
     cmd.dispatch(1);
     cmd.end_compute_pass();
@@ -635,6 +832,9 @@ void ParticleSystem::record_simulate(rhi::CommandList& cmd, const UniformRing::A
     list_in_ ^= 1u;
 }
 
+// Bindings every simulation pass declares (the shader file lays out all entry points' globals
+// together): b2 mesh emission parameters, 4 collider shapes, 5 emission table, 6 vertices.
+// Placeholders where a pass does not use them.
 void ParticleSystem::record_copy(rhi::CommandList& cmd, rhi::TextureHandle hdr, rhi::TextureHandle copy) {
     rhi::RenderPassDesc pass;
     pass.label = "Scene color copy (distortion)";
@@ -654,20 +854,110 @@ void ParticleSystem::record_copy(rhi::CommandList& cmd, rhi::TextureHandle hdr, 
 void ParticleSystem::record_draw(rhi::CommandList& cmd, const UniformRing::Allocation& frame, rhi::TextureHandle hdr,
                                  rhi::TextureHandle reactive,
                                  rhi::TextureHandle depth, rhi::TextureHandle fog_volume, rhi::TextureHandle scene_copy,
-                                 rhi::SamplerHandle linear_clamp, std::uint32_t timing_slot) {
+                                 rhi::SamplerHandle linear_clamp, std::uint32_t timing_slot, std::uint32_t probe_slot,
+                                 std::uint32_t rest_slot) {
     rhi::RenderPassDesc pass;
     pass.label = "Particles";
     pass.timing_slot = timing_slot;
     pass.color_count = 2;
     pass.colors[0] = {hdr, rhi::LoadOp::Load, rhi::StoreOp::Store, {}};
     pass.colors[1] = {reactive, rhi::LoadOp::Clear, rhi::StoreOp::Store, {0.0f, 0.0f, 0.0f, 0.0f}};
-    cmd.begin_render_pass(pass);
-    if (!draws_.empty() && render_alloc_ && emitters_alloc_ && lists_alloc_ && frame) {
+    const bool ready = !draws_.empty() && render_alloc_ && emitters_alloc_ && lists_alloc_ && frame;
+    // Per-effect GPU time: the other instances' draws in the usual pass, then the measured
+    // instance's draws alone in a pass timed with probe_slot, then a pass with one draw that
+    // makes no pixels (rest_slot). The measured instance is drawn after the others while
+    // profiling (its draws need not be contiguous: camera-volume emitters sort last).
+    bool probe = false;
+    bool others = false;
+    if (ready && profile && profile_instance_ != kNone && profile_instance_ != kProfileCalibrate &&
+        probe_slot != rhi::kNoTiming && rest_slot != rhi::kNoTiming) {
+        for (const DrawItem& d : draws_) {
+            (slots_[d.slot].instance == profile_instance_ ? probe : others) = true;
+        }
+    }
+    // Calibration window: the probe pass holds one draw that makes no pixels (a ribbon entry
+    // with no points), so its time is what a render pass of its own costs (loading and storing
+    // the targets); measured draws subtract it.
+    const bool spare_ribbon = ribbon_list_.size() < kMaxRibbons;
+    const bool calibrate = ready && profile && profile_instance_ == kProfileCalibrate && probe_slot != rhi::kNoTiming &&
+                           rest_slot != rhi::kNoTiming && spare_ribbon;
+    if (!probe && !calibrate) {
+        cmd.begin_render_pass(pass);
+        if (ready) record_draws(cmd, 0, draws_.size(), frame, depth, fog_volume, scene_copy, linear_clamp);
+        cmd.end_render_pass();
+        return;
+    }
+    if (calibrate) others = true;
+    // Empty segments get no pass (Metal does not time a pass without draws: its load and store
+    // would be charged to the next timed pass).
+    bool first_pass = true;
+    auto segment = [&](std::string_view label, std::uint32_t slot) {
+        pass.label = label;
+        pass.timing_slot = slot;
+        pass.colors[1].load = first_pass ? rhi::LoadOp::Clear : rhi::LoadOp::Load;
+        first_pass = false;
+        cmd.begin_render_pass(pass);
+    };
+    // A draw that makes no pixels (a ribbon entry with no points, culled in the vertex shader).
+    auto no_pixels = [&] {
+        if (!spare_ribbon) return;
+        cmd.set_pipeline(ribbon_draw_pipeline_);
+        cmd.set_uniform_buffer(0, frame.buffer, frame.offset);
+        cmd.set_uniform_buffer(1, render_alloc_.buffer, render_alloc_.offset);
+        cmd.set_texture(0, flipbook_atlas_);
+        cmd.set_texture(1, sprite_atlas_);
+        cmd.set_texture(2, depth);
+        cmd.set_texture(3, fog_volume);
+        cmd.set_texture(4, scene_copy.valid() ? scene_copy : dummy_color_);
+        cmd.set_texture(5, custom_atlas_);
+        cmd.set_sampler(0, atlas_sampler_);
+        cmd.set_sampler(1, linear_clamp);
+        cmd.set_storage_buffer(8, table_, 0);
+        cmd.set_storage_buffer(9, emitters_alloc_.buffer, emitters_alloc_.offset);
+        cmd.set_storage_buffer(10, lists_alloc_.buffer, lists_alloc_.offset);
+        cmd.set_storage_buffer(11, particles_, 0);
+        cmd.set_storage_buffer(12, indices_, std::size_t{pool_} * 3 * sizeof(std::uint32_t));
+        cmd.set_storage_buffer(15, ribbons_, 0);
+        cmd.set_index_buffer(quad_indices_, rhi::IndexType::Uint16);
+        cmd.draw_indexed(6, 1, 0, 0, (kMaxRibbons - 1) * kRibbonPoints);
+    };
+    if (others) {
+        segment("Particles", timing_slot);
+        if (calibrate) {
+            record_draws(cmd, 0, draws_.size(), frame, depth, fog_volume, scene_copy, linear_clamp);
+        } else {
+            record_draws(cmd, 0, draws_.size(), frame, depth, fog_volume, scene_copy, linear_clamp, profile_instance_, false);
+        }
+        cmd.end_render_pass();
+    }
+    segment(calibrate ? "Particles (profile calibration)" : "Particles (measured effect)", probe_slot);
+    if (calibrate) {
+        no_pixels();
+    } else {
+        record_draws(cmd, 0, draws_.size(), frame, depth, fog_volume, scene_copy, linear_clamp, profile_instance_, true);
+    }
+    cmd.end_render_pass();
+    // Always a timed pass after the probe (with a draw): the last pass on the targets measured
+    // ~0.1 ms more on the M4 Pro even when it drew nothing (the trailing store).
+    segment("Particles (after the measured effect)", rest_slot);
+    no_pixels();
+    cmd.end_render_pass();
+}
+
+void ParticleSystem::record_draws(rhi::CommandList& cmd, std::size_t first, std::size_t end,
+                                  const UniformRing::Allocation& frame, rhi::TextureHandle depth,
+                                  rhi::TextureHandle fog_volume, rhi::TextureHandle scene_copy,
+                                  rhi::SamplerHandle linear_clamp, std::uint32_t instance, bool only) {
+    {
+        if (first >= end) return;
         ENGINE_PROFILE_SCOPE("Record particles");
         const std::size_t draw_region = std::size_t{pool_} * 3 * sizeof(std::uint32_t);
         rhi::GraphicsPipelineHandle bound{};
         bool have_bound = false;
-        for (const DrawItem& d : draws_) {
+        for (std::size_t di = first; di < end; ++di) {
+            const DrawItem& d = draws_[di];
+            // With `instance`: only its draws (`only`) or every draw but its.
+            if (instance != kNone && (slots_[d.slot].instance == instance) != only) continue;
             rhi::GraphicsPipelineHandle p = d.ribbon ? ribbon_draw_pipeline_ : draw_pipeline_;
             if (d.distortion) {
                 if (!scene_copy.valid()) continue;
@@ -684,6 +974,7 @@ void ParticleSystem::record_draw(rhi::CommandList& cmd, const UniformRing::Alloc
                 cmd.set_texture(2, depth);
                 cmd.set_texture(3, fog_volume);
                 cmd.set_texture(4, scene_copy.valid() ? scene_copy : dummy_color_);
+                cmd.set_texture(5, custom_atlas_);
                 cmd.set_sampler(0, atlas_sampler_);
                 cmd.set_sampler(1, linear_clamp);
                 cmd.set_storage_buffer(8, table_, 0);
@@ -701,7 +992,6 @@ void ParticleSystem::record_draw(rhi::CommandList& cmd, const UniformRing::Alloc
             }
         }
     }
-    cmd.end_render_pass();
 }
 
 }  // namespace engine

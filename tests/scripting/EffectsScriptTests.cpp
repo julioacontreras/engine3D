@@ -74,6 +74,26 @@ TEST_CASE("effects.spawn at a position with options", "[scripting][effects]") {
     REQUIRE(a.scene->registry().get<Transform>(e).rotation() != glm::quat(1, 0, 0, 0));
 }
 
+TEST_CASE("effects.spawn emit_from and e:set_emit_from pick the mesh of mesh emitters", "[scripting][effects]") {
+    Api a;
+    a.scene->create_entity("statue");
+    a.scene->create_entity("fox");
+    a.run(R"(
+        local e = effects.spawn("effects/hit.json", vec3(0, 0, 0), { emit_from = scene.find("statue") })
+        local f = effects.spawn("effects/hit.json", vec3(0, 0, 0), { emit_from = "fox" })
+    )");
+    const entt::entity e = a.scene->find("entity_1");
+    REQUIRE(a.scene->registry().get<Particles>(e).emit_from == "statue");
+    REQUIRE(a.scene->registry().get<Particles>(a.scene->find("entity_2")).emit_from == "fox");
+    a.run(R"(scene.find("entity_1"):set_emit_from("fox"))");
+    REQUIRE(a.scene->registry().get<Particles>(e).emit_from == "fox");
+    a.run(R"(scene.find("entity_1"):set_emit_from(nil))");
+    REQUIRE(a.scene->registry().get<Particles>(e).emit_from.empty());
+    REQUIRE_THAT(a.run_error(R"(scene.find("entity_1"):set_emit_from("nobody"))"), ContainsSubstring("no entity with id"));
+    REQUIRE_THAT(a.run_error(R"(effects.spawn("effects/hit.json", vec3(0, 0, 0), { emit_from = 3 }))"),
+                 ContainsSubstring("expected an entity"));
+}
+
 TEST_CASE("effects.spawn attached to an entity; defaults", "[scripting][effects]") {
     Api a;
     const entt::entity bottle = a.scene->create_entity("bottle");

@@ -54,6 +54,9 @@ Getting `ktx`: https://github.com/KhronosGroup/KTX-Software/releases, or
       -s build_type=Release --build=missing --deployer=direct_deploy
 (the KTX tools need C++17, so the engine's own Conan graph builds the library only).
 
+examples/effects/assets/ also gets the Fox (a skinned mesh emitter) and generated props: a
+statue (a torus knot on a pedestal), a crate and a 4 x 4 rune flipbook PNG (painted here, CC0).
+
 examples/fluid/assets/ (Phase 9d, if that game folder exists) gets a courtyard with a sunken
 pool, a fountain column, a wooden bucket and a ball, all generated here (meshes and painted
 PNG textures, nothing downloaded; CC0 like the rest of the generated props).
@@ -280,7 +283,100 @@ def place_effects_assets():
         if src.is_file():
             shutil.copy2(src, sponza / src.name)
     shutil.copy2(ROOT / "examples/sponza/assets/kloofendal_48d_partly_cloudy_2k.hdr", dest)
-    print("placed examples/effects/assets/")
+    fox = dest / FOX_DIR.name
+    fox.mkdir(parents=True, exist_ok=True)
+    for src in FOX_DIR.iterdir():
+        if src.is_file():
+            shutil.copy2(src, fox / src.name)
+    generate_effects_props(dest)
+    print("placed examples/effects/assets/ (Sponza, sky, Fox, generated statue, crates and flipbook)")
+
+
+def torus_knot_part(name, p, q, radius, tube, segments, sides, material):
+    """A (p, q) torus knot tube: the static mesh the effects example's particles emit from."""
+    def curve(t):
+        r = radius * (2.0 + math.cos(q * t)) / 3.0
+        return [r * math.cos(p * t), radius * math.sin(q * t) / 3.0, r * math.sin(p * t)]
+
+    pos, nrm, uvs, idx = [], [], [], []
+    for i in range(segments + 1):
+        t = 2.0 * math.pi * i / segments
+        c, c2 = curve(t), curve(t + 1e-3)
+        tangent = normalize3([c2[k] - c[k] for k in range(3)])
+        side = normalize3([tangent[1] * 0.0 - tangent[2] * 1.0, tangent[2] * 0.0 - tangent[0] * 0.0,
+                           tangent[0] * 1.0 - tangent[1] * 0.0])
+        if abs(tangent[1]) > 0.99:
+            side = [1.0, 0.0, 0.0]
+        up = normalize3([side[1] * tangent[2] - side[2] * tangent[1], side[2] * tangent[0] - side[0] * tangent[2],
+                         side[0] * tangent[1] - side[1] * tangent[0]])
+        for j in range(sides + 1):
+            a = 2.0 * math.pi * j / sides
+            n = [math.cos(a) * side[k] + math.sin(a) * up[k] for k in range(3)]
+            pos.append([c[k] + tube * n[k] for k in range(3)])
+            nrm.append(n)
+            uvs.append([i / segments * 8.0, j / sides])
+    for i in range(segments):
+        for j in range(sides):
+            a = i * (sides + 1) + j
+            b, c, d = a + 1, a + sides + 1, a + sides + 2
+            idx += [a, c, b, b, c, d]
+    return (name, pos, nrm, uvs, idx, material)
+
+
+def paint_rune_flipbook(path, frame=128, columns=4, rows=4):
+    """A 4 x 4 flipbook (16 frames of 128 px): a glowing rune ring that spins up and fades.
+    Painted here pixel by pixel (CC0 like the other generated assets). White on transparent:
+    the effect's color gradient tints it."""
+    w, h = frame * columns, frame * rows
+    px = bytearray(w * h * 4)
+    count = columns * rows
+    for f in range(count):
+        t = f / (count - 1)
+        ox, oy = (f % columns) * frame, (f // columns) * frame
+        spin = 2.0 * math.pi * t * 0.75
+        ring = 0.55 + 0.15 * t
+        fade = math.sin(math.pi * min(1.0, t * 1.15)) ** 0.7
+        for y in range(frame):
+            v = (y + 0.5) / frame * 2.0 - 1.0
+            for x in range(frame):
+                u = (x + 0.5) / frame * 2.0 - 1.0
+                r = math.hypot(u, v)
+                if r > 1.0:
+                    continue
+                a = math.atan2(v, u) + spin
+                # The ring, broken into six runes, with ticks pointing inwards.
+                band = math.exp(-((r - ring) / 0.045) ** 2)
+                runes = 0.5 + 0.5 * math.cos(6.0 * a)
+                ticks = math.exp(-((r - ring + 0.12) / 0.03) ** 2) * (max(0.0, math.cos(12.0 * a)) ** 8)
+                core = math.exp(-(r / (0.18 + 0.2 * t)) ** 2) * (1.0 - t)
+                glow = math.exp(-((r - ring) / 0.2) ** 2) * 0.25
+                value = min(1.0, (band * (0.35 + 0.65 * runes) + ticks + core + glow) * fade)
+                i = ((oy + y) * w + ox + x) * 4
+                px[i] = px[i + 1] = px[i + 2] = 255
+                px[i + 3] = int(255 * value)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_png(path, w, h, px)
+
+
+def generate_effects_props(dest):
+    """The effects example's generated props: a statue (a torus knot on a pedestal) the aura
+    particles emit from, a crate the sparks bounce off, and the rune flipbook."""
+    props = dest / "props"
+    props.mkdir(parents=True, exist_ok=True)
+    gold, stone = pbr([0.85, 0.62, 0.25], 0.3, 1.0), pbr([0.42, 0.40, 0.37], 0.85)
+    write_prop_gltf(props / "statue.gltf", [
+        torus_knot_part("knot", 2, 3, 0.55, 0.09, 256, 16, gold),
+        cylinder_part("pedestal", 0.3, -1.25, -0.3, 32, stone, caps=True),
+    ])
+    wood, dark = pbr([0.45, 0.28, 0.13], 0.8), pbr([0.24, 0.14, 0.07], 0.85)
+    crate = [box_part("body", [0.47, 0.47, 0.47], [0, 0, 0], wood)]
+    for a in (-1, 1):
+        for b in (-1, 1):
+            crate.append(box_part("edge_y", [0.05, 0.5, 0.05], [a * 0.46, 0, b * 0.46], dark))
+            crate.append(box_part("edge_x", [0.5, 0.05, 0.05], [0, a * 0.46, b * 0.46], dark))
+            crate.append(box_part("edge_z", [0.05, 0.05, 0.5], [a * 0.46, b * 0.46, 0], dark))
+    write_prop_gltf(props / "crate.gltf", crate)
+    paint_rune_flipbook(dest / "flipbooks" / "rune.png")
 
 
 def place_animation_assets():

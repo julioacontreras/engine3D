@@ -66,6 +66,7 @@
 #include "rendering/RenderWorld.h"
 #include "runtime/SceneDestruction.h"
 #include "runtime/SceneFluid.h"
+#include "runtime/EffectColliders.h"
 #include "runtime/SceneLightmaps.h"
 #include "runtime/SceneTerrain.h"
 #include "runtime/SceneVegetation.h"
@@ -124,6 +125,10 @@ public:
     // Also fills the particle effect instances (the one-shot emit counts of e:emit are
     // consumed) and skinning_frame().
     void build_render_world(RenderWorld& out) const;
+    // Whether an effect in use names the image `rel` (game-relative) as its flipbook.
+    bool effects_use_image(std::string_view rel) const;
+    // The bodies and characters at the waterline near `eye` (RenderOcean::wakes).
+    std::span<const RenderOceanWake> ocean_wake_sources(const glm::vec3& eye) const;
     // Joint palettes of the frame built by the last build_render_world(): meshes[i] belongs
     // to RenderWorld::meshes[i] (animation/SkinningFrame.h). Valid until the next build.
     const anim::SkinningFrame& skinning_frame() const { return skinning_; }
@@ -345,6 +350,7 @@ private:
     SceneTerrain terrain_;                 // the terrain's heights and physics height field (Phase 9a)
     SceneVegetation vegetation_;           // the scattered vegetation layers (Phase 9c)
     SceneFluid fluid_;                     // the particle fluid (Phase 9d)
+    mutable EffectColliders effect_colliders_;  // shapes particles collide with (filled by build_render_world)
     SceneDestruction destruction_;         // destructible entities (Phase 11)
     float alpha_ = 1.0f;                   // the last update's fixed-step alpha (fluid drawing)
     std::unique_ptr<ScenePhysics> physics_;
@@ -353,6 +359,7 @@ private:
     // physics steps' time (buoyancy); Lua and the renderer's underwater test read the same
     // waves (at most one fixed step old).
     mutable ocean::OceanWaves ocean_;
+    mutable std::array<RenderOceanWake, 32> ocean_wakes_{};  // filled by build_render_world (no allocation)
     bool has_ocean_ = false;
     ocean::OceanDesc ocean_desc_;
     std::uint64_t ocean_generation_ = 0;
