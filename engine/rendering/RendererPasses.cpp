@@ -336,6 +336,13 @@ bool Renderer::build_frame_graph() {
         }
         P p = g.add_pass("GPU culling (phase 2)", [this](rhi::CommandList& cmd) { record_cull_phase2(cmd); }, true);
         for (std::uint32_t m = 0; m < cull_hiz_level_count_; ++m) g.read(p, cull_hiz_levels[m], S::ShaderRead);
+        if (key.vegetation) {
+            // The vegetation's main view against the same Hi-Z (README "Vegetation", "Hi-Z occlusion").
+            p = g.add_pass("Vegetation culling (phase 2)", [this](rhi::CommandList& cmd) {
+                vegetation_.record_cull_late(cmd, cull_hiz_, rhi::kNoTiming);
+            }, true);
+            for (std::uint32_t m = 0; m < cull_hiz_level_count_; ++m) g.read(p, cull_hiz_levels[m], S::ShaderRead);
+        }
         p = g.add_pass("Depth prepass (phase 2)", [this](rhi::CommandList& cmd) { record_depth_prepass2(cmd); });
         g.write(p, depth, S::DepthWrite);
     }

@@ -2786,6 +2786,12 @@ void Renderer::update_frame_data(float aspect) {
         for (std::uint32_t c = 0; c < kShadowCascades && c < vi.cascade_split_far.size(); ++c) {
             vi.cascade_split_far[c] = cascades_.split_far[c];
         }
+        // Hi-Z occlusion of the main view (README "Vegetation", "Hi-Z occlusion"): culled after
+        // the Hi-Z of the phase-1 depth, drawn in the depth prepass phase 2.
+        vi.occlusion = graph_built_.gpu_cull && graph_built_.occlusion && settings_.occlusion_culling && !warming_up_;
+        vi.view_proj = unjittered_view_proj;
+        vi.hiz = glm::vec4(static_cast<float>(render_width_), static_cast<float>(render_height_),
+                           static_cast<float>(cull_hiz_level_count_), 0.0f);
         vegetation_.prepare(uniforms_, vi, terrain_);
     }
     {
