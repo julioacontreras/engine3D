@@ -1609,6 +1609,22 @@ void GameSession::build_render_world(RenderWorld& out) const {
     out.wind_field.desc = wind_;
     out.wind_field.phase = wind_phase_;
     out.probe_control = probe_control_;
+    // Probe volumes that follow an entity (light_probes.follow): its position this frame, by the
+    // volume's place in file order (the renderer's volume order, build_scene_assets).
+    for (auto [e, lp, id] : reg.view<const LightProbes, const EntityId>().each()) {
+        (void)e;
+        if (lp.desc.follow.empty() || probes::follows_camera(lp.desc)) continue;
+        std::size_t place = 0;
+        for (auto [o, olp, oid] : reg.view<const LightProbes, const EntityId>().each()) {
+            (void)o;
+            (void)olp;
+            if (oid.order < id.order) ++place;
+        }
+        const entt::entity target = scene_->find_by_name(lp.desc.follow);
+        const Transform* t = target != entt::null ? reg.try_get<const Transform>(target) : nullptr;
+        if (place >= probes::kMaxProbeVolumes || t == nullptr) continue;
+        out.probe_control.follow_target[place] = glm::vec4(glm::vec3(t->world()[3]), 1.0f);
+    }
     out.exposure = exposure_control_;
     out.lightmaps = lightmap_control_;
     out.exposure.feedback = &exposure_feedback_;

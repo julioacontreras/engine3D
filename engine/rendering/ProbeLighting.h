@@ -74,6 +74,9 @@ public:
         bool has_static_bounds = false;
         glm::vec3 static_min{0.0f}, static_max{0.0f};
         const probes::ProbeControl* control = nullptr;  // null = defaults
+        // The camera (volumes that follow it: LightProbeVolumeDesc::follow "camera").
+        bool has_camera = false;
+        glm::vec3 camera{0.0f};
         Settings settings;
     };
     struct Statistics {
@@ -81,6 +84,8 @@ public:
         std::uint32_t reflection_probes = 0, captured = 0;
         std::uint32_t frames_per_sweep = 0;
         float spacing = 0.0f;
+        std::uint32_t entered = 0;    // probes of layers that entered a following volume this frame (reset)
+        std::uint32_t entering = 0;   // probes of entering layers updated this frame (ahead of the round robin)
     };
 
     static constexpr std::uint32_t kCaptureSize = 128;
@@ -164,6 +169,17 @@ public:
     // Sweeps of the slowest volume.
     std::uint64_t volume_sweeps() const;
     std::uint32_t volume_count() const { return volume_ready_ ? static_cast<std::uint32_t>(volumes_.size()) : 0u; }
+    // Volumes that follow (README "Light probes", "Volumes that follow"): a counter of their moves
+    // (the ray tracing scene's vegetation is chosen again around them), and the current probe extent of
+    // each (min, max; up to out.size()); returns how many follow.
+    std::uint64_t follow_serial() const { return follow_serial_; }
+    std::uint32_t following_boxes(std::span<glm::vec3> mins, std::span<glm::vec3> maxs) const;
+    // Volume i's grid this frame (commit order) and its scroll (anchor mod counts); for tests.
+    probes::GridLayout volume_grid(std::uint32_t i) const { return i < volumes_.size() ? volumes_[i].grid : probes::GridLayout{}; }
+    glm::uvec3 volume_scroll(std::uint32_t i) const {
+        return i < volumes_.size() && volumes_[i].follows ? probes::scroll_of(volumes_[i].anchor, volumes_[i].grid.counts)
+                                                          : glm::uvec3(0u);
+    }
     const Statistics& statistics() const { return stats_; }
 
 private:
@@ -188,11 +204,34 @@ private:
         probes::UpdateSchedule schedule;
         std::uint64_t updates_done = 0;   // probe updates since it started (sweeps = / count)
         std::uint64_t relearn_until = 0;  // updates_done below this: no hysteresis
-        // This frame.
-        probes::UpdateRange range;
-        UniformRing::Allocation lighting, trace, blend;
+        // A volume that follows the camera or an entity (README "Light probes", "Volumes that
+        // follow"): its probe (0, 0, 0) at lattice cell `anchor` (grid.origin = anchor x spacing),
+        // slots scrolled by anchor mod counts; layers that entered and still wait for their first
+        // update (lattice slabs, oldest first, `pending_done` of their probes updated).
+        bool follows = false;
+        std::uint32_t source = 0;  // place among the scene's volumes (ProbeControl::follow_target)
+        glm::ivec3 anchor{0};
+        static constexpr std::uint32_t kMaxPending = 6;
+        std::array<probes::Slab, kMaxPending> pending{};
+        std::array<std::uint32_t, kMaxPending> pending_done{};
+        std::uint32_t pending_count = 0;
+        // This frame: up to two updates (layers that entered, then the round robin), each a trace and a
+        // blend, after the resets of the layers that entered.
+        struct Update {
+            probes::UpdateRange range;
+            UniformRing::Allocation trace, blend;
+        };
+        std::array<Update, 2> updates{};
+        std::uint32_t update_count = 0;
+        std::array<UniformRing::Allocation, 3> resets{};
+        std::array<std::uint32_t, 3> reset_probes{};
+        std::uint32_t reset_count = 0;
+        UniformRing::Allocation lighting;
         bool trace_this_frame = false;
     };
+    // Moves a following volume toward `target`: its new anchor, the resets of the layers that entered
+    // (pushed as this frame's uniforms) and their pending slabs.
+    void follow(Volume& v, const glm::vec3& target, UniformRing& uniforms);
     // Grids of every volume (an automatic one from the static bounds) and the shared atlas.
     bool configure_volumes(const glm::vec3* static_min, const glm::vec3* static_max);
     bool configure_grids();
@@ -209,7 +248,7 @@ private:
     const IblShared* ibl_ = nullptr;
     bool supported_ = false;
     RayTracedScene scene_;
-    rhi::ComputePipelineHandle trace_pipeline_, capture_pipeline_, blend_pipeline_, clear_pipeline_, gather_pipeline_,
+    rhi::ComputePipelineHandle trace_pipeline_, capture_pipeline_, blend_pipeline_, clear_pipeline_, reset_pipeline_, gather_pipeline_,
         bake_pipeline_;
     rhi::GraphicsPipelineHandle debug_pipeline_;
     rhi::SamplerHandle linear_clamp_;
@@ -251,6 +290,8 @@ private:
     UniformRing::Allocation frame_alloc_, lighting_alloc_;
     gpu::ProbeLightingData lighting_data_{};
     bool trace_this_frame_ = false;  // some volume traces
+    bool reset_this_frame_ = false;  // some following volume resets entering layers
+    std::uint64_t follow_serial_ = 0;  // moves of following volumes since the commit
     bool capture_this_frame_ = false;
     bool show_spheres_ = false;
     int sphere_mode_ = 0;
