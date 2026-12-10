@@ -78,6 +78,7 @@
 #include "simulation/OceanWaves.h"
 #include "simulation/WeatherThunder.h"
 #include "simulation/Wind.h"
+#include "ui/UiContext.h"
 
 namespace engine {
 
@@ -103,6 +104,11 @@ struct GameSessionDesc {
     // output device (false: sounds run silently, as in headless runs and tests).
     audio::AudioSettings audio;
     bool audio_device = false;
+    // Game UI (Lua ui.*): the game's own font names (game.json ui.fonts), which follow the
+    // built-in "default" and "bold" in the renderer's order (GameUiAssets::fonts); and
+    // game.quit(). Null request_quit = game.quit is unavailable.
+    std::vector<std::string> ui_fonts;
+    std::function<void()> request_quit;
 };
 
 class GameSession {
@@ -232,6 +238,14 @@ public:
     const SceneDestruction& destruction() const { return destruction_; }
     // The running scene's scattered vegetation; null when it has none.
     const SceneVegetation::Build* vegetation() const { return vegetation_.active(); }
+
+    // The game UI (Lua ui.*) lays itself out in a viewport of this size in points (the renderer's
+    // game view; 1280 x 720 until set).
+    void set_ui_viewport(float width, float height) {
+        ui_view_w_ = width;
+        ui_view_h_ = height;
+    }
+    const ui::UiContext& ui() const { return ui_; }
 
     // Physics debug view (U): wireframes of the bodies near the camera, rebuilt every
     // update while it is on; empty while it is off.
@@ -373,6 +387,9 @@ private:
     PropertyValue requested_data_;
     std::unique_ptr<Pending> pending_;
     std::string overlay_text_;  // hud.text, cleared every frame
+    ui::UiContext ui_;           // ui.*, a new frame every update
+    float ui_view_w_ = 1280.0f, ui_view_h_ = 720.0f;
+    bool mouse_captured_ = false;  // input.set_mouse_captured, across scenes
     bool started_ = false;
     // Versions of the current scene's assets last handed to the renderer (asset hot reload).
     std::vector<std::pair<std::uint32_t, std::uint64_t>> requested_versions_;

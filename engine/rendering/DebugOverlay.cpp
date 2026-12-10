@@ -82,7 +82,7 @@ float FrameHistory::worst(const std::array<float, kSize>& a) const {
 DebugOverlay::~DebugOverlay() { shutdown(); }
 
 bool DebugOverlay::init(rhi::Device& device, rhi::Format color_format, rhi::Format depth_format,
-                        float content_scale, const std::vector<UiFont>& ui_fonts) {
+                        float content_scale, const std::vector<UiFont>& ui_fonts, const GameUiAssets& game_ui) {
     device_ = &device;
     IMGUI_CHECKVERSION();
     ImGuiContext* context = ImGui::CreateContext();
@@ -123,6 +123,8 @@ bool DebugOverlay::init(rhi::Device& device, rhi::Format color_format, rhi::Form
             io.Fonts->AddFontDefault(&cfg);
         }
     }
+    content_scale_ = scale;
+    load_game_ui(game_ui, scale);
     if (!ui_fonts.empty()) {
         ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
         pio.Platform_GetClipboardTextFn = get_clipboard;
@@ -151,6 +153,8 @@ bool DebugOverlay::init(rhi::Device& device, rhi::Format color_format, rhi::Form
     sd.mip_filter = rhi::Filter::Nearest;
     sd.debug_name = "ImGui sampler";
     sampler_ = device.create_sampler(sd);
+
+    if (!upload_game_ui_images(game_ui)) return false;
 
     shaders_ = device.load_shader_library("imgui");
     if (!shaders_.valid() || !sampler_.valid()) return false;
@@ -206,6 +210,9 @@ void DebugOverlay::shutdown() {
         if (pipeline_.valid()) device_->destroy(pipeline_);
         if (shaders_.valid()) device_->destroy(shaders_);
         if (font_texture_.valid()) device_->destroy(font_texture_);
+        for (auto& [key, tex] : ui_images_) device_->destroy(tex);
+        ui_images_.clear();
+        game_fonts_.clear();
         if (sampler_.valid()) device_->destroy(sampler_);
         if (vertex_buffer_.valid()) device_->destroy(vertex_buffer_);
         if (index_buffer_.valid()) device_->destroy(index_buffer_);

@@ -447,7 +447,7 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
         return false;
     }
     if (!create_render_targets(sd.width, sd.height)) return false;
-    if (!overlay_.init(*device_, output_format_, rhi::Format::Undefined, scale, desc.ui_fonts)) {
+    if (!overlay_.init(*device_, output_format_, rhi::Format::Undefined, scale, desc.ui_fonts, desc.game_ui)) {
         ENGINE_LOG_ERROR("Debug overlay initialization failed");
         return false;
     }
@@ -2962,6 +2962,22 @@ Renderer::PixelRect Renderer::viewport_pixels() const {
     return r;
 }
 
+void Renderer::game_view_points(float& width, float& height) const {
+    if (game_viewport_.w > 0.0f) {
+        width = game_viewport_.w;
+        height = game_viewport_.h;
+        return;
+    }
+    if (window_ != nullptr) {
+        const Extent2D pt = window_->size();
+        width = static_cast<float>(pt.width);
+        height = static_cast<float>(pt.height);
+    } else if (device_) {
+        width = static_cast<float>(device_->swapchain_width()) / content_scale_;
+        height = static_cast<float>(device_->swapchain_height()) / content_scale_;
+    }
+}
+
 void Renderer::render(const RenderWorld& world, const Input& input, float dt, float cpu_frame_ms) {
     ENGINE_PROFILE_SCOPE("Renderer::render");
     if (!device_) return;
@@ -3003,6 +3019,7 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
             overlay_.build_stats_window(history_, overlay_info_);
             overlay_.build_settings_window(settings_);
         }
+        if (!game_hidden_ && world.ui != nullptr) overlay_.build_game_ui(*world.ui);
         if (!game_hidden_) overlay_.build_hud(world.overlay_text, show_debug_overlay_);
         if (world.physics_debug_view) {
             const std::size_t lines = world.debug_lines.size();

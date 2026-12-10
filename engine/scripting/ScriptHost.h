@@ -68,6 +68,9 @@ class FluidController;
 namespace audio {
 class SceneAudio;
 }
+namespace ui {
+class UiContext;
+}
 
 // Clock values the `time` API returns; the owner updates them each frame.
 struct ScriptTime {
@@ -98,6 +101,11 @@ struct ScriptContext {
     std::function<bool(bool)> set_mouse_captured;
     // hud.text(...) appends lines here; the owner clears it every frame and shows it.
     std::string* overlay_text = nullptr;
+    // ui.* (the game UI, engine/ui/UiContext.h): owned by the session, which begins and ends
+    // its frame around on_update. Null = unavailable (ui.* calls do nothing).
+    ui::UiContext* ui = nullptr;
+    // game.quit(): the game ends after this frame. Null = unavailable (game.quit logs a warning).
+    std::function<void()> request_quit;
     // physics.* and the entity physics methods. Null = unavailable (they report an error).
     ScenePhysics* physics = nullptr;
     // terrain.* (Phase 9a): the scene's terrain heights and the world position of their local

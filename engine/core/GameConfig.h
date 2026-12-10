@@ -30,6 +30,18 @@ namespace engine {
 //   game HUD (hud.text) is drawn either way. "present_rate" is "auto" (default), "display" or a
 //   number of Hz; "taa_render_scale" in [0.5, 1] renders below native resolution with TAA
 //   reconstructing the full image (default 1).
+// - "ui": the game UI's assets (Lua ui.*, engine/scripting/README.md "Game UI"):
+//     "ui": { "fonts": { "title": { "file": "assets/fonts/Title.ttf", "sizes": [32, 72] },
+//                        "body": "assets/fonts/Body.ttf" },
+//             "images": "assets/ui" }
+//   "fonts" names TrueType fonts for the `font` fields of ui.* calls ("default" and "bold", the
+//   engine's Inter, are always there); each is baked at its "sizes" in points (default 16, 26,
+//   42); text of other sizes uses the nearest, scaled. "images" is a folder (or a list of
+//   folders) of PNG and JPEG images, loaded at startup, that ui.image and the icons of buttons
+//   name by their path in the game ("assets/ui/sword.png"). Without "ui", ui.* still draws,
+//   with the debug overlay's font.
+// - "quit_on_escape" (default true): Escape quits the game, for quick tests. Games with a pause
+//   menu on Escape set it to false and quit with game.quit().
 // - "audio": linear volumes of the mixer buses "master", "music", "sfx" and "ambient" in [0, 4]
 //   (default 1; scripts change them with audio.set_bus_volume), and "voices", how many sounds
 //   can play at once, in [8, 256] (default 64; the pool is allocated at startup).
@@ -76,6 +88,17 @@ struct GameConfig {
     bool vsync = true;
     bool show_debug_overlay = true;
     audio::AudioSettings audio;  // "audio"
+
+    // "ui" (game UI assets).
+    struct UiFont {
+        std::string name;
+        std::string file;         // relative to the game folder
+        std::vector<float> sizes;  // points; empty = the default sizes
+    };
+    bool ui = false;  // the "ui" section is present: the default fonts are baked for the game UI
+    std::vector<UiFont> ui_fonts;
+    std::vector<std::string> ui_image_folders;  // relative to the game folder
+    bool quit_on_escape = true;
 };
 
 struct GameConfigResult {

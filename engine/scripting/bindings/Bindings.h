@@ -30,6 +30,7 @@ void bind_input(ScriptHost::Impl& host);   // input.*
 void bind_entity(ScriptHost::Impl& host);  // entity methods (transform, hierarchy)
 void bind_scene(ScriptHost::Impl& host);   // scene.* (find, spawn, destroy, load)
 void bind_hud(ScriptHost::Impl& host);     // hud.text
+void bind_ui(ScriptHost::Impl& host);      // ui.* (game UI), game.quit
 void bind_components(ScriptHost::Impl& host);  // entity: has_*, mesh_renderer, light, camera, tags
 void bind_messages(ScriptHost::Impl& host);    // entity:script(), scene.send, scene.broadcast
 void bind_timer(ScriptHost::Impl& host);       // timer.after, timer.every

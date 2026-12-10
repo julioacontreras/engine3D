@@ -236,6 +236,16 @@ VEGETATION_FILES = [
 ]
 FILES += [(url, VEGETATION_DL / dest, digest) for url, dest, digest in VEGETATION_FILES]
 
+# Game UI example: the Cinzel title font (SIL Open Font License 1.1), google/fonts pinned.
+FONTS_COMMIT = "c64935d1d8d5d77cdc359e99f57ee2252e6ce07d"
+FONTS_DL = ROOT / "examples/sponza/assets/fonts"
+FILES += [
+    (f"https://raw.githubusercontent.com/google/fonts/{FONTS_COMMIT}/ofl/cinzel/Cinzel%5Bwght%5D.ttf",
+     FONTS_DL / "Cinzel.ttf", "f4d83d34d1f6c741193e4acf4b3dff9531e5a67b6aa65228d00a7db72a4e0f34"),
+    (f"https://raw.githubusercontent.com/google/fonts/{FONTS_COMMIT}/ofl/cinzel/OFL.txt",
+     FONTS_DL / "Cinzel-OFL.txt", "f2b3029aba64c378bf0963b62945eee15e564fe4330b934c8f2eb058282b5e83"),
+]
+
 
 def sha256(path):
     h = hashlib.sha256()
@@ -1003,6 +1013,32 @@ def place_vegetation_assets():
     print("placed examples/vegetation/assets/ (Fox, generated pine and broadleaf trees, Poly Haven boulder and fern)")
 
 
+def place_ui_assets():
+    """examples/ui/assets/ (the game UI example) gets the vegetation example's valley assets (the Fox,
+    the generated trees, the Poly Haven rock and fern), the Cinzel title font and the UI images
+    painted by tools/paint_ui_icons.py, if that game folder exists (gitignored there)."""
+    game = ROOT / "examples/ui"
+    if not (game / "game.json").is_file():
+        return
+    dest = game / "assets" / FOX_DIR.name
+    dest.mkdir(parents=True, exist_ok=True)
+    for src in FOX_DIR.iterdir():
+        if src.is_file():
+            shutil.copy2(src, dest / src.name)
+    for name, sub in (("boulder_01", "rocks"), ("fern_02", "plants")):
+        shutil.copytree(VEGETATION_DL / name, game / "assets" / sub / name, dirs_exist_ok=True)
+    trees = game / "assets" / "trees"
+    trees.mkdir(parents=True, exist_ok=True)
+    generate_pine(trees / "pine.gltf")
+    generate_broadleaf(trees / "broadleaf.gltf")
+    fonts = game / "assets" / "fonts"
+    fonts.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(FONTS_DL / "Cinzel.ttf", fonts / "Cinzel.ttf")
+    shutil.copy2(FONTS_DL / "Cinzel-OFL.txt", fonts / "Cinzel-OFL.txt")
+    subprocess.run([sys.executable, "-I", str(ROOT / "tools/paint_ui_icons.py"), str(game / "assets" / "ui")], check=True)
+    print("placed examples/ui/assets/ (valley assets, Cinzel font, painted UI images)")
+
+
 # ---- Phase 9d: the fluid courtyard (generated meshes and textures) ----------------------------
 
 def textured_box(name, half, center, material, tile):
@@ -1206,6 +1242,7 @@ def main():
     place_terrain_assets()
     place_ocean_assets()
     place_vegetation_assets()
+    place_ui_assets()
     place_fluid_assets()
     place_destruction_assets()
     # Sound effects and music for the examples (synthesized, nothing downloaded).

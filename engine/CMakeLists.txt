@@ -48,6 +48,7 @@ add_library(engine STATIC
     rendering/Camera.cpp
     rendering/DebugLineRenderer.cpp
     rendering/DebugOverlay.cpp
+    rendering/GameUiDraw.cpp
     rendering/Environment.cpp
     rendering/Impostor.cpp
     rendering/LightmapBake.cpp
@@ -115,6 +116,7 @@ add_library(engine STATIC
     simulation/Weather.cpp
     simulation/WeatherThunder.cpp
     scripting/ScriptHost.cpp
+    ui/UiContext.cpp
     scripting/bindings/Animation.cpp
     scripting/bindings/Audio.cpp
     scripting/bindings/Components.cpp
@@ -137,6 +139,7 @@ add_library(engine STATIC
     scripting/bindings/Terrain.cpp
     scripting/bindings/Time.cpp
     scripting/bindings/Timer.cpp
+    scripting/bindings/Ui.cpp
     scripting/bindings/Wind.cpp
     scripting/bindings/Weather.cpp
 )

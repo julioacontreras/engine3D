@@ -1,6 +1,7 @@
 #include "core/Application.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <utility>
 
@@ -98,6 +99,11 @@ bool Application::init(const ApplicationConfig& config) {
         if (renderer_) sd.transcode_target = renderer_->texture_transcode_target();
         sd.audio = game_config_.audio;
         sd.audio_device = config_.audio_device;
+        for (const GameConfig::UiFont& f : game_config_.ui_fonts) sd.ui_fonts.push_back(f.name);
+        sd.request_quit = [this] {
+            ENGINE_LOG_INFO("game.quit(): quitting");
+            request_quit();
+        };
         session_->init(sd);
     }
 
@@ -191,6 +197,7 @@ bool Application::init_renderer() {
         desc.ui_keyboard = true;
         desc.show_debug_overlay = false;
     }
+    desc.game_ui = game_ui_assets();
     desc.offscreen_width = config_.headless_width;
     desc.offscreen_height = config_.headless_height;
     // Headless pixels per point: lay out the overlay and HUD as in the default 1280-point-wide
@@ -203,6 +210,44 @@ bool Application::init_renderer() {
         return false;
     }
     return true;
+}
+
+GameUiAssets Application::game_ui_assets() const {
+    GameUiAssets out;
+    if (!game_config_.ui) return out;  // no "ui" in game.json: ui.* uses the overlay's font
+    const std::filesystem::path inter = config_.editor_font_dir;
+    out.fonts.push_back({"default", inter / "Inter-Regular.ttf", {}});
+    out.fonts.push_back({"bold", inter / "Inter-SemiBold.ttf", {}});
+    for (const GameConfig::UiFont& f : game_config_.ui_fonts) {
+        out.fonts.push_back({f.name, game_folder_ / f.file, f.sizes});
+    }
+    // Images: every PNG and JPEG under the folders, keyed by their path in the game.
+    constexpr std::size_t kMaxImages = 1024;
+    for (const std::string& folder : game_config_.ui_image_folders) {
+        std::error_code ec;
+        const std::filesystem::path root = game_folder_ / folder;
+        if (!std::filesystem::is_directory(root, ec)) {
+            ENGINE_LOG_WARN("game.json ui.images: no folder {}", root.string());
+            continue;
+        }
+        std::vector<std::filesystem::path> files;
+        for (auto it = std::filesystem::recursive_directory_iterator(root, ec);
+             !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            if (!it->is_regular_file(ec)) continue;
+            std::string ext = it->path().extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
+            if (ext == ".png" || ext == ".jpg" || ext == ".jpeg") files.push_back(it->path());
+        }
+        std::sort(files.begin(), files.end());
+        for (const auto& path : files) {
+            if (out.images.size() >= kMaxImages) {
+                ENGINE_LOG_WARN("game.json ui.images: more than {} images; the rest are not loaded", kMaxImages);
+                break;
+            }
+            out.images.push_back({std::filesystem::relative(path, game_folder_, ec).generic_string(), path});
+        }
+    }
+    return out;
 }
 
 bool Application::load_game_config() {
@@ -445,7 +490,7 @@ int Application::run() {
                 if (config_.editor->quit_requested()) request_quit();
             }
         }
-        if (config_.exit_on_escape && input_.key_pressed(Key::Escape)) {
+        if (config_.exit_on_escape && game_config_.quit_on_escape && input_.key_pressed(Key::Escape)) {
             ENGINE_LOG_INFO("Escape pressed; quitting");
             request_quit();
         }
@@ -463,6 +508,11 @@ int Application::run() {
             for (std::uint32_t i = 0; i < steps; ++i) session_->fixed_update(fixed_.step_seconds());
             last_breakdown_.fixed_steps = steps;
             last_breakdown_.fixed_ns = Clock::now_ns() - t_fixed;
+            if (renderer_) {
+                float w = 0.0f, h = 0.0f;
+                renderer_->game_view_points(w, h);
+                if (w > 0.0f && h > 0.0f) session_->set_ui_viewport(w, h);
+            }
             session_->update(timer_.delta_seconds(), fixed_.alpha());  // alpha: physics interpolation
             session_->build_render_world(render_world_);
             render_world_.skinning = &session_->skinning_frame();

@@ -144,6 +144,79 @@ void read_audio(const json::Value& a, GameConfig& cfg, json::Diagnostics& diag) 
     }
 }
 
+void read_ui(const json::Value& ui, GameConfig& cfg, json::Diagnostics& diag) {
+    if (!ui.is_object()) {
+        diag.warn("ui", std::format("expected an object, got {}; ignored", json::describe(ui)));
+        return;
+    }
+    cfg.ui = true;
+    json::warn_unknown_keys(ui, "ui", {"fonts", "images"}, diag);
+    if (const auto it = ui.find("fonts"); it != ui.end()) {
+        if (!it->is_object()) {
+            diag.warn("ui.fonts", std::format("expected an object of name: file, got {}; ignored", json::describe(*it)));
+        } else {
+            for (const auto& [name, value] : it->items()) {
+                const std::string where = json::join("ui.fonts", name);
+                if (name == "default" || name == "bold") {
+                    diag.warn(where, "\"default\" and \"bold\" are the engine's fonts; pick another name. Ignored");
+                    continue;
+                }
+                GameConfig::UiFont font;
+                font.name = name;
+                const json::Value* file = nullptr;
+                if (value.is_string()) {
+                    file = &value;
+                } else if (value.is_object()) {
+                    json::warn_unknown_keys(value, where, {"file", "sizes"}, diag);
+                    if (const auto f = value.find("file"); f != value.end()) file = &*f;
+                    if (const auto sz = value.find("sizes"); sz != value.end()) {
+                        if (!sz->is_array() || sz->empty() || sz->size() > 8) {
+                            diag.warn(json::join(where, "sizes"), "expected 1 to 8 sizes in points; using the defaults");
+                        } else {
+                            for (const auto& v : *sz) {
+                                const double n = v.is_number() ? v.get<double>() : 0.0;
+                                if (n >= 6.0 && n <= 200.0) {
+                                    font.sizes.push_back(static_cast<float>(n));
+                                } else {
+                                    diag.warn(json::join(where, "sizes"),
+                                              std::format("expected sizes in [6, 200] points, got {}; skipped",
+                                                          v.is_number() ? v.dump() : json::describe(v)));
+                                }
+                            }
+                        }
+                    }
+                }
+                if (file == nullptr || !file->is_string() || file->get_ref<const std::string&>().empty()) {
+                    diag.warn(where, "expected a font file (\"assets/fonts/Name.ttf\") or { \"file\": ..., \"sizes\": [...] }; "
+                                     "ignored");
+                    continue;
+                }
+                font.file = file->get<std::string>();
+                if (cfg.ui_fonts.size() >= 8) {
+                    diag.warn(where, "at most 8 fonts; ignored");
+                    continue;
+                }
+                cfg.ui_fonts.push_back(std::move(font));
+            }
+        }
+    }
+    if (const auto it = ui.find("images"); it != ui.end()) {
+        const auto add = [&](const json::Value& v) {
+            if (v.is_string() && !v.get_ref<const std::string&>().empty()) {
+                cfg.ui_image_folders.push_back(v.get<std::string>());
+            } else {
+                diag.warn("ui.images", std::format("expected a folder such as \"assets/ui\", got {}; ignored",
+                                                   json::describe(v)));
+            }
+        };
+        if (it->is_array()) {
+            for (const auto& v : *it) add(v);
+        } else {
+            add(*it);
+        }
+    }
+}
+
 }  // namespace
 
 GameConfigResult parse_game_config(std::string_view text) {
@@ -161,8 +234,8 @@ GameConfigResult parse_game_config(std::string_view text) {
 
     json::Diagnostics diag;
     json::warn_unknown_keys(root, "",
-                            {"name", "start_scene", "window", "render", "audio", "preview_model", "environment",
-                             "environment_rotation", "camera"},
+                            {"name", "start_scene", "window", "render", "audio", "ui", "quit_on_escape",
+                             "preview_model", "environment", "environment_rotation", "camera"},
                             diag);
     for (std::string_view removed : {"preview_model", "environment", "environment_rotation", "camera"}) {
         if (root.contains(removed)) {
@@ -220,6 +293,15 @@ GameConfigResult parse_game_config(std::string_view text) {
     }
     if (const auto it = root.find("render"); it != root.end()) read_render(*it, cfg, diag);
     if (const auto it = root.find("audio"); it != root.end()) read_audio(*it, cfg, diag);
+    if (const auto it = root.find("ui"); it != root.end()) read_ui(*it, cfg, diag);
+    if (const auto it = root.find("quit_on_escape"); it != root.end()) {
+        if (it->is_boolean()) {
+            cfg.quit_on_escape = it->get<bool>();
+        } else {
+            diag.warn("quit_on_escape", std::format("expected true or false, got {}; using the default (true)",
+                                                    json::describe(*it)));
+        }
+    }
 
     if (!title_set && result.name_from_file) cfg.window_title = cfg.name;
     result.title_from_file = title_set || result.name_from_file;

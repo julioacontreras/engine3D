@@ -115,6 +115,8 @@ struct RendererDesc {
     // text input for ImGui text fields.
     std::vector<UiFont> ui_fonts;
     bool ui_keyboard = false;
+    // The game UI's fonts and images (game.json "ui"), loaded at init.
+    GameUiAssets game_ui;
     // Compiled shaders; empty = "shaders" next to the executable (tests pass the build's folder).
     std::filesystem::path shader_dir;
     // Rendering backend; Default = ENGINE_BACKEND or the platform's (rhi::resolve_backend). A
@@ -202,6 +204,9 @@ public:
     // Everything outside the rectangle is cleared to the background colour (set_background,
     // sRGB), and the UI draws over it. A change of size recreates the render targets.
     void set_game_viewport(float x, float y, float w, float h) { game_viewport_ = {x, y, w, h}; }
+    // Size in points of what the game draws into (the game viewport, or the whole window): the
+    // game UI lays itself out in it.
+    void game_view_points(float& width, float& height) const;
     // Editor: the game is not shown (another tab): the output pass draws no game image and no HUD.
     void set_game_hidden(bool hidden) { game_hidden_ = hidden; }
     void set_background(float r, float g, float b) { background_ = {r, g, b}; }

@@ -40,6 +40,13 @@ bool GameSession::init(const GameSessionDesc& desc) {
     // With a renderer, run-time fracture models must be on the GPU before an entity shows them.
     destruction_.set_wait_for_upload(desc.swap_after_upload);
     overlay_text_.reserve(8192);
+    {
+        std::vector<std::string> fonts = {"default", "bold"};
+        for (const std::string& f : desc.ui_fonts) {
+            if (f != "default" && f != "bold") fonts.push_back(f);
+        }
+        ui_.set_fonts(std::move(fonts));
+    }
     changed_files_.reserve(16);
     // The physics view (U) fills this list every frame; reserving it here keeps the first
     // press from growing it inside the frame loop.
@@ -137,6 +144,7 @@ void GameSession::shutdown() {
 }
 
 void GameSession::start_scripts() {
+    ui_.reset();  // a new scene: no focus or element state carries over
     ScriptContext ctx;
     ctx.game_folder = desc_.game_folder;
     ctx.input = desc_.input;
@@ -148,8 +156,16 @@ void GameSession::start_scripts() {
     ctx.scene_data = &scene_data_;
     ctx.scene_loading = [this] { return loading(); };
     ctx.scene_load_progress = [this] { return load_progress(); };
-    ctx.set_mouse_captured = desc_.set_mouse_captured;
+    if (desc_.set_mouse_captured) {
+        ctx.set_mouse_captured = [this](bool on) {
+            const bool ok = desc_.set_mouse_captured(on);
+            if (ok) mouse_captured_ = on;
+            return ok;
+        };
+    }
     ctx.overlay_text = &overlay_text_;
+    ctx.ui = &ui_;
+    ctx.request_quit = desc_.request_quit;
     ctx.on_spawned = [this](entt::entity e) {
         acquire_assets(*scene_, e, "scene.spawn");
         scene_audio_.add_entity(*scene_, e);
@@ -1325,7 +1341,9 @@ void GameSession::update(double dt, double alpha) {
     time_.elapsed += dt;
     ++time_.frame;
     overlay_text_.clear();  // keeps capacity
+    ui_.begin_frame(desc_.input, mouse_captured_, ui_view_w_, ui_view_h_, static_cast<float>(dt));
     scripts_.update(dt);
+    ui_.end_frame();
     update_weather(dt);  // after scripts: what they asked for this frame applies now
     wind::advance(wind_phase_, wind_, dt);  // after scripts: a new speed moves the gusts from now on
     apply_wind_to_ocean();
@@ -1777,6 +1795,7 @@ void GameSession::build_render_world(RenderWorld& out) const {
     out.lightmaps = lightmap_control_;
     out.exposure.feedback = &exposure_feedback_;
     out.overlay_text = overlay_text_;
+    out.ui = ui_.frame().empty() ? nullptr : &ui_.frame();
     out.physics_debug_view = physics_debug_view_;
     out.debug_lines = physics_debug_lines_.lines;
     out.debug_lines_truncated = physics_debug_lines_.truncated;

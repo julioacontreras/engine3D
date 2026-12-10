@@ -292,6 +292,7 @@ bool ScriptHost::init(Scene& scene, ScriptContext context) {
     bindings::bind_entity(h);
     bindings::bind_scene(h);
     bindings::bind_hud(h);
+    bindings::bind_ui(h);
     bindings::bind_components(h);
     bindings::bind_messages(h);
     bindings::bind_timer(h);

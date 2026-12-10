@@ -14,11 +14,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "physics/DebugLines.h"  // plain data (no physics-library types)
 #include "rendering/UniformRing.h"
 #include "rendering/rhi/Device.h"
+#include "ui/UiFrame.h"  // plain data
 
 namespace engine {
 
@@ -218,6 +221,23 @@ struct UiFont {
     float size_points = 15.0f;  // baked at size_points x the display scale, drawn at size_points
 };
 
+// The game UI's fonts and images (game.json "ui"; DebugOverlay::build_game_ui). Fonts are
+// baked into the overlay's atlas at init, once per size in `sizes` (points); text of other
+// sizes uses the nearest bake, scaled. Images are decoded and uploaded at init.
+struct GameUiFont {
+    std::string name;
+    std::filesystem::path path;
+    std::vector<float> sizes;
+};
+struct GameUiImage {
+    std::string key;  // the path scripts use, relative to the game folder ("assets/ui/sword.png")
+    std::filesystem::path path;
+};
+struct GameUiAssets {
+    std::vector<GameUiFont> fonts;  // index = ui::DrawCmd::font
+    std::vector<GameUiImage> images;
+};
+
 class DebugOverlay {
 public:
     DebugOverlay() = default;
@@ -229,8 +249,9 @@ public:
     // `depth_format` may be Undefined when the overlay's pass has no depth attachment.
     // `ui_fonts` (the editor): loaded after the two built-in fonts, so the first one is the
     // font with index 2 in the atlas; a font that fails to load is replaced by the default font.
+    // `game_ui`: the game UI's fonts and images (load time: decodes and uploads them here).
     bool init(rhi::Device& device, rhi::Format color_format, rhi::Format depth_format, float content_scale,
-              const std::vector<UiFont>& ui_fonts = {});
+              const std::vector<UiFont>& ui_fonts = {}, const GameUiAssets& game_ui = {});
     void shutdown();
 
     // Starts the ImGui frame from engine input; sizes in points and pixels.
@@ -252,6 +273,9 @@ public:
     // moves below the stats window if they would overlap. Does nothing for empty text.
     // Call after build_stats_window().
     void build_hud(std::string_view text, bool debug_windows);
+    // The game UI (Lua ui.*) of this frame, inside the game rectangle, under the HUD text and
+    // the debug windows. Call before build_hud().
+    void build_game_ui(const ui::UiFrame& frame);
     // Small "Physics view (U)" label at the bottom left with the line count (`drawn` <
     // `lines` when the renderer's cap was hit; `truncated`: the producer dropped lines),
     // the producer's statistics of its last build and, below, the color legend (one entry
@@ -280,6 +304,19 @@ private:
     bool stats_visible_ = false;
     float game_rect_[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     bool keyboard_enabled_ = false;
+    // Game UI: per font index, its bakes (ImFont*) by ascending pixel size; images by key.
+    struct FontBake {
+        void* font = nullptr;
+        float pixels = 0.0f;
+    };
+    bool load_game_ui(const GameUiAssets& assets, float scale);  // fonts (before the atlas is built)
+    bool upload_game_ui_images(const GameUiAssets& assets);
+    void* game_font(std::uint8_t index, float pixels) const;
+    std::vector<std::vector<FontBake>> game_fonts_;
+    std::unordered_map<std::string, rhi::TextureHandle> ui_images_;
+    std::vector<std::string> missing_images_;  // logged once each
+    float content_scale_ = 1.0f;
+
     rhi::SamplerHandle sampler_;
     rhi::BufferHandle vertex_buffer_;  // frames_in_flight regions of kMaxVertices
     rhi::BufferHandle index_buffer_;   // frames_in_flight regions of kMaxIndices

@@ -41,6 +41,9 @@
 
 namespace engine {
 
+namespace ui {
+struct UiFrame;  // ui/UiFrame.h
+}
 namespace anim {
 struct SkinningFrame;  // animation/SkinningFrame.h
 }
@@ -406,6 +409,9 @@ struct RenderWorld {
     // Text that scripts put on screen this frame (hud.text); lines separated by '\n'.
     // Points into the scene runtime's buffer; valid until the next frame is built.
     std::string_view overlay_text;
+    // The game UI of this frame (Lua ui.*), drawn under the HUD text. Owned by the session;
+    // valid until the next frame is built. Null = none.
+    const ui::UiFrame* ui = nullptr;
     // Physics debug view (U): world-space line segments drawn over the scene after tone
     // mapping, colors 0xAABBGGRR display sRGB. Points into the scene runtime's list; valid
     // until the next frame is built. `physics_debug_view` shows the "Physics view (U)"
@@ -453,6 +459,7 @@ struct RenderWorld {
         grass_benders.clear();
         has_camera = false;
         overlay_text = {};
+        ui = nullptr;
         debug_lines = {};
         physics_debug_view = false;
         debug_lines_truncated = false;

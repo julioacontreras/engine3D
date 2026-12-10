@@ -1,0 +1,13 @@
+{
+  "name": "Ecos del Valle",
+  "start_scene": "scenes/title.json",
+  "window": { "title": "Ecos del Valle (game UI example)", "width": 1280, "height": 720 },
+  "render": { "anti_aliasing": "taa", "vsync": true, "show_debug_overlay": false },
+  "quit_on_escape": false,
+  "ui": {
+    "fonts": {
+      "title": { "file": "assets/fonts/Cinzel.ttf", "sizes": [22, 34, 88] }
+    },
+    "images": "assets/ui"
+  }
+}

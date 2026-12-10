@@ -13,6 +13,7 @@
 #include "platform/Input.h"
 #include "platform/Platform.h"
 #include "platform/Window.h"
+#include "rendering/DebugOverlay.h"  // GameUiAssets (no ImGui types)
 #include "rendering/RenderWorld.h"
 
 namespace engine {
@@ -52,7 +53,7 @@ struct ApplicationConfig {
     // The window opens at least 1600x900 points, Escape no longer quits, text input is on,
     // and the game gets its own filtered Input (see EditorHooks).
     EditorHooks* editor = nullptr;
-    std::string editor_font_dir;  // folder with Inter-Regular.ttf and Inter-SemiBold.ttf
+    std::string editor_font_dir;  // folder with Inter-Regular.ttf and Inter-SemiBold.ttf (editor, game UI)
 };
 
 // Engine lifecycle: init() brings up the platform and the window, run() executes
@@ -128,6 +129,8 @@ private:
     void subscribe_core_events();
     void pace_frame();
     bool init_renderer();
+    // The game UI's fonts and images from game.json "ui" (empty without that section).
+    GameUiAssets game_ui_assets() const;
     void run_startup_phase();
     void upload_scene_assets();  // blocking (startup phase)
     void begin_scene_upload();   // asynchronous (main loop)
