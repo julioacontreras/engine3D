@@ -357,7 +357,8 @@ uint sampleTriangle(uint first, uint count, float u)
 {
     float before = first > 0u ? asfloat(emissionTable[first - 1u].w) : 0.0;
     float area = asfloat(emissionTable[first + count - 1u].w) - before;
-    float target = before + saturate(u) * area;
+    float last = asfloat(emissionTable[first + count - 1u].w);
+    float target = min(before + saturate(u) * area, asfloat(asuint(last) - 1u));  // below the total (fx::sample_emission_triangle)
     uint lo = first, hi = first + count - 1u;
     [loop]
     while (lo < hi)

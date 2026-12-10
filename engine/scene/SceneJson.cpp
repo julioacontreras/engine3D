@@ -318,11 +318,21 @@ void read_particles(const Value& v, std::string_view path, Diagnostics& diag, Sc
     if (!expect_object(v, path, diag)) return;
     Particles pc;
     bool has_effect = false;
-    each_field(v, path, {"effect", "play_on_start", "loop", "rate_scale", "tint", "intensity", "scale", "offset", "auto_destroy"},
+    each_field(v, path, {"effect", "play_on_start", "loop", "rate_scale", "tint", "intensity", "scale", "offset", "auto_destroy",
+                "emit_from"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "effect") has_effect = read_effect_reference(f, p, diag, pc.effect);
                    if (key == "play_on_start") read_bool(f, p, diag, pc.play_on_start);
                    if (key == "auto_destroy") read_bool(f, p, diag, pc.auto_destroy);
+                   if (key == "emit_from") {
+                       if (f.is_string() && !f.get<std::string>().empty()) {
+                           pc.emit_from = f.get<std::string>();
+                       } else {
+                           diag.error(p, std::format("expected the id of an entity with a mesh_renderer, got {}; "
+                                                     "using this entity",
+                                                     got(f)));
+                       }
+                   }
                    if (key == "loop") {
                        bool loop = true;
                        if (read_bool(f, p, diag, loop)) {
@@ -2149,6 +2159,7 @@ Value write_entity(const Scene& scene, entt::entity e) {
         if (pc->scale != 1.0f) pj["scale"] = json::tidy(pc->scale);
         if (pc->offset != glm::vec3(0.0f)) pj["offset"] = vec3_json(pc->offset);
         if (pc->auto_destroy) pj["auto_destroy"] = true;
+        if (!pc->emit_from.empty()) pj["emit_from"] = pc->emit_from;
         out["particles"] = std::move(pj);
     }
     if (const Animator* a = reg.try_get<Animator>(e)) {

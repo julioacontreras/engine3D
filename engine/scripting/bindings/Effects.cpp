@@ -19,6 +19,9 @@
 //         auto_destroy = boolean   destroy the entity when the effect is done (a one-shot has no
 //                                  particles left). Looping effects are never done: stop them with
 //                                  e:stop() (destroyed when the particles died) or e:destroy(). Default true.
+//         emit_from = entity | id  the entity whose mesh the effect's "mesh" emitters sample.
+//                                  Default: the entity the effect is attached to (or its nearest
+//                                  ancestor with a mesh_renderer).
 //       The returned entity has a `particles` component and a generated id ("entity_<n>").
 //   e:play()                     (re)starts the effect from its beginning (bursts fire again)
 //   e:stop()                     no new particles; the ones alive finish. A stopped effect
@@ -27,6 +30,7 @@
 //   e:set_effect_rate(x)         x >= 0, multiplier on every emitter's rate
 //   e:set_effect_tint(color, [opacity])  color: vec3 of linear r, g, b >= 0; opacity 0 or more
 //   e:set_effect_intensity(x)    x >= 0
+//   e:set_emit_from(entity | id | nil)  the mesh "mesh" emitters sample; nil: back to the default
 //   e:effect_playing() -> bool
 //   e:has_particles() -> bool    (also e:has_component("particles"))
 //   scene.set_wind(v)            world-space wind velocity (m/s) for the particles; scene.wind() -> vec3
@@ -43,6 +47,22 @@
 
 namespace engine::bindings {
 namespace {
+
+// An entity or an entity id -> the id; nil -> "".
+std::string emit_source(const Scene& scene, const sol::object& v, const char* what) {
+    if (v.get_type() == sol::type::lua_nil) return {};
+    if (v.is<LuaEntity>()) {
+        const LuaEntity& target = v.as<const LuaEntity&>();
+        target.require_alive(what);
+        return std::string(scene.id_of(target.e));
+    }
+    if (v.get_type() == sol::type::string) {
+        std::string id = v.as<std::string>();
+        if (scene.find(id) == entt::null) throw sol::error(std::format("{}: no entity with id \"{}\"", what, id));
+        return id;
+    }
+    throw sol::error(std::format("{}: expected an entity, an entity id or nil", what));
+}
 
 Particles& particles(const LuaEntity& e, const char* method) {
     e.require_alive(method);
@@ -134,9 +154,10 @@ void bind_effects(ScriptHost::Impl& host) {
                 else if (key == "loop") pc.loop = want_bool() ? Particles::LoopOverride::On : Particles::LoopOverride::Off;
                 else if (key == "play") pc.play_on_start = want_bool();
                 else if (key == "auto_destroy") pc.auto_destroy = want_bool();
+                else if (key == "emit_from") pc.emit_from = emit_source(*s, v, "effects.spawn: opts.emit_from");
                 else {
                     throw sol::error(std::format("effects.spawn: unknown option '{}'; expected rotation, scale, offset, "
-                                                 "tint, intensity, rate_scale, loop, play or auto_destroy",
+                                                 "tint, intensity, rate_scale, loop, play, auto_destroy or emit_from",
                                                  key));
                 }
             }
@@ -197,6 +218,10 @@ void bind_effects(ScriptHost::Impl& host) {
     entity["set_effect_intensity"] = [](const LuaEntity& e, double x) {
         Particles& p = particles(e, "set_effect_intensity");
         p.intensity = finite(x, "entity:set_effect_intensity(x): x", 0.0, 1000.0);
+    };
+    entity["set_emit_from"] = [](const LuaEntity& e, const sol::object& source) {
+        Particles& p = particles(e, "set_emit_from");
+        p.emit_from = emit_source(*e.scene, source, "entity:set_emit_from(source)");
     };
     entity["effect_playing"] = [](const LuaEntity& e) { return particles(e, "effect_playing").playing; };
 

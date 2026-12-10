@@ -31,6 +31,25 @@
       "script": { "path": "scripts/bolt.lua",
                   "properties": { "radius": 3.5, "height": 1.6, "speed": 1.1, "impact_every": 3.5 } } },
 
+    { "id": "statue", "name": "Statue", "transform": { "position": [-4.6, 1.25, -1.7], "rotation": [0, 30, 0] },
+      "mesh_renderer": { "model": "assets/props/statue.gltf" },
+      "particles": { "effect": "effects/statue_aura.json" } },
+    { "id": "fox", "name": "Fox", "transform": { "position": [-5.4, 0.05, 1.2], "rotation": [0, 160, 0], "scale": 0.012 },
+      "mesh_renderer": { "model": "assets/Fox/Fox.gltf" }, "animator": { "clip": "Walk" } },
+    { "id": "fox_embers", "transform": { "position": [-5.4, 0.4, 1.2] },
+      "particles": { "effect": "effects/fox_embers.json", "emit_from": "fox" } },
+
+    { "id": "fountain_crate", "transform": { "position": [-2.6, 0.5, 0] },
+      "mesh_renderer": { "model": "assets/props/crate.gltf" }, "collider": { "shape": "box", "size": [1, 1, 1] } },
+    { "id": "side_crate_a", "transform": { "position": [-2.6, 0.3, -1.0], "rotation": [0, 25, 0], "scale": 0.6 },
+      "mesh_renderer": { "model": "assets/props/crate.gltf" }, "collider": { "shape": "box", "size": [1, 1, 1] } },
+    { "id": "side_crate_b", "transform": { "position": [-2.0, 0.3, 0.95], "rotation": [0, -15, 0], "scale": 0.6 },
+      "mesh_renderer": { "model": "assets/props/crate.gltf" }, "collider": { "shape": "box", "size": [1, 1, 1] } },
+    { "id": "fountain_floor", "transform": { "position": [-2.6, -0.1, 0] },
+      "collider": { "shape": "box", "size": [5, 0.2, 5] } },
+    { "id": "fountain", "transform": { "position": [-2.6, 1.02, 0] },
+      "particles": { "effect": "effects/spark_fountain.json" } },
+
     { "id": "rain", "particles": { "effect": "builtin:rain", "rate_scale": 0 } },
     { "id": "snow", "particles": { "effect": "effects/snowfall.json", "rate_scale": 0 } },
     { "id": "weather", "script": { "path": "scripts/weather.lua" } }

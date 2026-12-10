@@ -57,7 +57,9 @@ std::uint32_t sample_emission_triangle(std::span<const EmissionTriangle> table, 
     const float before = first > 0 ? table[first - 1].cdf : 0.0f;
     const float area = table[first + count - 1].cdf - before;
     if (!(area > 0.0f)) return first;
-    const float target = before + std::clamp(u, 0.0f, 1.0f) * area;
+    // Below the range's total (u = 1 or rounding would pick trailing zero-area triangles).
+    const float last = table[first + count - 1].cdf;
+    const float target = std::min(before + std::clamp(u, 0.0f, 1.0f) * area, std::nextafter(last, before));
     // First index in [first, first + count) whose running sum is above the target.
     std::uint32_t lo = first, hi = first + count - 1;
     while (lo < hi) {

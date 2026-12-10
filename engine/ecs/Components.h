@@ -215,6 +215,9 @@ struct Particles {
     // Destroy the entity when a one-shot effect has no particles left (never for a looping
     // one). Scripts' effects.spawn turns it on by default; scene entities leave it off.
     bool auto_destroy = false;
+    // Id of the entity whose mesh the effect's "mesh" emitters sample ("emit_from"); empty =
+    // this entity, else its nearest ancestor with a mesh_renderer.
+    std::string emit_from;
 
     // Runtime state (not in the scene file).
     EffectHandle handle;            // resolved when the scene's assets are

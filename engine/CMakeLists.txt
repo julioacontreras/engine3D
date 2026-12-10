@@ -85,6 +85,7 @@ add_library(engine STATIC
     runtime/SceneDestruction.cpp
     runtime/SceneLightmaps.cpp
     runtime/SceneFluid.cpp
+    runtime/EffectColliders.cpp
     runtime/SceneTerrain.cpp
     runtime/SceneVegetation.cpp
     scene/Scene.cpp
