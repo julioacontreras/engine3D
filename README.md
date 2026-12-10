@@ -7,8 +7,9 @@ for Windows and Linux. Games are folders of JSON scenes and Lua scripts that the
 Status: Phases 1 to 12 are done (core, Metal renderer, ECS and scenes, Lua scripting, physics,
 effects, animation, terrain, ocean, vegetation, fluid, light probes, baked lightmaps,
 destruction, audio and the editor: `engine my-game --editor` opens a chat with Claude Code next
-to the live game, see [docs/editor.md](docs/editor.md)). In progress: the Vulkan backend. The
-per-phase status is in [docs/plan.md](docs/plan.md).
+to the live game, see [docs/editor.md](docs/editor.md)), and the Vulkan backend (`--backend vulkan`; Windows and
+Linux, and macOS through MoltenVK; ray tracing and FSR not yet). The per-phase status is in
+[docs/plan.md](docs/plan.md).
 
 ## Build on macOS
 
