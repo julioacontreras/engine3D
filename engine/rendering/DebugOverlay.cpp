@@ -549,6 +549,7 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::SliderFloat("Contact length", &s.contact_shadow_length, 0.02f, 1.0f, "%.2f m");
         ImGui::SliderFloat("Contact thickness", &s.contact_shadow_thickness, 0.01f, 1.0f, "%.2f m");
         ImGui::SeparatorText("Point and spot light shadows");
+        ImGui::Checkbox("Fluid shadows", &s.fluid_shadows);
         ImGui::Checkbox("Light shadows", &s.local_shadows);
         ImGui::SameLine();
         ImGui::Checkbox("Cache", &s.local_shadow_cache);

@@ -356,6 +356,8 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
     if (!create_local_shadow_map()) return false;
     // Development override: ENGINE_LOCAL_SHADOWS=0 starts with point/spot light shadows off.
     if (const char* ls = std::getenv("ENGINE_LOCAL_SHADOWS"); ls != nullptr && ls[0] == '0') settings_.local_shadows = false;
+    // ENGINE_FLUID_SHADOWS=0 starts with the fluid out of the sun's shadow maps.
+    if (const char* fs = std::getenv("ENGINE_FLUID_SHADOWS"); fs != nullptr && fs[0] == '0') settings_.fluid_shadows = false;
     // ENGINE_GPU_CULLING=0 starts with the CPU culling fallback (testing).
     if (const char* gc = std::getenv("ENGINE_GPU_CULLING"); gc != nullptr && gc[0] == '0') settings_.gpu_culling = false;
     if (!create_pipelines()) return false;
@@ -388,6 +390,7 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
         ff.hdr = hdr_format_;
         ff.motion = motion_format_;
         ff.depth = depth_format_;
+        ff.shadow = shadow_format_;
         ff.ssr_normal = ScreenSpaceReflections::kNormalFormat;
         ff.ssr_reflection = ScreenSpaceReflections::kReflectionFormat;
         if (!fluid_.init(*device_, pipelines_, ff)) return false;
@@ -2631,6 +2634,12 @@ void Renderer::update_frame_data(float aspect) {
         fi.render_height = render_height_;
         fi.frame_dt = frame_dt_ > 0.0f ? frame_dt_ : 1.0f / 60.0f;
         fi.simulate = !warming_up_;
+        fi.shadows = shadows && settings_.fluid_shadows;
+        for (std::uint32_t c = 0; c < kShadowCascades && c < fi.cascade_view_proj.size(); ++c) {
+            fi.cascade_view_proj[c] = cascades_.view_proj[c];
+            fi.cascade_split_far[c] = cascades_.split_far[c];
+        }
+        fi.sun_direction = sun_dir;
         fluid_.prepare(uniforms_, fi);
     }
     prepare_probes(sun_dir);

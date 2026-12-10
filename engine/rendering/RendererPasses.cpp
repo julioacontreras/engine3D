@@ -772,6 +772,7 @@ void Renderer::record_shadow_cascade(rhi::CommandList& cmd, std::uint32_t c) {
             vegetation_.record_shadow(cmd, c, shadow_allocs_[c], settings_.depth_bias, settings_.slope_bias, frame_alloc_,
                                       terrain_);
         }
+        if (fluid_.active()) fluid_.record_shadow(cmd, c, settings_.depth_bias, settings_.slope_bias);
     }
     cmd.end_render_pass();
 }

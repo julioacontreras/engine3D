@@ -151,6 +151,7 @@ struct RenderSettings {
     float contact_shadow_length = 0.2f;  // m (scaled with distance, 0.5x .. 2x)
     float contact_shadow_thickness = 0.15f;  // m
     // Point and spot light shadows (README "Local light shadows").
+    bool fluid_shadows = true;  // the fluid's water casts sun shadows
     bool local_shadows = true;
     int local_shadow_lights = 8;          // lights with a shadow at once (budget)
     int local_shadow_views_per_frame = 12;  // views (spot 1, point 6 faces) re-rendered per frame at most
