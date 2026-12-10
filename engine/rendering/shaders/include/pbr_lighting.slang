@@ -176,6 +176,32 @@ float weatherNoise(float2 p)
     return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
 }
 
+// Rain occlusion (README "Weather"): 1 where the rain reaches `p`, 0 under a roof. The map holds
+// the highest surface the rain falls on per cell around the camera (runtime/RainOcclusion.h); a
+// surface more than half a metre below it is sheltered. The four nearest cells are blended, so
+// the edge of a shelter is soft (rain blown in) over about a cell.
+float rainOcclusionHeight(int2 c)
+{
+    uint i = uint(c.y) * kRainOcclusionSize + uint(c.x);
+    uint4 v = frame.rainHeights[i >> 3];
+    uint j = (i >> 1) & 3u;
+    uint word = j == 0u ? v.x : j == 1u ? v.y : j == 2u ? v.z : v.w;
+    return f16tof32((word >> ((i & 1u) * 16u)) & 0xFFFFu) + frame.rainOcclusion.w;
+}
+
+float rainExposure(float3 p)
+{
+    if (frame.rainOcclusion.z <= 0.0) return 1.0;
+    float2 g = (p.xz - frame.rainOcclusion.xy) * frame.rainOcclusion.z - 0.5;
+    int2 c = int2(floor(g));
+    if (any(c < int2(0, 0)) || any(c > int2(int(kRainOcclusionSize) - 2, int(kRainOcclusionSize) - 2))) return 1.0;
+    float2 f = g - float2(c);
+    float4 e = float4(rainOcclusionHeight(c), rainOcclusionHeight(c + int2(1, 0)),
+                      rainOcclusionHeight(c + int2(0, 1)), rainOcclusionHeight(c + int2(1, 1)));
+    e = saturate((p.y - e) * 2.0 + 1.0);
+    return lerp(lerp(e.x, e.y, f.x), lerp(e.z, e.w, f.x), f.y);
+}
+
 // Wet and snowy surfaces (Lagarde 2013, "Water drop"): rain darkens porous materials (the water
 // fills their pores and less light scatters back out) and smooths them (a film of water on top),
 // most on faces turned up to the sky; on flat ground water gathers in puddles (mirror-smooth,
@@ -186,6 +212,10 @@ void applySurfaceWeather(inout float3 baseColor, inout float roughness, inout fl
     float wet = frame.weather.x;
     float snow = frame.weather.y;
     if (wet <= 0.0 && snow <= 0.0) return;
+    // Under a roof neither rain nor snow arrives (README "Weather": rain occlusion).
+    float exposed = rainExposure(worldPosition);
+    wet *= exposed;
+    snow *= exposed;
     float up = geometricNormal.y;
     if (wet > 0.0)
     {

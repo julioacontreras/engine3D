@@ -12,6 +12,7 @@
 namespace engine::gpu {
 
 inline constexpr std::uint32_t kMaxLights = 8;
+inline constexpr std::uint32_t kRainOcclusionSize = 48;  // cells per side (RenderRainOcclusion)
 inline constexpr std::uint32_t kCascadeCount = 4;
 
 struct Light {
@@ -48,6 +49,11 @@ struct FrameData {
     glm::vec4 cloud_shadow2;  // x the map's plane height (m), y transmittance outside the map
     glm::vec4 weather;        // x wetness, y snow cover, z lightning flash, w clouds drawn in the sky (0/1)
     Light lights[kMaxLights];
+    // Rain occlusion (README "Weather"; pbr_lighting.slang rainExposure): xy grid corner (world
+    // x z), z 1 / cell size (0 = off), w the heights' base (m); the heights as half floats, two
+    // per uint, row-major (x fastest), -inf = open sky.
+    glm::vec4 rain_occlusion{0.0f};
+    glm::uvec4 rain_heights[kRainOcclusionSize * kRainOcclusionSize / 8];
 };
 
 // Per drawn instance (shaders/include/instancing.slang): one entry of the instance ring per

@@ -64,6 +64,7 @@
 #include "physics/DebugLines.h"
 #include "platform/FileWatcher.h"
 #include "rendering/RenderWorld.h"
+#include "runtime/RainOcclusion.h"
 #include "runtime/SceneDestruction.h"
 #include "runtime/SceneFluid.h"
 #include "runtime/EffectColliders.h"
@@ -188,6 +189,7 @@ public:
     // The running scene's weather (Phase 9c); null when it has no `weather` component.
     const weather::WeatherSystem* weather() const { return has_weather_ ? &weather_ : nullptr; }
     weather::WeatherSystem* weather() { return has_weather_ ? &weather_ : nullptr; }
+    const RainOcclusion& rain_occlusion() const { return rain_occlusion_; }
     // How far the cloud field has drifted downwind (x, z metres, wrapped); clouds on/off.
     glm::dvec2 cloud_drift() const { return cloud_drift_; }
     bool has_clouds() const { return has_clouds_; }
@@ -314,6 +316,9 @@ private:
     std::uint64_t thunder_flashes_ = 0;  // weather_.flash_count() already scheduled
     weather::ThunderScheduler thunder_;
     void update_thunder(double dt);
+    // Rain occlusion (README "Weather"): shelters around the camera, cast while it is wet.
+    RainOcclusion rain_occlusion_;
+    void update_rain_occlusion();
     // Light probes (Phase 10a): run-time control and the reflection probes in renderer order.
     probes::ProbeControl probe_control_;
     bool has_light_probes_ = false;

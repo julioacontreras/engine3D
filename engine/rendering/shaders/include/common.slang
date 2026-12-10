@@ -6,6 +6,7 @@
 static const float PI = 3.14159265358979;
 static const uint kMaxLights = 8;
 static const uint kCascadeCount = 4;
+static const uint kRainOcclusionSize = 48;  // cells per side (ShaderTypes.h)
 static const float kMinRoughness = 0.045;  // avoids aliasing and fp16 overflow in D
 
 // ---- Frame uniforms ---------------------------------------------------------------------
@@ -44,6 +45,8 @@ struct FrameData
     float4 cloudShadow2;        // x the map's plane height (m), y transmittance outside the map, zw unused
     float4 weather;             // x wetness, y snow cover, z lightning flash, w clouds drawn in the sky (0/1)
     Light lights[kMaxLights];
+    float4 rainOcclusion;       // xy grid corner (world x z), z 1 / cell size (0 = off), w heights' base (m)
+    uint4 rainHeights[kRainOcclusionSize * kRainOcclusionSize / 8];  // half floats, 2 per uint, -inf = open
 };
 
 

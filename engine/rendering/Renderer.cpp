@@ -2603,6 +2603,19 @@ void Renderer::update_frame_data(float aspect) {
                              settings_.ibl_intensity * weather_.sky * (1.0f + 2.5f * flash), 0.0f);
     const bool clouds_drawn = graph_built_.clouds && clouds_.active();
     f.weather = glm::vec4(weather_.wetness, weather_.snow_cover, flash, clouds_drawn ? 1.0f : 0.0f);
+    // Rain occlusion (README "Weather"): the shelter heights around the camera, two halves per uint.
+    static_assert(kRainOcclusionCells == gpu::kRainOcclusionSize);
+    const RenderRainOcclusion& ro = weather_.rain_occlusion;
+    const bool rain_map = weather_.active && ro.enabled && ro.cell > 0.0f &&
+                          (weather_.wetness > 0.0f || weather_.snow_cover > 0.0f);
+    f.rain_occlusion = rain_map ? glm::vec4(ro.corner, 1.0f / ro.cell, ro.base) : glm::vec4(0.0f);
+    if (rain_map) {
+        for (std::size_t i = 0; i < std::size(f.rain_heights); ++i) {
+            const std::uint16_t* h = &ro.heights[i * 8];
+            f.rain_heights[i] = glm::uvec4(h[0] | (std::uint32_t{h[1]} << 16), h[2] | (std::uint32_t{h[3]} << 16),
+                                           h[4] | (std::uint32_t{h[5]} << 16), h[6] | (std::uint32_t{h[7]} << 16));
+        }
+    }
     f.cloud_shadow = graph_built_.clouds && settings_.clouds ? clouds_.frame_shadow() : glm::vec4(0.0f);
     f.cloud_shadow2 = clouds_.frame_shadow2();
     f.debug = glm::uvec4(static_cast<std::uint32_t>(settings_.debug_view), settings_.show_cascades ? 1u : 0u,

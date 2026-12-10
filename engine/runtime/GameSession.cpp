@@ -1232,8 +1232,26 @@ void GameSession::update(double dt, double alpha) {
     scene_->update_transforms();
     scene_audio_.update(*scene_, dt);  // after the transforms: sources and the listener where they are drawn
     update_thunder(dt);                 // heard from where the listener is now
+    update_rain_occlusion();
     audio_.update(dt);
     update_physics_debug_lines();
+}
+
+void GameSession::update_rain_occlusion() {
+    const bool wet = has_weather_ && (weather_.wetness() > 0.0f || weather_.snow_cover() > 0.0f ||
+                                      weather_.value(weather::Param::Rain) > 0.0f ||
+                                      weather_.value(weather::Param::Snow) > 0.0f);
+    glm::vec3 eye(0.0f);
+    bool have_eye = false;
+    std::uint64_t best = ~0ull;
+    for (auto [e, c, t, id] : scene_->registry().view<const Camera, const Transform, const EntityId>().each()) {
+        (void)e;
+        if (!c.active || id.order >= best) continue;
+        best = id.order;
+        eye = t.world_position();
+        have_eye = true;
+    }
+    rain_occlusion_.update(*scene_, physics_.get(), eye, wet && have_eye);
 }
 
 void GameSession::update_thunder(double dt) {
@@ -1459,6 +1477,7 @@ void GameSession::build_render_world(RenderWorld& out) const {
         w.wetness = weather_.wetness();
         w.snow_cover = weather_.snow_cover();
         w.lightning = weather_.flash();
+        rain_occlusion_.fill(w.rain_occlusion);
         const glm::vec3 eye = out.has_camera ? glm::vec3(out.camera.world[3]) : glm::vec3(0.0f);
         w.lightning_position = glm::vec2(eye.x, eye.z) + weather_.flash_offset();
         // Rain and snow: the built-in effects around the camera (preloaded with the scene).

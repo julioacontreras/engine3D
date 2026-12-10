@@ -89,6 +89,7 @@ add_library(engine STATIC
     runtime/EffectColliders.cpp
     runtime/SceneTerrain.cpp
     runtime/SceneVegetation.cpp
+    runtime/RainOcclusion.cpp
     scene/Scene.cpp
     scene/SceneJson.cpp
     scene/SceneSerializer.cpp

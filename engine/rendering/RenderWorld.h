@@ -16,6 +16,7 @@
 // Conventions: world matrices map model space to world space (right-handed, +Y up,
 // metres). Cameras and lights look along their local -Z axis. Angles are radians here.
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -282,6 +283,18 @@ struct RenderClouds {
 };
 
 // What the weather (Phase 9c) does to the rest of the frame. Neutral values when inactive.
+// Rain occlusion (README "Weather"): the highest surface the rain falls on, on a grid around
+// the camera (runtime/RainOcclusion.h); wet surfaces below it stay dry.
+inline constexpr std::uint32_t kRainOcclusionCells = 48;
+struct RenderRainOcclusion {
+    bool enabled = false;
+    glm::vec2 corner{0.0f};  // world x, z of the first cell's corner
+    float cell = 1.5f;       // m
+    float base = 0.0f;       // heights are relative to this (m)
+    // Half floats, row-major (x fastest); -inf = open sky.
+    std::array<std::uint16_t, kRainOcclusionCells * kRainOcclusionCells> heights{};
+};
+
 struct RenderWeather {
     bool active = false;
     float sun = 1.0f;          // multiplier on the sun's direct light
@@ -292,6 +305,7 @@ struct RenderWeather {
     float snow_cover = 0.0f;   // snow on upward faces (0..1)
     float lightning = 0.0f;    // flash brightness this frame (0..~1.5)
     glm::vec2 lightning_position{0.0f};  // world x, z of the strokes
+    RenderRainOcclusion rain_occlusion;
 };
 
 // One drawn instance of a model (MeshRenderer + Transform).

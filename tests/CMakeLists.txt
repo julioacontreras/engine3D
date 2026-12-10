@@ -58,6 +58,7 @@ add_executable(engine_tests
     runtime/EffectsSessionTests.cpp
     runtime/FluidSessionTests.cpp
     runtime/GameSessionTests.cpp
+    runtime/RainOcclusionTests.cpp
     runtime/OceanSessionTests.cpp
     runtime/ProbeSessionTests.cpp
     runtime/TerrainSessionTests.cpp
