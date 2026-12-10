@@ -34,6 +34,19 @@
 [[vk::binding(18)]] Texture2DArray<float4> layerAlbedo : register(t2);
 [[vk::binding(32)]] SamplerState materialSampler : register(s0);
 [[vk::binding(36)]] SamplerState normalMapSampler : register(s4);
+// Grass interaction (README "Grass interaction"; rendering/GrassTrail.h): the push from
+// characters and bodies around the camera; FrameData::grassTrail places it.
+[[vk::binding(19)]] Texture2D<float2> grassTrail : register(t3);
+
+float2 grassTrailPush(float2 xz)
+{
+    if (frame.grassTrail.w <= 0.0) return float2(0.0, 0.0);
+    float2 uv = (xz - frame.grassTrail.xy) * frame.grassTrail.z;
+    if (any(uv < float2(0.0, 0.0)) || any(uv >= float2(1.0, 1.0))) return float2(0.0, 0.0);
+    uint2 size;
+    grassTrail.GetDimensions(size.x, size.y);
+    return grassTrail.Load(int3(int2(uv * float2(size)), 0));
+}
 
 // Vertices per blade in each LOD band: 3 segments (7), 2 segments (5), one triangle (3).
 static const uint kBladeVertices[3] = { 7u, 5u, 3u };
@@ -122,6 +135,15 @@ GrassVSOutput grassBladeVertex(GrassVSInput input)
     float share = grassDensityShare(d);
     float exist = saturate(share * veg.grass3.x - float(blade));
     if (exist <= 0.0 || d > D) return collapsed();
+    // Terrain holes (README "Terrain holes"): no blades on removed ground.
+    if (terrain.sunShadow.y > 0.5)
+    {
+        int2 c = int2(floor(localXZ / terrain.origin.w));
+        float h = max(max(terrainHoles.Load(int3(c, 0)), terrainHoles.Load(int3(c + int2(1, 0), 0))),
+                      max(terrainHoles.Load(int3(c + int2(0, 1), 0)), terrainHoles.Load(int3(c + int2(1, 1), 0))));
+        if (h > 0.5)
+            return collapsed();
+    }
 
     // Ground and the terrain's layers there.
     float spacing = terrain.origin.w;
@@ -167,6 +189,11 @@ GrassVSOutput grassBladeVertex(GrassVSInput input)
                      wNow * swayAmount * (0.045 + 0.0035 * length(wNow)) * (1.0 + 0.18 * sin(veg.camera.w * 5.0 + phase));
     float2 leanPrev = facing * bendRest +
                       wPrev * swayAmount * (0.045 + 0.0035 * length(wPrev)) * (1.0 + 0.18 * sin(veg.prevCamera.w * 5.0 + phase));
+    // Pushed over by a character or a body passing through (both frames: no motion smear).
+    float2 trodden = grassTrailPush(root.xz) * 1.6;
+    leanNow += trodden;
+    leanPrev += trodden;
+    height *= 1.0 - 0.45 * saturate(length(trodden) / 1.6);  // flattened, not only leaning
     float halfWidth = 0.5 * width * sqrt(max(1.0 - t * t * t, 0.0));  // full width most of the way, pointed tip
     float3 offset = side * (sideSign * halfWidth);
     float3 c = bladePoint(t, height, leanNow);

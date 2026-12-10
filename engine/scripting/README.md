@@ -656,17 +656,26 @@ The scene's terrain (`docs/scene-format.md`, "terrain"). World coordinates in me
 heights are the ones physics uses: `terrain.height` is the ground a character stands on (the
 ground is made of triangles between height samples, about a metre apart).
 
+A scene can have up to 4 terrains (`engine/rendering/README.md`, "Several terrains"). Every query
+looks at all of them; the optional last argument `id` (the terrain entity's id) asks one only (an
+unknown id is an error). Where terrains overlap, the ground is the highest one without a hole at
+that point. On a hole (`terrain.holes`, "Terrain holes") there is no ground on that terrain.
+
 | Function | Returns | Notes |
 |---|---|---|
-| `terrain.exists()` | boolean | The scene has a terrain (and it built). |
-| `terrain.height(x, z)` | number or nil | World height of the ground at (x, z); nil off the terrain's square or without a terrain. |
-| `terrain.normal(x, z)` | vec3 or nil | The smooth surface normal there (unit length, pointing up; the one the terrain is shaded with); nil off the terrain. |
-| `terrain.contains(x, z)` | boolean | (x, z) is on the terrain's square. |
-| `terrain.size()` | number | Side of the square in metres; 0 without a terrain. |
-| `terrain.center()` | vec3 or nil | The square's centre at the terrain's base height (the entity's position). |
+| `terrain.exists([id])` | boolean | The scene has a terrain (and it built). |
+| `terrain.count()` | integer | Terrains in the scene. |
+| `terrain.ids()` | table of strings | Their entity ids, in file order. |
+| `terrain.height(x, z [, id])` | number or nil | World height of the ground at (x, z); nil off every terrain's square, on a hole with no other terrain under it, or without a terrain. |
+| `terrain.normal(x, z [, id])` | vec3 or nil | The smooth surface normal of that ground (unit length, pointing up; the one the terrain is shaded with); nil where `height` is nil. |
+| `terrain.at(x, z)` | string or nil | Id of the terrain whose ground `terrain.height` gives. |
+| `terrain.hole(x, z [, id])` | boolean | (x, z) is on a hole of a terrain and on no other terrain's ground. |
+| `terrain.contains(x, z [, id])` | boolean | (x, z) is on a terrain's square. |
+| `terrain.size([id])` | number | Side of the (first or named) square in metres; 0 without a terrain. |
+| `terrain.center([id])` | vec3 or nil | The (first or named) square's centre at the terrain's base height (the entity's position). |
 
-The functions are cheap (a few loads and a little arithmetic) and allocate nothing except the
-returned vec3. Non-finite arguments are an error.
+The functions are cheap (a few loads and a little arithmetic per terrain) and allocate nothing
+except the returned vec3, string or table. Non-finite arguments are an error.
 
 ```lua
 -- Put this entity on the ground where the scene file placed it in x, z.

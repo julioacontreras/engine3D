@@ -212,7 +212,7 @@ CookedShapeRef scale_cooked_shape(const CookedShapeRef& shape, const glm::vec3& 
 }
 
 CookedShapeRef cook_heightfield(std::span<const float> heights, std::uint32_t samples, float spacing, float max_error,
-                                std::string& error) {
+                                std::string& error, std::span<const std::uint8_t> holes) {
     jolt::ensure_initialized();
     if (samples < 4 || std::size_t{samples} * samples != heights.size() || !(spacing > 0.0f)) {
         error = std::format("a height field needs samples^2 heights (samples >= 4) and a positive spacing; got {} "
@@ -220,12 +220,40 @@ CookedShapeRef cook_heightfield(std::span<const float> heights, std::uint32_t sa
                             heights.size(), samples, spacing);
         return nullptr;
     }
-    JPH::HeightFieldShapeSettings settings(heights.data(), JPH::Vec3::sZero(), JPH::Vec3(spacing, 1.0f, spacing),
-                                           samples);
+    std::vector<float> with_holes;
+    const float* source = heights.data();
+    if (holes.size() == heights.size()) {
+        with_holes.assign(heights.begin(), heights.end());
+        for (std::size_t i = 0; i < holes.size(); ++i) {
+            if (holes[i] != 0) with_holes[i] = JPH::HeightFieldShapeConstants::cNoCollisionValue;
+        }
+        source = with_holes.data();
+    }
+    JPH::HeightFieldShapeSettings settings(source, JPH::Vec3::sZero(), JPH::Vec3(spacing, 1.0f, spacing), samples);
     // 4 x 4 sample blocks: half the memory of the default 2 x 2 for a slightly coarser
     // acceleration structure; bits per sample chosen for the requested error.
     settings.mBlockSize = 4;
-    settings.mBitsPerSample = settings.CalculateBitsPerSampleForError(max_error);
+    // Jolt's CalculateBitsPerSampleForError reads whole blocks past the last sample when the
+    // sample count is not a multiple of the block size (4097, 1025, ...): estimate on a copy
+    // padded to a multiple of the block size by repeating the last row and column.
+    {
+        const std::uint32_t padded = (samples + settings.mBlockSize - 1) / settings.mBlockSize * settings.mBlockSize;
+        if (padded == samples) {
+            settings.mBitsPerSample = settings.CalculateBitsPerSampleForError(max_error);
+        } else {
+            std::vector<float> copy(std::size_t{padded} * padded);
+            for (std::uint32_t j = 0; j < padded; ++j) {
+                const float* row = source + std::size_t{std::min(j, samples - 1)} * samples;
+                float* out = copy.data() + std::size_t{j} * padded;
+                std::copy(row, row + samples, out);
+                std::fill(out + samples, out + padded, row[samples - 1]);
+            }
+            JPH::HeightFieldShapeSettings estimate(copy.data(), JPH::Vec3::sZero(), JPH::Vec3(spacing, 1.0f, spacing),
+                                                   padded);
+            estimate.mBlockSize = settings.mBlockSize;
+            settings.mBitsPerSample = estimate.CalculateBitsPerSampleForError(max_error);
+        }
+    }
     auto r = settings.Create();
     if (r.HasError()) {
         error = std::format("height field: {}", r.GetError().c_str());

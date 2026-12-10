@@ -23,5 +23,7 @@ struct ShadowInput
 float4 terrainShadowVertex(ShadowInput input) : SV_Position
 {
     TerrainVertex v = terrainVertex(input.vertexId, input.instanceId, input.baseInstance);
+    if (v.hole)
+        return terrainHolePosition();
     return mul(pass.lightViewProj, float4(v.local + terrain.origin.xyz, 1.0));
 }

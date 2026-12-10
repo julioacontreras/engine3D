@@ -428,6 +428,10 @@ struct Clouds {
 // snow effects.
 struct Weather {
     weather::WeatherDesc desc;
+    // Thunder after each lightning flash (README "Weather"): a clip path relative to the game
+    // folder (empty = silent), heard after the sound's travel time, quieter with distance.
+    std::string thunder;
+    float thunder_volume = 1.0f;  // [0, 4]
 };
 
 // ---- Fluid (Phase 9d; docs/scene-format.md "fluid") --------------------------------------

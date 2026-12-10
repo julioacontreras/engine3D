@@ -117,6 +117,32 @@ void Renderer::prepare_clouds(const glm::vec3& sun_direction) {
     ENGINE_PROFILE_SCOPE("Clouds");
     const atmosphere::Parameters& p = atmosphere_.parameters();
     const glm::vec3 to_sun = -glm::normalize(sun_direction);
+    if (!atmosphere_mode_) {
+        // Image sky (README "Volumetric clouds"): lit by the scene's sun as surfaces are, and by
+        // the image's mean sky luminance in the units the sky shader draws it; no sky-view LUT
+        // (the march fades distant clouds into that luminance).
+        CloudRenderer::FrameInputs in;
+        in.clouds = world_clouds_;
+        in.clouds.enabled = world_clouds_.enabled && settings_.clouds;
+        in.dt = frame_dt_;
+        in.frame = frame_counter_;
+        in.camera = view_.position;
+        in.inv_view_proj = glm::inverse(unjittered_proj_ * view_.view);
+        in.prev_view_proj = frame_.prev_unjittered_view_proj;
+        in.to_sun = to_sun;
+        in.sun_illuminance = sun_illuminance_ * (light_scale_ * settings_.sun_intensity);
+        const glm::vec3 sky(std::max(env_sky_luminance_, 0.0f) * settings_.ibl_intensity);
+        in.sky_radiance = sky;
+        in.horizon_radiance = sky;
+        in.sky_scale = weather_.sky;
+        in.lightning = weather_.lightning;
+        in.lightning_xz = weather_.lightning_position;
+        in.reset_history = view_reset_;
+        in.image_sky = true;
+        clouds_.prepare(uniforms_, in);
+        atmosphere_alloc_ = uniforms_.push(gpu::AtmosphereData{});  // bound by the march, unread
+        return;
+    }
     // The sky's light on the clouds (per unit sun illuminance at the top of the atmosphere), from
     // the CPU model: recomputed when the sun moved by more than half a degree.
     if (glm::dot(to_sun, cloud_sky_sun_) < std::cos(glm::radians(0.5f))) {

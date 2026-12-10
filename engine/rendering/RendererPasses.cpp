@@ -38,10 +38,11 @@ Renderer::GraphKey Renderer::graph_key() const {
     k.atmosphere = atmosphere_mode_;
     // A scene with weather keeps the fog volume: the weather may bring fog in at any time.
     k.fog = settings_.fog && (settings_.fog_density > 0.0f || weather_scene_);
-    k.clouds = (clouds_scene_ || force_clouds_) && atmosphere_mode_ && settings_.clouds;
+    k.clouds = (clouds_scene_ || force_clouds_) && settings_.clouds;  // over the atmosphere or an image sky
     k.cloud_quality = k.clouds ? static_cast<std::uint8_t>(cloud_quality_) : 0u;
     // SSR reflects last frame's resolved image: needs TAA or the upscaler.
-    k.terrain = terrain_.active();
+    k.terrain = terrain_.active() ||
+                std::any_of(more_terrains_.begin(), more_terrains_.end(), [](const TerrainRenderer& t) { return t.active(); });
     k.ocean = ocean_.active();
     k.fluid = fluid_.active();
     // Overlay / ENGINE_FLUID_HALF_RES: 0 the scene's choice, 1 full, 2 half resolution.
@@ -267,7 +268,8 @@ bool Renderer::build_frame_graph() {
     if (key.terrain) {
         // Frustum and cascade culling of this frame's LOD nodes (writes the terrain's indirect
         // arguments and visible lists: side effect).
-        g.add_pass("Terrain culling", [this](rhi::CommandList& cmd) { terrain_.record_cull(cmd, kTimingTerrainCull); },
+        g.add_pass("Terrain culling", [this](rhi::CommandList& cmd) { terrain_.record_cull(cmd, kTimingTerrainCull);
+            for (TerrainRenderer& t : more_terrains_) t.record_cull(cmd, rhi::kNoTiming); },
                    true);
     }
     if (key.vegetation) {
@@ -276,6 +278,8 @@ bool Renderer::build_frame_graph() {
         g.add_pass("Vegetation culling", [this](rhi::CommandList& cmd) {
             vegetation_.record_cull(cmd, kTimingVegetationCull, terrain_);
         }, true);
+        // Grass interaction: the push texture (scroll, relax, stamp; transitions its own textures).
+        g.add_pass("Grass trail", [this](rhi::CommandList& cmd) { grass_trail_.record(cmd); }, true);
     }
     if (key.ocean) {
         // Waves of this frame: FFT (or Gerstner), foam, mips (writes the ocean's own textures,
@@ -374,12 +378,13 @@ bool Renderer::build_frame_graph() {
     if (key.clouds) {
         // Reduced-resolution march (stops at the farthest surface of each block of pixels; the
         // sky-view LUT gives the haze), then the temporal accumulation into the history.
-        P p = g.add_pass("Clouds (march)", [this](rhi::CommandList& cmd) {
-            clouds_.record_march(cmd, cloud_march_, cloud_distance_, depth_, atmosphere_alloc_, sky_view_lut_,
-                                 linear_clamp_, kTimingClouds);
+        const bool lut = key.atmosphere;  // an image sky has no sky-view LUT (the march does not read it)
+        P p = g.add_pass("Clouds (march)", [this, lut](rhi::CommandList& cmd) {
+            clouds_.record_march(cmd, cloud_march_, cloud_distance_, depth_, atmosphere_alloc_,
+                                 lut ? sky_view_lut_ : clouds_.dummy_clouds(), linear_clamp_, kTimingClouds);
         });
         g.read(p, depth, S::DepthRead);
-        g.read(p, sky_view, S::ShaderRead);
+        if (lut) g.read(p, sky_view, S::ShaderRead);
         g.write(p, cloud_march, S::ShaderWrite);
         g.write(p, cloud_distance, S::ShaderWrite);
         p = g.add_pass("Clouds (temporal)", [this](rhi::CommandList& cmd) {
@@ -556,6 +561,17 @@ bool Renderer::build_frame_graph() {
         g.read(p, depth, S::DepthRead);
         if (key.fog) g.read(p, fog_integrated, S::ShaderRead);
         g.write(p, hdr, S::RenderTarget);  // blends onto (loads) the forward result
+    }
+    if (key.clouds) {
+        // The clouds in front of the scene geometry (and over an image sky): after everything that
+        // writes the opaque color and depth, before the particles (README "Volumetric clouds").
+        const P p = g.add_pass("Clouds (composite)", [this](rhi::CommandList& cmd) {
+            clouds_.record_composite(cmd, hdr_color_, cloud_distance_, depth_, linear_clamp_, rhi::kNoTiming);
+        });
+        g.read(p, rg_cloud_out_, S::ShaderRead);
+        g.read(p, cloud_distance, S::ShaderRead);
+        g.read(p, depth, S::ShaderRead);
+        g.write(p, hdr, S::RenderTarget);
     }
     if (key.probe_spheres) {
         // Debug: the probes as spheres, depth-tested against the opaque scene.
@@ -773,6 +789,9 @@ void Renderer::record_shadow_cascade(rhi::CommandList& cmd, std::uint32_t c) {
     if (frame_.shadow_params.w != 0.0f && shadow_allocs_[c]) {
         record_batches(cmd, kSetShadow0 + c, BatchPass::Shadow, c);
         terrain_.record_shadow(cmd, c, shadow_allocs_[c], settings_.depth_bias, settings_.slope_bias);
+        for (TerrainRenderer& t : more_terrains_) {
+            t.record_shadow(cmd, c, shadow_allocs_[c], settings_.depth_bias, settings_.slope_bias);
+        }
         if (graph_built_.vegetation) {
             vegetation_.record_shadow(cmd, c, shadow_allocs_[c], settings_.depth_bias, settings_.slope_bias, frame_alloc_,
                                       terrain_);
@@ -791,6 +810,7 @@ void Renderer::record_depth_prepass(rhi::CommandList& cmd) {
     cmd.begin_render_pass(pass);
     record_batches(cmd, kSetPrepass1, BatchPass::Depth, 0);
     terrain_.record_depth(cmd, frame_alloc_);
+    for (TerrainRenderer& t : more_terrains_) t.record_depth(cmd, frame_alloc_);
     if (graph_built_.vegetation) vegetation_.record_depth(cmd, frame_alloc_, terrain_);
     cmd.end_render_pass();
 }
@@ -888,6 +908,7 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
         lb.local_shadows = local_shadow_alloc_;
         lb.local_shadow_map = local_shadow_map_;
         terrain_.record_forward(cmd, frame_alloc_, lb, ssr_targets);
+        for (TerrainRenderer& t : more_terrains_) t.record_forward(cmd, frame_alloc_, lb, ssr_targets);
     }
     if (graph_built_.vegetation) {
         const Environment& env = lighting_environment();

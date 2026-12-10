@@ -71,6 +71,8 @@ TerrainVSOutput terrainVertexMain(TerrainVSInput input)
     o.currentClip = mul(frame.unjitteredViewProj, world);
     o.previousClip = mul(frame.prevUnjitteredViewProj, previousWorld);
     o.level = v.level;
+    if (v.hole)
+        o.position = terrainHolePosition();
     return o;
 }
 

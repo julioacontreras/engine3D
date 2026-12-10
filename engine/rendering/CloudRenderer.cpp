@@ -288,7 +288,7 @@ bool CloudRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
     last_drift_ = glm::vec2(drift);
     have_last_drift_ = true;
     d.motion = glm::vec4(delta.x, 0.0f, delta.y, 0.0f);
-    d.sky = glm::vec4(in.horizon_radiance * in.sky_scale, 0.0f);
+    d.sky = glm::vec4(in.horizon_radiance * in.sky_scale, in.image_sky ? 1.0f : 0.0f);
     d.inv_view_proj = in.inv_view_proj;
     d.prev_view_proj = in.prev_view_proj;
     alloc_ = uniforms.push(d);
@@ -342,6 +342,46 @@ void CloudRenderer::record_march(rhi::CommandList& cmd, rhi::TextureHandle color
     cmd.set_storage_texture(6, distance);
     cmd.dispatch(groups(width_, 8), groups(height_, 8), 1);
     cmd.end_compute_pass();
+}
+
+bool CloudRenderer::init_composite(rhi::Device& device, PipelineRegistry& pipelines, rhi::Format hdr_format) {
+    using namespace rhi;
+    const ShaderLibraryHandle lib = pipelines.load(device, "clouds_composite");
+    if (!lib.valid()) return false;
+    GraphicsPipelineDesc d;
+    d.debug_name = "Clouds (composite)";
+    d.vertex = {lib, "vertexMain"};
+    d.fragment = {lib, "fragmentMain"};
+    d.cull_mode = CullMode::None;
+    d.color_count = 1;
+    d.color_formats[0] = hdr_format;
+    d.blend[0].enable = true;  // color x transmittance + scattering
+    d.blend[0].src_color = BlendFactor::One;
+    d.blend[0].dst_color = BlendFactor::SrcAlpha;
+    d.blend[0].src_alpha = BlendFactor::Zero;
+    d.blend[0].dst_alpha = BlendFactor::One;
+    return pipelines.add(device, d, composite_pipeline_);
+}
+
+void CloudRenderer::record_composite(rhi::CommandList& cmd, rhi::TextureHandle hdr, rhi::TextureHandle distance,
+                                     rhi::TextureHandle depth, rhi::SamplerHandle linear_clamp,
+                                     std::uint32_t timing_slot) const {
+    rhi::RenderPassDesc pass;
+    pass.label = "Clouds (composite)";
+    pass.timing_slot = timing_slot;
+    pass.color_count = 1;
+    pass.colors[0] = {hdr, rhi::LoadOp::Load, rhi::StoreOp::Store, {}};
+    cmd.begin_render_pass(pass);
+    if (active_ && alloc_ && composite_pipeline_.valid()) {
+        cmd.set_pipeline(composite_pipeline_);
+        cmd.set_uniform_buffer(0, alloc_.buffer, alloc_.offset);
+        cmd.set_texture(0, current());
+        cmd.set_texture(1, distance);
+        cmd.set_texture(2, depth);
+        cmd.set_sampler(1, linear_clamp);
+        cmd.draw(3);
+    }
+    cmd.end_render_pass();
 }
 
 void CloudRenderer::record_temporal(rhi::CommandList& cmd, rhi::TextureHandle color, rhi::TextureHandle distance,

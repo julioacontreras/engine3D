@@ -61,6 +61,7 @@ add_executable(engine_tests
     runtime/EffectsSessionTests.cpp
     runtime/FluidSessionTests.cpp
     runtime/GameSessionTests.cpp
+    runtime/RainOcclusionTests.cpp
     runtime/OceanSessionTests.cpp
     runtime/ProbeSessionTests.cpp
     runtime/TerrainSessionTests.cpp
@@ -96,10 +97,12 @@ add_executable(engine_tests
     simulation/FractureTests.cpp
     simulation/OceanGpuTests.cpp
     simulation/OceanTests.cpp
+    simulation/TerrainErosionTests.cpp
     simulation/TerrainGpuTests.cpp
     simulation/TerrainTests.cpp
     simulation/VegetationTests.cpp
     simulation/WeatherTests.cpp
+    simulation/WeatherThunderTests.cpp
     simulation/WindTests.cpp
 )
 target_include_directories(engine_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

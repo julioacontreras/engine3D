@@ -71,6 +71,7 @@ public:
         float lightning = 0.0f;           // flash brightness (0..~1.5)
         glm::vec2 lightning_xz{0.0f};     // world x, z of the flash
         bool reset_history = false;       // camera cut, scene switch
+        bool image_sky = false;           // HDR environment sky: no sky-view LUT; the composite draws the sky's clouds
     };
     // Fills this frame's CloudData (and the capture's). Returns whether clouds are drawn.
     bool prepare(UniformRing& uniforms, const FrameInputs& in);
@@ -87,6 +88,11 @@ public:
                       rhi::SamplerHandle linear_clamp, std::uint32_t timing_slot) const;
     void record_temporal(rhi::CommandList& cmd, rhi::TextureHandle color, rhi::TextureHandle distance,
                          rhi::SamplerHandle linear_clamp, std::uint32_t timing_slot) const;
+    // The accumulated clouds over the scene geometry (and over an image sky), blended onto `hdr`
+    // after the opaque scene (clouds_composite.slang). Needs init_composite().
+    bool init_composite(rhi::Device& device, PipelineRegistry& pipelines, rhi::Format hdr_format);
+    void record_composite(rhi::CommandList& cmd, rhi::TextureHandle hdr, rhi::TextureHandle distance,
+                          rhi::TextureHandle depth, rhi::SamplerHandle linear_clamp, std::uint32_t timing_slot) const;
 
     // This frame's accumulated clouds (write) and last frame's (read); swap() after the frame.
     rhi::TextureHandle current() const { return history_[index_]; }
@@ -109,6 +115,7 @@ private:
 
     rhi::ComputePipelineHandle weather_pipeline_, base_pipeline_, detail_pipeline_;
     rhi::ComputePipelineHandle shadow_pipeline_, march_pipeline_, temporal_pipeline_;
+    rhi::GraphicsPipelineHandle composite_pipeline_;
     rhi::TextureHandle weather_, base_, detail_;
     rhi::TextureHandle dummy_clouds_, dummy_shadow_;
     rhi::SamplerHandle repeat_;

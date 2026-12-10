@@ -5,6 +5,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
+#include <format>
 #include <string>
 #include <vector>
 
@@ -139,4 +140,59 @@ TEST_CASE("terrain: a raw .r16 heightmap and a scene without terrain", "[terrain
     lua(session, R"(
         assert(not terrain.exists() and terrain.height(0, 0) == nil and terrain.size() == 0)
     )");
+}
+
+TEST_CASE("several terrains: Lua queries and physics agree on each, holes included", "[terrain][session]") {
+    test::TempGameFolder game;
+    // A low island inside a higher plateau's hole: the island's ground shows through the hole.
+    game.write("scenes/main.json", R"({ "format_version": 1, "entities": [
+        { "id": "plateau", "transform": { "position": [0, 20, 0] },
+          "terrain": { "size": 256, "resolution": 128, "height": 10, "seed": 3, "feature_size": 200,
+                       "holes": [ { "shape": "circle", "center": [0, 0], "radius": 30 } ] } },
+        { "id": "island", "transform": { "position": [0, 0, 0] },
+          "terrain": { "size": 128, "resolution": 128, "height": 5, "seed": 9, "feature_size": 100 } },
+        { "id": "far", "transform": { "position": [1000, -10, 0] },
+          "terrain": { "size": 128, "resolution": 64, "height": 5, "seed": 4 } }
+    ] })");
+    GameSession session;
+    REQUIRE(session.init(desc_for(game, "scenes/main.json")));
+    frames(session, 1);
+    lua(session, R"(
+        assert(terrain.count() == 3, "count " .. terrain.count())
+        local ids = terrain.ids()
+        assert(ids[1] == "plateau" and ids[2] == "island" and ids[3] == "far")
+        assert(terrain.size("island") == 128 and terrain.size("far") == 128 and terrain.size() == 256)
+        local c = terrain.center("far")
+        assert(c.x == 1000 and c.y == -10 and c.z == 0)
+        -- In the hole: no plateau ground there; the island answers.
+        assert(terrain.hole(0, 0, "plateau"))
+        assert(not terrain.hole(0, 0))            -- the island's ground covers it
+        assert(terrain.at(0, 0) == "island")
+        assert(terrain.height(0, 0, "plateau") == nil)
+        assert(math.abs(terrain.height(0, 0) - terrain.height(0, 0, "island")) < 1e-4)
+        -- Outside the hole the plateau is the highest ground.
+        assert(terrain.at(50, 50) == "plateau")
+        assert(terrain.height(50, 50) > 19)
+        -- The far terrain on its own.
+        assert(terrain.at(1000, 10) == "far")
+        assert(terrain.contains(1000, 10, "far") and not terrain.contains(1000, 10, "island"))
+        assert(terrain.height(500, 0) == nil)
+        assert(terrain.normal(1000, 10).y > 0.5)
+    )");
+    // Physics: each terrain's ground is where Lua says (downward rays from above).
+    ScenePhysics* physics = session.physics();
+    REQUIRE(physics != nullptr);
+    struct Probe {
+        float x, z;
+        const char* id;
+    };
+    for (const Probe& p : {Probe{0, 0, "island"}, Probe{50, 50, "plateau"}, Probe{1010, 5, "far"}, Probe{-12, 7, "island"}}) {
+        SceneRayHit hit;
+        REQUIRE(physics->raycast({p.x, 200.0f, p.z}, {0, -1, 0}, 400.0f, kPhysicsAllLayers, entt::null, hit));
+        CHECK(hit.entity == session.scene().find(p.id));
+        std::string error;
+        const std::string code = std::format("_G.h = terrain.height({}, {})", p.x, p.z);
+        REQUIRE(session.scripts().run_string(code, "=test", &error));
+        lua(session, std::format("assert(math.abs(h - {}) < 0.05, 'height ' .. h)", hit.point.y).c_str());
+    }
 }

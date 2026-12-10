@@ -377,6 +377,12 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
         force_clouds_ = true;  // development override: a default cloud layer in any atmosphere scene
         ENGINE_LOG_INFO("ENGINE_CLOUDS=1 (development override)");
     }
+    if (!clouds_.init_composite(*device_, pipelines_, hdr_format_)) return false;
+    if (!grass_trail_.init(*device_, pipelines_)) return false;
+    if (const char* g = std::getenv("ENGINE_GRASS_TRAIL"); g != nullptr && g[0] == '0') {
+        grass_trail_off_ = true;  // development override: no grass interaction (A/B measurements)
+        ENGINE_LOG_INFO("ENGINE_GRASS_TRAIL=0 (development override)");
+    }
     if (!ssr_.init(*device_, pipelines_, hdr_format_)) return false;
     {
         TerrainRenderer::Formats tf;
@@ -387,6 +393,9 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
         tf.ssr_normal = ScreenSpaceReflections::kNormalFormat;
         tf.ssr_reflection = ScreenSpaceReflections::kReflectionFormat;
         if (!terrain_.init(*device_, pipelines_, tf)) return false;
+        for (TerrainRenderer& t : more_terrains_) {
+            if (!t.init_secondary(*device_, terrain_)) return false;
+        }
         if (!vegetation_.init(*device_, pipelines_, tf)) return false;
         OceanRenderer::Formats of;
         of.hdr = hdr_format_;
@@ -549,7 +558,9 @@ void Renderer::shutdown() {
     atmosphere_.shutdown(*device_);
     fog_volume_.shutdown(*device_);
     clouds_.shutdown(*device_);
+    grass_trail_.shutdown(*device_);
     ssr_.shutdown(*device_);
+    for (TerrainRenderer& t : more_terrains_) t.shutdown(*device_);
     terrain_.shutdown(*device_);
     vegetation_.shutdown(*device_);
     ocean_.shutdown(*device_);
@@ -1530,6 +1541,11 @@ void Renderer::begin_scene_upload(const SceneRenderAssets& assets) {
     begin_lightmap_upload(assets.lightmaps);
     // Terrain: new heights are generated (or copied) on the background queue in bands.
     terrain_.begin_upload(*device_, uploads_, assets.terrain, next_owner_++);
+    for (std::size_t k = 0; k < more_terrains_.size(); ++k) {
+        static const RenderTerrain kNone{};
+        more_terrains_[k].begin_upload(*device_, uploads_, k < assets.more_terrains.size() ? assets.more_terrains[k] : kNone,
+                                       next_owner_++);
+    }
     // Vegetation (Phase 9c): the scattered instances; impostors are baked once the models exist.
     vegetation_.begin_upload(*device_, uploads_, assets.vegetation, next_owner_++);
     u.bakes_started = false;
@@ -1644,6 +1660,13 @@ bool Renderer::advance_scene_upload(bool blocking) {
     if (terrain_.upload_pending()) {
         const double headroom = smoothed_interval_ms_ - smoothed_gpu_ms_ - kIblMarginMs;
         terrain_.record_upload(uploads_, blocking ? -1.0 : std::clamp(headroom, kIblMinGpuMs, kIblMaxGpuMs));
+    } else {
+        for (TerrainRenderer& t : more_terrains_) {  // one terrain at a time
+            if (!t.upload_pending()) continue;
+            const double headroom = smoothed_interval_ms_ - smoothed_gpu_ms_ - kIblMarginMs;
+            t.record_upload(uploads_, blocking ? -1.0 : std::clamp(headroom, kIblMinGpuMs, kIblMaxGpuMs));
+            break;
+        }
     }
     const bool models_ready = std::all_of(u.staged.begin(), u.staged.end(),
                                           [](const StagedModel& m) { return m.prepared || m.failed; });
@@ -1713,6 +1736,9 @@ bool Renderer::advance_scene_upload(bool blocking) {
         return false;
     }
     if (terrain_.upload_pending()) return false;
+    for (const TerrainRenderer& t : more_terrains_) {
+        if (t.upload_pending()) return false;
+    }
     if (!u.bakes_started || vegetation_.bakes_pending()) return false;
     if (!uploads_.idle()) return false;
     if (u.has_env) u.env.finish(*device_);
@@ -1898,10 +1924,6 @@ void Renderer::commit_scene_upload() {
             ENGINE_LOG_ERROR("Clouds: history targets could not be created; no clouds");
             clouds_scene_ = false;
         }
-        if (!atmosphere_mode_ && clouds_scene_) {
-            ENGINE_LOG_WARN("Clouds: the scene's sky is an image (environment.sky \"hdri\"); clouds need \"sky\": "
-                            "\"atmosphere\" and are not drawn");
-        }
     }
     // The particle fluid (README "Fluid"): its pool for this scene (part of the graph from now on).
     fluid_.commit(assets.fluid);
@@ -1986,6 +2008,10 @@ void Renderer::commit_scene_upload() {
         warned_stale_skin_ = false;
     }
     terrain_.commit(*device_, assets.terrain);
+    for (std::size_t k = 0; k < more_terrains_.size(); ++k) {
+        static const RenderTerrain kNone{};
+        more_terrains_[k].commit(*device_, k < assets.more_terrains.size() ? assets.more_terrains[k] : kNone);
+    }
     commit_lightmaps(assets.lightmaps);
     commit_probes(assets.probes, lightmap_pages_.bundle && lightmap_settings_.bake_probes && lightmap_pages_.bundle->probes.valid
                                      ? &lightmap_pages_.bundle->probes
@@ -2175,6 +2201,13 @@ void Renderer::resolve_instances(const RenderWorld& world) {
         bmax = have_bounds ? glm::max(bmax, tmax) : tmax;
         have_bounds = true;
     }
+    for (const TerrainRenderer& t : more_terrains_) {
+        if (glm::vec3 tmin, tmax; t.world_bounds(tmin, tmax)) {
+            bmin = have_bounds ? glm::min(bmin, tmin) : tmin;
+            bmax = have_bounds ? glm::max(bmax, tmax) : tmax;
+            have_bounds = true;
+        }
+    }
     if (glm::vec3 vmin, vmax; vegetation_.world_bounds(vmin, vmax)) {
         bmin = have_bounds ? glm::min(bmin, vmin) : vmin;
         bmax = have_bounds ? glm::max(bmax, vmax) : vmax;
@@ -2295,6 +2328,7 @@ void Renderer::apply_world(const RenderWorld& world, const Input& input, float d
     frame_dt_ = std::max(dt, 0.0f);
     world_clouds_ = world.clouds;
     weather_ = world.weather;
+    grass_benders_.assign(world.grass_benders.begin(), world.grass_benders.end());
     if (force_clouds_ && !world.clouds.enabled) {
         // ENGINE_CLOUDS=1: the default layer, drifting with the wind at the camera.
         world_clouds_ = {};
@@ -2550,6 +2584,11 @@ void Renderer::update_frame_data(float aspect) {
     // Clouds (README "Volumetric clouds"): lit by the sun above them, before the weather's
     // multiplier; then the sky's IBL, which captures them, is rebuilt when they changed.
     prepare_clouds(sun_dir);
+    // Grass interaction: the push texture around the camera (README "Grass interaction").
+    grass_trail_.prepare(uniforms_, grass_benders_, view_.position, frame_dt_,
+                         graph_built_.vegetation && settings_.grass && !grass_trail_off_);
+    f.grass_trail = grass_trail_.frame_params();
+    vegetation_.set_grass_trail(grass_trail_.texture());
     if (atmosphere_mode_) update_atmosphere_ibl();
     f.sun_color *= weather_.sun;
 
@@ -2601,6 +2640,19 @@ void Renderer::update_frame_data(float aspect) {
                              settings_.ibl_intensity * weather_.sky * (1.0f + 2.5f * flash), 0.0f);
     const bool clouds_drawn = graph_built_.clouds && clouds_.active();
     f.weather = glm::vec4(weather_.wetness, weather_.snow_cover, flash, clouds_drawn ? 1.0f : 0.0f);
+    // Rain occlusion (README "Weather"): the shelter heights around the camera, two halves per uint.
+    static_assert(kRainOcclusionCells == gpu::kRainOcclusionSize);
+    const RenderRainOcclusion& ro = weather_.rain_occlusion;
+    const bool rain_map = weather_.active && ro.enabled && ro.cell > 0.0f &&
+                          (weather_.wetness > 0.0f || weather_.snow_cover > 0.0f);
+    f.rain_occlusion = rain_map ? glm::vec4(ro.corner, 1.0f / ro.cell, ro.base) : glm::vec4(0.0f);
+    if (rain_map) {
+        for (std::size_t i = 0; i < std::size(f.rain_heights); ++i) {
+            const std::uint16_t* h = &ro.heights[i * 8];
+            f.rain_heights[i] = glm::uvec4(h[0] | (std::uint32_t{h[1]} << 16), h[2] | (std::uint32_t{h[3]} << 16),
+                                           h[4] | (std::uint32_t{h[5]} << 16), h[6] | (std::uint32_t{h[7]} << 16));
+        }
+    }
     f.cloud_shadow = graph_built_.clouds && settings_.clouds ? clouds_.frame_shadow() : glm::vec4(0.0f);
     f.cloud_shadow2 = clouds_.frame_shadow2();
     f.debug = glm::uvec4(static_cast<std::uint32_t>(settings_.debug_view), settings_.show_cascades ? 1u : 0u,
@@ -2647,6 +2699,7 @@ void Renderer::update_frame_data(float aspect) {
         ti.time = static_cast<float>(frame_counter_ % 3600000) / 60.0f;
         ti.reset_history = !had_previous_view;
         terrain_.prepare(uniforms_, ti);
+        for (TerrainRenderer& t : more_terrains_) t.prepare(uniforms_, ti);
     }
     {
         // Vegetation (README "Vegetation"): this frame's lists, wind and grass tiles.

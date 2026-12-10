@@ -27,6 +27,7 @@
 //
 // Lua and sol2 types stay inside engine/scripting/ (pimpl).
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -42,6 +43,7 @@
 #include "rendering/ExposureDesc.h"  // plain data (exposure control)
 #include "rendering/LightmapDesc.h"  // plain data (lightmap control)
 #include "rendering/ProbeDesc.h"  // plain data (light probe control)
+#include "simulation/TerrainDesc.h"  // plain data (kMaxTerrains)
 #include "simulation/Weather.h"
 #include "simulation/Wind.h"
 
@@ -102,6 +104,14 @@ struct ScriptContext {
     // (0, 0, 0). Null = the scene has no terrain (terrain.height returns nil).
     const terrain::TerrainHeightfield* terrain = nullptr;
     glm::vec3 terrain_origin{0.0f};
+    // Every terrain of the scene (several terrains; file order, the first is `terrain` above):
+    // terrain.height and the other queries look at all of them; their entity ids pick one.
+    struct TerrainRef {
+        const terrain::TerrainHeightfield* heights = nullptr;
+        glm::vec3 origin{0.0f};
+        std::string id;
+    };
+    std::array<TerrainRef, terrain::kMaxTerrains> terrains{};
     // ocean.* (Phase 9b): the scene's ocean waves on the CPU (ocean.height, ocean.set_wind).
     // Null = the scene has no ocean (ocean.height returns nil).
     ocean::OceanWaves* ocean = nullptr;

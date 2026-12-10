@@ -81,6 +81,7 @@ add_library(engine STATIC
     rendering/UniformRing.cpp
     rendering/VegetationRenderer.cpp
     rendering/CloudRenderer.cpp
+    rendering/GrassTrail.cpp
     rendering/VolumetricFog.cpp
     rendering/rhi/Device.cpp
     rendering/rhi/Types.cpp
@@ -92,6 +93,8 @@ add_library(engine STATIC
     runtime/EffectColliders.cpp
     runtime/SceneTerrain.cpp
     runtime/SceneVegetation.cpp
+    runtime/RainOcclusion.cpp
+    runtime/VegetationColliderPool.cpp
     scene/Scene.cpp
     scene/SceneJson.cpp
     scene/SceneSerializer.cpp
@@ -103,11 +106,13 @@ add_library(engine STATIC
     simulation/Fracture.cpp
     simulation/OceanSpectrum.cpp
     simulation/OceanWaves.cpp
+    simulation/TerrainErosion.cpp
     simulation/TerrainHeightfield.cpp
     simulation/TerrainNoise.cpp
     simulation/VegetationScatter.cpp
     simulation/Wind.cpp
     simulation/Weather.cpp
+    simulation/WeatherThunder.cpp
     scripting/ScriptHost.cpp
     scripting/bindings/Animation.cpp
     scripting/bindings/Audio.cpp
@@ -320,7 +325,7 @@ target_link_libraries(engine PRIVATE miniaudio_impl)
 # The CPU terrain height function evaluates ~370M noise lattice cells for a 4097^2 terrain at
 # scene load (simulation/TerrainNoise.h): optimized in every build type, or a Debug build
 # would load a terrain for tens of seconds. (Not with MSVC: /O2 conflicts with Debug's /RTC1.)
-set_source_files_properties(simulation/TerrainNoise.cpp PROPERTIES COMPILE_OPTIONS
+set_source_files_properties(simulation/TerrainNoise.cpp simulation/TerrainErosion.cpp PROPERTIES COMPILE_OPTIONS
     "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O2>")
 
 # ---- Tracy ------------------------------------------------------------------------------
@@ -347,6 +352,7 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/atmosphere_transmittance.slang
     rendering/shaders/auto_exposure.slang
     rendering/shaders/bloom.slang
+    rendering/shaders/clouds_composite.slang
     rendering/shaders/clouds_march.slang
     rendering/shaders/clouds_noise.slang
     rendering/shaders/clouds_shadow.slang
@@ -364,6 +370,7 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/fog_inject.slang
     rendering/shaders/gpu_cull.slang
     rendering/shaders/grass.slang
+    rendering/shaders/grass_trail.slang
     rendering/shaders/grass_cull.slang
     rendering/shaders/fog_integrate.slang
     rendering/shaders/ibl_equirect.slang

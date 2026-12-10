@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include <glm/glm.hpp>
 
@@ -22,6 +23,50 @@ inline constexpr std::uint32_t kMaxResolution = 8192;
 // Grid cells per side of the renderer's smallest LOD node (the CDLOD grid): resolutions are
 // powers of two of at least this many cells.
 inline constexpr std::uint32_t kNodeCells = 64;
+// Terrains per scene (README "Several terrains").
+inline constexpr std::uint32_t kMaxTerrains = 4;
+
+// Erosion simulated on the heights when they are built (Phase 9a follow-up; README "Terrain
+// erosion"): hydraulic (water droplets that carve gullies and deposit sediment in valleys) and
+// thermal (material slides down slopes steeper than the talus angle). Runs on the CPU on the
+// job system after the heights are generated or loaded; the result is bit-identical for any
+// number of workers (fixed work partition, merges in a fixed order). An eroded terrain's GPU
+// heights are uploaded from the CPU data instead of generated on the GPU.
+struct TerrainErosion {
+    // Hydraulic: droplets per square kilometre (0 = off); each lives up to `steps` cells.
+    float droplets_per_km2 = 0.0f;
+    std::uint32_t steps = 48;     // 8..256
+    float inertia = 0.05f;        // 0..0.95: how much a droplet keeps its direction
+    float capacity = 0.1f;        // sediment (cells) a droplet carries per unit of speed, water and slope (0..64)
+    float erode = 0.3f;           // 0..1: share of the free capacity taken from the ground per step
+    float deposit = 0.3f;         // 0..1: share of the excess sediment dropped per step
+    float evaporate = 0.02f;      // 0..0.5: water lost per step
+    float radius = 3.0f;          // cells: erosion brush radius (1..8)
+    float strength = 1.0f;        // scales the height changes (0..4)
+    // Thermal: relaxation passes (0 = off) toward the talus angle.
+    std::uint32_t thermal_iterations = 0;  // 0..200
+    float talus = 38.0f;          // degrees above which material slides
+    float thermal_rate = 0.4f;    // 0..1: share of the excess moved per pass
+    std::uint32_t seed = 0;       // mixed with the terrain seed
+
+    bool hydraulic() const { return droplets_per_km2 > 0.0f && strength > 0.0f; }
+    bool thermal() const { return thermal_iterations > 0 && thermal_rate > 0.0f; }
+    bool active() const { return hydraulic() || thermal(); }
+    friend bool operator==(const TerrainErosion&, const TerrainErosion&) = default;
+};
+
+// A hole in the terrain (cave and tunnel entrances; README "Terrain holes"): grid samples inside
+// it lose their triangles (drawn and physics). Coordinates are relative to the terrain entity
+// (x, z, centred like the terrain), metres.
+struct TerrainHole {
+    enum class Shape : std::uint8_t { Circle, Box };
+    Shape shape = Shape::Circle;
+    glm::vec2 center{0.0f};
+    float radius = 4.0f;           // circle
+    glm::vec2 size{8.0f, 8.0f};    // box: full extents along its rotated x and z
+    float rotation = 0.0f;         // box: degrees about +y
+    friend bool operator==(const TerrainHole&, const TerrainHole&) = default;
+};
 
 // Everything that changes the heights. Two terrains with equal shapes have equal heights
 // (CPU and GPU), so the session and the renderer keep their data while it is unchanged.
@@ -54,10 +99,21 @@ struct TerrainShape {
     // Absolute path of `heightmap`, resolved by the session (empty when procedural).
     std::string heightmap_file;
     std::uint64_t heightmap_stamp = 0;  // file time of heightmap_file (a changed file regenerates)
+    TerrainErosion erosion_sim;  // JSON "hydraulic" and "thermal"
+    // Holes: shapes, and/or a grayscale PNG mask in the game folder covering the whole terrain
+    // (black = hole, sampled per grid sample; north = -z at the top of the image).
+    std::vector<TerrainHole> holes;
+    std::string hole_mask;
+    std::string hole_mask_file;          // absolute path, resolved by the session
+    std::uint64_t hole_mask_stamp = 0;
 
     std::uint32_t samples() const { return resolution + 1; }
     float spacing() const { return size / static_cast<float>(resolution); }
     bool procedural() const { return heightmap.empty(); }
+    // The GPU generates these heights itself (procedural, not eroded); otherwise they are
+    // uploaded from the CPU heightfield.
+    bool gpu_generated() const { return procedural() && !erosion_sim.active(); }
+    bool has_holes() const { return !holes.empty() || !hole_mask.empty(); }
     friend bool operator==(const TerrainShape&, const TerrainShape&) = default;
 };
 

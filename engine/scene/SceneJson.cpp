@@ -379,6 +379,91 @@ bool read_uint(const Value& v, std::string_view path, Diagnostics& diag, std::ui
     return true;
 }
 
+// [x, z] pair of finite numbers.
+bool read_vec2(const Value& v, std::string_view path, Diagnostics& diag, glm::vec2& out) {
+    bool ok = v.is_array() && v.size() == 2;
+    if (ok) {
+        for (const Value& x : v) ok = ok && x.is_number() && std::isfinite(x.get<double>());
+    }
+    if (!ok) {
+        diag.error(path, std::format("expected an array of 2 numbers such as [10, -4], got {}", got(v)));
+        return false;
+    }
+    out = glm::vec2(v[0].get<float>(), v[1].get<float>());
+    return true;
+}
+
+void read_terrain_erosion(const Value& v, std::string_view path, Diagnostics& diag, terrain::TerrainErosion& e,
+                          bool thermal) {
+    if (!expect_object(v, path, diag)) return;
+    if (thermal) {
+        each_field(v, path, {"iterations", "talus", "rate"}, diag,
+                   [&](const std::string& k, const Value& f, const std::string& p) {
+                       if (k == "iterations") read_uint(f, p, diag, e.thermal_iterations, 0u, 200u);
+                       if (k == "talus") read_number(f, p, diag, e.talus, 1.0f, 89.0f, " of degrees");
+                       if (k == "rate") read_number(f, p, diag, e.thermal_rate, 0.0f, 1.0f, "");
+                   });
+        return;
+    }
+    each_field(v, path,
+               {"droplets", "steps", "inertia", "capacity", "erode", "deposit", "evaporate", "radius", "strength", "seed"},
+               diag, [&](const std::string& k, const Value& f, const std::string& p) {
+                   if (k == "droplets") read_number(f, p, diag, e.droplets_per_km2, 0.0f, 2.0e6f, " of droplets per km2");
+                   if (k == "steps") read_uint(f, p, diag, e.steps, 8u, 256u);
+                   if (k == "inertia") read_number(f, p, diag, e.inertia, 0.0f, 0.95f, "");
+                   if (k == "capacity") read_number(f, p, diag, e.capacity, 0.0f, 64.0f, "");
+                   if (k == "erode") read_number(f, p, diag, e.erode, 0.0f, 1.0f, "");
+                   if (k == "deposit") read_number(f, p, diag, e.deposit, 0.0f, 1.0f, "");
+                   if (k == "evaporate") read_number(f, p, diag, e.evaporate, 0.0f, 0.5f, "");
+                   if (k == "radius") read_number(f, p, diag, e.radius, 1.0f, 8.0f, " of cells");
+                   if (k == "strength") read_number(f, p, diag, e.strength, 0.0f, 4.0f, "");
+                   if (k == "seed") read_uint(f, p, diag, e.seed, 0u, 0xFFFFFFFFu);
+               });
+}
+
+void read_terrain_holes(const Value& v, std::string_view path, Diagnostics& diag, std::vector<terrain::TerrainHole>& out) {
+    if (!v.is_array()) {
+        diag.error(path, std::format("expected a list of holes such as [{{\"shape\": \"circle\", \"center\": [0, 0], "
+                                     "\"radius\": 4}}], got {}",
+                                     got(v)));
+        return;
+    }
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        const std::string p = std::format("{}[{}]", path, i);
+        if (!expect_object(v[i], p, diag)) continue;
+        terrain::TerrainHole h;
+        bool ok = true;
+        each_field(v[i], p, {"shape", "center", "radius", "size", "rotation"}, diag,
+                   [&](const std::string& k, const Value& f, const std::string& q) {
+                       if (k == "shape") {
+                           const std::string name = f.is_string() ? f.get<std::string>() : std::string();
+                           if (name == "circle") {
+                               h.shape = terrain::TerrainHole::Shape::Circle;
+                           } else if (name == "box") {
+                               h.shape = terrain::TerrainHole::Shape::Box;
+                           } else {
+                               diag.error(q, std::format("expected \"circle\" or \"box\", got {}; hole skipped", got(f)));
+                               ok = false;
+                           }
+                       }
+                       if (k == "center") ok = read_vec2(f, q, diag, h.center) && ok;
+                       if (k == "radius") read_number(f, q, diag, h.radius, 0.01f, 100000.0f, " of metres");
+                       if (k == "size") {
+                           glm::vec2 sz = h.size;
+                           if (read_vec2(f, q, diag, sz)) {
+                               if (sz.x > 0.0f && sz.y > 0.0f) {
+                                   h.size = sz;
+                               } else {
+                                   diag.error(q, "box sizes must be positive; using the default");
+                               }
+                           }
+                       }
+                       if (k == "rotation") read_number(f, q, diag, h.rotation, -360.0f, 360.0f, " of degrees");
+                   });
+        if (ok) out.push_back(h);
+    }
+}
+
 void read_terrain(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
     if (!expect_object(v, path, diag)) return;
     Terrain t;
@@ -387,7 +472,7 @@ void read_terrain(const Value& v, std::string_view path, Diagnostics& diag, Scen
     each_field(v, path,
                {"size", "resolution", "height", "seed", "feature_size", "octaves", "lacunarity", "gain", "ridges", "warp",
                 "erosion", "valley_shape", "border", "island", "heightmap", "material", "casts_shadows", "lod_distance", "collider",
-                "friction"},
+                "friction", "hydraulic", "thermal", "holes", "hole_mask"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "size") read_number(f, p, diag, s.size, 16.0f, 65536.0f, " of metres");
                    if (key == "resolution") {
@@ -415,6 +500,10 @@ void read_terrain(const Value& v, std::string_view path, Diagnostics& diag, Scen
                    if (key == "border") read_number(f, p, diag, s.border, 0.0f, 0.4f, "");
                    if (key == "island") read_number(f, p, diag, s.island, 0.0f, 1.0f, "");
                    if (key == "heightmap") read_game_path(f, p, diag, s.heightmap, "assets/terrain/height.png");
+                   if (key == "hydraulic") read_terrain_erosion(f, p, diag, s.erosion_sim, false);
+                   if (key == "thermal") read_terrain_erosion(f, p, diag, s.erosion_sim, true);
+                   if (key == "holes") read_terrain_holes(f, p, diag, s.holes);
+                   if (key == "hole_mask") read_game_path(f, p, diag, s.hole_mask, "assets/terrain/holes.png");
                    if (key == "casts_shadows") read_bool(f, p, diag, t.desc.casts_shadows);
                    if (key == "lod_distance") read_number(f, p, diag, t.desc.lod_distance, 1.5f, 4.0f, "");
                    if (key == "collider") read_bool(f, p, diag, t.collider);
@@ -450,11 +539,10 @@ void read_terrain(const Value& v, std::string_view path, Diagnostics& diag, Scen
                                   });
                    }
                });
-    for (auto [other, existing, id] : scene.registry().view<const Terrain, const EntityId>().each()) {
-        (void)other;
-        (void)existing;
-        diag.warn(path, std::format("a scene has one terrain and entity \"{}\" already has it; this one is ignored",
-                                    id.value));
+    // Several terrains per scene (README "Several terrains"): each entity has its own.
+    std::size_t count = scene.registry().view<const Terrain>().size();
+    if (count >= terrain::kMaxTerrains) {
+        diag.warn(path, std::format("a scene has at most {} terrains; this one is ignored", terrain::kMaxTerrains));
         return;
     }
     scene.registry().emplace<Terrain>(e, std::move(t));
@@ -633,6 +721,14 @@ void read_weather(const Value& v, std::string_view path, Diagnostics& diag, Scen
             read_number(f, p, diag, d.snow_cover, 0.0f, 1.0f, "");
         } else if (key == "seed") {
             read_uint(f, p, diag, d.seed, 0u, 0xFFFFFFFFu);
+        } else if (key == "thunder") {
+            if (f.is_string()) {
+                w.thunder = f.get<std::string>();
+            } else {
+                diag.error(p, std::format("expected a sound file path, got {}; no thunder", got(f)));
+            }
+        } else if (key == "thunder_volume") {
+            read_number(f, p, diag, w.thunder_volume, 0.0f, 4.0f, "");
         } else if (const std::optional<weather::Param> param = weather::parse_param(key)) {
             const auto i = static_cast<std::size_t>(*param);
             const weather::ParamInfo& info = weather::params()[i];
@@ -642,7 +738,7 @@ void read_weather(const Value& v, std::string_view path, Diagnostics& diag, Scen
                 d.overrides[i] = value;
             }
         } else {
-            diag.warn(p, std::format("unknown key \"{}\" (state, drive_wind, wetness, snow_cover, seed, {}); ignored",
+            diag.warn(p, std::format("unknown key \"{}\" (state, drive_wind, wetness, snow_cover, seed, thunder, thunder_volume, {}); ignored",
                                      key, weather::param_names()));
         }
     }
@@ -1183,8 +1279,16 @@ void read_vegetation(const Value& v, std::string_view path, Diagnostics& diag, S
     if (!expect_object(v, path, diag)) return;
     Vegetation veg;
     vegetation::VegetationDesc& d = veg.desc;
-    each_field(v, path, {"grass", "layers", "seed"}, diag, [&](const std::string& key, const Value& f, const std::string& p) {
+    each_field(v, path, {"grass", "layers", "seed", "trunks"}, diag, [&](const std::string& key, const Value& f, const std::string& p) {
         if (key == "grass") read_grass(f, p, diag, d.grass);
+        if (key == "trunks") {
+            if (!expect_object(f, p, diag)) return;
+            each_field(f, p, {"pool", "budget", "distance"}, diag, [&](const std::string& k, const Value& g, const std::string& q) {
+                if (k == "pool") read_bool(g, q, diag, d.trunks.enabled);
+                if (k == "budget") read_uint(g, q, diag, d.trunks.budget, 1u, 1024u);
+                if (k == "distance") read_number(g, q, diag, d.trunks.distance, 1.0f, 1000.0f, " m");
+            });
+        }
         if (key == "seed") read_uint(f, p, diag, d.seed, 0u, 0xFFFFFFFFu);
         if (key == "layers") {
             if (!f.is_array()) {
@@ -1895,6 +1999,14 @@ Value range_json(const glm::vec2& r) { return Value::array({json::tidy(r.x), jso
 Value write_vegetation(const vegetation::VegetationDesc& v) {
     Value out = Value::object();
     if (v.seed != vegetation::VegetationDesc{}.seed) out["seed"] = v.seed;
+    if (v.trunks != vegetation::TrunkPool{}) {
+        Value tj = Value::object();
+        const vegetation::TrunkPool td;
+        if (v.trunks.enabled) tj["pool"] = true;
+        if (v.trunks.budget != td.budget) tj["budget"] = v.trunks.budget;
+        if (v.trunks.distance != td.distance) tj["distance"] = json::tidy(v.trunks.distance);
+        out["trunks"] = std::move(tj);
+    }
     const vegetation::GrassDesc& g = v.grass;
     const vegetation::GrassDesc gd;
     if (g.enabled) {
@@ -2249,6 +2361,48 @@ Value write_entity(const Scene& scene, entt::entity e) {
             if (s.border > 0.0f) tj["border"] = json::tidy(s.border);
             if (s.island > 0.0f) tj["island"] = json::tidy(s.island);
         }
+        const terrain::TerrainErosion de;
+        const terrain::TerrainErosion& er = s.erosion_sim;
+        if (er.droplets_per_km2 != de.droplets_per_km2 || er.steps != de.steps || er.inertia != de.inertia ||
+            er.capacity != de.capacity || er.erode != de.erode || er.deposit != de.deposit ||
+            er.evaporate != de.evaporate || er.radius != de.radius || er.strength != de.strength || er.seed != de.seed) {
+            Value hj = Value::object();
+            hj["droplets"] = json::tidy(er.droplets_per_km2);
+            hj["steps"] = er.steps;
+            hj["inertia"] = json::tidy(er.inertia);
+            hj["capacity"] = json::tidy(er.capacity);
+            hj["erode"] = json::tidy(er.erode);
+            hj["deposit"] = json::tidy(er.deposit);
+            hj["evaporate"] = json::tidy(er.evaporate);
+            hj["radius"] = json::tidy(er.radius);
+            hj["strength"] = json::tidy(er.strength);
+            if (er.seed != 0) hj["seed"] = er.seed;
+            tj["hydraulic"] = std::move(hj);
+        }
+        if (er.thermal_iterations != de.thermal_iterations || er.talus != de.talus || er.thermal_rate != de.thermal_rate) {
+            Value thj = Value::object();
+            thj["iterations"] = er.thermal_iterations;
+            thj["talus"] = json::tidy(er.talus);
+            thj["rate"] = json::tidy(er.thermal_rate);
+            tj["thermal"] = std::move(thj);
+        }
+        if (!s.holes.empty()) {
+            Value hl = Value::array();
+            for (const terrain::TerrainHole& h : s.holes) {
+                Value hj = Value::object();
+                hj["shape"] = h.shape == terrain::TerrainHole::Shape::Circle ? "circle" : "box";
+                hj["center"] = Value::array({json::tidy(h.center.x), json::tidy(h.center.y)});
+                if (h.shape == terrain::TerrainHole::Shape::Circle) {
+                    hj["radius"] = json::tidy(h.radius);
+                } else {
+                    hj["size"] = Value::array({json::tidy(h.size.x), json::tidy(h.size.y)});
+                    if (h.rotation != 0.0f) hj["rotation"] = json::tidy(h.rotation);
+                }
+                hl.push_back(std::move(hj));
+            }
+            tj["holes"] = std::move(hl);
+        }
+        if (!s.hole_mask.empty()) tj["hole_mask"] = s.hole_mask;
         if (!tc->desc.casts_shadows) tj["casts_shadows"] = false;
         if (tc->desc.lod_distance != d.desc.lod_distance) tj["lod_distance"] = json::tidy(tc->desc.lod_distance);
         if (!tc->collider) tj["collider"] = false;
@@ -2343,6 +2497,8 @@ Value write_entity(const Scene& scene, entt::entity e) {
         if (w.wetness >= 0.0f) wj["wetness"] = json::tidy(w.wetness);
         if (w.snow_cover >= 0.0f) wj["snow_cover"] = json::tidy(w.snow_cover);
         if (w.seed != 1u) wj["seed"] = w.seed;
+        if (!wc->thunder.empty()) wj["thunder"] = wc->thunder;
+        if (wc->thunder_volume != 1.0f) wj["thunder_volume"] = json::tidy(wc->thunder_volume);
         for (std::size_t i = 0; i < weather::kParamCount; ++i) {
             if (w.has_override[i]) wj[std::string(weather::params()[i].name)] = json::tidy(w.overrides[i]);
         }

@@ -145,6 +145,7 @@ LayerResult scatter_layer(const ScatterInput& in, const ModelLayer& layer, std::
                 p *= 1.0f + cluster * (2.0f * smoothstep(0.32f, 0.68f, g) - 1.0f);
             }
             if (unit(h0) >= p) continue;
+            if (t->hole_at(x, z)) continue;  // terrain holes: no ground
             Site s;
             s.height = t->height_at(x, z);
             s.world_height = in.origin.y + s.height;

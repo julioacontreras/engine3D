@@ -11,7 +11,11 @@
 // cracks; the morph is continuous in the camera position, so nothing pops when a node splits.
 // Heights are read with manual bilinear filtering from the R32F heightmap (exact at texels).
 //
-// Bindings used here: b1 TerrainUniforms, t0 heights, storage slot 8 nodes, 9 visible entries.
+// Holes (README "Terrain holes"): t19 is the hole coverage (R8, a mip per LOD level). A vertex
+// whose texel is mostly hole at its node's level gets a NaN position, which discards every
+// triangle that uses it (the same rule as the physics height field at the finest level).
+//
+// Bindings used here: b1 TerrainUniforms, t0 heights, t19 holes, storage slot 8 nodes, 9 visible entries.
 #pragma once
 
 struct TerrainUniforms
@@ -27,7 +31,7 @@ struct TerrainUniforms
     float4 dirtTint;
     float4 rockTint;
     float4 snowTint;
-    float4 sunShadow;   // x 1 = the sun shadow mask is valid (terrain.slang, beyond the cascades)
+    float4 sunShadow;   // x 1 = the sun shadow mask is valid (terrain.slang, beyond the cascades), y 1 = t19 holes bound
 };
 
 struct TerrainNode
@@ -38,6 +42,7 @@ struct TerrainNode
 
 [[vk::binding(1)]] ConstantBuffer<TerrainUniforms> terrain : register(b1);
 [[vk::binding(16)]] Texture2D<float> terrainHeights : register(t0);
+[[vk::binding(83)]] Texture2D<float> terrainHoles : register(t19);
 [[vk::binding(72)]] StructuredBuffer<TerrainNode> terrainNodes : register(t8, space1);
 [[vk::binding(73)]] StructuredBuffer<uint> terrainEntries : register(t9, space1);
 
@@ -77,7 +82,25 @@ struct TerrainVertex
     float3 previousLocal;  // last frame's camera morph (motion vectors)
     float morph;
     uint level;
+    bool hole;  // the vertex sits on a hole: its triangles are discarded (terrainHolePosition)
 };
+
+// A clip position that makes the rasterizer drop every triangle using the vertex.
+float4 terrainHolePosition()
+{
+    float nan = asfloat(0x7fc00000u);
+    return float4(nan, nan, nan, nan);
+}
+
+bool terrainIsHole(TerrainNode node, float2 grid)
+{
+    if (terrain.sunShadow.y < 0.5)
+        return false;
+    uint level = uint(node.rect.w);
+    float cell = node.rect.z * terrain.grid.y;
+    int2 t = int2(node.rect.xy + grid * cell) >> level;
+    return terrainHoles.Load(int3(t, int(min(level, 7u)))) > 0.5;
+}
 
 float3 terrainMorphedPosition(TerrainNode node, float2 grid, float4 camera, out float morph)
 {
@@ -104,5 +127,6 @@ TerrainVertex terrainVertex(uint vertexId, uint instanceId, uint baseInstance)
     float previousMorph;
     v.previousLocal = terrainMorphedPosition(node, grid, terrain.prevCamera, previousMorph);
     v.level = uint(node.rect.w);
+    v.hole = terrainIsHole(node, grid);
     return v;
 }

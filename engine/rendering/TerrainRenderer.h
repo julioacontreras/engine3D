@@ -78,6 +78,10 @@ public:
     TerrainRenderer& operator=(const TerrainRenderer&) = delete;
 
     bool init(rhi::Device& device, PipelineRegistry& pipelines, const Formats& formats);
+    // Several terrains (README "Several terrains"): another terrain that shares `primary`'s
+    // pipelines, grid, material layers and samplers (primary must outlive it); it owns only its
+    // heights and per-frame rings.
+    bool init_secondary(rhi::Device& device, const TerrainRenderer& primary);
     void shutdown(rhi::Device& device);
 
     // ---- Scene upload (asynchronous; README "Asynchronous scene upload") -----------------
@@ -104,9 +108,12 @@ public:
     // this frame's TerrainUniforms (after prepare()).
     rhi::TextureHandle heights_texture() const { return active_.heights; }
     rhi::TextureHandle normal_map() const { return active_.normals; }
-    rhi::TextureHandle layer_albedo() const { return layer_albedo_; }
-    rhi::SamplerHandle material_sampler() const { return material_sampler_; }
-    rhi::SamplerHandle normal_sampler() const { return clamp_sampler_; }
+    rhi::TextureHandle layer_albedo() const { return base().layer_albedo_; }
+    rhi::SamplerHandle material_sampler() const { return base().material_sampler_; }
+    rhi::SamplerHandle normal_sampler() const { return base().clamp_sampler_; }
+    // Holes (README "Terrain holes"): R8 coverage with mips, t19 in terrain_common.slang; a 1x1
+    // zero texture when the terrain has none.
+    rhi::TextureHandle hole_texture() const { return active_.holes.valid() ? active_.holes : base().no_holes_; }
     const terrain::TerrainHeightfield* heights() const { return active() ? active_.data.get() : nullptr; }
     const glm::vec3& origin() const { return origin_; }
     const terrain::TerrainDesc& desc() const { return desc_; }
@@ -124,7 +131,7 @@ public:
 
 private:
     struct Gpu {
-        rhi::TextureHandle heights, normals, normals_mip0;
+        rhi::TextureHandle heights, normals, normals_mip0, holes;
         std::shared_ptr<const terrain::TerrainHeightfield> data;
         std::uint64_t version = 0;
         std::uint32_t samples = 0;
@@ -137,7 +144,11 @@ private:
     void select_nodes(const glm::vec3& camera_local, float dy, std::uint8_t* out);
     bool frame_ready() const;
 
+    const TerrainRenderer& base() const { return primary_ != nullptr ? *primary_ : *this; }
+
     rhi::Device* device_ = nullptr;
+    const TerrainRenderer* primary_ = nullptr;  // shared pipelines and textures (init_secondary)
+    rhi::TextureHandle no_holes_;
     // Pipelines (registered for hot reload; stable addresses).
     rhi::GraphicsPipelineHandle depth_pipeline_, forward_pipeline_, forward_ssr_pipeline_, shadow_pipeline_;
     rhi::ComputePipelineHandle cull_pipeline_, heights_pipeline_, normals_pipeline_, layers_pipeline_;

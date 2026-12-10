@@ -31,6 +31,16 @@ class Scene;
 class SceneVegetation {
 public:
     static constexpr float kColliderTile = 128.0f;  // metres
+    static constexpr float kPoolCell = 16.0f;       // metres (pooled trunks)
+    // A terrain to scatter on (the main one is given to prepare() separately).
+    struct Ground {
+        std::shared_ptr<const terrain::TerrainHeightfield> heights;
+        std::uint64_t version = 0;
+        terrain::TerrainMaterial material;
+        glm::vec3 origin{0.0f};
+        float beach_height = 0.0f;
+        friend bool operator==(const Ground&, const Ground&) = default;
+    };
     struct Build {
         // Inputs (the key).
         std::vector<vegetation::ModelLayer> layers;
@@ -40,6 +50,10 @@ public:
         glm::vec3 origin{0.0f};
         vegetation::WaterLine water;
         std::shared_ptr<const terrain::TerrainHeightfield> heights;
+        // Several terrains (README "Several terrains"): the other terrains the layers are also
+        // scattered on, with the same rules (instances of every terrain in one list per layer).
+        std::vector<Ground> more;
+        vegetation::TrunkPool trunks;  // pooled near the player instead of static tiles
         // Outputs.
         std::uint64_t version = 0;
         std::atomic<bool> done{false};
@@ -53,6 +67,15 @@ public:
         };
         std::vector<ColliderTile> colliders;
         std::uint64_t collider_capsules = 0;
+        // Pooled trunks (trunks.enabled): every trunk's capsule, bucketed by square cells of
+        // kPoolCell metres for the nearest-trunk queries (runtime/VegetationColliderPool.h).
+        struct TrunkCells {
+            glm::ivec2 first{0};  // cell coordinates of the first cell
+            glm::ivec2 count{0};
+            std::vector<std::uint32_t> starts;  // per cell (row-major), then one past the end
+            std::vector<CapsulePlacement> trunks;
+        };
+        TrunkCells trunk_cells;
         double build_ms = 0.0;
         bool logged = false;
     };
@@ -66,7 +89,7 @@ public:
     // `terrain_version` their build, `origin` their world placement; `water` the sea and beach.
     bool prepare(const Scene& scene, std::shared_ptr<const terrain::TerrainHeightfield> heights,
                  std::uint64_t terrain_version, const terrain::TerrainMaterial& material, const glm::vec3& origin,
-                 const vegetation::WaterLine& water, JobSystem* jobs);
+                 const vegetation::WaterLine& water, JobSystem* jobs, std::vector<Ground> more = {});
     void wait();
     void activate();
     void clear();

@@ -16,6 +16,7 @@
 // Conventions: world matrices map model space to world space (right-handed, +Y up,
 // metres). Cameras and lights look along their local -Z axis. Angles are radians here.
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -237,6 +238,10 @@ struct SceneRenderAssets {
     RenderEnvironment environment;
     std::vector<RenderEffectAsset> effects;  // each effect once
     RenderTerrain terrain;
+    // Several terrains (README "Several terrains"): the scene's other terrains, drawn like
+    // `terrain` (which stays the main one: grass, ocean shore, fluid ground). At most
+    // terrain::kMaxTerrains - 1.
+    std::vector<RenderTerrain> more_terrains;
     RenderVegetation vegetation;
     RenderFluidAsset fluid;
     // The scene has a cloud layer (a `clouds` or `weather` component; README "Volumetric
@@ -286,6 +291,18 @@ struct RenderClouds {
 };
 
 // What the weather (Phase 9c) does to the rest of the frame. Neutral values when inactive.
+// Rain occlusion (README "Weather"): the highest surface the rain falls on, on a grid around
+// the camera (runtime/RainOcclusion.h); wet surfaces below it stay dry.
+inline constexpr std::uint32_t kRainOcclusionCells = 48;
+struct RenderRainOcclusion {
+    bool enabled = false;
+    glm::vec2 corner{0.0f};  // world x, z of the first cell's corner
+    float cell = 1.5f;       // m
+    float base = 0.0f;       // heights are relative to this (m)
+    // Half floats, row-major (x fastest); -inf = open sky.
+    std::array<std::uint16_t, kRainOcclusionCells * kRainOcclusionCells> heights{};
+};
+
 struct RenderWeather {
     bool active = false;
     float sun = 1.0f;          // multiplier on the sun's direct light
@@ -296,6 +313,7 @@ struct RenderWeather {
     float snow_cover = 0.0f;   // snow on upward faces (0..1)
     float lightning = 0.0f;    // flash brightness this frame (0..~1.5)
     glm::vec2 lightning_position{0.0f};  // world x, z of the strokes
+    RenderRainOcclusion rain_occlusion;
 };
 
 // One drawn instance of a model (MeshRenderer + Transform).
@@ -363,6 +381,9 @@ struct RenderEffectInstance {
 struct RenderWorld {
     std::vector<RenderMeshInstance> meshes;
     std::vector<RenderLight> lights;
+    // Grass interaction (README "Grass interaction"): what pushes the grass over this frame,
+    // xyz centre at the ground (world), w radius (m): characters and moving bodies near the camera.
+    std::vector<glm::vec4> grass_benders;
     bool has_camera = false;  // false = the renderer keeps its own (orbit) camera
     RenderCamera camera;
     // Text that scripts put on screen this frame (hud.text); lines separated by '\n'.
@@ -410,6 +431,7 @@ struct RenderWorld {
     void clear() {  // keeps capacity
         meshes.clear();
         lights.clear();
+        grass_benders.clear();
         has_camera = false;
         overlay_text = {};
         debug_lines = {};

@@ -8,7 +8,8 @@
         "sky": "atmosphere",
         "exposure": 0.6,
         "fog": { "density": 0.00035, "anisotropy": 0.7, "height": 120, "height_falloff": 0.004, "range": 3000 }
-      }
+      },
+      "clouds": { "coverage": 0.3, "type": 0.6, "bottom": 1400, "top": 3800 }
     },
     {
       "id": "sun",
@@ -17,7 +18,14 @@
     },
     {
       "id": "land",
-      "terrain": { "size": 4096, "resolution": 4096, "height": 520, "seed": 7, "feature_size": 1700, "ridges": 0.75, "border": 0.14, "material": { "snow_height": 0.66 } }
+      "terrain": { "size": 4096, "resolution": 4096, "height": 520, "seed": 7, "feature_size": 1700, "ridges": 0.75, "border": 0.14, "material": { "snow_height": 0.66 },
+        "hydraulic": { "droplets": 40000, "seed": 5 }, "thermal": { "iterations": 24, "talus": 36 },
+        "holes": [ { "shape": "circle", "center": [3, -25], "radius": 5 } ] }
+    },
+    {
+      "id": "sinkhole_floor",
+      "transform": { "position": [3, 254, -25] },
+      "terrain": { "size": 48, "resolution": 256, "height": 3, "seed": 11, "feature_size": 20, "border": 0 }
     },
     {
       "id": "camera",

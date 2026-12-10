@@ -146,6 +146,17 @@ bool TerrainRenderer::init(rhi::Device& device, PipelineRegistry& r, const Forma
     sd.address_u = sd.address_v = sd.address_w = rhi::AddressMode::ClampToEdge;
     sd.debug_name = "Terrain normal map sampler";
     clamp_sampler_ = device.create_sampler(sd);
+    {
+        const std::uint8_t zero = 0;
+        rhi::TextureDesc hd;
+        hd.width = hd.height = 1;
+        hd.format = rhi::Format::R8Unorm;
+        hd.usage = rhi::TextureUsage::Sampled;
+        hd.debug_name = "Terrain no holes";
+        const rhi::TextureMipData mip{&zero, 0};
+        no_holes_ = device.create_texture(hd, std::span<const rhi::TextureMipData>(&mip, 1));
+        if (!no_holes_.valid()) return false;
+    }
 
     const rhi::BufferUsage storage = rhi::BufferUsage::Storage;
     if (!grid_indices_.valid() || !material_sampler_.valid() || !clamp_sampler_.valid() ||
@@ -156,6 +167,16 @@ bool TerrainRenderer::init(rhi::Device& device, PipelineRegistry& r, const Forma
         return false;
     }
     return generate_layers(device);
+}
+
+bool TerrainRenderer::init_secondary(rhi::Device& device, const TerrainRenderer& primary) {
+    device_ = &device;
+    primary_ = &primary;
+    const rhi::BufferUsage storage = rhi::BufferUsage::Storage;
+    return node_ring_.init(device, kMaxNodes * sizeof(NodeGpu) + 256, "Terrain nodes", storage) &&
+           args_ring_.init(device, kSets * kArgsBytes + 256, "Terrain draw arguments", storage | rhi::BufferUsage::Indirect) &&
+           entry_ring_.init(device, std::size_t{kSets} * kMaxNodes * sizeof(std::uint32_t) + 256, "Terrain visible nodes",
+                            storage);
 }
 
 bool TerrainRenderer::generate_layers(rhi::Device& device) {
@@ -205,6 +226,7 @@ bool TerrainRenderer::generate_layers(rhi::Device& device) {
 }
 
 void TerrainRenderer::destroy(rhi::Device& device, Gpu& g) {
+    if (g.holes.valid()) device.destroy(g.holes);
     if (g.normals_mip0.valid()) device.destroy(g.normals_mip0);
     if (g.normals.valid()) device.destroy(g.normals);
     if (g.heights.valid()) device.destroy(g.heights);
@@ -225,11 +247,15 @@ void TerrainRenderer::shutdown(rhi::Device& device) {
         if (h.valid()) device.destroy(h);
         h = {};
     };
-    release(grid_indices_);
-    release(layer_albedo_);
-    release(layer_detail_);
-    release(material_sampler_);
-    release(clamp_sampler_);
+    if (primary_ == nullptr) {
+        release(grid_indices_);
+        release(layer_albedo_);
+        release(layer_detail_);
+        release(material_sampler_);
+        release(clamp_sampler_);
+        release(no_holes_);
+    }
+    primary_ = nullptr;
     device_ = nullptr;  // pipelines belong to the registry
 }
 
@@ -277,13 +303,30 @@ void TerrainRenderer::begin_upload(rhi::Device& device, UploadQueue& queue, cons
         destroy(device, staged_);
         return;
     }
+    if (!t.data->hole_levels.empty()) {
+        rhi::TextureDesc hd;
+        hd.width = hd.height = n;
+        hd.format = rhi::Format::R8Unorm;
+        hd.usage = rhi::TextureUsage::Sampled;
+        hd.mip_levels = static_cast<std::uint32_t>(t.data->hole_levels.size());
+        hd.debug_name = "Terrain holes";
+        staged_.holes = device.create_texture(hd);
+        if (staged_.holes.valid()) {
+            std::array<const void*, 8> mips{};
+            for (std::size_t m = 0; m < t.data->hole_levels.size() && m < mips.size(); ++m) {
+                mips[m] = t.data->hole_levels[m].data();
+            }
+            queue.enqueue_texture(owner, staged_.holes, rhi::Format::R8Unorm, n, n,
+                                  std::span<const void* const>(mips.data(), t.data->hole_levels.size()));
+        }
+    }
     staged_.data = t.data;
     staged_.version = t.version;
     staged_.samples = n;
     staged_.bytes = std::uint64_t{n} * n * 4 * 7 / 3;  // heights + normals with mips (~1.33)
     owner_ = owner;
     next_row_ = 0;
-    if (t.data->shape.procedural()) {
+    if (t.data->shape.gpu_generated()) {
         stage_ = Stage::Heights;
     } else {
         const void* mip = t.data->heights.data();
@@ -291,7 +334,9 @@ void TerrainRenderer::begin_upload(rhi::Device& device, UploadQueue& queue, cons
         stage_ = Stage::HeightUpload;
     }
     ENGINE_LOG_INFO("Terrain upload started: {}x{} samples, {} heights", n, n,
-                    t.data->shape.procedural() ? "generated on the GPU" : "copied from the heightmap");
+                    t.data->shape.gpu_generated() ? "generated on the GPU"
+                    : t.data->shape.procedural() ? "eroded on the CPU, copied"
+                                                 : "copied from the heightmap");
 }
 
 void TerrainRenderer::record_upload(UploadQueue& queue, double gpu_ms) {
@@ -308,6 +353,7 @@ void TerrainRenderer::record_upload(UploadQueue& queue, double gpu_ms) {
         }
         rhi::CommandList& cmd = queue.commands();
         if (stage_ == Stage::Mips) {
+            if (queue.has_tasks(owner_)) return;  // hole mask copies still being staged
             cmd.barrier(staged_.normals, S::ShaderWrite, S::CopyDst);
             cmd.generate_mips(staged_.normals);
             cmd.barrier(staged_.normals, S::CopyDst, S::ShaderRead);
@@ -334,7 +380,7 @@ void TerrainRenderer::record_upload(UploadQueue& queue, double gpu_ms) {
             cmd.barrier(heights ? staged_.heights : staged_.normals, S::Undefined, S::ShaderWrite);
         }
         cmd.begin_compute_pass(heights ? "Terrain heights" : "Terrain normals");
-        cmd.set_compute_pipeline(heights ? heights_pipeline_ : normals_pipeline_);
+        cmd.set_compute_pipeline(heights ? base().heights_pipeline_ : base().normals_pipeline_);
         cmd.set_uniform_buffer(0, params.buffer, params.offset);
         if (heights) {
             cmd.set_storage_texture(0, staged_.heights);
@@ -473,7 +519,7 @@ void TerrainRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
     if (!args_alloc_ || !entries_alloc_) return;
     auto* args = static_cast<rhi::DrawIndexedIndirectArgs*>(args_alloc_.cpu);
     for (std::uint32_t s = 0; s < kSets; ++s) {
-        args[s] = rhi::DrawIndexedIndirectArgs{grid_index_count_, 0u, 0u, 0, s * node_count_};
+        args[s] = rhi::DrawIndexedIndirectArgs{base().grid_index_count_, 0u, 0u, 0, s * node_count_};
     }
     CullDataGpu c{};
     for (std::size_t i = 0; i < 6; ++i) c.planes[i] = in.planes[i];
@@ -516,8 +562,9 @@ void TerrainRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
                 sun_shadow_ready_ = true;
             }
         }
-        u.sun_shadow = glm::vec4(sun_shadow_ready_ ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
+        u.sun_shadow.x = sun_shadow_ready_ ? 1.0f : 0.0f;
     }
+    u.sun_shadow.y = active_.holes.valid() ? 1.0f : 0.0f;  // terrainHoles is bound (terrain_common.slang)
     uniforms_alloc_ = uniforms.push(u);
     previous_camera_ = camera;
     have_previous_ = true;
@@ -530,7 +577,7 @@ void TerrainRenderer::record_cull(rhi::CommandList& cmd, std::uint32_t timing_sl
     cmd.buffer_barrier(args_alloc_.buffer, S::IndirectArgument, S::ShaderWrite);
     cmd.buffer_barrier(entries_alloc_.buffer, S::ShaderRead, S::ShaderWrite);
     cmd.begin_compute_pass("Terrain culling", timing_slot);
-    cmd.set_compute_pipeline(cull_pipeline_);
+    cmd.set_compute_pipeline(base().cull_pipeline_);
     cmd.set_uniform_buffer(0, cull_alloc_.buffer, cull_alloc_.offset);
     cmd.set_storage_buffer(8, nodes_alloc_.buffer, nodes_alloc_.offset);
     cmd.set_storage_buffer(10, args_alloc_.buffer, args_alloc_.offset);
@@ -542,7 +589,7 @@ void TerrainRenderer::record_cull(rhi::CommandList& cmd, std::uint32_t timing_sl
     if (sun_shadow_alloc_) {
         cmd.barrier(sun_shadow_, sun_shadow_written_ ? S::ShaderRead : S::Undefined, S::ShaderWrite);
         cmd.begin_compute_pass("Terrain sun shadow", rhi::kNoTiming);
-        cmd.set_compute_pipeline(sun_shadow_pipeline_);
+        cmd.set_compute_pipeline(base().sun_shadow_pipeline_);
         cmd.set_uniform_buffer(1, sun_shadow_alloc_.buffer, sun_shadow_alloc_.offset);
         cmd.set_texture(0, active_.heights);
         cmd.set_storage_texture(2, sun_shadow_);
@@ -556,13 +603,14 @@ void TerrainRenderer::record_cull(rhi::CommandList& cmd, std::uint32_t timing_sl
 void TerrainRenderer::record_depth(rhi::CommandList& cmd, const UniformRing::Allocation& frame) {
     if (!frame_ready() || !frame) return;
     cmd.push_debug_group("Terrain");
-    cmd.set_pipeline(depth_pipeline_);
+    cmd.set_pipeline(base().depth_pipeline_);
     cmd.set_uniform_buffer(0, frame.buffer, frame.offset);
     cmd.set_uniform_buffer(1, uniforms_alloc_.buffer, uniforms_alloc_.offset);
     cmd.set_texture(0, active_.heights);
+    cmd.set_texture(19, hole_texture());
     cmd.set_storage_buffer(8, nodes_alloc_.buffer, nodes_alloc_.offset);
     cmd.set_storage_buffer(9, entries_alloc_.buffer, entries_alloc_.offset);
-    cmd.set_index_buffer(grid_indices_, rhi::IndexType::Uint16);
+    cmd.set_index_buffer(base().grid_indices_, rhi::IndexType::Uint16);
     cmd.draw_indexed_indirect(args_alloc_.buffer, args_alloc_.offset);
     cmd.pop_debug_group();
 }
@@ -571,13 +619,14 @@ void TerrainRenderer::record_forward(rhi::CommandList& cmd, const UniformRing::A
                                      const LightingBindings& l, bool ssr) {
     if (!frame_ready() || !frame) return;
     cmd.push_debug_group("Terrain");
-    cmd.set_pipeline(ssr ? forward_ssr_pipeline_ : forward_pipeline_);
+    cmd.set_pipeline(ssr ? base().forward_ssr_pipeline_ : base().forward_pipeline_);
     cmd.set_uniform_buffer(0, frame.buffer, frame.offset);
     cmd.set_uniform_buffer(1, uniforms_alloc_.buffer, uniforms_alloc_.offset);
     cmd.set_texture(0, active_.heights);
+    cmd.set_texture(19, hole_texture());
     cmd.set_texture(1, active_.normals);
-    cmd.set_texture(2, layer_albedo_);
-    cmd.set_texture(3, layer_detail_);
+    cmd.set_texture(2, base().layer_albedo_);
+    cmd.set_texture(3, base().layer_detail_);
     cmd.set_texture(5, l.irradiance);
     cmd.set_texture(6, l.prefiltered);
     cmd.set_texture(7, l.brdf_lut);
@@ -593,14 +642,14 @@ void TerrainRenderer::record_forward(rhi::CommandList& cmd, const UniformRing::A
     if (l.probes) cmd.set_uniform_buffer(5, l.probes.buffer, l.probes.offset);
     if (l.local_shadow_map.valid()) cmd.set_texture(18, l.local_shadow_map);
     if (l.local_shadows) cmd.set_uniform_buffer(6, l.local_shadows.buffer, l.local_shadows.offset);
-    cmd.set_sampler(0, material_sampler_);
+    cmd.set_sampler(0, base().material_sampler_);
     cmd.set_sampler(1, l.linear_clamp);
     cmd.set_sampler(2, l.shadow);
     cmd.set_sampler(3, l.data);
-    cmd.set_sampler(4, clamp_sampler_);
+    cmd.set_sampler(4, base().clamp_sampler_);
     cmd.set_storage_buffer(8, nodes_alloc_.buffer, nodes_alloc_.offset);
     cmd.set_storage_buffer(9, entries_alloc_.buffer, entries_alloc_.offset);
-    cmd.set_index_buffer(grid_indices_, rhi::IndexType::Uint16);
+    cmd.set_index_buffer(base().grid_indices_, rhi::IndexType::Uint16);
     cmd.draw_indexed_indirect(args_alloc_.buffer, args_alloc_.offset);
     cmd.pop_debug_group();
 }
@@ -608,14 +657,15 @@ void TerrainRenderer::record_forward(rhi::CommandList& cmd, const UniformRing::A
 void TerrainRenderer::record_shadow(rhi::CommandList& cmd, std::uint32_t cascade, const UniformRing::Allocation& pass,
                                     float depth_bias, float slope_bias) {
     if (!frame_ready() || !pass || !desc_.casts_shadows || cascade >= kSets - 1) return;
-    cmd.set_pipeline(shadow_pipeline_);
+    cmd.set_pipeline(base().shadow_pipeline_);
     cmd.set_depth_bias(depth_bias, slope_bias, 0.0f);
     cmd.set_uniform_buffer(0, pass.buffer, pass.offset);
     cmd.set_uniform_buffer(1, uniforms_alloc_.buffer, uniforms_alloc_.offset);
     cmd.set_texture(0, active_.heights);
+    cmd.set_texture(19, hole_texture());
     cmd.set_storage_buffer(8, nodes_alloc_.buffer, nodes_alloc_.offset);
     cmd.set_storage_buffer(9, entries_alloc_.buffer, entries_alloc_.offset);
-    cmd.set_index_buffer(grid_indices_, rhi::IndexType::Uint16);
+    cmd.set_index_buffer(base().grid_indices_, rhi::IndexType::Uint16);
     cmd.draw_indexed_indirect(args_alloc_.buffer, args_alloc_.offset + (1 + cascade) * kArgsBytes);
 }
 

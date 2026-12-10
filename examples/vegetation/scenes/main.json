@@ -22,7 +22,8 @@
         "top": 3800
       },
       "weather": {
-        "state": "clear"
+        "state": "clear",
+        "thunder": "assets/sounds/thunder.wav"
       }
     },
     {
@@ -79,6 +80,11 @@
       },
       "vegetation": {
         "seed": 3,
+        "trunks": {
+          "pool": true,
+          "budget": 64,
+          "distance": 40
+        },
         "grass": {
           "density": 72,
           "height": 0.32,

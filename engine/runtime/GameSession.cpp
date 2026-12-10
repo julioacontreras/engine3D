@@ -121,6 +121,7 @@ void GameSession::shutdown() {
     drop_pending();
     scripts_.shutdown();
     destruction_.shutdown(assets_);
+    trunk_pool_.stop(nullptr);  // the bodies go with the world
     physics_.reset();
     if (scene_) {
         scene_audio_.stop(*scene_);
@@ -155,12 +156,21 @@ void GameSession::start_scripts() {
         animation_.add_entity(*scene_, assets_, e);
     };
     ctx.physics = physics_.get();
-    if (const SceneTerrain::Build* t = terrain_.active()) {
-        ctx.terrain = t->heights.get();
-        for (auto [e, tc] : scene_->registry().view<const Terrain>().each()) {
-            ctx.terrain_origin = SceneTerrain::origin_of(*scene_, e, t->heights->size);
-            break;
+    {
+        // Every terrain (several terrains): the first is also ctx.terrain.
+        const SceneTerrain::BuildList all = terrain_.active_all();
+        std::size_t k = 0;
+        for (const SceneTerrain::Build* t : all) {
+            if (t == nullptr) continue;
+            const entt::entity e = scene_->find(t->entity);
+            if (e == entt::null) continue;
+            ScriptContext::TerrainRef& ref = ctx.terrains[k++];
+            ref.heights = t->heights.get();
+            ref.origin = SceneTerrain::origin_of(*scene_, e, t->heights->size);
+            ref.id = t->entity;
         }
+        ctx.terrain = ctx.terrains[0].heights;
+        ctx.terrain_origin = ctx.terrains[0].origin;
     }
     read_scene_wind();
     read_scene_weather();
@@ -246,15 +256,17 @@ void GameSession::start_physics() {
         });
     }
     // The terrain's height field (cooked on a worker while the scene loaded).
+    // Several terrains: one static height field body each (the first owns the vegetation trunks).
+    for (const SceneTerrain::Build* extra : terrain_.active_all()) {
+        if (extra == nullptr || !extra->shape_ref || extra == terrain_.active()) continue;
+        const entt::entity e = scene_->find(extra->entity);
+        if (e == entt::null || !scene_->registry().all_of<Terrain>(e)) continue;
+        physics_->add_terrain(e, extra->shape_ref, SceneTerrain::origin_of(*scene_, e, extra->heights->size),
+                              scene_->registry().get<const Terrain>(e).friction);
+    }
     if (const SceneTerrain::Build* t = terrain_.active(); t != nullptr && t->shape_ref) {
-        std::uint64_t first = ~0ull;
-        entt::entity owner = entt::null;
-        for (auto [e, tc, id] : scene_->registry().view<const Terrain, const EntityId>().each()) {
-            if (id.order < first) {
-                first = id.order;
-                owner = e;
-            }
-        }
+        entt::entity owner = scene_->find(t->entity);
+        if (owner != entt::null && !scene_->registry().all_of<Terrain>(owner)) owner = entt::null;
         if (owner != entt::null) {
             const Terrain& tc = scene_->registry().get<const Terrain>(owner);
             physics_->add_terrain(owner, t->shape_ref, SceneTerrain::origin_of(*scene_, owner, t->heights->size),
@@ -265,6 +277,12 @@ void GameSession::start_physics() {
                     physics_->add_static_shape(owner, tile.shape, tile.origin, tc.friction);
                 }
                 physics_->optimize();
+            }
+            // Or pooled near the player (vegetation.trunks.pool).
+            if (const SceneVegetation::Build* v = vegetation_.active(); v != nullptr && v->trunks.enabled) {
+                trunk_pool_.start(physics_->world(), *v, static_cast<std::uint64_t>(entt::to_integral(owner)),
+                                  tc.friction);
+                update_trunk_pool();
             }
         }
     }
@@ -364,12 +382,16 @@ void GameSession::read_scene_weather() {
     }
     first = ~0ull;
     for (auto [e, w, id] : scene_->registry().view<const Weather, const EntityId>().each()) {
-        (void)e;
         if (id.order >= first) continue;
         first = id.order;
         weather_.reset(w.desc);
         has_weather_ = true;
+        thunder_clip_ = scene_->registry().get<const Weather>(e).thunder;
+        thunder_volume_ = scene_->registry().get<const Weather>(e).thunder_volume;
     }
+    if (!has_weather_) thunder_clip_.clear();
+    thunder_.clear();
+    thunder_flashes_ = has_weather_ ? weather_.flash_count() : 0;
     has_clouds_ = has_clouds_ || has_weather_;
     if (has_weather_) update_weather(0.0);  // the starting wind
 }
@@ -536,8 +558,22 @@ bool GameSession::prepare_vegetation() {
         water.has_sea = true;
         water.sea_level = world[3].y;
     }
+    // The other terrains (several terrains): the layers are scattered on each of them too.
+    std::vector<SceneVegetation::Ground> more;
+    for (const SceneTerrain::Build* extra : terrain_.prepared_all()) {
+        if (extra == nullptr || extra == t) continue;
+        const entt::entity e = scene.find(extra->entity);
+        if (e == entt::null || !scene.registry().all_of<Terrain>(e)) continue;
+        const Terrain& tc = scene.registry().get<const Terrain>(e);
+        SceneVegetation::Ground& g = more.emplace_back();
+        g.heights = extra->heights;
+        g.version = extra->version;
+        g.material = tc.desc.material;
+        g.origin = SceneTerrain::origin_of(scene, e, extra->heights->size);
+        g.beach_height = tc.desc.material.beach_height;
+    }
     return vegetation_.prepare(scene, t != nullptr ? t->heights : nullptr, t != nullptr ? t->version : 0, material, origin,
-                               water, desc_.jobs);
+                               water, desc_.jobs, std::move(more));
 }
 
 void GameSession::acquire_effects(Scene& scene, std::string_view file, std::vector<EffectHandle>& preload) {
@@ -836,6 +872,20 @@ bool GameSession::begin_load(const std::string& path, PropertyValue data) {
     acquire_effects(*next->scene, rel, next->preload_effects);
     next->environment = acquire_environment(*next->scene, rel);
     next->preload_sounds = scene_audio_.acquire(*next->scene, rel);
+    if (audio_.initialized()) {
+        // The weather's thunder loads with the scene (released with its other preloaded sounds).
+        for (auto [e, w] : next->scene->registry().view<const Weather>().each()) {
+            (void)e;
+            if (w.thunder.empty()) continue;
+            std::string error;
+            const audio::ClipHandle h = audio_.acquire_clip(w.thunder, false, error);
+            if (h.valid()) {
+                next->preload_sounds.push_back(h);
+            } else {
+                ENGINE_LOG_ERROR("{}: weather.thunder: \"{}\": {}; no thunder", rel, w.thunder, error);
+            }
+        }
+    }
     drop_pending();
     pending_ = std::move(next);
     ENGINE_LOG_INFO("Scene {} parsed in {:.2f} ms; loading {} assets in the background", rel,
@@ -864,6 +914,7 @@ void GameSession::activate_pending() {
     const bool uploaded = p->uploading;
     scripts_.shutdown();  // on_destroy for the old scene's instances
     scene_audio_.stop(*scene_);  // the old scene's sounds (clips the new scene uses stay loaded)
+    trunk_pool_.stop(nullptr);   // the bodies go with the world
     physics_.reset();
     terrain_.activate();  // the pending scene's terrain (nothing uses the old one any more)
     vegetation_.activate();
@@ -1189,8 +1240,85 @@ void GameSession::update(double dt, double alpha) {
     dispatch_animation_events();
     scene_->update_transforms();
     scene_audio_.update(*scene_, dt);  // after the transforms: sources and the listener where they are drawn
+    update_thunder(dt);                 // heard from where the listener is now
+    update_rain_occlusion();
+    update_trunk_pool();
     audio_.update(dt);
     update_physics_debug_lines();
+}
+
+void GameSession::update_trunk_pool() {
+    if (!trunk_pool_.active() || !physics_) return;
+    // The active camera and every character (the player and the others walking about).
+    std::array<glm::vec3, 9> points{};
+    std::size_t n = 0;
+    std::uint64_t best = ~0ull;
+    glm::vec3 eye(0.0f);
+    bool have_eye = false;
+    const auto& reg = scene_->registry();
+    for (auto [e, c, t, id] : reg.view<const Camera, const Transform, const EntityId>().each()) {
+        (void)e;
+        if (!c.active || id.order >= best) continue;
+        best = id.order;
+        eye = t.world_position();
+        have_eye = true;
+    }
+    if (have_eye) points[n++] = eye;
+    for (auto [e, ch, t] : reg.view<const CharacterController, const Transform>().each()) {
+        (void)e;
+        (void)ch;
+        if (n == points.size()) break;
+        points[n++] = t.world_position();
+    }
+    trunk_pool_.update(physics_->world(), std::span<const glm::vec3>(points.data(), n));
+}
+
+void GameSession::update_rain_occlusion() {
+    const bool wet = has_weather_ && (weather_.wetness() > 0.0f || weather_.snow_cover() > 0.0f ||
+                                      weather_.value(weather::Param::Rain) > 0.0f ||
+                                      weather_.value(weather::Param::Snow) > 0.0f);
+    glm::vec3 eye(0.0f);
+    bool have_eye = false;
+    std::uint64_t best = ~0ull;
+    for (auto [e, c, t, id] : scene_->registry().view<const Camera, const Transform, const EntityId>().each()) {
+        (void)e;
+        if (!c.active || id.order >= best) continue;
+        best = id.order;
+        eye = t.world_position();
+        have_eye = true;
+    }
+    rain_occlusion_.update(*scene_, physics_.get(), eye, wet && have_eye);
+}
+
+void GameSession::update_thunder(double dt) {
+    if (!has_weather_) return;
+    const std::uint64_t flashes = weather_.flash_count();
+    const bool audible = !thunder_clip_.empty() && scene_audio_.engine() != nullptr;
+    if (flashes != thunder_flashes_ && audible) {
+        // The flash in the cloud layer, at the offset the renderer draws it at from the camera
+        // (the listener follows the camera or a character near it).
+        const glm::vec3 listener = audio_.listener_position();
+        const glm::vec2 xz = glm::vec2(listener.x, listener.z) + weather_.flash_offset();
+        const glm::vec3 at(xz.x, std::max(clouds_desc_.bottom, listener.y + 300.0f), xz.y);
+        thunder_.flash(listener, at, thunder_volume_);
+    }
+    thunder_flashes_ = flashes;
+    std::array<weather::ThunderEvent, weather::ThunderScheduler::kMaxPending> due{};
+    const std::size_t n = thunder_.update(static_cast<float>(dt), due);
+    for (std::size_t i = 0; i < n && audible; ++i) {
+        audio::PlayParams p;
+        p.bus = audio::Bus::Ambient;
+        p.volume = std::min(due[i].volume, 4.0f);
+        p.pitch = due[i].pitch;
+        // Panned toward the flash; the distance is in the volume, not the attenuation.
+        p.spatial = true;
+        p.position = audio_.listener_position() + due[i].direction * 10.0f;
+        p.attenuation.min_distance = 100.0f;
+        p.attenuation.max_distance = 200.0f;
+        std::string error;
+        scene_audio_.play(thunder_clip_, false, p, error);
+        if (!error.empty()) ENGINE_LOG_WARN("weather.thunder: {}", error);
+    }
 }
 
 entt::entity GameSession::physics_owner(entt::entity e) const {
@@ -1342,6 +1470,65 @@ void GameSession::build_render_world(RenderWorld& out) const {
         r.emit = emit;
         r.emit_mesh = effect_emit_mesh(*scene_, *slot->effect, pc, e, out.meshes);
     }
+    // Grass interaction (README "Grass interaction"): characters and dynamic bodies on the ground
+    // within the grass texture's reach of the camera push the blades over.
+    if (out.has_camera && vegetation_.active() != nullptr) {
+        const glm::vec3 eye(out.camera.world[3]);
+        constexpr float kReach = 40.0f;
+        constexpr std::size_t kMaxBenders = 64;
+        const SceneTerrain::BuildList grounds = terrain_.active_all();
+        auto ground_at = [&](float x, float z, float& h) {
+            bool found = false;
+            for (const SceneTerrain::Build* b : grounds) {
+                if (b == nullptr || !b->heights) continue;
+                const entt::entity te = scene_->find(b->entity);
+                if (te == entt::null) continue;
+                const glm::vec3 o = SceneTerrain::origin_of(*scene_, te, b->heights->size);
+                const float lx = x - o.x, lz = z - o.z;
+                if (lx < 0.0f || lz < 0.0f || lx > b->heights->size || lz > b->heights->size) continue;
+                const float g = o.y + b->heights->height_at(lx, lz);
+                if (!found || g > h) h = g;
+                found = true;
+            }
+            return found;
+        };
+        for (auto [e, cc, t] : reg.view<const CharacterController, const Transform>().each()) {
+            (void)e;
+            const glm::vec3 p = t.world_position();
+            if (out.grass_benders.size() == kMaxBenders || glm::length(glm::vec2(p.x - eye.x, p.z - eye.z)) > kReach) continue;
+            float g = p.y;
+            if (ground_at(p.x, p.z, g) && p.y - g > 0.5f) continue;  // jumping: above the blades
+            out.grass_benders.emplace_back(p.x, p.y, p.z, std::max(2.0f * cc.radius, 0.45f));  // legs and body
+        }
+        for (auto [e, rb, col, t] : reg.view<const RigidBody, const Collider, const Transform>().each()) {
+            (void)e;
+            if (rb.type != RigidBodyType::Dynamic || out.grass_benders.size() == kMaxBenders) continue;
+            const glm::vec3 p = t.world_position();
+            if (glm::length(glm::vec2(p.x - eye.x, p.z - eye.z)) > kReach) continue;
+            const glm::mat4 wm = t.world();
+            const glm::vec3 s(glm::length(glm::vec3(wm[0])), glm::length(glm::vec3(wm[1])), glm::length(glm::vec3(wm[2])));
+            float r = 0.0f, half_y = 0.0f;
+            switch (col.shape) {
+                case ColliderShape::Box:
+                    r = 0.5f * std::max(col.size.x * s.x, col.size.z * s.z);
+                    half_y = 0.5f * col.size.y * s.y;
+                    break;
+                case ColliderShape::Sphere:
+                    r = half_y = col.radius * std::max({s.x, s.y, s.z});
+                    break;
+                case ColliderShape::Capsule:
+                    r = col.radius * std::max(s.x, s.z);
+                    half_y = 0.5f * col.height * s.y;
+                    break;
+                default:
+                    r = half_y = 0.5f * std::max({s.x, s.y, s.z});
+                    break;
+            }
+            float g = p.y - half_y;
+            if (!ground_at(p.x, p.z, g) || p.y - half_y - g > 0.6f) continue;  // in the air
+            out.grass_benders.emplace_back(p.x, g, p.z, std::max(r, 0.15f));
+        }
+    }
     // Collision "shapes": the physics shapes nearest to the camera (fixed budget, no allocation).
     if (!out.effects.empty()) {
         const glm::vec3 eye = out.has_camera ? glm::vec3(out.camera.world[3]) : glm::vec3(0.0f);
@@ -1385,6 +1572,7 @@ void GameSession::build_render_world(RenderWorld& out) const {
         w.wetness = weather_.wetness();
         w.snow_cover = weather_.snow_cover();
         w.lightning = weather_.flash();
+        rain_occlusion_.fill(w.rain_occlusion);
         const glm::vec3 eye = out.has_camera ? glm::vec3(out.camera.world[3]) : glm::vec3(0.0f);
         w.lightning_position = glm::vec2(eye.x, eye.z) + weather_.flash_offset();
         // Rain and snow: the built-in effects around the camera (preloaded with the scene).
@@ -1502,17 +1690,17 @@ SceneRenderAssets GameSession::render_assets() const {
     a.lightmaps.version = pending ? lightmaps_.prepared_version() : lightmaps_.version();
     a.lightmaps.enabled = a.lightmaps.bundle != nullptr && a.lightmaps.settings.enabled;
     // The terrain (Phase 9a): its CPU heights; the renderer builds the GPU heights itself.
-    if (const SceneTerrain::Build* t = pending ? terrain_.prepared() : terrain_.active()) {
-        std::uint64_t first_terrain = ~0ull;
-        for (auto [e, tc, id] : scene.registry().view<const Terrain, const EntityId>().each()) {
-            if (id.order >= first_terrain) continue;
-            first_terrain = id.order;
-            a.terrain.enabled = true;
-            a.terrain.desc = tc.desc;
-            a.terrain.origin = SceneTerrain::origin_of(scene, e, t->heights->size);
-            a.terrain.version = t->version;
-            a.terrain.data = t->heights;
-        }
+    // Several terrains: the first is a.terrain, the others a.more_terrains (file order).
+    for (const SceneTerrain::Build* t : pending ? terrain_.prepared_all() : terrain_.active_all()) {
+        if (t == nullptr) continue;
+        const entt::entity e = scene.find(t->entity);
+        if (e == entt::null || !scene.registry().all_of<Terrain>(e)) continue;
+        RenderTerrain& rt = a.terrain.enabled ? a.more_terrains.emplace_back() : a.terrain;
+        rt.enabled = true;
+        rt.desc = scene.registry().get<const Terrain>(e).desc;
+        rt.origin = SceneTerrain::origin_of(scene, e, t->heights->size);
+        rt.version = t->version;
+        rt.data = t->heights;
     }
     // The particle fluid (Phase 9d): its pool is created with the scene; the ground under it
     // comes from the terrain's heights.

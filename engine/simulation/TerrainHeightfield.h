@@ -44,6 +44,19 @@ struct TerrainHeightfield {
         std::vector<glm::vec2> min_max;   // nodes^2, row-major like `heights`
     };
     std::vector<NodeLevel> node_levels;
+    // Holes (TerrainShape::holes / hole_mask): one byte per sample, nonzero = hole (the
+    // triangles touching that sample are removed, in physics and drawing). Empty = no holes.
+    std::vector<std::uint8_t> holes;
+    std::uint32_t hole_samples = 0;  // samples marked
+    // Hole coverage pyramid for drawing (0..255; level 0 = holes x 255, each next level the
+    // 2 x 2 average, sizes max(1, samples >> level)); the renderer's hole texture mips, so a
+    // coarse LOD vertex removes its triangles where most of its cell is a hole. Empty = no holes.
+    std::vector<std::vector<std::uint8_t>> hole_levels;
+    // Erosion (TerrainShape::erosion_sim): what it did.
+    double erosion_ms = 0.0;
+    std::uint64_t erosion_droplets = 0;
+    float erosion_max_lowered = 0.0f, erosion_max_raised = 0.0f;
+    double erosion_mean_change = 0.0;
     double build_ms = 0.0;
     std::string warning;  // non-fatal problems while building (8-bit heightmap, resampling)
 
@@ -54,11 +67,21 @@ struct TerrainHeightfield {
     float height_at(float x, float z) const;
     glm::vec3 normal_at(float x, float z) const;
     bool contains(float x, float z) const { return x >= 0.0f && z >= 0.0f && x <= size && z <= size; }
+    bool hole_sample(std::uint32_t i, std::uint32_t j) const {
+        return !holes.empty() && holes[std::size_t{j} * samples + i] != 0;
+    }
+    // True when local (x, z) lies on a removed triangle (a triangle with a hole sample as a
+    // corner, the same rule as the physics height field). False outside the square.
+    bool hole_at(float x, float z) const;
 };
 
 // Checks the shape's values (resolution a power of two in range, positive sizes). False + a
 // message naming what is wrong.
 bool validate_shape(const TerrainShape& shape, std::string& error);
+
+// The hole mask of `shape` for a grid of shape.samples() (empty when it has no holes). Reads
+// shape.hole_mask_file when set. Exposed for the tests.
+bool build_hole_mask(const TerrainShape& shape, std::vector<std::uint8_t>& out, std::string& error);
 
 // Builds the heights of `shape`: procedural, or from shape.heightmap_file (16-bit PNG, or a
 // raw little-endian .r16 square). `jobs` (optional) splits the rows across workers

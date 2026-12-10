@@ -169,3 +169,38 @@ TEST_CASE("Lua: scene.spawn with an audio_source", "[session][audio][scripting]"
     f.frames(1);
     REQUIRE(f.lua("assert(e:sound_playing())"));
 }
+
+TEST_CASE("Weather: thunder after a flash, delayed by the distance", "[session][audio][weather]") {
+    test::TempGameFolder game;
+    test::write_constant_wav(game, "assets/thunder.wav", 1.0f, 0.3f);
+    game.write("scenes/storm.json", R"({ "format_version": 1, "entities": [
+        { "id": "cam", "camera": {}, "transform": { "position": [0, 1, 0] } },
+        { "id": "sky", "clouds": { "bottom": 1000, "top": 2000 },
+          "weather": { "state": "clear", "lightning": 0, "thunder": "assets/thunder.wav", "thunder_volume": 0.8 } }
+    ] })");
+    GameSession session;
+    GameSessionDesc desc;
+    desc.game_folder = game.path();
+    desc.start_scene = "scenes/storm.json";
+    desc.hot_reload = false;
+    REQUIRE(session.init(desc));
+    REQUIRE(session.has_started());
+    session.update(1.0 / 60.0);
+    CHECK(session.audio().stats().clips == 1);  // preloaded with the scene
+    CHECK(session.audio().stats().voices_playing == 0);
+    REQUIRE(session.weather() != nullptr);
+    session.weather()->flash_now();
+    // The flash is 1.5 to 7 km away and at least 1 km up: 4.3 s at the earliest.
+    for (int i = 0; i < 240; ++i) session.update(1.0 / 60.0);
+    CHECK(session.audio().stats().voices_playing == 0);
+    int frames = 0;
+    while (session.audio().stats().voices_playing == 0 && frames < 60 * 25) {
+        session.update(1.0 / 60.0);
+        ++frames;
+    }
+    const double heard = 4.0 + frames / 60.0;
+    INFO("heard after " << heard << " s");
+    CHECK(session.audio().stats().voices_playing == 1);
+    CHECK(heard > 4.3);
+    CHECK(heard < 21.5);  // sqrt(7000^2 + 1000^2) / 343 = 20.6 s
+}

@@ -74,7 +74,7 @@ TEST_CASE("terrain component: every key is read and saved back", "[scene][terrai
     CHECK(serialize_scene(*again.scene) == saved);
 }
 
-TEST_CASE("terrain component: defaults, heightmap, errors and one per scene", "[scene][terrain]") {
+TEST_CASE("terrain component: defaults, heightmap, errors and several per scene", "[scene][terrain]") {
     const SceneLoadResult r = parse_scene(R"({ "format_version": 1, "entities": [
         { "id": "a", "terrain": {} },
         { "id": "b", "terrain": { "heightmap": "assets/h.png" } },
@@ -86,9 +86,9 @@ TEST_CASE("terrain component: defaults, heightmap, errors and one per scene", "[
     const Terrain& a = terrain_of(*r.scene, "a");
     CHECK(a.desc == Terrain{}.desc);  // every default
     CHECK(a.collider);
-    // Only the first terrain counts; the others are ignored with a warning.
-    CHECK(r.scene->registry().try_get<Terrain>(r.scene->find("b")) == nullptr);
-    CHECK(has_message(r.warnings, "a scene has one terrain"));
+    // Several terrains per scene (up to terrain::kMaxTerrains).
+    CHECK(r.scene->registry().try_get<Terrain>(r.scene->find("b")) != nullptr);
+    CHECK_FALSE(has_message(r.warnings, "terrains"));
     CHECK(has_message(r.errors, "power of two"));
     CHECK(has_message(r.errors, "octaves: expected a whole number in [1, 12]"));
     CHECK(has_message(r.errors, "seed: expected a whole number"));
@@ -108,4 +108,42 @@ TEST_CASE("terrain component: defaults, heightmap, errors and one per scene", "[
     const std::string saved = serialize_scene(*h.scene);
     CHECK(saved.find("\"heightmap\": \"assets/h.png\"") != std::string::npos);
     CHECK(saved.find("feature_size") == std::string::npos);
+}
+
+TEST_CASE("terrain component: erosion, holes, at most four terrains", "[scene][terrain]") {
+    const SceneLoadResult r = parse_scene(R"({ "format_version": 1, "entities": [
+        { "id": "a", "terrain": { "hydraulic": { "droplets": 50000, "steps": 64, "capacity": 0.5, "seed": 3 },
+                                  "thermal": { "iterations": 12, "talus": 33 },
+                                  "holes": [ { "shape": "circle", "center": [10, -4], "radius": 6 },
+                                             { "shape": "box", "center": [0, 0], "size": [4, 9], "rotation": 30 },
+                                             { "shape": "star" } ],
+                                  "hole_mask": "assets/holes.png" } },
+        { "id": "b", "terrain": {} }, { "id": "c", "terrain": {} }, { "id": "d", "terrain": {} },
+        { "id": "e", "terrain": {} }
+    ] })",
+                                          "scenes/t.json");
+    REQUIRE(r.ok());
+    const Terrain& a = terrain_of(*r.scene, "a");
+    const terrain::TerrainShape& s = a.desc.shape;
+    CHECK(s.erosion_sim.droplets_per_km2 == 50000.0f);
+    CHECK(s.erosion_sim.steps == 64);
+    CHECK(s.erosion_sim.thermal_iterations == 12);
+    CHECK(s.erosion_sim.talus == 33.0f);
+    CHECK_FALSE(s.gpu_generated());
+    REQUIRE(s.holes.size() == 2);  // the star is skipped
+    CHECK(s.holes[0].radius == 6.0f);
+    CHECK(s.holes[1].shape == terrain::TerrainHole::Shape::Box);
+    CHECK(s.holes[1].rotation == 30.0f);
+    CHECK(s.hole_mask == "assets/holes.png");
+    CHECK(has_message(r.errors, "\"circle\" or \"box\""));
+    CHECK(r.scene->registry().try_get<Terrain>(r.scene->find("e")) == nullptr);
+    CHECK(has_message(r.warnings, "at most 4 terrains"));
+    // Round trip.
+    const std::string saved = serialize_scene(*r.scene);
+    CHECK(saved.find("\"hydraulic\"") != std::string::npos);
+    CHECK(saved.find("\"thermal\"") != std::string::npos);
+    CHECK(saved.find("\"holes\"") != std::string::npos);
+    const SceneLoadResult again = parse_scene(saved, "scenes/t2.json");
+    REQUIRE(again.ok());
+    CHECK(terrain_of(*again.scene, "a").desc == a.desc);
 }

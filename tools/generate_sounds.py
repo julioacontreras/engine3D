@@ -8,6 +8,7 @@ gitignored assets/ folders of the example games that exist:
 
     examples/collector/assets/sounds/    pickup.wav, win.wav, wind_loop.wav, music_loop.wav
     examples/destruction/assets/sounds/  impact.wav, debris.wav, wind_loop.wav
+    examples/vegetation/assets/sounds/   thunder.wav
 
     python3 -I tools/generate_sounds.py          (also run by tools/fetch_test_assets.py)
 
@@ -15,6 +16,8 @@ pickup: a bright two-note chime (0.6 s). win: a rising arpeggio with a held chor
 impact: a low thud with a noise crack (0.5 s). debris: a clatter of small stone hits (0.9 s).
 wind_loop: filtered noise with slow gusts, stereo, loops seamlessly (8 s). music_loop: a calm
 four-chord progression (pad, bass, plucked arpeggio), stereo, loops seamlessly (10 s at 96 BPM).
+thunder: a crack, then a long rolling rumble of low-passed noise with random swells (7 s); the
+engine plays it later and lower for distant flashes (weather.thunder).
 """
 import array
 import math
@@ -209,10 +212,41 @@ def music_loop():
     return normalize(inter, 0.7)
 
 
+def thunder():
+    rng = random.Random(23)
+    seconds = 7.0
+    n = int(seconds * RATE)
+    noise = [rng.uniform(-1.0, 1.0) for _ in range(n)]
+    # The crack: bright noise, a few ms attack, gone in a quarter second.
+    crack = one_pole_lowpass(noise, 3500.0)
+    # The rumble: noise low-passed twice (the deep roll) plus a little mid band for texture.
+    deep = one_pole_lowpass(one_pole_lowpass(noise, 120.0), 180.0)
+    mid = bandpass(noise, 350.0, 1.2)
+    # Rolling swells: a sum of smooth bumps at random times (echoes off clouds and hills).
+    swells = []
+    t = 0.15
+    while t < seconds - 1.0:
+        swells.append((t, rng.uniform(0.35, 1.0) * math.exp(-t * 0.35), rng.uniform(0.25, 0.7)))
+        t += rng.uniform(0.25, 0.8)
+    out = []
+    for i in range(n):
+        u = i / RATE
+        env = min(1.0, u / 0.05) * math.exp(-u * 0.45) * min(1.0, (seconds - u) / 1.0)
+        roll = 0.25
+        for (t0, gain, width) in swells:
+            d = (u - t0) / width
+            if -3.0 < d < 3.0:
+                roll += gain * math.exp(-d * d)
+        c = crack[i] * min(1.0, u / 0.004) * math.exp(-u * 14.0)
+        out.append(1.2 * c + env * roll * (deep[i] * 14.0 + 0.6 * mid[i]))
+    return normalize(out, 0.9)
+
+
 GAMES = {
     "collector": {"pickup.wav": (1, pickup), "win.wav": (1, win), "wind_loop.wav": (2, wind_loop),
                   "music_loop.wav": (2, music_loop)},
     "destruction": {"impact.wav": (1, impact), "debris.wav": (1, debris), "wind_loop.wav": (2, wind_loop)},
+    "vegetation": {"thunder.wav": (1, thunder)},
 }
 
 
