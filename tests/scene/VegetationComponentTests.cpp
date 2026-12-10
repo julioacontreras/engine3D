@@ -25,6 +25,7 @@ TEST_CASE("wind and vegetation components: every key is read and saved back", "[
         { "id": "land", "terrain": { "size": 1024, "resolution": 512 },
           "vegetation": {
             "seed": 9,
+            "trunks": { "pool": true, "budget": 48, "distance": 25 },
             "grass": { "density": 50, "height": 0.6, "height_variation": 0.3, "width": 0.05, "distance": 90,
                        "bend": 0.2, "sway": 1.5, "color": [0.9, 1, 0.8], "tip_color": [1, 1, 0.7],
                        "on": ["grass", "dirt"], "max_slope": 30, "height_range": [5, 400], "water_margin": 1 },
@@ -51,6 +52,9 @@ TEST_CASE("wind and vegetation components: every key is read and saved back", "[
     const Vegetation* v = r.scene->registry().try_get<Vegetation>(r.scene->find("land"));
     REQUIRE(v != nullptr);
     CHECK(v->desc.seed == 9);
+    CHECK(v->desc.trunks.enabled);
+    CHECK(v->desc.trunks.budget == 48);
+    CHECK(v->desc.trunks.distance == 25.0f);
     const vegetation::GrassDesc& g = v->desc.grass;
     CHECK(g.enabled);
     CHECK(g.density == 50.0f);

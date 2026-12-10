@@ -121,6 +121,7 @@ void GameSession::shutdown() {
     drop_pending();
     scripts_.shutdown();
     destruction_.shutdown(assets_);
+    trunk_pool_.stop(nullptr);  // the bodies go with the world
     physics_.reset();
     if (scene_) {
         scene_audio_.stop(*scene_);
@@ -275,6 +276,12 @@ void GameSession::start_physics() {
                     physics_->add_static_shape(owner, tile.shape, tile.origin, tc.friction);
                 }
                 physics_->optimize();
+            }
+            // Or pooled near the player (vegetation.trunks.pool).
+            if (const SceneVegetation::Build* v = vegetation_.active(); v != nullptr && v->trunks.enabled) {
+                trunk_pool_.start(physics_->world(), *v, static_cast<std::uint64_t>(entt::to_integral(owner)),
+                                  tc.friction);
+                update_trunk_pool();
             }
         }
     }
@@ -906,6 +913,7 @@ void GameSession::activate_pending() {
     const bool uploaded = p->uploading;
     scripts_.shutdown();  // on_destroy for the old scene's instances
     scene_audio_.stop(*scene_);  // the old scene's sounds (clips the new scene uses stay loaded)
+    trunk_pool_.stop(nullptr);   // the bodies go with the world
     physics_.reset();
     terrain_.activate();  // the pending scene's terrain (nothing uses the old one any more)
     vegetation_.activate();
@@ -1233,8 +1241,35 @@ void GameSession::update(double dt, double alpha) {
     scene_audio_.update(*scene_, dt);  // after the transforms: sources and the listener where they are drawn
     update_thunder(dt);                 // heard from where the listener is now
     update_rain_occlusion();
+    update_trunk_pool();
     audio_.update(dt);
     update_physics_debug_lines();
+}
+
+void GameSession::update_trunk_pool() {
+    if (!trunk_pool_.active() || !physics_) return;
+    // The active camera and every character (the player and the others walking about).
+    std::array<glm::vec3, 9> points{};
+    std::size_t n = 0;
+    std::uint64_t best = ~0ull;
+    glm::vec3 eye(0.0f);
+    bool have_eye = false;
+    const auto& reg = scene_->registry();
+    for (auto [e, c, t, id] : reg.view<const Camera, const Transform, const EntityId>().each()) {
+        (void)e;
+        if (!c.active || id.order >= best) continue;
+        best = id.order;
+        eye = t.world_position();
+        have_eye = true;
+    }
+    if (have_eye) points[n++] = eye;
+    for (auto [e, ch, t] : reg.view<const CharacterController, const Transform>().each()) {
+        (void)e;
+        (void)ch;
+        if (n == points.size()) break;
+        points[n++] = t.world_position();
+    }
+    trunk_pool_.update(physics_->world(), std::span<const glm::vec3>(points.data(), n));
 }
 
 void GameSession::update_rain_occlusion() {

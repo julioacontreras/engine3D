@@ -5,7 +5,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cmath>
+#include <vector>
 #include <format>
 #include <string>
 
@@ -213,4 +215,73 @@ TEST_CASE("vegetation: layers with a collider get solid trunks; others stay pass
         if (++passable == 10) break;
     }
     CHECK(passable == 10);
+}
+
+TEST_CASE("vegetation: pooled trunk colliders follow the camera within their budget", "[vegetation][session][physics]") {
+    test::TempGameFolder game;
+    game.write("assets/tree.gltf", kTriangle);
+    game.write("scenes/main.json", R"({ "format_version": 1, "entities": [
+        { "id": "cam", "camera": {}, "transform": { "position": [0, 60, 0] } },
+        { "id": "land", "terrain": { "size": 512, "resolution": 256, "height": 40, "seed": 3, "feature_size": 300 },
+          "vegetation": { "trunks": { "pool": true, "budget": 12, "distance": 30 }, "layers": [
+            { "name": "trees", "model": "assets/tree.gltf", "density": 0.01, "slope": [0, 60], "height": [-100, 1000],
+              "on": ["grass", "dirt", "rock", "snow"], "scale": [0.8, 1.2], "collider": { "radius": 0.4, "height": 5 } } ] } }
+    ] })");
+    GameSession session;
+    REQUIRE(session.init(desc_for(game, "scenes/main.json")));
+    const SceneVegetation::Build* v = session.vegetation();
+    REQUIRE(v != nullptr);
+    CHECK(v->colliders.empty());  // no static tiles
+    REQUIRE(v->trunk_cells.trunks.size() == v->instances[0]->size());
+    const VegetationColliderPool& pool = session.trunk_pool();
+    REQUIRE(pool.active());
+    CHECK(pool.budget() == 12);
+    ScenePhysics* physics = session.physics();
+    REQUIRE(physics != nullptr);
+
+    auto check_near = [&](const glm::vec3& eye) {
+        session.scene().registry().get<Transform>(session.scene().find("cam")).set_position(eye);
+        frames(session, 2);
+        // The trunks within reach, nearest first (distance as the pool measures it).
+        std::vector<std::pair<float, const CapsulePlacement*>> near;
+        for (const CapsulePlacement& c : v->trunk_cells.trunks) {
+            const float dy = std::max({c.base.y - eye.y, eye.y - (c.base.y + c.height), 0.0f});
+            const float d = std::sqrt((c.base.x - eye.x) * (c.base.x - eye.x) + (c.base.z - eye.z) * (c.base.z - eye.z) + dy * dy);
+            if (d <= 30.0f) near.push_back({d, &c});
+        }
+        std::sort(near.begin(), near.end());
+        INFO("eye " << eye.x << " " << eye.z << ", " << near.size() << " trunks in reach");
+        CHECK(pool.in_world() == std::min<std::size_t>(near.size(), 12));
+        CHECK(pool.in_world() <= pool.budget());
+        // The nearest trunk is solid: a horizontal ray at its axis hits it before the axis.
+        if (!near.empty()) {
+            const CapsulePlacement& c = *near.front().second;
+            const glm::vec3 axis = c.base + glm::vec3(0.0f, 1.0f, 0.0f);
+            SceneRayHit hit;
+            REQUIRE(physics->raycast(axis - glm::vec3(3, 0, 0), glm::vec3(1, 0, 0), 3.0f, kPhysicsAllLayers, entt::null, hit));
+            CHECK(hit.distance <= 3.0f - c.radius + 0.03f);
+            CHECK(hit.entity == session.scene().find("land"));
+        }
+        // A trunk beyond the budget's reach is passable.
+        for (const CapsulePlacement& c : v->trunk_cells.trunks) {
+            const float d = glm::length(glm::vec2(c.base.x - eye.x, c.base.z - eye.z));
+            if (d < 120.0f) continue;
+            const glm::vec3 axis = c.base + glm::vec3(0.0f, 1.0f, 0.0f);
+            SceneRayHit hit;
+            const bool blocked = physics->raycast(axis - glm::vec3(3, 0, 0), glm::vec3(1, 0, 0), 3.0f,
+                                                  kPhysicsAllLayers, entt::null, hit) &&
+                                 std::abs(hit.normal.y) < 0.5f;
+            CHECK_FALSE(blocked);
+            break;
+        }
+    };
+    const float ground = session.vegetation()->heights->height_at(0.0f, 0.0f);
+    check_near({0.0f, ground + 1.7f, 0.0f});
+    const std::uint64_t moves = pool.moves();
+    check_near({0.3f, ground + 1.7f, 0.2f});  // under the refresh distance: nothing moves
+    CHECK(pool.moves() == moves);
+    const float g2 = session.vegetation()->heights->height_at(150.0f, -100.0f);
+    check_near({150.0f, g2 + 1.7f, -100.0f});
+    CHECK(pool.moves() > moves);
+    CHECK(pool.cached_shapes() <= 40);  // sizes rounded: a few cooked capsules serve all trunks
 }

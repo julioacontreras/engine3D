@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <unordered_map>
 #include <thread>
 
@@ -57,6 +58,40 @@ void SceneVegetation::run(Build& b) {
 }
 
 void SceneVegetation::build_colliders(Build& b) {
+    if (b.trunks.enabled) {
+        // Pooled near the player: the trunks bucketed by cell for the nearest-trunk queries.
+        Build::TrunkCells& tc = b.trunk_cells;
+        std::vector<std::pair<glm::ivec2, CapsulePlacement>> all;
+        glm::ivec2 lo(std::numeric_limits<int>::max()), hi(std::numeric_limits<int>::min());
+        for (std::size_t i = 0; i < b.layers.size(); ++i) {
+            const vegetation::TrunkCollider& c = b.layers[i].collider;
+            if (!(c.radius > 0.0f) || !b.instances[i]) continue;
+            const float height = c.height > 0.0f ? c.height : 8.0f * c.radius;
+            for (const vegetation::Instance& in : *b.instances[i]) {
+                const glm::ivec2 cell(static_cast<int>(std::floor(in.position.x / kPoolCell)),
+                                      static_cast<int>(std::floor(in.position.z / kPoolCell)));
+                lo = glm::min(lo, cell);
+                hi = glm::max(hi, cell);
+                all.push_back({cell, {in.position, c.radius * in.scale, height * in.scale}});
+            }
+        }
+        if (all.empty()) return;
+        tc.first = lo;
+        tc.count = hi - lo + 1;
+        const std::size_t cells = static_cast<std::size_t>(tc.count.x) * static_cast<std::size_t>(tc.count.y);
+        tc.starts.assign(cells + 1, 0u);
+        auto index = [&](const glm::ivec2& c) {
+            return static_cast<std::size_t>(c.y - lo.y) * static_cast<std::size_t>(tc.count.x) +
+                   static_cast<std::size_t>(c.x - lo.x);
+        };
+        for (const auto& [cell, cap] : all) ++tc.starts[index(cell) + 1];
+        for (std::size_t i = 0; i < cells; ++i) tc.starts[i + 1] += tc.starts[i];
+        tc.trunks.resize(all.size());
+        std::vector<std::uint32_t> fill(tc.starts.begin(), tc.starts.end() - 1);
+        for (const auto& [cell, cap] : all) tc.trunks[fill[index(cell)]++] = cap;
+        b.collider_capsules = all.size();
+        return;
+    }
     // Bucket every trunk by tile, then cook one compound per tile (Jolt keeps a bounding
     // volume tree per compound, so a tile far from everything costs the broad phase one box).
     std::unordered_map<std::uint64_t, std::vector<CapsulePlacement>> tiles;
@@ -115,7 +150,8 @@ bool SceneVegetation::prepare(const Scene& scene, std::shared_ptr<const terrain:
         return b && b->layers == found->desc.layers && b->seed == found->desc.seed && b->terrain_version == terrain_version &&
                b->heights == heights && b->material == material && b->origin == origin &&
                b->water.has_sea == water.has_sea && b->water.sea_level == water.sea_level &&
-               b->water.beach_height == water.beach_height && b->more == more;
+               b->water.beach_height == water.beach_height && b->more == more &&
+               b->trunks == found->desc.trunks;
     };
     auto settle = [&](const std::shared_ptr<Build>& b) {
         if (!b->done.load(std::memory_order_acquire)) return false;
@@ -148,6 +184,7 @@ bool SceneVegetation::prepare(const Scene& scene, std::shared_ptr<const terrain:
     b->water = water;
     b->heights = std::move(heights);
     b->more = std::move(more);
+    b->trunks = found->desc.trunks;
     b->version = next_version_++;
     building_ = prepared_ = b;
     if (jobs != nullptr && jobs->worker_count() > 0) {

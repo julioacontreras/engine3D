@@ -1254,8 +1254,16 @@ void read_vegetation(const Value& v, std::string_view path, Diagnostics& diag, S
     if (!expect_object(v, path, diag)) return;
     Vegetation veg;
     vegetation::VegetationDesc& d = veg.desc;
-    each_field(v, path, {"grass", "layers", "seed"}, diag, [&](const std::string& key, const Value& f, const std::string& p) {
+    each_field(v, path, {"grass", "layers", "seed", "trunks"}, diag, [&](const std::string& key, const Value& f, const std::string& p) {
         if (key == "grass") read_grass(f, p, diag, d.grass);
+        if (key == "trunks") {
+            if (!expect_object(f, p, diag)) return;
+            each_field(f, p, {"pool", "budget", "distance"}, diag, [&](const std::string& k, const Value& g, const std::string& q) {
+                if (k == "pool") read_bool(g, q, diag, d.trunks.enabled);
+                if (k == "budget") read_uint(g, q, diag, d.trunks.budget, 1u, 1024u);
+                if (k == "distance") read_number(g, q, diag, d.trunks.distance, 1.0f, 1000.0f, " m");
+            });
+        }
         if (key == "seed") read_uint(f, p, diag, d.seed, 0u, 0xFFFFFFFFu);
         if (key == "layers") {
             if (!f.is_array()) {
@@ -1963,6 +1971,14 @@ Value range_json(const glm::vec2& r) { return Value::array({json::tidy(r.x), jso
 Value write_vegetation(const vegetation::VegetationDesc& v) {
     Value out = Value::object();
     if (v.seed != vegetation::VegetationDesc{}.seed) out["seed"] = v.seed;
+    if (v.trunks != vegetation::TrunkPool{}) {
+        Value tj = Value::object();
+        const vegetation::TrunkPool td;
+        if (v.trunks.enabled) tj["pool"] = true;
+        if (v.trunks.budget != td.budget) tj["budget"] = v.trunks.budget;
+        if (v.trunks.distance != td.distance) tj["distance"] = json::tidy(v.trunks.distance);
+        out["trunks"] = std::move(tj);
+    }
     const vegetation::GrassDesc& g = v.grass;
     const vegetation::GrassDesc gd;
     if (g.enabled) {

@@ -71,6 +71,7 @@
 #include "runtime/SceneLightmaps.h"
 #include "runtime/SceneTerrain.h"
 #include "runtime/SceneVegetation.h"
+#include "runtime/VegetationColliderPool.h"
 #include "scene/Scene.h"
 #include "scripting/ScriptHost.h"
 #include "simulation/OceanWaves.h"
@@ -190,6 +191,7 @@ public:
     const weather::WeatherSystem* weather() const { return has_weather_ ? &weather_ : nullptr; }
     weather::WeatherSystem* weather() { return has_weather_ ? &weather_ : nullptr; }
     const RainOcclusion& rain_occlusion() const { return rain_occlusion_; }
+    const VegetationColliderPool& trunk_pool() const { return trunk_pool_; }
     // How far the cloud field has drifted downwind (x, z metres, wrapped); clouds on/off.
     glm::dvec2 cloud_drift() const { return cloud_drift_; }
     bool has_clouds() const { return has_clouds_; }
@@ -319,6 +321,9 @@ private:
     // Rain occlusion (README "Weather"): shelters around the camera, cast while it is wet.
     RainOcclusion rain_occlusion_;
     void update_rain_occlusion();
+    // Pooled tree colliders (vegetation.trunks.pool): bodies that follow cameras and characters.
+    VegetationColliderPool trunk_pool_;
+    void update_trunk_pool();
     // Light probes (Phase 10a): run-time control and the reflection probes in renderer order.
     probes::ProbeControl probe_control_;
     bool has_light_probes_ = false;

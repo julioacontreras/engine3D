@@ -102,10 +102,21 @@ struct ModelLayer {
     friend bool operator==(const ModelLayer&, const ModelLayer&) = default;
 };
 
+// Trunk colliders as a pool near the player (README "Vegetation", "Tree colliders"): instead of
+// every trunk of the terrain cooked into static tiles at load, `budget` capsule bodies follow
+// the cameras and characters, each on one of the nearest trunks within `distance`.
+struct TrunkPool {
+    bool enabled = false;
+    std::uint32_t budget = 64;   // bodies (1..1024)
+    float distance = 40.0f;      // m around each camera and character (1..1000)
+    friend bool operator==(const TrunkPool&, const TrunkPool&) = default;
+};
+
 struct VegetationDesc {
     GrassDesc grass;
     std::vector<ModelLayer> layers;
     std::uint32_t seed = 1;
+    TrunkPool trunks;
     friend bool operator==(const VegetationDesc&, const VegetationDesc&) = default;
 };
 
