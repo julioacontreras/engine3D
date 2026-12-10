@@ -1573,7 +1573,7 @@ particles and fog see the water):
 **Debug views** (overlay): 2 normals, 3 roughness, 5 shadow, 8 motion vectors, 9 SSR only.
 
 **Local detail (2026-12-10)**: `OceanRendererLocal.cpp`, `shaders/ocean_local.slang`, run after
-the waves in the simulation pass (timed into "ocean_sim", slot +31):
+the waves in the simulation pass (timed into "ocean_sim", slot +32):
 
 - Wakes: a 256^2 grid at 0.25 m (64 m) centred on the camera, scrolled by whole texels; a damped
   wave equation (speed 2.2 m/s, damping) plus foam, pushed by up to 32 sources
@@ -3094,7 +3094,7 @@ asset watcher reloads every effect that uses a changed image.
 Overlay "GPU time per effect" (`Settings::particle_profile`) or `ENGINE_PARTICLE_PROFILE=1`
 (logged every 600 frames). Instances take turns of 12 frames (`kProfileWindow`): the measured
 instance's draws go into a render pass of their own after the others ("Particles (probe)",
-timing slot +29; the remaining work +30), so its time is exclusive. The first frames of a turn
+timing slot +30; the remaining work +31), so its time is exclusive. The first frames of a turn
 are skipped (timings return frames-in-flight later), then one calibration turn per round times
 the probe pass empty and that overhead is subtracted. The simulation is one set of dispatches
 for all particles: each instance gets the measured simulation time x its share of the alive
