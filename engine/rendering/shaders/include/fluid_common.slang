@@ -36,6 +36,15 @@ static const uint kFluidGroup = 128u;      // threads per group of the per-parti
 static const float kImpulseScale = 1000.0; // fixed point of the body impulses (1 = 1 mN s)
 static const float kVorticityScale = 5.0;  // FluidSolver.h
 static const uint kMaxNeighbours = 48u;    // FluidSolver.h
+// Anisotropic splats (simulation/FluidAnisotropy.h, the CPU reference).
+static const float kAnisoSmoothing = 0.9;
+static const float kAnisoMaxRatio = 4.0;
+static const uint kAnisoMinNeighbours = 6u;
+static const float kAnisoMinScale = 0.35;
+static const float kAnisoMaxScale = 2.5;
+static const uint kInteriorNeighbours = 24u;
+static const float kInteriorOffset = 0.12;
+static const uint kJacobiSweeps = 5u;
 
 // Particle array a: x at index a + i, v at a + capacity + i, p at a + 2 capacity + i.
 struct FluidSimParams
@@ -52,7 +61,8 @@ struct FluidSimParams
     float4 foam;         // x decay factor over the substep, y generation scale, z spray density, w alpha
     uint4 counts;        // x capacity, y shapes, z impulses (first substep only), w flags (1: first substep of a step)
     uint4 work;          // x particles in, y particles out, z predicted in, w predicted out (float4 indices)
-    uint4 work2;         // x vorticity, y lambda / density (float4 index; .x lambda, .y density)
+    uint4 work2;         // x vorticity, y lambda / density (float4 index; .x lambda, .y density), z anisotropy
+                         // (three arrays of capacity float4: axis 0 + scale, axis 1 + scale, offset + scale 2)
     uint4 grid;          // x cell counts, y cell starts, z block sums, w cell + rank per particle (uint indices)
     uint4 input;         // x shapes, y spawn batches, z impulses, w drains (float4 indices)
     uint4 spawn;         // x batches this step, y particles this step, z drains, w clear (fluidBegin)

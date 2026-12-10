@@ -231,7 +231,8 @@ void GameSession::start_physics() {
     if (has_ocean_ || fluid_.active()) {
         // Bodies float on the particle fluid where it is (its surface, a few frames old), else on
         // the ocean; light bodies float without a Buoyancy component next to a fluid.
-        physics_->set_implicit_buoyancy(fluid_.active());
+        // With Buoyancy::Volume the fluid itself lifts every dynamic body it holds (SceneFluid).
+        physics_->set_implicit_buoyancy(fluid_.active() && !fluid_.volume_buoyancy());
         physics_->set_water([this](float x, float z) {
             if (fluid_.active()) {
                 const fluid::WaterSurface::Sample w = fluid_.water(x, z);

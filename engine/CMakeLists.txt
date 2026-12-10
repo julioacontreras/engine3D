@@ -92,6 +92,8 @@ add_library(engine STATIC
     scene/Scene.cpp
     scene/SceneJson.cpp
     scene/SceneSerializer.cpp
+    simulation/FluidAnisotropy.cpp
+    simulation/FluidBuoyancy.cpp
     simulation/FluidController.cpp
     simulation/FluidDesc.cpp
     simulation/FluidSolver.cpp

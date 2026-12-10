@@ -209,9 +209,9 @@ TEST_CASE("fluid: the GPU dam break conserves its particles and settles", "[flui
 }
 
 // The whole path headless, on the GPU: a session with a tank of water and two bodies, its render
-// frame into the renderer's compute passes, the statistics readback (the water columns) back into
-// the session, and the physics floating the light body on the surface that came out of the
-// particles.
+// frame into the renderer's compute passes, the statistics readback (the water columns and the
+// occupancy) back into the session, and the physics floating the light body by the volume of
+// particle water it displaces (Buoyancy::Volume).
 TEST_CASE("fluid: a light body floats on the GPU water at its waterline and a heavy one sinks",
           "[fluid][gpu][buoyancy][session]") {
     rhi::DeviceDesc dd;
@@ -283,6 +283,10 @@ TEST_CASE("fluid: a light body floats on the GPU water at its waterline and a he
     // on the tank's floor under the water.
     CHECK(pos(wood).y == Catch::Approx(level + 0.03f).margin(0.04f));
     CHECK(pos(stone).y < 0.2f);
+    // Buoyancy::Volume (the default): the wood displaces 40% of its volume.
+    REQUIRE(scene_fluid.volume_buoyancy());
+    INFO("wood submerged " << scene_fluid.submerged(wood));
+    CHECK(scene_fluid.submerged(wood) == Catch::Approx(0.4f).margin(0.08f));
     const PhysicsBody* wb = physics->find(wood);
     REQUIRE(wb != nullptr);
     CHECK(glm::length(physics->world().linear_velocity(wb->body)) < 0.3f);

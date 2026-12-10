@@ -27,7 +27,7 @@ TEST_CASE("fluid component: every key is read and saved back", "[scene][fluid]")
                      "viscosity": 0.05, "vorticity": 0.4, "cohesion": 0.2, "friction": 0.3, "gravity": [0, -5, 0],
                      "density": 1025, "coupling": 0.5, "collide_terrain": false, "collide_bodies": false,
                      "color": [0.5, 0.7, 0.9], "clarity": 1.5, "scatter": [0.01, 0.02, 0.03], "foam": 0.3,
-                     "refraction": 1.5, "smoothing": 2,
+                     "refraction": 1.5, "smoothing": 2, "anisotropic": false, "half_resolution": true, "buoyancy": "surface",
                      "emitters": [ { "name": "tap", "position": [0, 1.4, 0], "direction": [0, -2, 0], "radius": 0.08,
                                      "speed": 3, "rate": 500, "enabled": false },
                                    { "position": [1, 1, 0], "direction": [1, 0, 0] } ],
@@ -63,6 +63,9 @@ TEST_CASE("fluid component: every key is read and saved back", "[scene][fluid]")
     CHECK(d.look.foam == 0.3f);
     CHECK(d.look.refraction == 1.5f);
     CHECK(d.look.smoothing == 2.0f);
+    CHECK_FALSE(d.look.anisotropic);
+    CHECK(d.look.half_resolution);
+    CHECK(d.buoyancy == fluid::Buoyancy::Surface);
     REQUIRE(d.emitters.size() == 2);
     CHECK(d.emitters[0].name == "tap");
     CHECK(d.emitters[0].position == glm::vec3(0.0f, 1.4f, 0.0f));

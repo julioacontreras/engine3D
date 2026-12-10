@@ -27,6 +27,13 @@ constexpr float kColumnVelScale = 1000.0f;
 // The depth splats' radius in particle radii (the surface's sphere; see fluid_splat.slang).
 constexpr float kSurfaceSplat = 1.7f;
 constexpr float kThicknessScale = 8.0f / (0.8f * 3.14159265f * 8.0f);
+// Anisotropic splats: the ellipsoid's radius per unit axis scale, in particle radii.
+constexpr float kAnisoSplat = 1.25f;
+constexpr std::uint32_t kDrawAnisotropic = 1u, kDrawCullInterior = 2u;  // FluidDraw.offsets.w (fluid_draw.slang)
+// Float4s per particle in the work buffer: two particle arrays of three, two predictions,
+// vorticity, lambda / density, three anisotropy arrays.
+constexpr std::uint32_t kWorkFloat4s = 13;
+constexpr std::uint32_t kMaxOccupancy = 16384;  // coarse cells of the buoyancy readback
 
 struct DrawGpu {
     glm::vec4 particle, absorption, scatter, thickness, spray;
@@ -59,6 +66,10 @@ bool FluidRenderer::init(rhi::Device& device, PipelineRegistry& r, const Formats
     // drawing apart.
     if (const char* e = std::getenv("ENGINE_FLUID_DRAW"); e != nullptr && e[0] == '0') draw_enabled_ = false;
     if (const char* e = std::getenv("ENGINE_FLUID_SIM"); e != nullptr && e[0] == '0') sim_enabled_ = false;
+    // ENGINE_FLUID_ANISOTROPIC=0: spheres whatever the scene says; ENGINE_FLUID_CULL_INTERIOR=0:
+    // every particle into the depth and the shadow (to measure them).
+    if (const char* e = std::getenv("ENGINE_FLUID_ANISOTROPIC"); e != nullptr && e[0] == '0') aniso_enabled_ = false;
+    if (const char* e = std::getenv("ENGINE_FLUID_CULL_INTERIOR"); e != nullptr && e[0] == '0') cull_interior_ = false;
     const rhi::ShaderLibraryHandle sim = r.load(device, "fluid_simulate");
     const rhi::ShaderLibraryHandle splat = r.load(device, "fluid_splat");
     const rhi::ShaderLibraryHandle smooth = r.load(device, "fluid_smooth");
@@ -90,6 +101,8 @@ bool FluidRenderer::init(rhi::Device& device, PipelineRegistry& r, const Formats
     compute("fluidStats", 64, stats_pipeline_);
     compute("fluidColumns", 64, columns_pipeline_);
     compute("fluidExport", kGroup, export_);
+    compute("fluidAnisotropy", kGroup, aniso_);
+    compute("fluidOccupancy", 64, occupancy_pipeline_);
     {
         rhi::ComputePipelineDesc c;
         c.compute = {smooth, "fluidSmooth"};
@@ -238,11 +251,19 @@ void FluidRenderer::commit(const RenderFluidAsset& asset) {
     grid_columns_ = grid_nbr_ + fluid::kMaxNeighbours * capacity_;
     columns_ = grid_.dims.x * grid_.dims.z;
     const std::size_t grid_uints = std::size_t{grid_columns_} + std::size_t{columns_} * kColumnStride;
+    // The occupancy for buoyancy: blocks of occupancy_k_^3 cells, at most kMaxOccupancy of them.
+    occupancy_k_ = 1;
+    for (;;) {
+        occupancy_dims_ = (grid_.dims + occupancy_k_ - 1u) / occupancy_k_;
+        if (occupancy_dims_.x * occupancy_dims_.y * occupancy_dims_.z <= kMaxOccupancy) break;
+        ++occupancy_k_;
+    }
+    occupancy_ = occupancy_dims_.x * occupancy_dims_.y * occupancy_dims_.z;
     // Per frame slot: the state block, then the water columns (256-byte aligned for buffer offsets).
-    stats_stride_ = (kStatsBytes + columns_ * kColumnStride * 4u + 255u) & ~255u;
+    stats_stride_ = (kStatsBytes + columns_ * kColumnStride * 4u + occupancy_ * 4u + 255u) & ~255u;
 
     rhi::BufferDesc bd;
-    bd.size = std::size_t{capacity_} * 10u * sizeof(glm::vec4);
+    bd.size = std::size_t{capacity_} * kWorkFloat4s * sizeof(glm::vec4);
     bd.usage = rhi::BufferUsage::Storage;
     bd.debug_name = "Fluid particles";
     work_ = device_->create_buffer(bd);
@@ -262,7 +283,7 @@ void FluidRenderer::commit(const RenderFluidAsset& asset) {
         release_pool();
         return;
     }
-    gpu_bytes_ = std::uint64_t{capacity_} * 160u + grid_uints * 4u + std::uint64_t{stats_stride_} * frames_in_flight_;
+    gpu_bytes_ = std::uint64_t{capacity_} * kWorkFloat4s * 16u + grid_uints * 4u + std::uint64_t{stats_stride_} * frames_in_flight_;
 
     ground_samples_ = 0;
     if (asset.ground && asset.ground->valid() && desc_.collide_terrain) {
@@ -360,6 +381,18 @@ void FluidRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
                                            static_cast<float>(static_cast<std::int32_t>(col[3])),
                                            static_cast<float>(static_cast<std::int32_t>(col[4]))) *
                                  inv;
+                }
+                // The water per coarse cell (FluidBuoyancy.h).
+                fb.occupancy_dims = occupancy_dims_;
+                fb.occupancy_cell = grid_.cell * static_cast<float>(occupancy_k_);
+                fb.occupancy_origin = origin_ + grid_.origin;
+                if (fb.occupancy.size() != occupancy_) fb.occupancy.assign(occupancy_, 0.0f);  // once per scene
+                {
+                    const float s3 = fluid::spacing(desc_) * fluid::spacing(desc_) * fluid::spacing(desc_);
+                    const float c3 = fb.occupancy_cell * fb.occupancy_cell * fb.occupancy_cell;
+                    const float scale = s3 / c3;
+                    const std::uint32_t* occ = st + kStateSize + columns_ * kColumnStride;
+                    for (std::uint32_t c = 0; c < occupancy_; ++c) fb.occupancy[c] = static_cast<float>(occ[c]) * scale;
                 }
                 fb.body_count = slot.bodies;
                 for (std::uint32_t k = 0; k < slot.bodies; ++k) {
@@ -487,8 +520,10 @@ void FluidRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
     dg.scatter = glm::vec4(glm::max(look.scatter, glm::vec3(0.0f)), std::clamp(look.foam, 0.0f, 1.0f));
     const float tw = static_cast<float>(std::max(render_width_ / 2, 1u)), th = static_cast<float>(std::max(render_height_ / 2, 1u));
     dg.thickness = glm::vec4(tw, th, 1.0f / tw, 1.0f / th);
-    dg.spray = glm::vec4(fluid::kSprayDensity, 0.8f, kSurfaceSplat, 0.0f);
-    dg.offsets = glm::uvec4(array_offset(final_array), capacity_, 0u, 0u);
+    dg.spray = glm::vec4(fluid::kSprayDensity, 0.8f, kSurfaceSplat, kAnisoSplat);
+    const std::uint32_t flags = (look.anisotropic && aniso_enabled_ ? kDrawAnisotropic : 0u) |
+                                (cull_interior_ ? kDrawCullInterior : 0u);
+    dg.offsets = glm::uvec4(array_offset(final_array), capacity_, 10u * capacity_, flags);
     draw_alloc_ = uniforms.push(dg);
     if (!draw_alloc_) visible_ = false;
     // Sun shadows: discs facing the sun (fluid_splat.slang FluidShadowPass).
@@ -535,7 +570,7 @@ void FluidRenderer::fill_base(SimParams& p) const {
                                    : glm::vec4(0.0f);
     p.foam = glm::vec4(std::exp(-fluid::kFoamDecay * dt), 6.0f, fluid::kSprayDensity, fluid_.alpha);
     p.counts = glm::uvec4(capacity_, shapes_, 0u, 0u);
-    p.work2 = glm::uvec4(8u * capacity_, 9u * capacity_, 0u, 0u);
+    p.work2 = glm::uvec4(8u * capacity_, 9u * capacity_, 10u * capacity_, 0u);
     p.grid = glm::uvec4(grid_count_, grid_start_, grid_sums_, grid_rank_);
     p.input = glm::uvec4(shape_offset_, 0u, impulse_offset_, drain_offset_);
     p.spawn = glm::uvec4(0u, 0u, drains_, 0u);
@@ -646,8 +681,15 @@ void FluidRenderer::record_simulation(rhi::CommandList& cmd, std::uint32_t timin
         }
     }
     current_ = cur;
+    // The surface's ellipsoids and the interior particles, from the last substep's neighbours.
+    p = base;
+    p.work = glm::uvec4(array_offset(cur), 0u, 0u, 0u);
+    if ((a = push(p))) compute_pass(cmd, "Fluid anisotropy", aniso_, a, 0, true);
     compute_pass(cmd, "Fluid statistics", stats_pipeline_, a, 1, false);
     compute_pass(cmd, "Fluid water columns", columns_pipeline_, a, groups_for(columns_ * kColumnStride, 64), false);
+    p = base;
+    p.spawn = glm::uvec4(occupancy_k_, kStateSize + columns_ * kColumnStride, occupancy_, 0u);
+    if ((a = push(p))) compute_pass(cmd, "Fluid occupancy", occupancy_pipeline_, a, groups_for(occupancy_, 64), false);
     SlotInfo& slot = slots_[frame_index_ % rhi::kMaxFramesInFlight];
     slot.valid = true;
     slot.generation = generation_;

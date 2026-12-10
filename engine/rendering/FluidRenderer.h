@@ -139,9 +139,11 @@ private:
     rhi::Device* device_ = nullptr;
     std::uint32_t frames_in_flight_ = 1;
     bool draw_enabled_ = true, sim_enabled_ = true;  // ENGINE_FLUID_DRAW / ENGINE_FLUID_SIM = 0
+    bool aniso_enabled_ = true, cull_interior_ = true;  // ENGINE_FLUID_ANISOTROPIC / ENGINE_FLUID_CULL_INTERIOR = 0
     // Pipelines (owned by the registry).
     rhi::ComputePipelineHandle begin_, spawn_args_, spawn_, predict_, scan_blocks_, scan_sums_, scan_add_, reorder_,
-        count_, neighbours_, lambda_, delta_, vorticity_, finish_, stats_pipeline_, columns_pipeline_, export_, smooth_;
+        count_, neighbours_, lambda_, delta_, vorticity_, finish_, stats_pipeline_, columns_pipeline_, export_, smooth_,
+        aniso_, occupancy_pipeline_;
     rhi::GraphicsPipelineHandle depth_pipeline_, thickness_pipeline_, copy_pipeline_, shadow_pipeline_;
     std::array<UniformRing::Allocation, 4> shadow_allocs_{};  // this frame, per cascade (none = no shadow)
     std::array<rhi::GraphicsPipelineHandle, 2> composite_pipeline_{}, spray_pipeline_{};  // [ssr]
@@ -165,7 +167,9 @@ private:
     std::uint32_t current_ = 0;  // particle array holding the latest state (0 or 1)
     std::uint32_t grid_count_ = 0, grid_start_ = 0, grid_sums_ = 0, grid_rank_ = 0;  // uint offsets
     std::uint32_t grid_nbr_ = 0, grid_nbr_count_ = 0;
-    std::uint32_t grid_columns_ = 0, columns_ = 0, stats_stride_ = 0;  // water columns: uint offset, count; bytes per slot
+    std::uint32_t grid_columns_ = 0, columns_ = 0, stats_stride_ = 0;
+    std::uint32_t occupancy_k_ = 1, occupancy_ = 0;  // buoyancy readback: blocks of k^3 cells, how many
+    glm::uvec3 occupancy_dims_{0u};  // water columns: uint offset, count; bytes per slot
 
     // This frame.
     RenderFluid fluid_;

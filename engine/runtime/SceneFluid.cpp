@@ -66,6 +66,9 @@ void SceneFluid::start(const Scene& scene) {
     shapes_.clear();
     shapes_.reserve(fluid::kMaxShapes);
     bounds_.reserve(fluid::kMaxShapes);
+    poses_.reserve(fluid::kMaxShapes);
+    submerged_.assign(fluid::kMaxShapes, 0.0f);
+    forces_.reserve(std::size_t{fluid::kBuoyancySamples} * fluid::kBuoyancySamples * fluid::kBuoyancySamples);
     surface_ = {};
     applied_surface_ = 0;
     const entt::entity e = fluid_entity(scene);
@@ -92,8 +95,65 @@ bool SceneFluid::in_water(entt::entity e) const {
     return false;
 }
 
+float SceneFluid::submerged(entt::entity e) const {
+    const auto id = static_cast<std::uint32_t>(entt::to_integral(e));
+    for (std::size_t i = 0; i < shapes_.size() && i < submerged_.size(); ++i) {
+        if (shapes_[i].id == id && shapes_[i].dynamic != 0u) return submerged_[i];
+    }
+    return 0.0f;
+}
+
+// Archimedes from the particles (FluidBuoyancy.h): every dynamic body of the last export that
+// floats by volume (not a Buoyancy component's surface model), at its pose now, against the
+// newest occupancy readback; forces at the submerged samples through the physics world.
+void SceneFluid::apply_volume_buoyancy(float dt, ScenePhysics& physics) {
+    (void)dt;
+    const fluid::FluidFeedback& fb = controller_.feedback();
+    std::fill(submerged_.begin(), submerged_.end(), 0.0f);
+    if (!fb.valid || fb.generation != controller_.generation() || fb.occupancy.empty()) return;
+    PhysicsWorld& world = physics.world();
+    const fluid::FluidDesc& d = controller_.desc();
+    const float gravity = glm::length(world.gravity());
+    for (std::size_t i = 0; i < shapes_.size() && i < poses_.size(); ++i) {
+        const fluid::CollisionShape& s = shapes_[i];
+        if (s.dynamic == 0u || !poses_[i].valid) continue;
+        const auto e = static_cast<entt::entity>(s.id);
+        // A Buoyancy component keeps the surface model (ScenePhysics::set_water).
+        if (physics.floats(e)) continue;
+        const PhysicsBody* pb = physics.find(e);
+        if (pb == nullptr || pb->type != RigidBodyType::Dynamic || !world.valid(pb->body)) continue;
+        PhysicsWorld::ShapeInfo info;
+        if (!world.shape_info(pb->body, info) || info.mass <= 0.0f) continue;
+        glm::vec3 pos;
+        glm::quat rot;
+        world.transform(pb->body, pos, rot);
+        // The exported shape moved by the body's motion since the export.
+        const glm::quat q = rot * glm::inverse(poses_[i].rotation);
+        fluid::BuoyancyInput in;
+        in.shape = s;
+        in.shape.position = pos + q * (s.position - poses_[i].position);
+        in.shape.rotation = glm::normalize(q * s.rotation);
+        in.center_of_mass = info.center_of_mass;
+        in.velocity = world.linear_velocity(pb->body);
+        in.angular_velocity = world.angular_velocity(pb->body);
+        in.fluid_density = d.density;
+        in.gravity = gravity;
+        in.spacing = fluid::spacing(d);
+        const fluid::BuoyancyResult r = fluid::body_buoyancy(fb, in, forces_);
+        submerged_[i] = r.submerged;
+        for (const fluid::PointForce& f : forces_) world.add_force(pb->body, f.force, f.point);
+        if (r.submerged > 0.0f) {
+            // Spin damping: about the moment of inertia of a uniform box of the shape's size.
+            const glm::vec3 extent = info.bounds_max - info.bounds_min;
+            const float inertia = info.mass * glm::dot(extent, extent) / 12.0f;
+            world.add_torque(pb->body, -fluid::kVolumeAngularDrag * r.submerged * inertia * in.angular_velocity);
+        }
+    }
+}
+
 void SceneFluid::fixed_step(float dt, ScenePhysics* physics) {
     if (!controller_.active()) return;
+    if (physics != nullptr && volume_buoyancy()) apply_volume_buoyancy(dt, *physics);
     // One-way coupling: the momentum the water gave each dynamic body in the frame the renderer
     // read back last (each readback is applied once).
     const fluid::FluidFeedback& fb = controller_.feedback();
@@ -107,7 +167,7 @@ void SceneFluid::fixed_step(float dt, ScenePhysics* physics) {
             // A body that floats gets its lift from the surface (buoyancy); the pressure of the
             // water on its hull would count it twice, so only the sideways push (currents and
             // splashes) and downward blows remain.
-            if (j.y > 0.0f && physics->floats(e) && in_water(e)) j.y = 0.0f;
+            if (j.y > 0.0f && ((physics->floats(e) && in_water(e)) || submerged(e) > 0.0f)) j.y = 0.0f;
             const float len = glm::length(j);
             if (!(len > 1e-5f)) continue;
             // The readback is a few frames old: at most half a metre per second of velocity change
@@ -140,6 +200,7 @@ void SceneFluid::fill(RenderFluid& out, const Scene& scene, const ScenePhysics* 
     out.feedback = &controller_.feedback();
 
     shapes_.clear();
+    poses_.clear();
     const fluid::FluidDesc& d = controller_.desc();
     if (d.collide_bodies) {
         const float margin = fluid::kernel_radius(d);
@@ -185,7 +246,13 @@ void SceneFluid::fill(RenderFluid& out, const Scene& scene, const ScenePhysics* 
             }
             s.dynamic = pb.type == RigidBodyType::Dynamic ? 1u : 0u;
             s.id = static_cast<std::uint32_t>(entt::to_integral(e));
+            Pose pose;
+            if (physics != nullptr && s.dynamic != 0u && physics->world().valid(pb.body)) {
+                physics->world().transform(pb.body, pose.position, pose.rotation);
+                pose.valid = true;
+            }
             shapes_.push_back(s);
+            poses_.push_back(pose);
         }
         // Characters wade through the water (it parts around their capsule).
         for (auto [e, cc, pb, t] : reg.view<const CharacterController, const PhysicsBody, const Transform>().each()) {
@@ -198,6 +265,7 @@ void SceneFluid::fill(RenderFluid& out, const Scene& scene, const ScenePhysics* 
             if (physics != nullptr && pb.character.valid()) s.velocity = physics->world().character_velocity(pb.character);
             s.id = static_cast<std::uint32_t>(entt::to_integral(e));
             shapes_.push_back(s);
+            poses_.push_back(Pose{});
         }
     }
     out.shapes = shapes_;

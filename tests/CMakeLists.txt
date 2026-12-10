@@ -88,6 +88,7 @@ add_executable(engine_tests
     scripting/WeatherScriptTests.cpp
     scripting/WindScriptTests.cpp
     simulation/FluidGpuTests.cpp
+    simulation/FluidAnisotropyTests.cpp
     simulation/FluidTests.cpp
     simulation/FractureTests.cpp
     simulation/OceanGpuTests.cpp

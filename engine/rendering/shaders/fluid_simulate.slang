@@ -575,6 +575,144 @@ void fluidFinish(uint3 id : SV_DispatchThreadID)
     }
 }
 
+// ---- Anisotropic splats (once per frame, after the last substep) -----------------------------
+// simulation/FluidAnisotropy.cpp, the CPU reference: the weighted mean and covariance of each
+// particle's neighbourhood (the last substep's lists, which index the final array), its eigen
+// decomposition (cyclic Jacobi) and the drawn ellipsoid. Writes three float4 per particle at
+// sim.work2.z: (axis 0, scale 0), (axis 1, scale 1), (offset of the drawn centre, scale 2);
+// scale 0 = 0: a sphere (too few neighbours); scale 2 negative: inside the water (not drawn
+// into the depth or the shadow).
+
+void jacobiRotate(inout float3x3 a, inout float3x3 v, int p, int q)
+{
+    float apq = a[p][q];
+    if (abs(apq) <= 1e-30) return;
+    float theta = (a[q][q] - a[p][p]) / (2.0 * apq);
+    float t = (theta >= 0.0 ? 1.0 : -1.0) / (abs(theta) + sqrt(theta * theta + 1.0));
+    float c = 1.0 / sqrt(t * t + 1.0);
+    float s = t * c;
+    [unroll]
+    for (int k = 0; k < 3; ++k)
+    {
+        float akp = a[k][p], akq = a[k][q];
+        a[k][p] = c * akp - s * akq;
+        a[k][q] = s * akp + c * akq;
+    }
+    [unroll]
+    for (int k = 0; k < 3; ++k)
+    {
+        float apk = a[p][k], aqk = a[q][k];
+        a[p][k] = c * apk - s * aqk;
+        a[q][k] = s * apk + c * aqk;
+    }
+    [unroll]
+    for (int k = 0; k < 3; ++k)
+    {
+        float vkp = v[k][p], vkq = v[k][q];
+        v[k][p] = c * vkp - s * vkq;
+        v[k][q] = s * vkp + c * vkq;
+    }
+}
+
+float anisoWeight(float r, float h)
+{
+    float q = min(r / h, 1.0);
+    return 1.0 - q * q * q;
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void fluidAnisotropy(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= alive()) return;
+    float h = sim.solver.x;
+    float spacing = 2.0 * radius();
+    float3 xi = particleX(sim.work.x, i).xyz;
+    uint n = grid[sim.scan.w + i];
+    float wsum = 1.0;
+    float3 mean = xi;
+    {
+        NEIGHBOURS(i, j)
+            float3 xj = particleX(sim.work.x, j).xyz;
+            float w = anisoWeight(length(xj - xi), h);
+            wsum += w;
+            mean += w * xj;
+        }
+    }
+    mean /= wsum;
+    float3 d0 = xi - mean;
+    float3x3 c = float3x3(d0.x * d0, d0.y * d0, d0.z * d0);
+    {
+        NEIGHBOURS(i, j)
+            float3 xj = particleX(sim.work.x, j).xyz;
+            float w = anisoWeight(length(xj - xi), h);
+            float3 d = xj - mean;
+            c += w * float3x3(d.x * d, d.y * d, d.z * d);
+        }
+    }
+    c /= wsum;
+    bool interior = n >= kInteriorNeighbours && length(mean - xi) < kInteriorOffset * spacing;
+    float3 offset = kAnisoSmoothing * (mean - xi);
+    uint o = sim.work2.z + i, cap = capacity();
+    if (n < kAnisoMinNeighbours)
+    {
+        work[o] = float4(1.0, 0.0, 0.0, 0.0);
+        work[o + cap] = float4(0.0, 1.0, 0.0, 1.0);
+        work[o + 2u * cap] = float4(offset, interior ? -1.0 : 1.0);
+        return;
+    }
+    float3x3 v = float3x3(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);
+    for (uint sweep = 0u; sweep < kJacobiSweeps; ++sweep)
+    {
+        jacobiRotate(c, v, 0, 1);
+        jacobiRotate(c, v, 0, 2);
+        jacobiRotate(c, v, 1, 2);
+    }
+    // Descending eigenvalues with their vectors (v's columns).
+    float3 e = float3(c[0][0], c[1][1], c[2][2]);
+    float3 a0 = float3(v[0][0], v[1][0], v[2][0]);
+    float3 a1 = float3(v[0][1], v[1][1], v[2][1]);
+    float3 a2 = float3(v[0][2], v[1][2], v[2][2]);
+    if (e.x < e.y) { e.xy = e.yx; float3 t = a0; a0 = a1; a1 = t; }
+    if (e.y < e.z) { e.yz = e.zy; float3 t = a1; a1 = a2; a2 = t; }
+    if (e.x < e.y) { e.xy = e.yx; float3 t = a0; a0 = a1; a1 = t; }
+    float s1 = max(e.x, 1e-12);
+    float3 sv = float3(s1, max(e.y, s1 / kAnisoMaxRatio), max(e.z, s1 / kAnisoMaxRatio));
+    float3 scale = clamp(sv / pow(sv.x * sv.y * sv.z, 1.0 / 3.0), kAnisoMinScale, kAnisoMaxScale);
+    work[o] = float4(a0, scale.x);
+    work[o + cap] = float4(a1, scale.y);
+    work[o + 2u * cap] = float4(offset, interior ? -scale.z : scale.z);
+}
+
+// The water per coarse cell into the readback slot (FluidFeedback::occupancy, for the buoyancy of
+// floating bodies): particles per block of spawn.x^3 grid cells, from the last substep's counting
+// sort (cell starts). This pass only: spawn.x = cells per block side, spawn.y = first uint of
+// the occupancy in the statistics slot, spawn.z = blocks.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void fluidOccupancy(uint3 id : SV_DispatchThreadID)
+{
+    uint b = id.x;
+    if (b >= sim.spawn.z) return;
+    uint k = sim.spawn.x;
+    uint3 dims = (sim.gridDims.xyz + k - 1u) / k;
+    uint3 bc = uint3(b % dims.x, (b / dims.x) % dims.y, b / (dims.x * dims.y));
+    uint3 lo = bc * k;
+    uint3 hi = min(lo + k, sim.gridDims.xyz);
+    uint count = 0u;
+    for (uint z = lo.z; z < hi.z; ++z)
+    {
+        for (uint y = lo.y; y < hi.y; ++y)
+        {
+            // A row of cells is a contiguous range of the sorted particles.
+            uint row = (z * sim.gridDims.y + y) * sim.gridDims.x;
+            count += cellStart(row + hi.x) - cellStart(row + lo.x);
+        }
+    }
+    stats[sim.spawn.y + b] = count;
+}
+
 // The frame's water columns into the readback slot (after the statistics), and cleared for the
 // next frame.
 [shader("compute")]
