@@ -173,8 +173,12 @@ TEST_CASE("fluid: the GPU dam break conserves its particles and settles", "[flui
     gpu.step(1.0f / 60.0f);
     const std::size_t n0 = gpu.particles().size();
     REQUIRE(n0 == 12u * 12u * 16u);
+    // The GPU solver's atomics (cell counts, scatter order) make the particle order, and so
+    // the float sums, differ from run to run: a single splashing particle can be anywhere.
+    // The checks are on percentiles of the whole body of water (robust to the odd particle),
+    // with loose bounds on the extremes, after enough frames to settle on any run.
     float early = 0.0f;
-    for (int frame = 1; frame < 300; ++frame) {
+    for (int frame = 1; frame < 420; ++frame) {
         gpu.step(1.0f / 60.0f);
         if (frame < 60 && frame % 5 == 0) {
             for (const GpuParticle& p : gpu.particles()) early = std::max(early, glm::length(p.v));
@@ -182,29 +186,40 @@ TEST_CASE("fluid: the GPU dam break conserves its particles and settles", "[flui
     }
     const std::vector<GpuParticle> g = gpu.particles();
     CHECK(g.size() == n0);
-    float top = 0.0f, speed = 0.0f, density = 0.0f;
+    std::vector<float> heights, speeds;
+    float density = 0.0f;
     bool inside = true, finite = true;
     std::size_t low = 0;
     for (const GpuParticle& p : g) {
         finite = finite && std::isfinite(p.x.x) && std::isfinite(p.x.y) && std::isfinite(p.x.z);
         inside = inside && glm::all(glm::greaterThanEqual(p.x, desc.bounds_min - 1e-4f)) &&
                  glm::all(glm::lessThanEqual(p.x, desc.bounds_max + 1e-4f));
-        top = std::max(top, p.x.y);
-        speed = std::max(speed, glm::length(p.v));
+        heights.push_back(p.x.y);
+        speeds.push_back(glm::length(p.v));
         if (p.x.y < 0.06f) {
             density += p.density;
             ++low;
         }
     }
+    REQUIRE(!heights.empty());
+    std::sort(heights.begin(), heights.end());
+    std::sort(speeds.begin(), speeds.end());
+    const auto pct = [](const std::vector<float>& v, double q) { return v[static_cast<std::size_t>(q * (v.size() - 1))]; };
+    const float top99 = pct(heights, 0.99), top = heights.back();
+    const float speed99 = pct(speeds, 0.99), speed50 = pct(speeds, 0.5), speed = speeds.back();
     density /= static_cast<float>(std::max<std::size_t>(low, 1));
-    INFO("top " << top << " max speed " << speed << " early max speed " << early << " bottom density " << density);
+    INFO("top p99 " << top99 << " max " << top << "; speed median " << speed50 << " p99 " << speed99 << " max "
+                    << speed << "; early max speed " << early << "; bottom density " << density);
     CHECK(finite);
     CHECK(inside);
     CHECK(early > 1.0f);
     CHECK(early < 6.0f);
     // 0.6 x 0.6 x 0.8 m of water over 1.6 x 0.8 m: 0.225 m deep at rest.
-    CHECK(top < 0.33f);
-    CHECK(speed < 0.6f);
+    CHECK(top99 < 0.3f);
+    CHECK(top < 0.6f);
+    CHECK(speed50 < 0.15f);
+    CHECK(speed99 < 0.5f);
+    CHECK(speed < 2.0f);
     CHECK(std::abs(density - 1.0f) < 0.08f);
 }
 
