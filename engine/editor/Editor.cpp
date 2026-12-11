@@ -128,9 +128,25 @@ public:
         const ImVec2 game_pos(kMargin * 2.0f + chat_w, kMargin);
         const ImVec2 game_size(W - game_pos.x - kMargin, H - 2.0f * kMargin);
 
-        if (GameSession* session = app_->session()) game_->set_empty_scene(session->scene().entity_count() == 0);
+        GameSession* session = app_->session();
+        if (session) {
+            game_->set_empty_scene(session->scene().entity_count() == 0);
+            game_->set_session_state(session->scene_path(), session->loading());
+        }
         chat_->draw(chat_pos, chat_size, now);
         const GamePanel::Result g = game_->draw(game_pos, game_size, now, tool_flags_);
+        if (session) {
+            // Reference previews run in the game's session: the game's own scene comes back when the preview closes.
+            if (!g.view_scene.empty()) {
+                if (!previewing_) return_scene_ = session->scene_path();
+                previewing_ = true;
+                ENGINE_LOG_INFO("Editor: previewing {}", g.view_scene);
+                session->request_scene(g.view_scene);
+            } else if (g.end_preview && previewing_) {
+                previewing_ = false;
+                if (!return_scene_.empty()) session->request_scene(return_scene_);
+            }
+        }
         tools_->draw(tool_flags_, game_pos, game_size);
         shortcuts();
         if (tool_flags_.open_projects) {
@@ -255,6 +271,8 @@ private:
     std::string open_name_;             // ENGINE_EDITOR_OPEN_PROJECT: create or open it at frame 20
     bool leaving_ = false;              // another project was chosen: the window closes
     ToolPanelFlags tool_flags_;
+    bool previewing_ = false;   // a reference preview replaced the game's scene...
+    std::string return_scene_;  // ...which was this one
     std::string autosend_;
     std::string initial_tab_;   // ENGINE_EDITOR_TAB: design | code | reference
     double stop_after_ = 0.0;   // ENGINE_EDITOR_STOP_AFTER: seconds after the autosend, then stop

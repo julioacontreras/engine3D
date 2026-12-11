@@ -14,6 +14,7 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr float kTabBarHeight = 58.0f;
+constexpr float kPreviewHeader = 44.0f;  // the bar above the reference preview: its name and "Close"
 
 bool is_text_extension(const std::string& ext) {
     static const char* kText[] = {".json", ".lua", ".md", ".txt", ".slang", ".toml", ".yml", ".yaml", ".csv", ".glsl", ".metal"};
@@ -128,14 +129,58 @@ GamePanel::Result GamePanel::draw(ImVec2 pos, ImVec2 size, double now, ToolPanel
         result.game_pos = ImVec2(pos.x, pos.y + kTabBarHeight);
         result.game_size = ImVec2(size.x, size.y - kTabBarHeight);
         ui::corner_masks(dl, result.game_pos, ImVec2(end.x, end.y), 16.0f, t.background, false, true);
+    } else if (tab_ == Tab::Reference && preview_open_) {
+        // The panel around the preview area; the game shows through the area itself.
+        ImVec2 pmn, pmx;
+        preview_rect(pos, size, pmn, pmx);
+        dl->AddRectFilled(pos, ImVec2(end.x, pmn.y), t.panel, 16.0f, ImDrawFlags_RoundCornersTop);
+        dl->AddRectFilled(ImVec2(pos.x, pmn.y), ImVec2(pmn.x, end.y), t.panel, 16.0f, ImDrawFlags_RoundCornersBottomLeft);
+        dl->AddRectFilled(ImVec2(pmx.x, pmn.y), end, t.panel, 16.0f, ImDrawFlags_RoundCornersBottomRight);
+        dl->AddRectFilled(ImVec2(pmn.x, pmx.y), ImVec2(pmx.x, end.y), t.panel);
+        ui::corner_masks(dl, pmn, pmx, 12.0f, t.panel, true, true);
+        result.game_visible = true;
+        result.game_pos = pmn;
+        result.game_size = ImVec2(pmx.x - pmn.x, pmx.y - pmn.y);
     } else {
         dl->AddRectFilled(pos, end, t.panel, 16.0f);
     }
     draw_tabs(pos, size.x, tools);
+    if (tab_ != Tab::Reference && preview_open_) {
+        // Leaving the tab closes the preview: the game goes back to its own scene.
+        preview_open_ = false;
+        pending_end_ = true;
+    }
     if (tab_ == Tab::Design) draw_design(ImVec2(pos.x, pos.y + kTabBarHeight), ImVec2(size.x, size.y - kTabBarHeight), now);
     if (tab_ == Tab::Code) draw_code(ImVec2(pos.x, pos.y + kTabBarHeight), ImVec2(size.x, size.y - kTabBarHeight), now);
-    if (tab_ == Tab::Reference) draw_references(ImVec2(pos.x, pos.y + kTabBarHeight), ImVec2(size.x, size.y - kTabBarHeight), now);
+    if (tab_ == Tab::Reference) {
+        ImVec2 area(size.x, size.y - kTabBarHeight);
+        if (preview_open_) {
+            ImVec2 pmn, pmx;
+            preview_rect(pos, size, pmn, pmx);
+            area.y = pmn.y - kPreviewHeader - (pos.y + kTabBarHeight);
+            draw_preview_header(ImVec2(pos.x, pmn.y - kPreviewHeader), size.x, now);
+            if (preview_open_) {
+                // Until the preview scene runs, the old one would show: cover it with a note.
+                const bool shown = session_scene_ == preview_scene_ && !session_loading_;
+                if (!shown) {
+                    std::string note = "Loading " + preview_scene_ + "...";
+                    if (!session_loading_ && now - preview_requested_ > 1.0) note = "Could not open " + preview_scene_ + " (see the console).";
+                    dl->AddRectFilled(pmn, pmx, t.code_bg, 12.0f);
+                    draw_label(dl, ImVec2(pmn.x + (pmx.x - pmn.x - label_width(note, 14.0f)) * 0.5f, (pmn.y + pmx.y) * 0.5f - 9.0f),
+                               t.muted, note, 14.0f);
+                }
+            }
+        }
+        draw_references(ImVec2(pos.x, pos.y + kTabBarHeight), area, now);
+    }
     ImGui::End();
+    if (!pending_view_.empty()) {
+        result.view_scene = std::move(pending_view_);
+        pending_view_.clear();
+    } else if (pending_end_) {
+        result.end_preview = true;
+    }
+    pending_end_ = false;
     return result;
 }
 
@@ -545,6 +590,14 @@ void GamePanel::refresh_references(double now) {
             refs_edited_ = now;  // retried later
         }
     }
+    // Which preview scenes exist (Claude writes them after "Create").
+    if (now - refs_built_checked_ > 0.5 || refs_built_.size() != refs_.rows().size()) {
+        refs_built_checked_ = now;
+        refs_built_.assign(refs_.rows().size(), 0);
+        for (std::size_t i = 0; i < refs_.rows().size(); ++i) {
+            refs_built_[i] = fs::is_regular_file(refs_.game_folder() / reference_preview_scene(refs_.rows()[i], i), ec) ? 1 : 0;
+        }
+    }
     // Changes made on disk (by Claude) are picked up while nothing is waiting to be saved.
     if (!refs_dirty_ && now - refs_checked_ > 1.0 && !ImGui::IsAnyItemActive()) {
         refs_checked_ = now;
@@ -554,6 +607,38 @@ void GamePanel::refresh_references(double now) {
             refs_.load(controller_.game_folder());
         }
     }
+}
+
+void GamePanel::preview_rect(ImVec2 pos, ImVec2 size, ImVec2& mn, ImVec2& mx) const {
+    const float content = size.y - kTabBarHeight;
+    // About half the tab, leaving the table at least 140 points.
+    float h = std::max(content * 0.55f, std::min(240.0f, content * 0.6f));
+    h = std::max(std::min(h, content - kPreviewHeader - 140.0f), 80.0f);
+    mx = ImVec2(pos.x + size.x - 16.0f, pos.y + size.y - 16.0f);
+    mn = ImVec2(pos.x + 16.0f, mx.y - h);
+}
+
+void GamePanel::draw_preview_header(ImVec2 pos, float width, double now) {
+    (void)now;
+    const ui::Theme& t = ui::theme();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddLine(ImVec2(pos.x + 16.0f, pos.y + 2.0f), ImVec2(pos.x + width - 16.0f, pos.y + 2.0f), t.border, 1.0f);
+    const std::string title = preview_name_.empty() ? "Preview" : "Preview: " + preview_name_;
+    draw_label(dl, ImVec2(pos.x + 24.0f, pos.y + 13.0f), t.text, title, 14.0f, true);
+    draw_label(dl, ImVec2(pos.x + 24.0f + label_width(title, 14.0f, true) + 12.0f, pos.y + 13.0f), t.faint, preview_scene_, 13.0f);
+    const std::string label = "Close";
+    const float bw = label_width(label, 13.0f, true) + 28.0f, bh = 28.0f;
+    const ImVec2 b(pos.x + width - 24.0f - bw, pos.y + 8.0f);
+    ImGui::SetCursorScreenPos(b);
+    ImGui::InvisibleButton("##close_preview", ImVec2(bw, bh));
+    const bool hovered = ImGui::IsItemHovered();
+    if (ImGui::IsItemClicked()) {
+        preview_open_ = false;
+        pending_end_ = true;
+    }
+    if (hovered) ImGui::SetTooltip("Back to the game's own scene");
+    dl->AddRectFilled(b, ImVec2(b.x + bw, b.y + bh), hovered ? t.selected : t.bubble, 14.0f);
+    draw_label(dl, ImVec2(b.x + 14.0f, b.y + 6.0f), t.text, label, 13.0f, true);
 }
 
 void GamePanel::draw_references(ImVec2 pos, ImVec2 size, double now) {
@@ -601,7 +686,7 @@ void GamePanel::draw_references(ImVec2 pos, ImVec2 size, double now) {
         ImDrawList* cdl = ImGui::GetWindowDrawList();
         const ImVec2 at = ImGui::GetCursorScreenPos();
         draw_label(cdl, ImVec2(at.x + 8.0f, at.y + 12.0f), t.muted,
-                   "No references yet. \"Add row\" starts one: a name, the prompt, and images to upload.", 14.0f);
+                   "No references yet. \"Add row\" starts one: a type, a name, the prompt, and images to upload.", 14.0f);
         ImGui::EndChild();
         return;
     }
@@ -617,12 +702,13 @@ void GamePanel::draw_references(ImVec2 pos, ImVec2 size, double now) {
     const ImGuiTableFlags table_flags = ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_Resizable |
                                         ImGuiTableFlags_SizingStretchProp;
     std::size_t remove_row = rows.size();
-    if (ImGui::BeginTable("##ref_table", 5, table_flags)) {
+    if (ImGui::BeginTable("##ref_table", 6, table_flags)) {
         ImGui::TableSetupColumn("Resolved", ImGuiTableColumnFlags_WidthFixed, 72.0f);
+        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 120.0f);
         ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch, 1.0f);
         ImGui::TableSetupColumn("Prompt", ImGuiTableColumnFlags_WidthStretch, 2.2f);
         ImGui::TableSetupColumn("Reference images", ImGuiTableColumnFlags_WidthStretch, 1.6f);
-        ImGui::TableSetupColumn("##actions", ImGuiTableColumnFlags_WidthFixed, 96.0f);
+        ImGui::TableSetupColumn("##actions", ImGuiTableColumnFlags_WidthFixed, 112.0f);
         ImGui::TableHeadersRow();
         for (std::size_t i = 0; i < rows.size(); ++i) {
             ReferenceRow& row = rows[i];
@@ -634,12 +720,26 @@ void GamePanel::draw_references(ImVec2 pos, ImVec2 size, double now) {
 
             ImGui::TableSetColumnIndex(1);
             ImGui::SetNextItemWidth(-FLT_MIN);
+            if (ImGui::BeginCombo("##type", reference_type_label(row.type))) {
+                for (ReferenceType type : kReferenceTypes) {
+                    const bool selected = row.type == type;
+                    if (ImGui::Selectable(reference_type_label(type), selected) && !selected) {
+                        row.type = type;
+                        edited();
+                    }
+                    if (selected) ImGui::SetItemDefaultFocus();
+                }
+                ImGui::EndCombo();
+            }
+
+            ImGui::TableSetColumnIndex(2);
+            ImGui::SetNextItemWidth(-FLT_MIN);
             if (ImGui::InputTextWithHint("##name", "Name", row.name.data(), row.name.capacity() + 1, ImGuiInputTextFlags_CallbackResize,
                                          resize_callback, &row.name)) {
                 edited();
             }
 
-            ImGui::TableSetColumnIndex(2);
+            ImGui::TableSetColumnIndex(3);
             if (ImGui::InputTextMultiline("##prompt", row.prompt.data(), row.prompt.capacity() + 1, ImVec2(-FLT_MIN, 84.0f),
                                           ImGuiInputTextFlags_CallbackResize | ImGuiInputTextFlags_WordWrap, resize_callback,
                                           &row.prompt)) {
@@ -650,7 +750,7 @@ void GamePanel::draw_references(ImVec2 pos, ImVec2 size, double now) {
                 ImGui::GetWindowDrawList()->AddText(ImVec2(m.x + 8.0f, m.y + 6.0f), t.faint, "Prompt");
             }
 
-            ImGui::TableSetColumnIndex(3);
+            ImGui::TableSetColumnIndex(4);
             std::size_t remove_image = row.images.size();
             for (std::size_t k = 0; k < row.images.size(); ++k) {
                 ImGui::PushID(static_cast<int>(k));
@@ -705,20 +805,36 @@ void GamePanel::draw_references(ImVec2 pos, ImVec2 size, double now) {
                 ImGui::EndPopup();
             }
 
-            ImGui::TableSetColumnIndex(4);
-            const bool can_ask = controller_.claude_available() && !controller_.chat().running() &&
-                                 row.prompt.find_first_not_of(" \t\r\n") != std::string::npos;
-            ImGui::BeginDisabled(!can_ask);
-            if (ImGui::SmallButton("Ask Claude")) {
-                std::vector<std::string> attachments;
-                for (const std::string& rel : row.images) attachments.push_back((controller_.game_folder() / rel).string());
-                std::string text = row.prompt;
-                if (!row.name.empty()) text = "Reference \"" + row.name + "\" (assets.json, row " + std::to_string(i + 1) +
-                                              "):\n\n" + row.prompt;
-                controller_.send(text, attachments, now);
+            ImGui::TableSetColumnIndex(5);
+            const bool built = i < refs_built_.size() && refs_built_[i] != 0;
+            const std::string scene = reference_preview_scene(row, i);
+            const bool viewing = preview_open_ && preview_scene_ == scene;
+            ImGui::BeginDisabled(!built);
+            if (ImGui::SmallButton(viewing ? "Viewing" : "View")) {
+                preview_open_ = true;
+                preview_scene_ = scene;
+                preview_name_ = row.name;
+                preview_requested_ = now;
+                pending_view_ = scene;  // asked again even when shown, to reload it
             }
             ImGui::EndDisabled();
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Send the prompt and its images to the chat");
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip(built ? "Play %s in the preview below" : "Nothing to view yet: %s does not exist (\"Create\" makes it)",
+                                  scene.c_str());
+            }
+            const bool can_build = controller_.claude_available() && !controller_.chat().running() &&
+                                   row.prompt.find_first_not_of(" \t\r\n") != std::string::npos;
+            ImGui::BeginDisabled(!can_build);
+            if (ImGui::SmallButton(built ? "Update" : "Create")) {
+                std::vector<std::string> attachments;
+                for (const std::string& rel : row.images) attachments.push_back((controller_.game_folder() / rel).string());
+                controller_.send(reference_build_prompt(row, i, built), attachments, now);
+            }
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip(built ? "Ask Claude to update the asset and its preview scene from the prompt and images"
+                                        : "Ask Claude to make the asset and a scene showing it alone, from the prompt and images");
+            }
             if (ImGui::SmallButton("Delete")) remove_row = i;
             ImGui::PopID();
         }

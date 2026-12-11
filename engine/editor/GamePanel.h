@@ -16,7 +16,8 @@
 
 // The right panel: the tabs Game (the running game, drawn by the renderer underneath), Design
 // (the game's design document, rendered markdown or a plain-markdown textarea to edit it) and Code (a read-only view of the game
-// folder) and Reference (a table of named prompts with reference images). The Design and Code views follow the files on disk, so they update while Claude
+// folder) and Reference (a table of named prompts with reference images; "Create" asks Claude Code
+// for the asset and a scene showing it alone, "View" plays that scene in an area under the table). The Design and Code views follow the files on disk, so they update while Claude
 // Code writes.
 namespace engine::editor {
 
@@ -39,6 +40,10 @@ public:
         bool game_visible = false;  // the Game tab is shown: the game is drawn in the rectangle below
         ImVec2 game_pos{0, 0};      // window points
         ImVec2 game_size{0, 0};
+        // Reference previews: switch the running game to this scene (game-relative path)...
+        std::string view_scene;
+        // ...or the preview was closed: go back to the scene the game ran before the first one.
+        bool end_preview = false;
     };
 
     Result draw(ImVec2 pos, ImVec2 size, double now_seconds, ToolPanelFlags& tools);
@@ -46,6 +51,11 @@ public:
     void set_tab(Tab t) { tab_ = t; }
     // The scene has nothing in it yet: the Game tab shows a blank canvas instead of the game.
     void set_empty_scene(bool empty) { empty_scene_ = empty; }
+    // The running game's scene and whether another one is loading (the preview shows "Loading").
+    void set_session_state(const std::string& scene_path, bool loading) {
+        session_scene_ = scene_path;
+        session_loading_ = loading;
+    }
 
 private:
     void draw_tabs(ImVec2 pos, float width, ToolPanelFlags& tools);
@@ -56,6 +66,9 @@ private:
     void refresh_file(double now);
     void draw_references(ImVec2 pos, ImVec2 size, double now);
     void refresh_references(double now);
+    void draw_preview_header(ImVec2 pos, float width, double now);
+    // The rectangle the reference preview is drawn in (the game shows through it), for a panel at pos/size.
+    void preview_rect(ImVec2 pos, ImVec2 size, ImVec2& mn, ImVec2& mx) const;
 
     ChatController& controller_;
     Tab tab_ = Tab::Game;
@@ -111,6 +124,19 @@ private:
         std::vector<std::pair<std::size_t, std::vector<std::string>>> items;  // row, paths
     };
     std::shared_ptr<PendingUploads> uploads_ = std::make_shared<PendingUploads>();
+    // Which rows' preview scenes exist on disk ("View" is enabled, the build button says "Update").
+    std::vector<char> refs_built_;
+    double refs_built_checked_ = -10.0;
+
+    // The reference preview: an area under the table where the running game shows the row's scene.
+    bool preview_open_ = false;
+    std::string preview_scene_;  // game-relative
+    std::string preview_name_;
+    double preview_requested_ = 0.0;
+    std::string pending_view_;   // handed to the editor in the next Result
+    bool pending_end_ = false;
+    std::string session_scene_;
+    bool session_loading_ = false;
 };
 
 }  // namespace engine::editor
