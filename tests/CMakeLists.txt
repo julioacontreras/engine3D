@@ -23,6 +23,7 @@ add_executable(engine_tests
     editor/ChatModelTests.cpp
     editor/ClaudeProcessTests.cpp
     editor/ClaudeProtocolTests.cpp
+    editor/ImageAnnotationTests.cpp
     editor/MarkdownTests.cpp
     editor/ProjectListTests.cpp
     editor/ReferenceStoreTests.cpp

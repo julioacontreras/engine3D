@@ -2,6 +2,7 @@
 # A separate static library, linked only into the executable: the engine library does not depend
 # on it (the runtime reaches it through core/EditorHooks.h).
 add_library(engine_editor STATIC
+    AnnotateWindow.cpp
     ChatController.cpp
     ChatModel.cpp
     ChatPanel.cpp
@@ -10,6 +11,7 @@ add_library(engine_editor STATIC
     Editor.cpp
     EditorUi.cpp
     GamePanel.cpp
+    ImageAnnotation.cpp
     Markdown.cpp
     MarkdownView.cpp
     ProjectContext.cpp

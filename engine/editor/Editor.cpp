@@ -75,6 +75,10 @@ public:
         }
         if (controller_->wrote_claude_md()) ENGINE_LOG_INFO("Editor: wrote CLAUDE.md into the game folder");
         chat_ = std::make_unique<ChatPanel>(*controller_);
+        if (Renderer* r = app.renderer()) {
+            chat_->set_ui_images({[r](std::uint32_t w, std::uint32_t h, const std::uint8_t* rgba) { return r->create_ui_image(w, h, rgba); },
+                                  [r](std::uint64_t id) { r->destroy_ui_image(id); }});
+        }
         game_ = std::make_unique<GamePanel>(*controller_, *chat_);
         if (initial_tab_ == "design") game_->set_tab(GamePanel::Tab::Design);
         if (initial_tab_ == "code") game_->set_tab(GamePanel::Tab::Code);
