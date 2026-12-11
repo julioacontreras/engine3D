@@ -6,6 +6,7 @@
 
 #include <imgui.h>
 
+#include "assets/Image.h"
 #include "core/Log.h"
 #include "core/Profiler.h"
 #include "platform/Input.h"
@@ -201,6 +202,38 @@ bool DebugOverlay::init(rhi::Device& device, rhi::Format color_format, rhi::Form
     return true;
 }
 
+std::uint64_t DebugOverlay::create_image(std::uint32_t width, std::uint32_t height, const std::uint8_t* rgba) {
+    if (device_ == nullptr || rgba == nullptr || width == 0 || height == 0) return 0;
+    ImageRgba8 image;
+    image.width = width;
+    image.height = height;
+    image.mips.emplace_back(rgba, rgba + static_cast<std::size_t>(width) * height * 4);
+    generate_mips(image, true);  // thumbnails are drawn much smaller than the image
+    rhi::TextureDesc td;
+    td.width = width;
+    td.height = height;
+    td.mip_levels = static_cast<std::uint32_t>(image.mips.size());
+    td.format = rhi::Format::RGBA8Srgb;
+    td.usage = rhi::TextureUsage::Sampled;
+    td.debug_name = "Editor image";
+    std::vector<rhi::TextureMipData> mips;
+    for (const auto& m : image.mips) mips.push_back({m.data(), 0});
+    const rhi::TextureHandle h = device_->create_texture(td, mips);
+    if (!h.valid()) return 0;
+    editor_images_.push_back(h);
+    return to_imgui(h);
+}
+
+void DebugOverlay::destroy_image(std::uint64_t id) {
+    if (device_ == nullptr || id == 0) return;
+    const rhi::TextureHandle h = from_imgui(id);
+    const auto it = std::find_if(editor_images_.begin(), editor_images_.end(),
+                                 [&](rhi::TextureHandle t) { return t.index == h.index && t.generation == h.generation; });
+    if (it == editor_images_.end()) return;
+    device_->destroy(*it);
+    editor_images_.erase(it);
+}
+
 void DebugOverlay::shutdown() {
     if (context_ != nullptr) {
         ImGui::DestroyContext(ctx(context_));
@@ -212,6 +245,8 @@ void DebugOverlay::shutdown() {
         if (font_texture_.valid()) device_->destroy(font_texture_);
         for (auto& [key, tex] : ui_images_) device_->destroy(tex);
         ui_images_.clear();
+        for (rhi::TextureHandle tex : editor_images_) device_->destroy(tex);
+        editor_images_.clear();
         game_fonts_.clear();
         if (sampler_.valid()) device_->destroy(sampler_);
         if (vertex_buffer_.valid()) device_->destroy(vertex_buffer_);

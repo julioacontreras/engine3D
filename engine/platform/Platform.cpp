@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string_view>
 
@@ -536,6 +537,78 @@ std::string Platform::clipboard_text() {
 }
 
 void Platform::set_clipboard_text(const std::string& text) { SDL_SetClipboardText(text.c_str()); }
+
+#if defined(__APPLE__)
+// ClipboardApple.mm: NSPasteboard gives file URLs, and converts TIFF-only images to PNG.
+bool apple_clipboard_attachment(Platform::ClipboardAttachment& out);
+#endif
+
+namespace {
+
+// "file:///a/b%20c" -> "/a/b c"; empty for other URIs.
+std::string file_uri_path(std::string_view uri) {
+    constexpr std::string_view kScheme = "file://";
+    if (!uri.starts_with(kScheme)) return {};
+    uri.remove_prefix(kScheme.size());
+    const std::size_t slash = uri.find('/');  // skip a host ("file://localhost/...")
+    if (slash == std::string_view::npos) return {};
+    uri.remove_prefix(slash);
+    std::string path;
+    for (std::size_t i = 0; i < uri.size(); ++i) {
+        if (uri[i] == '%' && i + 2 < uri.size()) {
+            const std::string hex(uri.substr(i + 1, 2));
+            char* end = nullptr;
+            const long v = std::strtol(hex.c_str(), &end, 16);
+            if (end == hex.c_str() + 2) {
+                path += static_cast<char>(v);
+                i += 2;
+                continue;
+            }
+        }
+        path += uri[i];
+    }
+    return path;
+}
+
+}  // namespace
+
+Platform::ClipboardAttachment Platform::clipboard_attachment() {
+    ClipboardAttachment out;
+#if defined(__APPLE__)
+    if (apple_clipboard_attachment(out)) return out;
+#endif
+    // Other systems: SDL's MIME types (X11/Wayland offer text/uri-list for copied files).
+    std::size_t size = 0;
+    if (SDL_HasClipboardData("text/uri-list")) {
+        if (void* data = SDL_GetClipboardData("text/uri-list", &size)) {
+            const std::string_view list(static_cast<const char*>(data), size);
+            std::size_t begin = 0;
+            while (begin < list.size()) {
+                std::size_t end = list.find('\n', begin);
+                if (end == std::string_view::npos) end = list.size();
+                std::string_view line = list.substr(begin, end - begin);
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\0')) line.remove_suffix(1);
+                if (!line.empty() && line.front() != '#') {
+                    if (std::string p = file_uri_path(line); !p.empty()) out.files.push_back(std::move(p));
+                }
+                begin = end + 1;
+            }
+            SDL_free(data);
+        }
+        if (!out.files.empty()) return out;
+    }
+    if (SDL_HasClipboardText()) return out;  // text (possibly with a rendering of itself): paste the text
+    for (const char* mime : {"image/png", "image/jpeg", "image/gif", "image/bmp"}) {
+        if (!SDL_HasClipboardData(mime)) continue;
+        if (void* data = SDL_GetClipboardData(mime, &size)) {
+            const auto* bytes = static_cast<const std::uint8_t*>(data);
+            out.image.assign(bytes, bytes + size);
+            SDL_free(data);
+            if (!out.image.empty()) break;
+        }
+    }
+    return out;
+}
 
 void Platform::show_open_image_dialog(std::function<void(std::vector<std::string>)> done, bool allow_many) {
     static const SDL_DialogFileFilter kFilters[] = {{"Images", "png;jpg;jpeg;webp;gif;bmp;tga"}};

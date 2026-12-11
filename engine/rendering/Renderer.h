@@ -219,6 +219,11 @@ public:
     const OverlayInfo& overlay_info() const { return overlay_info_; }
     const FrameHistory& frame_history() const { return history_; }
     void set_debug_overlay_visible(bool on) { show_debug_overlay_ = on; }
+    // The editor's images in its ImGui UI (DebugOverlay::create_image).
+    std::uint64_t create_ui_image(std::uint32_t width, std::uint32_t height, const std::uint8_t* rgba) {
+        return overlay_.create_image(width, height, rgba);
+    }
+    void destroy_ui_image(std::uint64_t id) { overlay_.destroy_image(id); }
 
     // Saves the next rendered frame (including the debug overlay) as a PNG. The file is
     // written before render() returns.

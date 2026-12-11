@@ -289,6 +289,11 @@ public:
     // Records the draws into the current render pass.
     void record(rhi::CommandList& cmd);
 
+    // The editor: an image (RGBA8, sRGB, top row first) for ImGui::Image / AddImage, as an
+    // ImTextureID (0 = it could not be created). Render thread. destroy_image() any time after.
+    std::uint64_t create_image(std::uint32_t width, std::uint32_t height, const std::uint8_t* rgba);
+    void destroy_image(std::uint64_t id);
+
 private:
     static constexpr std::size_t kMaxVertices = 128 * 1024;
     static constexpr std::size_t kMaxIndices = 384 * 1024;
@@ -314,6 +319,7 @@ private:
     void* game_font(std::uint8_t index, float pixels) const;
     std::vector<std::vector<FontBake>> game_fonts_;
     std::unordered_map<std::string, rhi::TextureHandle> ui_images_;
+    std::vector<rhi::TextureHandle> editor_images_;  // create_image(), destroyed at shutdown if still alive
     std::vector<std::string> missing_images_;  // logged once each
     float content_scale_ = 1.0f;
 

@@ -150,6 +150,7 @@ add_library(engine::engine ALIAS engine)
 # above, and Apple-only .mm/.cpp files here (they are compiled as Objective-C++ with ARC).
 if(APPLE)
     target_sources(engine PRIVATE
+        platform/ClipboardApple.mm
         rendering/metal/MetalDevice.mm
     )
 endif()
@@ -346,7 +347,7 @@ if(APPLE)
     target_compile_options(engine PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
     # CAMetalLayer lives in QuartzCore; MetalFX is for Phase 3 upscaling.
     target_link_libraries(engine PUBLIC "-framework Metal" "-framework QuartzCore"
-        "-framework MetalFX" "-framework Foundation")
+        "-framework MetalFX" "-framework Foundation" "-framework AppKit")
 endif()
 
 # ---- Shaders (Slang, compiled ahead of time) ---------------------------------------------

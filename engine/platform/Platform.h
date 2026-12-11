@@ -66,6 +66,17 @@ public:
     static std::string clipboard_text();
     static void set_clipboard_text(const std::string& text);
 
+    // What a paste would attach instead of text (the editor's chat): files copied in the file
+    // manager (their paths), or else an image (a screenshot, "Copy image" in a browser) as
+    // encoded bytes, PNG on macOS. Both empty when the clipboard holds text to paste as text
+    // (text that comes with a picture of itself, as from a word processor, stays text).
+    struct ClipboardAttachment {
+        std::vector<std::string> files;
+        std::vector<std::uint8_t> image;  // PNG, JPEG, GIF or BMP bytes
+        bool empty() const { return files.empty() && image.empty(); }
+    };
+    static ClipboardAttachment clipboard_attachment();
+
     // Opens the system's "open file" dialog for images (png, jpg, webp, gif, bmp, tga) and returns
     // at once. `done` gets the chosen paths (empty when cancelled or on error); it may be called on
     // another thread, during a later pump_events. Needs the video subsystem.
