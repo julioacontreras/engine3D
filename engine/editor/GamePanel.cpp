@@ -59,6 +59,7 @@ void GamePanel::draw_tabs(ImVec2 pos, float width, ToolPanelFlags& tools) {
         ui::Icon icon;
     };
     static constexpr TabInfo kTabs[] = {{Tab::Game, "Simulation", ui::Icon::Game},
+                                        {Tab::Scene, "Scene", ui::Icon::Cube},
                                         {Tab::Design, "Design", ui::Icon::Document},
                                         {Tab::Code, "Code", ui::Icon::Code},
                                         {Tab::Reference, "Elements", ui::Icon::Image},
@@ -112,7 +113,9 @@ GamePanel::Result GamePanel::draw(ImVec2 pos, ImVec2 size, double now, ToolPanel
                              ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
                              ImGuiWindowFlags_NoBringToFrontOnFocus;
     ImGui::SetNextWindowPos(pos);
-    ImGui::SetNextWindowSize(size);
+    // In the Scene tab this window covers only the tab bar: the scene editor's window is below it
+    // in ImGui's order (both are NoBringToFrontOnFocus, created at the back), and would get no clicks.
+    ImGui::SetNextWindowSize(tab_ == Tab::Scene ? ImVec2(size.x, kTabBarHeight + 1.0f) : size);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     ImGui::Begin("##game_panel", nullptr, flags);
     ImGui::PopStyleVar();
@@ -133,6 +136,12 @@ GamePanel::Result GamePanel::draw(ImVec2 pos, ImVec2 size, double now, ToolPanel
         result.game_pos = ImVec2(pos.x, pos.y + kTabBarHeight);
         result.game_size = ImVec2(size.x, size.y - kTabBarHeight);
         ui::corner_masks(dl, result.game_pos, ImVec2(end.x, end.y), 16.0f, t.background, false, true);
+    } else if (tab_ == Tab::Scene) {
+        // The header is painted here; the scene editor draws the rest (and the game shows through its view).
+        dl->AddRectFilled(pos, ImVec2(end.x, pos.y + kTabBarHeight + 1.0f), t.panel, 16.0f, ImDrawFlags_RoundCornersTop);
+        result.scene_tab = true;
+        result.content_pos = ImVec2(pos.x, pos.y + kTabBarHeight);
+        result.content_size = ImVec2(size.x, size.y - kTabBarHeight);
     } else if (preview_open_ && tab_ == preview_tab_) {
         // The panel around the preview area; the game shows through the area itself.
         ImVec2 pmn, pmx;
@@ -548,6 +557,17 @@ void GamePanel::draw_code(ImVec2 pos, ImVec2 size, double now) {
         ui::pop_font();
     }
     ImGui::EndChild();
+}
+
+void GamePanel::open_code_file(const std::string& rel) {
+    tab_ = Tab::Code;
+    selected_ = rel;
+    file_widest_ = 0.0f;
+    file_lines_.clear();
+    file_checked_ = -10.0;
+    // Unfold the folders on the way to it.
+    for (fs::path p = fs::path(rel).parent_path(); !p.empty(); p = p.parent_path()) collapsed_.erase(p.generic_string());
+    tree_checked_ = -10.0;
 }
 
 // ---- Reference ------------------------------------------------------------------------------------

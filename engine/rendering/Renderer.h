@@ -209,12 +209,35 @@ public:
     void game_view_points(float& width, float& height) const;
     // Editor: the game is not shown (another tab): the output pass draws no game image and no HUD.
     void set_game_hidden(bool hidden) { game_hidden_ = hidden; }
+    // Editor (Scene tab): the game image is drawn, but not its HUD (overlay text, game UI).
+    void set_hud_hidden(bool hidden) { hud_hidden_ = hidden; }
     void set_background(float r, float g, float b) { background_ = {r, g, b}; }
     // The test triangle drawn when the scene has no model (on by default; the editor turns it off).
     void set_test_triangle(bool on) { test_triangle_ = on; }
     // The input the game's orbit camera and F-keys read; render()'s `input` (raw: the UI)
     // otherwise. The editor passes a copy that is empty while the game panel has no focus.
     void set_game_input(const Input* input) { game_input_ = input; }
+    // Editor (Scene tab): the orbit camera replaces the scene camera, and only the editor moves
+    // it (orbit_camera(); the game's input and the F-keys do not). Turning it on starts from the
+    // view of the scene camera, as F2 does; it stays on across scene loads and hot reloads, so
+    // saving the scene does not move the view.
+    void set_editor_camera(bool on);
+    bool editor_camera() const { return editor_camera_; }
+    OrbitCamera& orbit_camera() { return camera_; }
+    // The last rendered frame's camera (without the anti-aliasing jitter), for picking and gizmos.
+    struct ViewInfo {
+        glm::mat4 view{1.0f};
+        glm::mat4 proj{1.0f};  // reverse Z (Camera.h)
+        glm::vec3 position{0.0f};
+    };
+    ViewInfo last_view() const { return {view_.view, unjittered_proj_, view_.position}; }
+    // World-space boxes of the last frame's drawn instances, with their entity (entt value).
+    // An entity drawn as several parts has several boxes.
+    struct InstanceBox {
+        std::uint32_t entity = 0;
+        glm::vec3 min{0.0f}, max{0.0f};
+    };
+    void instance_boxes(std::vector<InstanceBox>& out) const;
     RenderSettings& settings() { return settings_; }
     const OverlayInfo& overlay_info() const { return overlay_info_; }
     const FrameHistory& frame_history() const { return history_; }
@@ -709,6 +732,9 @@ private:
     View view_;
     bool scene_has_camera_ = false;
     bool debug_camera_ = false;          // F2 (debug builds): orbit camera over a scene camera
+    bool editor_camera_ = false;         // set_editor_camera(): orbit camera driven by the editor
+    // Places the orbit camera at the scene camera's view (F2, set_editor_camera).
+    void orbit_from_scene_camera(const RenderCamera& c);
     bool orbit_framed_ = false;          // the orbit camera was placed for this scene
     RenderCamera last_scene_camera_;
     bool show_debug_overlay_ = true;     // F1
@@ -717,6 +743,7 @@ private:
         float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
     };
     bool game_hidden_ = false;           // editor: the game's tab is not shown
+    bool hud_hidden_ = false;            // editor: set_hud_hidden()
     bool test_triangle_ = true;          // draw the test triangle in a scene without models
     ViewportPoints game_viewport_;       // editor: points; w <= 0 = the whole window
     struct Rgb {

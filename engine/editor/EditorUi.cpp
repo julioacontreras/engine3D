@@ -242,6 +242,23 @@ void draw_icon(ImDrawList* dl, Icon icon, ImVec2 c, float s, ImU32 col, float th
         case Icon::Menu:
             for (float y : {-0.28f, 0.0f, 0.28f}) dl->AddLine(P(-0.4f, y), P(0.4f, y), col, th);
             break;
+        case Icon::Cube: {
+            // An isometric cube (the Scene tab).
+            const ImVec2 top(P(0.0f, -0.44f)), right(P(0.4f, -0.22f)), left(P(-0.4f, -0.22f));
+            const ImVec2 mid(P(0.0f, 0.0f)), right_b(P(0.4f, 0.24f)), left_b(P(-0.4f, 0.24f)), bottom(P(0.0f, 0.46f));
+            dl->PathClear();
+            dl->PathLineTo(top);
+            dl->PathLineTo(right);
+            dl->PathLineTo(right_b);
+            dl->PathLineTo(bottom);
+            dl->PathLineTo(left_b);
+            dl->PathLineTo(left);
+            dl->PathStroke(col, ImDrawFlags_Closed, th);
+            dl->AddLine(left, mid, col, th);
+            dl->AddLine(right, mid, col, th);
+            dl->AddLine(mid, bottom, col, th);
+            break;
+        }
         case Icon::Sparkle: {
             // A four-pointed star and two small dots (particles).
             dl->PathClear();

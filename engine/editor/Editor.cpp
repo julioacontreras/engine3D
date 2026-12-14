@@ -15,6 +15,7 @@
 #include "editor/ChatPanel.h"
 #include "editor/EditorUi.h"
 #include "editor/GamePanel.h"
+#include "editor/SceneEditorWindow.h"
 #include "editor/StartPage.h"
 #include "editor/ToolPanels.h"
 #include "platform/FileSystem.h"
@@ -89,7 +90,9 @@ public:
         if (initial_tab_ == "design") game_->set_tab(GamePanel::Tab::Design);
         if (initial_tab_ == "code") game_->set_tab(GamePanel::Tab::Code);
         if (initial_tab_ == "reference") game_->set_tab(GamePanel::Tab::Reference);
+        if (initial_tab_ == "scene") game_->set_tab(GamePanel::Tab::Scene);
         tools_ = std::make_unique<ToolPanels>(app, *controller_);
+        scene_ = std::make_unique<SceneEditorWindow>(app, *controller_);
         ChatController* c = controller_.get();
         log::set_callback([c](log::Level level, std::string_view text) { c->on_log(level, text); });
         chat_->focus_input();
@@ -98,6 +101,8 @@ public:
     void detach() override {
         log::set_callback({});
         start_.reset();
+        if (scene_) scene_->draw(false, {}, {}, now_seconds());  // leaves the tab: resumes the game
+        scene_.reset();
         tools_.reset();
         game_.reset();
         chat_.reset();
@@ -153,6 +158,9 @@ public:
                 if (!return_scene_.empty()) session->request_scene(return_scene_);
             }
         }
+        const SceneEditorWindow::Result sr = scene_->draw(g.scene_tab, g.content_pos, g.content_size, now);
+        if (!sr.open_code.empty()) game_->open_code_file(sr.open_code);
+        if (sr.back_to_game) game_->set_tab(GamePanel::Tab::Game);
         tools_->draw(tool_flags_, game_pos, game_size);
         if (std::string effect = tools_->take_effect_request(); !effect.empty()) game_->open_effect_editor(effect, now);
         if (session && !g.restart_effect.empty()) restart_effect(*session, g.restart_effect);
@@ -164,7 +172,13 @@ public:
 
         // Where the game is drawn. The other tabs hide it; it keeps running underneath at a minimal size.
         Renderer* r = app_->renderer();
-        if (g.game_visible) {
+        if (sr.viewport) {
+            // The Scene tab's view: the game is drawn there, but it does not get the input.
+            if (r) {
+                r->set_game_hidden(false);
+                r->set_game_viewport(sr.viewport_pos.x, sr.viewport_pos.y, sr.viewport_size.x, sr.viewport_size.y);
+            }
+        } else if (g.game_visible) {
             if (r) {
                 r->set_game_hidden(false);
                 r->set_game_viewport(g.game_pos.x, g.game_pos.y, g.game_size.x, g.game_size.y);
@@ -234,6 +248,13 @@ private:
         if (in.key_pressed(Key::C)) tool_flags_.console = !tool_flags_.console;
         if (in.key_pressed(Key::P)) tool_flags_.performance = !tool_flags_.performance;
         if (in.key_pressed(Key::D)) tool_flags_.debug = !tool_flags_.debug;
+        if (in.key_pressed(Key::E) && game_) {
+            // Between the game and the Scene tab, even while the game has the keyboard and mouse.
+            const bool to_scene = game_->tab() != GamePanel::Tab::Scene;
+            game_->set_tab(to_scene ? GamePanel::Tab::Scene : GamePanel::Tab::Game);
+            game_focus_ = false;
+            app_->window().set_relative_mouse_mode(false);
+        }
     }
 
     // The game gets the keyboard and mouse after a click on it, until the user clicks anywhere else
@@ -287,6 +308,7 @@ private:
     std::unique_ptr<ChatPanel> chat_;
     std::unique_ptr<GamePanel> game_;
     std::unique_ptr<ToolPanels> tools_;
+    std::unique_ptr<SceneEditorWindow> scene_;
     std::unique_ptr<StartPage> start_;  // no game folder: the start page instead of the panels
     std::string open_name_;             // ENGINE_EDITOR_OPEN_PROJECT: create or open it at frame 20
     bool leaving_ = false;              // another project was chosen: the window closes
@@ -294,7 +316,7 @@ private:
     bool previewing_ = false;   // a reference preview replaced the game's scene...
     std::string return_scene_;  // ...which was this one
     std::string autosend_;
-    std::string initial_tab_;   // ENGINE_EDITOR_TAB: design | code | reference
+    std::string initial_tab_;   // ENGINE_EDITOR_TAB: design | code | reference | scene
     double stop_after_ = 0.0;   // ENGINE_EDITOR_STOP_AFTER: seconds after the autosend, then stop
     double sent_at_ = -1.0;
     int frames_ = 0;

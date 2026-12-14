@@ -28,6 +28,8 @@ add_executable(engine_tests
     editor/LocalBackendTests.cpp
     editor/MarkdownTests.cpp
     editor/ParticleEditingTests.cpp
+    editor/SceneEditingTests.cpp
+    editor/GizmoMathTests.cpp
     editor/ProjectListTests.cpp
     editor/ReferenceStoreTests.cpp
     editor/SessionStoreTests.cpp

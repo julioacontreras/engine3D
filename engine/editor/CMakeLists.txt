@@ -17,6 +17,9 @@ add_library(engine_editor STATIC
     Markdown.cpp
     MarkdownView.cpp
     ParticleEditing.cpp
+    Gizmo.cpp
+    SceneEditing.cpp
+    SceneEditorWindow.cpp
     ParticleEditorWindow.cpp
     ProjectContext.cpp
     ProjectList.cpp

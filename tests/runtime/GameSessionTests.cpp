@@ -186,3 +186,57 @@ TEST_CASE("The render world carries mesh_name and skips disabled lights", "[sess
     REQUIRE(named == 1);
     REQUIRE(world.lights.size() == 1);
 }
+
+TEST_CASE("A paused session simulates nothing but shows edits", "[session][scene-editor]") {
+    test::TempGameFolder game;
+    game.write("scenes/main.json", R"({ "format_version": 1, "entities": [
+        { "id": "floor", "transform": { "position": [0, -0.5, 0] }, "collider": { "shape": "box", "size": [20, 1, 20] } },
+        { "id": "ball", "transform": { "position": [0, 5, 0] }, "rigid_body": { "mass": 1 },
+          "collider": { "shape": "sphere", "radius": 0.2 } },
+        { "id": "mover", "transform": { "position": [0, 0, 0] }, "script": { "path": "scripts/move.lua" } },
+        { "id": "child", "parent": "mover", "transform": { "position": [0, 1, 0] } }
+    ] })");
+    game.write("scripts/move.lua", R"(
+        function on_update(self, dt) self.entity:set_position(self.entity:position() + vec3(1, 0, 0)) end)");
+    GameSession session;
+    GameSessionDesc desc;
+    desc.game_folder = game.path();
+    desc.start_scene = "scenes/main.json";
+    desc.hot_reload = false;
+    REQUIRE(session.init(desc));
+    Scene& scene = session.scene();
+    auto& reg = scene.registry();
+    const entt::entity ball = scene.find("ball");
+    const entt::entity mover = scene.find("mover");
+    auto step = [&](int frames) {
+        for (int i = 0; i < frames; ++i) {
+            session.fixed_update(1.0 / 60.0);
+            session.update(1.0 / 60.0);
+        }
+    };
+
+    step(2);  // running: the script moves, the ball falls
+    const float mover_x = reg.get<Transform>(mover).position().x;
+    REQUIRE(mover_x > 0.0f);
+    REQUIRE(reg.get<Transform>(ball).position().y < 5.0f);
+
+    session.set_paused(true);
+    REQUIRE(session.paused());
+    const glm::vec3 ball_at = reg.get<Transform>(ball).position();
+    step(30);
+    CHECK(reg.get<Transform>(mover).position().x == mover_x);
+    CHECK(reg.get<Transform>(ball).position() == ball_at);
+
+    // An edit shows: the world matrices follow, children included.
+    reg.get<Transform>(mover).set_position({10, 0, 0});
+    step(1);
+    CHECK(glm::vec3(reg.get<Transform>(scene.find("child")).world()[3]) == glm::vec3(10, 1, 0));
+    // A delete happens.
+    scene.destroy(ball);
+    step(1);
+    CHECK_FALSE(scene.valid(ball));
+
+    session.set_paused(false);
+    step(1);
+    CHECK(reg.get<Transform>(mover).position().x == 11.0f);
+}

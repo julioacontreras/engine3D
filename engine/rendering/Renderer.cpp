@@ -2351,11 +2351,40 @@ void Renderer::calibrate_scene(const RenderWorld& world) {
                     instances_.size(), scene_size, settings_.shadow_distance, sun, env_sun, environment_scale_,
                     base_exposure_ev_);
 
-    if (!world.has_camera && !orbit_framed_) {
+    if (!world.has_camera && !orbit_framed_ && !editor_camera_) {
         camera_.frame_bounds(scene_min_, scene_max_);
         orbit_framed_ = true;
     }
     scene_calibrated_ = true;
+}
+
+void Renderer::orbit_from_scene_camera(const RenderCamera& c) {
+    const glm::vec3 eye = glm::vec3(c.world[3]);
+    const glm::vec3 forward = glm::normalize(-glm::vec3(c.world[2]));
+    float distance = glm::dot((scene_min_ + scene_max_) * 0.5f - eye, forward);
+    if (!(distance > 0.05f)) distance = std::max(1.0f, glm::length(scene_max_ - scene_min_) * 0.25f);
+    camera_.look_at(eye, eye + forward * distance);
+    camera_.set_projection(c.fov_y_radians, c.near_plane);
+}
+
+void Renderer::set_editor_camera(bool on) {
+    if (on == editor_camera_) return;
+    editor_camera_ = on;
+    if (on) {
+        if (debug_camera_) return;  // already orbiting: keep that view
+        if (scene_has_camera_) {
+            orbit_from_scene_camera(last_scene_camera_);
+        } else if (!orbit_framed_) {
+            camera_.frame_bounds(scene_min_, scene_max_);
+            orbit_framed_ = true;
+        }
+    }
+}
+
+void Renderer::instance_boxes(std::vector<InstanceBox>& out) const {
+    out.clear();
+    out.reserve(instances_.size());
+    for (const FrameInstance& i : instances_) out.push_back({i.entity, i.bounds_min, i.bounds_max});
 }
 
 void Renderer::apply_world(const RenderWorld& world, const Input& input, float dt) {
@@ -2399,19 +2428,11 @@ void Renderer::apply_world(const RenderWorld& world, const Input& input, float d
 #if !defined(NDEBUG)
     if (input.key_pressed(Key::F2) && world.has_camera) {
         debug_camera_ = !debug_camera_;
-        if (debug_camera_) {
-            const RenderCamera& c = world.camera;
-            const glm::vec3 eye = glm::vec3(c.world[3]);
-            const glm::vec3 forward = glm::normalize(-glm::vec3(c.world[2]));
-            float distance = glm::dot((scene_min_ + scene_max_) * 0.5f - eye, forward);
-            if (!(distance > 0.05f)) distance = std::max(1.0f, glm::length(scene_max_ - scene_min_) * 0.25f);
-            camera_.look_at(eye, eye + forward * distance);
-            camera_.set_projection(c.fov_y_radians, c.near_plane);
-        }
+        if (debug_camera_) orbit_from_scene_camera(world.camera);
         ENGINE_LOG_INFO("Debug orbit camera {}", debug_camera_ ? "on (F2 returns to the scene camera)" : "off");
     }
 #endif
-    const bool use_scene_camera = world.has_camera && !debug_camera_;
+    const bool use_scene_camera = world.has_camera && !debug_camera_ && !editor_camera_;
     if (use_scene_camera) {
         const RenderCamera& c = world.camera;
         view_.position = glm::vec3(c.world[3]);
@@ -2421,7 +2442,7 @@ void Renderer::apply_world(const RenderWorld& world, const Input& input, float d
         view_.near_plane = c.near_plane;
         view_.far_plane = c.far_plane > c.near_plane ? c.far_plane : 0.0f;
     } else {
-        camera_.update(input, dt, overlay_.wants_mouse());
+        if (!editor_camera_) camera_.update(input, dt, overlay_.wants_mouse());
         if (settings_.camera_motion_test) camera_.yaw += 0.3f * dt;  // ~17 degrees per second
         view_.position = camera_.position();
         view_.forward = camera_.forward();
@@ -3019,8 +3040,8 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
             overlay_.build_stats_window(history_, overlay_info_);
             overlay_.build_settings_window(settings_);
         }
-        if (!game_hidden_ && world.ui != nullptr) overlay_.build_game_ui(*world.ui);
-        if (!game_hidden_) overlay_.build_hud(world.overlay_text, show_debug_overlay_);
+        if (!game_hidden_ && !hud_hidden_ && world.ui != nullptr) overlay_.build_game_ui(*world.ui);
+        if (!game_hidden_ && !hud_hidden_) overlay_.build_hud(world.overlay_text, show_debug_overlay_);
         if (world.physics_debug_view) {
             const std::size_t lines = world.debug_lines.size();
             overlay_.build_physics_label(lines, std::min<std::size_t>(lines, DebugLineRenderer::kMaxLines),

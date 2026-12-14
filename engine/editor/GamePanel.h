@@ -20,6 +20,7 @@
 // (the game's design document, rendered markdown or a plain-markdown textarea to edit it) and Code (a read-only view of the game
 // folder) and Reference (a table of named prompts with reference images; "Create" asks Claude Code
 // for the asset and a scene showing it alone, "View" plays that scene in an area under the table) and
+// Scene (docs/scene-editor.md: drawn by SceneEditorWindow below the tab bar) and
 // Particles (the game's effect files, the particle editor on the chosen one, and a viewer under it
 // that plays the effect as it is edited). The Design and Code views follow the files on disk, so
 // they update while Claude Code writes.
@@ -36,7 +37,7 @@ struct ToolPanelFlags {
 
 class GamePanel {
 public:
-    enum class Tab { Game, Design, Code, Reference, Particles };
+    enum class Tab { Game, Scene, Design, Code, Reference, Particles };
 
     GamePanel(ChatController& controller, ChatPanel&) : controller_(controller) {}
 
@@ -50,6 +51,10 @@ public:
         bool end_preview = false;
         // The particle editor's "Restart": play the instances of this effect (as the scene names it) again.
         std::string restart_effect;
+        // The Scene tab is shown: the area below the tab bar is the scene editor's (SceneEditorWindow).
+        bool scene_tab = false;
+        ImVec2 content_pos{0, 0};
+        ImVec2 content_size{0, 0};
     };
 
     Result draw(ImVec2 pos, ImVec2 size, double now_seconds, ToolPanelFlags& tools);
@@ -57,6 +62,8 @@ public:
     void set_ui_images(UiImages images) { images_ = std::move(images); }
     // The Particles tab on an effect (the Inspector's "Edit effect..."): "effects/x.json" or "builtin:<name>".
     void open_effect_editor(const std::string& reference, double now);
+    // The Code tab on a file of the game (the Scene tab's "Open" on a script).
+    void open_code_file(const std::string& rel);
     Tab tab() const { return tab_; }
     void set_tab(Tab t) { tab_ = t; }
     // The scene has nothing in it yet: the Game tab shows a blank canvas instead of the game.

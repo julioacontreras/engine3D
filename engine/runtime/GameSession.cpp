@@ -1313,7 +1313,18 @@ bool GameSession::apply_pending() {
     return false;
 }
 
+void GameSession::set_paused(bool paused) {
+    if (paused == paused_) return;
+    paused_ = paused;
+    if (paused) {
+        audio_.pause_all();
+    } else {
+        audio_.resume_all();
+    }
+}
+
 void GameSession::fixed_update(double step_seconds) {
+    if (paused_) return;
     time_.fixed_delta = step_seconds;
     // The waves at the start of this step. Lua and the renderer's underwater test also read
     // these (at most one step old), so the CPU evaluates the waves at most once per step.
@@ -1329,8 +1340,35 @@ void GameSession::fixed_update(double step_seconds) {
     physics_time_ += step_seconds;
 }
 
+void GameSession::flush_destroyed_entities() {
+    if (!scene_->has_pending_destroy()) return;
+    scene_->flush_destroyed([this](entt::entity e) {
+        scripts_.on_entity_destroyed(e);
+        scene_audio_.remove_entity(*scene_, e);
+        if (physics_) physics_->remove_entity(e);
+        if (MeshRenderer* m = scene_->registry().try_get<MeshRenderer>(e)) {
+            assets_.release_model(m->handle);
+            m->handle = {};
+        }
+        if (Particles* pc = scene_->registry().try_get<Particles>(e)) {
+            assets_.release_effect(pc->handle);
+            pc->handle = {};
+        }
+        if (Animator* a = scene_->registry().try_get<Animator>(e)) {
+            assets_.release_animation_graph(a->graph_handle);
+            a->graph_handle = {};
+        }
+    });
+}
+
 void GameSession::update(double dt, double alpha) {
     ENGINE_PROFILE_SCOPE("Game update");
+    if (paused_) {
+        flush_destroyed_entities();
+        scene_->update_transforms();
+        update_physics_debug_lines();
+        return;
+    }
     if (desc_.input != nullptr && desc_.input->key_pressed(Key::U)) {
         physics_debug_view_ = !physics_debug_view_;
         ENGINE_LOG_INFO("Physics debug view {}", physics_debug_view_ ? "on (U)" : "off (U)");
@@ -1348,25 +1386,7 @@ void GameSession::update(double dt, double alpha) {
     wind::advance(wind_phase_, wind_, dt);  // after scripts: a new speed moves the gusts from now on
     apply_wind_to_ocean();
     update_effects(dt);
-    if (scene_->has_pending_destroy()) {
-        scene_->flush_destroyed([this](entt::entity e) {
-            scripts_.on_entity_destroyed(e);
-            scene_audio_.remove_entity(*scene_, e);
-            if (physics_) physics_->remove_entity(e);
-            if (MeshRenderer* m = scene_->registry().try_get<MeshRenderer>(e)) {
-                assets_.release_model(m->handle);
-                m->handle = {};
-            }
-            if (Particles* pc = scene_->registry().try_get<Particles>(e)) {
-                assets_.release_effect(pc->handle);
-                pc->handle = {};
-            }
-            if (Animator* a = scene_->registry().try_get<Animator>(e)) {
-                assets_.release_animation_graph(a->graph_handle);
-                a->graph_handle = {};
-            }
-        });
-    }
+    flush_destroyed_entities();
     destruction_.update(static_cast<float>(dt));  // shrinking debris, pooled pieces follow their entity
     animation_.update(*scene_, assets_, static_cast<float>(dt), desc_.jobs);
     apply_root_motion(static_cast<float>(dt));

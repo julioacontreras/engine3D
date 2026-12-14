@@ -66,12 +66,25 @@ bool ChatController::send(const std::string& text, const std::vector<std::string
         return false;
     }
     chat_.begin_turn(text, attachments, now_seconds);
-    if (!process_.send(make_user_message(text, attachments))) {
+    if (!process_.send(make_user_message(with_context(text), attachments))) {
         chat_.process_exited(process_.exit_code(), diagnostics_);
         return false;
     }
+    if (!notes_.empty()) {
+        notes_.clear();
+        ++context_sends_;
+    }
     if (!chat_.session_id().empty()) store_.touch(chat_.session_id(), chat_.first_request(), epoch_seconds());
     return true;
+}
+
+std::string ChatController::with_context(const std::string& text) const {
+    if (notes_.empty() && selection_context_.empty()) return text;
+    std::string out = text + "\n\n<editor-context>";
+    if (!notes_.empty()) out += "\n" + notes_;
+    if (!selection_context_.empty()) out += "\n" + selection_context_;
+    out += "\n</editor-context>";
+    return out;
 }
 
 void ChatController::stop(double now_seconds) {

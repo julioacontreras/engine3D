@@ -45,6 +45,17 @@ public:
     // Sends a request (starting the process if needed). False if Claude Code is not available
     // or a turn is already running.
     bool send(const std::string& text, const std::vector<std::string>& attachments, double now_seconds);
+    // Context added to the next request Claude Code receives (not shown in the chat): what is
+    // selected in the Scene tab (kept until changed; empty = nothing), and notes of edits made by
+    // hand (sent once). See docs/scene-editor.md.
+    void set_selection_context(std::string text) { selection_context_ = std::move(text); }
+    const std::string& selection_context() const { return selection_context_; }
+    // The Scene tab hands its current note every frame; context_sends() counts the requests that
+    // carried one, so the tab knows when to start a new note.
+    void set_edit_notes(std::string text) { notes_ = std::move(text); }
+    std::uint64_t context_sends() const { return context_sends_; }
+    // The text sent for `text` with the context above (what send() hands to Claude Code).
+    std::string with_context(const std::string& text) const;
     // Interrupts the running turn.
     void stop(double now_seconds);
     // A new conversation (a new process on the next send).
@@ -88,6 +99,9 @@ private:
     bool restart_needed_ = false;  // the model changed: the next send starts a new process (resumed)
     double stop_requested_at_ = -1.0;
     std::string game_folder_text_;
+    std::string selection_context_;
+    std::string notes_;
+    std::uint64_t context_sends_ = 0;
 
     std::mutex log_mutex_;
     std::vector<LogLine> log_queue_;

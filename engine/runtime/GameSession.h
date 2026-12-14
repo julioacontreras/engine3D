@@ -130,6 +130,13 @@ public:
     // upload is done. Returns true once per request (render_assets_serial() changes).
     bool apply_pending();
     void fixed_update(double step_seconds);
+    // The editor's Scene tab (docs/scene-editor.md): while paused nothing simulates (scripts,
+    // physics, animation, weather, effects' spawning; sounds pause), so objects stay where they
+    // are put. update() still destroys entities marked by Scene::destroy() and recomputes the
+    // transforms, so edits show; loads and hot reload carry on. A scene switched to while paused
+    // starts its scripts once the pause ends.
+    void set_paused(bool paused);
+    bool paused() const { return paused_; }
     // `alpha`: how far the frame is between the last two fixed steps (FixedTimestep::alpha()).
     void update(double dt_seconds, double alpha = 1.0);
     // Also fills the particle effect instances (the one-shot emit counts of e:emit are
@@ -424,6 +431,9 @@ private:
     mutable anim::SkinningFrame skinning_;  // filled by build_render_world()
     DebugLineList physics_debug_lines_;
     bool physics_debug_view_ = false;
+    bool paused_ = false;  // set_paused()
+    // Destroys the entities marked by Scene::destroy() (scripts, physics, audio, assets).
+    void flush_destroyed_entities();
 };
 
 }  // namespace engine
