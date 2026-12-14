@@ -13,17 +13,11 @@
 #include "editor/ChatController.h"
 #include "editor/ImageAnnotation.h"
 #include "editor/Markdown.h"
+#include "editor/UiImages.h"
 
 // The chat sidebar: header, messages, input box. Drawn into a rectangle (window points) as one
 // ImGui window; all state of the conversation lives in the ChatController.
 namespace engine::editor {
-
-// How the chat shows images (attachment thumbnails, the drawing window): the renderer's
-// ImGui textures (Renderer::create_ui_image). Without them attachments show as file names.
-struct UiImages {
-    std::function<std::uint64_t(std::uint32_t width, std::uint32_t height, const std::uint8_t* rgba)> create;
-    std::function<void(std::uint64_t)> destroy;
-};
 
 class ChatPanel {
 public:

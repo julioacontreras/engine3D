@@ -81,6 +81,10 @@ public:
     // at once. `done` gets the chosen paths (empty when cancelled or on error); it may be called on
     // another thread, during a later pump_events. Needs the video subsystem.
     static void show_open_image_dialog(std::function<void(std::vector<std::string>)> done, bool allow_many = true);
+    // The system's "save file" dialog for an image (PNG or JPEG), starting at `default_path`
+    // (a folder or a suggested file; may be empty). `done` gets the chosen path (empty when
+    // cancelled), maybe on another thread, during a later pump_events.
+    static void show_save_image_dialog(std::function<void(std::string)> done, const std::string& default_path = {});
 
 private:
     struct GamepadSlot {

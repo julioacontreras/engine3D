@@ -272,6 +272,28 @@ bool icon_button(const char* id, Icon icon, float size, float icon_size, ImU32 c
     return ImGui::IsItemClicked();
 }
 
+bool pill(const char* label, bool selected, bool enabled) {
+    const Theme& t = theme();
+    push_font(regular(), 14.0f);
+    const ImVec2 ts = ImGui::CalcTextSize(label, nullptr, true);
+    const ImVec2 size(ts.x + 24.0f, 30.0f);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::BeginDisabled(!enabled);
+    const bool clicked = ImGui::InvisibleButton(label, size);
+    ImGui::EndDisabled();
+    const bool hovered = ImGui::IsItemHovered();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (selected) {
+        dl->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), t.send_active, 15.0f);
+    } else if (hovered && enabled) {
+        dl->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), t.hover, 15.0f);
+    }
+    const ImU32 col = selected ? IM_COL32(255, 255, 255, 255) : (enabled ? t.text : t.faint);
+    dl->AddText(ImVec2(p.x + 12.0f, p.y + (size.y - ts.y) * 0.5f), col, label);
+    pop_font();
+    return clicked && enabled;
+}
+
 void corner_masks(ImDrawList* dl, ImVec2 mn, ImVec2 mx, float r, ImU32 color, bool top, bool bottom) {
     constexpr float kPi = 3.14159265f;
     constexpr int kSteps = 14;

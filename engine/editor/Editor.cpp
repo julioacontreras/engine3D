@@ -80,6 +80,10 @@ public:
                                   [r](std::uint64_t id) { r->destroy_ui_image(id); }});
         }
         game_ = std::make_unique<GamePanel>(*controller_, *chat_);
+        if (Renderer* r = app.renderer()) {
+            game_->set_ui_images({[r](std::uint32_t w, std::uint32_t h, const std::uint8_t* rgba) { return r->create_ui_image(w, h, rgba); },
+                                  [r](std::uint64_t id) { r->destroy_ui_image(id); }});
+        }
         if (initial_tab_ == "design") game_->set_tab(GamePanel::Tab::Design);
         if (initial_tab_ == "code") game_->set_tab(GamePanel::Tab::Code);
         if (initial_tab_ == "reference") game_->set_tab(GamePanel::Tab::Reference);

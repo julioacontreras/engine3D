@@ -163,4 +163,15 @@ bool write_png_rgba8(const std::filesystem::path& path, std::uint32_t width, std
     return true;
 }
 
+bool write_jpg_rgba8(const std::filesystem::path& path, std::uint32_t width, std::uint32_t height,
+                     const std::uint8_t* pixels, int quality, std::string& error) {
+    const int ok = stbi_write_jpg(path.string().c_str(), static_cast<int>(width), static_cast<int>(height), 4, pixels,
+                                  std::clamp(quality, 1, 100));
+    if (ok == 0) {
+        error = "could not write " + path.string();
+        return false;
+    }
+    return true;
+}
+
 }  // namespace engine

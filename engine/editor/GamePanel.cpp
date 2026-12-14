@@ -174,6 +174,7 @@ GamePanel::Result GamePanel::draw(ImVec2 pos, ImVec2 size, double now, ToolPanel
         draw_references(ImVec2(pos.x, pos.y + kTabBarHeight), area, now);
     }
     ImGui::End();
+    if (sketch_.draw() == SketchWindow::Result::Saved) finish_sketch(now);
     if (!pending_view_.empty()) {
         result.view_scene = std::move(pending_view_);
         pending_view_.clear();
@@ -777,6 +778,12 @@ void GamePanel::draw_references(ImVec2 pos, ImVec2 size, double now) {
                 });
             }
             ImGui::SameLine();
+            const bool has_sketch = !find_row_sketch(row, controller_.game_folder()).empty();
+            if (ImGui::SmallButton("Draw...")) open_sketch(i);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip(has_sketch ? "Edit this row's sketch" : "Draw a sketch: it is added to the row as a reference image");
+            }
+            ImGui::SameLine();
             if (ImGui::SmallButton("Path...")) {
                 refs_path_row_ = i;
                 refs_path_.clear();
@@ -848,6 +855,83 @@ void GamePanel::draw_references(ImVec2 pos, ImVec2 size, double now) {
         edited();
     }
     ImGui::EndChild();
+}
+
+// ---- Sketch -------------------------------------------------------------------------------------
+
+void GamePanel::open_sketch(std::size_t row) {
+    auto& rows = refs_.rows();
+    if (row >= rows.size()) return;
+    const fs::path folder = controller_.game_folder();
+    SketchDocument doc;
+    sketch_file_ = find_row_sketch(rows[row], folder);
+    if (sketch_file_.empty() || !doc.load(sketch_sidecar(folder / sketch_file_))) {
+        sketch_file_ = new_sketch_path(rows[row], row, folder);
+        doc = SketchDocument{};
+        doc.prompt = rows[row].prompt;
+    }
+    sketch_row_ = row;
+    sketch_row_name_ = rows[row].name;
+    sketch_.set_services(images_, folder / ".editor" / "sketch", image_backends_);
+    const std::string title = rows[row].name.empty() ? "Reference " + std::to_string(row + 1) : rows[row].name;
+    sketch_.open(std::move(doc), title);
+}
+
+void GamePanel::finish_sketch(double now) {
+    auto& rows = refs_.rows();
+    // assets.json may have been reloaded while the window was open: find the row again.
+    std::size_t row = sketch_row_;
+    if (row >= rows.size() || rows[row].name != sketch_row_name_) {
+        row = rows.size();
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            if (rows[i].name == sketch_row_name_) {
+                row = i;
+                break;
+            }
+        }
+    }
+    if (row >= rows.size()) {
+        sketch_.reopen_with_error("The reference row is gone (assets.json changed). Cancel to discard the sketch.");
+        return;
+    }
+    const fs::path folder = controller_.game_folder();
+    SketchDocument doc = sketch_.document();
+    if (std::string error = doc.save(folder / sketch_file_); !error.empty()) {
+        sketch_.reopen_with_error("Could not save the sketch: " + error);
+        return;
+    }
+    ReferenceRow& r = rows[row];
+    if (std::find(r.images.begin(), r.images.end(), sketch_file_) == r.images.end()) r.images.push_back(sketch_file_);
+    if (doc.prompt.find_first_not_of(" \t\r\n") != std::string::npos) r.prompt = doc.prompt;
+
+    // The kept results: copied next to the sketch, attached to the row, listed in its .sketch.json.
+    const fs::path sketch_rel(sketch_file_);
+    std::string failed;
+    bool added = false;
+    for (const SketchWindow::Generated& g : sketch_.generated()) {
+        if (!g.kept) continue;
+        std::error_code ec;
+        fs::path rel;
+        for (int n = 1;; ++n) {
+            rel = sketch_rel.parent_path() / (sketch_rel.stem().string() + "-result-" + std::to_string(n) + ".png");
+            if (!fs::exists(folder / rel, ec)) break;
+        }
+        fs::copy_file(g.file, folder / rel, ec);
+        if (ec) {
+            failed = "Could not copy a result: " + ec.message();
+            continue;
+        }
+        const std::string rel_s = rel.generic_string();
+        r.images.push_back(rel_s);
+        doc.results.push_back({rel_s, g.prompt, g.settings, g.backend, g.created});
+        added = true;
+    }
+    if (added) {
+        if (std::string error = doc.save(folder / sketch_file_); !error.empty()) failed = "Could not update the sketch's history: " + error;
+    }
+    refs_error_ = failed;
+    refs_dirty_ = true;
+    refs_edited_ = now - 1.0;  // saved on the next frame
 }
 
 }  // namespace engine::editor

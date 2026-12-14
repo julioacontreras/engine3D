@@ -62,4 +62,9 @@ void generate_mips(ImageRgba8& image, bool srgb);
 bool write_png_rgba8(const std::filesystem::path& path, std::uint32_t width, std::uint32_t height,
                      const std::uint8_t* pixels, std::size_t row_pitch, std::string& error);
 
+// Writes tightly packed 8-bit RGBA pixels (top row first) as a JPEG; alpha is dropped.
+// `quality` 1..100.
+bool write_jpg_rgba8(const std::filesystem::path& path, std::uint32_t width, std::uint32_t height,
+                     const std::uint8_t* pixels, int quality, std::string& error);
+
 }  // namespace engine

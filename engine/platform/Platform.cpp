@@ -624,6 +624,18 @@ void Platform::show_open_image_dialog(std::function<void(std::vector<std::string
         holder, nullptr, kFilters, 1, nullptr, allow_many);
 }
 
+void Platform::show_save_image_dialog(std::function<void(std::string)> done, const std::string& default_path) {
+    static const SDL_DialogFileFilter kFilters[] = {{"PNG image", "png"}, {"JPEG image", "jpg;jpeg"}};
+    auto* holder = new std::function<void(std::string)>(std::move(done));
+    SDL_ShowSaveFileDialog(
+        [](void* userdata, const char* const* files, int) {
+            auto* cb = static_cast<std::function<void(std::string)>*>(userdata);
+            (*cb)(files != nullptr && files[0] != nullptr ? std::string(files[0]) : std::string{});
+            delete cb;
+        },
+        holder, nullptr, kFilters, 2, default_path.empty() ? nullptr : default_path.c_str());
+}
+
 void Platform::sleep_precise(std::int64_t ns) {
     if (ns > 0) SDL_DelayPrecise(static_cast<Uint64>(ns));
 }

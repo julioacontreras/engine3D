@@ -22,28 +22,7 @@ constexpr const char* kColorNames[] = {"Red", "Orange", "Yellow", "Green", "Blue
 constexpr float kSizes[] = {2.5f, 5.0f, 9.0f};  // line widths on screen, points
 constexpr const char* kSizeNames[] = {"Thin", "Medium", "Thick"};
 
-// A rounded toggle button with a text label; returns true when clicked.
-bool pill(const char* label, bool selected, bool enabled = true) {
-    const ui::Theme& t = ui::theme();
-    ui::push_font(ui::regular(), 14.0f);
-    const ImVec2 ts = ImGui::CalcTextSize(label, nullptr, true);
-    const ImVec2 size(ts.x + 24.0f, 30.0f);
-    const ImVec2 p = ImGui::GetCursorScreenPos();
-    ImGui::BeginDisabled(!enabled);
-    const bool clicked = ImGui::InvisibleButton(label, size);
-    ImGui::EndDisabled();
-    const bool hovered = ImGui::IsItemHovered();
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    if (selected) {
-        dl->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), t.send_active, 15.0f);
-    } else if (hovered && enabled) {
-        dl->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), t.hover, 15.0f);
-    }
-    const ImU32 col = selected ? IM_COL32(255, 255, 255, 255) : (enabled ? t.text : t.faint);
-    dl->AddText(ImVec2(p.x + 12.0f, p.y + (size.y - ts.y) * 0.5f), col, label);
-    ui::pop_font();
-    return clicked && enabled;
-}
+using ui::pill;
 
 void separator() {
     ImGui::SameLine(0.0f, 10.0f);

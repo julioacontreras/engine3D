@@ -11,6 +11,7 @@ add_library(engine_editor STATIC
     Editor.cpp
     EditorUi.cpp
     GamePanel.cpp
+    ImageBackend.cpp
     ImageAnnotation.cpp
     Markdown.cpp
     MarkdownView.cpp
@@ -18,6 +19,8 @@ add_library(engine_editor STATIC
     ProjectList.cpp
     ReferenceStore.cpp
     SessionStore.cpp
+    Sketch.cpp
+    SketchWindow.cpp
     StartPage.cpp
     ToolPanels.cpp
 )

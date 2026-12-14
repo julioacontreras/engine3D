@@ -13,6 +13,7 @@
 #include "editor/ChatPanel.h"
 #include "editor/Markdown.h"
 #include "editor/ReferenceStore.h"
+#include "editor/SketchWindow.h"
 
 // The right panel: the tabs Game (the running game, drawn by the renderer underneath), Design
 // (the game's design document, rendered markdown or a plain-markdown textarea to edit it) and Code (a read-only view of the game
@@ -47,6 +48,8 @@ public:
     };
 
     Result draw(ImVec2 pos, ImVec2 size, double now_seconds, ToolPanelFlags& tools);
+    // To show the Sketch window's generated images.
+    void set_ui_images(UiImages images) { images_ = std::move(images); }
     Tab tab() const { return tab_; }
     void set_tab(Tab t) { tab_ = t; }
     // The scene has nothing in it yet: the Game tab shows a blank canvas instead of the game.
@@ -69,6 +72,9 @@ private:
     void draw_preview_header(ImVec2 pos, float width, double now);
     // The rectangle the reference preview is drawn in (the game shows through it), for a panel at pos/size.
     void preview_rect(ImVec2 pos, ImVec2 size, ImVec2& mn, ImVec2& mx) const;
+    // "Draw..." on a row: the Sketch window (docs/sketch.md) on the row's sketch, or a new one.
+    void open_sketch(std::size_t row);
+    void finish_sketch(double now);
 
     ChatController& controller_;
     Tab tab_ = Tab::Game;
@@ -124,6 +130,13 @@ private:
         std::vector<std::pair<std::size_t, std::vector<std::string>>> items;  // row, paths
     };
     std::shared_ptr<PendingUploads> uploads_ = std::make_shared<PendingUploads>();
+    // The Sketch window and the row it draws for (found again by name if the rows were reloaded).
+    SketchWindow sketch_;
+    UiImages images_;
+    std::vector<std::shared_ptr<ImageBackend>> image_backends_ = make_image_backends();
+    std::size_t sketch_row_ = 0;
+    std::string sketch_row_name_;
+    std::string sketch_file_;  // game-relative PNG: the row's sketch, or where a new one goes
     // Which rows' preview scenes exist on disk ("View" is enabled, the build button says "Update").
     std::vector<char> refs_built_;
     double refs_built_checked_ = -10.0;

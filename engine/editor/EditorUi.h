@@ -47,6 +47,9 @@ enum class Icon { Chat, History, NewChat, Plus, ArrowUp, Stop, ChevronRight, Che
 void draw_icon(ImDrawList* dl, Icon icon, ImVec2 center, float size, ImU32 color, float thickness = 1.6f);
 // A square icon button; returns true when clicked. `size` is the hit box, `icon_size` the icon.
 bool icon_button(const char* id, Icon icon, float size, float icon_size, ImU32 color, float rounding = 8.0f);
+// A rounded toggle button with a text label, 30 points high (the drawing windows' toolbars);
+// returns true when clicked.
+bool pill(const char* label, bool selected, bool enabled = true);
 
 // Fills the corners of a rectangle outside a rounded rectangle of the same size with `color`:
 // makes a rounded window out of a square image (the game) drawn underneath.

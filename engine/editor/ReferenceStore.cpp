@@ -215,6 +215,10 @@ void ReferenceStore::delete_if_unused(const std::string& rel) {
     if (rel.rfind("assets/references/", 0) != 0 || rel.find("..") != std::string::npos) return;
     std::error_code ec;
     fs::remove(game_folder_ / rel, ec);
+    // A sketch drawn in the editor keeps its strokes next to the PNG (editor/Sketch.h).
+    fs::path sidecar = game_folder_ / rel;
+    sidecar.replace_extension(".sketch.json");
+    fs::remove(sidecar, ec);
 }
 
 }  // namespace engine::editor
