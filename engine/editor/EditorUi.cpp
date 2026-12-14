@@ -242,6 +242,22 @@ void draw_icon(ImDrawList* dl, Icon icon, ImVec2 c, float s, ImU32 col, float th
         case Icon::Menu:
             for (float y : {-0.28f, 0.0f, 0.28f}) dl->AddLine(P(-0.4f, y), P(0.4f, y), col, th);
             break;
+        case Icon::Sparkle: {
+            // A four-pointed star and two small dots (particles).
+            dl->PathClear();
+            dl->PathLineTo(P(-0.1f, -0.46f));
+            dl->PathLineTo(P(0.0f, -0.12f));
+            dl->PathLineTo(P(0.24f, -0.02f));
+            dl->PathLineTo(P(0.0f, 0.08f));
+            dl->PathLineTo(P(-0.1f, 0.42f));
+            dl->PathLineTo(P(-0.2f, 0.08f));
+            dl->PathLineTo(P(-0.44f, -0.02f));
+            dl->PathLineTo(P(-0.2f, -0.12f));
+            dl->PathStroke(col, ImDrawFlags_Closed, th);
+            dl->AddCircleFilled(P(0.32f, -0.34f), th * 0.9f, col);
+            dl->AddCircleFilled(P(0.34f, 0.34f), th * 0.7f, col);
+            break;
+        }
         case Icon::Check:
             dl->PathClear();
             dl->PathLineTo(P(-0.38f, 0.02f));

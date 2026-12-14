@@ -6,6 +6,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "editor/ReferenceStore.h"
 #include "rendering/ParticleEffect.h"
@@ -59,8 +60,14 @@ struct EmitterEstimate {
 EmitterEstimate estimate_emitter(const fx::EmitterDesc& e);
 
 // ---- Files ------------------------------------------------------------------------------------
-// Where the editor saves a row's new effect: effects/<slug>.json.
-std::string effect_file_for_row(const ReferenceRow& row, std::size_t index);
+// Where "New effect" saves an effect named `name`: effects/<slug>.json ("effect" when the name has
+// no letters or digits).
+std::string new_effect_path(std::string_view name);
+// The scene the Particles tab's viewer plays for an effect ("effects/fx/fire.json" or
+// "builtin:fire"): scenes/previews/effects/<key>.json, one per effect.
+std::string effect_preview_scene(std::string_view reference);
+// The game's effect files: every .json under effects/ (game-relative, sorted).
+std::vector<std::string> list_effect_files(const std::filesystem::path& game_folder);
 // A game-relative effect path the editor may write: relative, ends in .json, no "..", ":" or "\\".
 // (New effects and "Save as" go under effects/.)
 bool is_writable_effect_path(std::string_view rel);

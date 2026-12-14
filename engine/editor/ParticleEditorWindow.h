@@ -8,12 +8,11 @@
 
 #include "rendering/ParticleEffect.h"
 
-// The particle editor (docs/particles-editor.md): a floating window that edits one effect file
-// (effects/*.json) as an fx::EffectDesc, opened by "Edit..." on a Particles row of the Elements
-// tab or by "Edit effect..." in the Inspector. It is not modal: the effect plays in the preview
-// (or the running scene) while it is edited, and every change is saved shortly after the last
-// edit, so the effect's hot reload shows it. Built-in effects are read-only ("Save as" makes a
-// copy); a file with "extends" is written whole only after the user agrees to it.
+// The particle editor (docs/particles-editor.md): edits one effect file (effects/*.json) as an
+// fx::EffectDesc, drawn inside the editor's Particles tab (GamePanel), next to the list of the game's
+// effects and above the viewer that plays the effect. Every change is saved shortly after the last
+// edit, so the effect's hot reload shows it in the viewer. Built-in effects are read-only ("Save
+// as" makes a copy); a file with "extends" is written whole only after the user agrees to it.
 namespace engine::editor {
 
 class ParticleEditorWindow {
@@ -25,17 +24,22 @@ public:
     };
 
     // `reference`: the effect to open ("effects/x.json" or "builtin:fire"); empty or a missing file
-    // = a new effect, saved at `new_path` (game-relative, under effects/). `title` names the window.
-    void open(const std::filesystem::path& game_folder, const std::string& reference, const std::string& new_path,
-              const std::string& title);
+    // = a new effect, saved at `new_path` (game-relative, under effects/).
+    void open(const std::filesystem::path& game_folder, const std::string& reference, const std::string& new_path);
     void close() { open_ = false; }
     bool is_open() const { return open_; }
+    // Whether the effect's file exists (a new effect exists after its first save).
+    bool exists_on_disk() const { return builtin_ || !is_new_; }
     // The game-relative file being edited (empty for a built-in that has not been saved as a copy).
     const std::string& file() const { return file_; }
     // The reference the running scene uses for this effect (the file, or "builtin:<name>").
     const std::string& reference() const { return reference_; }
 
-    Result draw(double now);
+    // Every frame, shown or not: textures picked in the system dialog, reloads from disk, the
+    // delayed save.
+    Result update(double now);
+    // The editor's controls in the rectangle pos/size of the current window (the Particles tab).
+    Result draw(double now, float x, float y, float width, float height);
 
 private:
     enum Selection : int { kLight = -1, kSummary = -2 };
@@ -57,7 +61,6 @@ private:
 
     bool open_ = false;
     std::filesystem::path game_folder_;
-    std::string title_;
     std::string reference_;  // as the scene names it
     std::string file_;       // where saves go (game-relative); empty = read-only built-in
     bool builtin_ = false;

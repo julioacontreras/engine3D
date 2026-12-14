@@ -154,7 +154,7 @@ public:
             }
         }
         tools_->draw(tool_flags_, game_pos, game_size);
-        if (std::string effect = tools_->take_effect_request(); !effect.empty()) game_->open_effect_editor(effect);
+        if (std::string effect = tools_->take_effect_request(); !effect.empty()) game_->open_effect_editor(effect, now);
         if (session && !g.restart_effect.empty()) restart_effect(*session, g.restart_effect);
         shortcuts();
         if (tool_flags_.open_projects) {

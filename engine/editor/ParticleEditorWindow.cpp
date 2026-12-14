@@ -129,12 +129,10 @@ std::string lower_ext(const fs::path& p) {
 
 }  // namespace
 
-void ParticleEditorWindow::open(const fs::path& game_folder, const std::string& reference, const std::string& new_path,
-                                const std::string& title) {
+void ParticleEditorWindow::open(const fs::path& game_folder, const std::string& reference, const std::string& new_path) {
     *this = ParticleEditorWindow{};
     open_ = true;
     game_folder_ = game_folder;
-    title_ = title.empty() ? reference : title;
     std::error_code ec;
     if (fx::is_builtin_reference(reference)) {
         builtin_ = true;
@@ -307,19 +305,30 @@ void ParticleEditorWindow::take_picked_textures() {
     }
 }
 
-ParticleEditorWindow::Result ParticleEditorWindow::draw(double now) {
+ParticleEditorWindow::Result ParticleEditorWindow::update(double now) {
     Result result;
     if (!open_) return result;
     take_picked_textures();
     reload_if_changed_on_disk(now);
+    // Saved shortly after the last edit (not while a text field is being typed in: names stay as typed).
+    if (dirty_ && writable() && now - edited_at_ >= kSaveDelay && !ImGui::GetIO().WantTextInput) {
+        const bool was_new = is_new_;
+        if (save(now)) {
+            result.saved = true;
+            if (was_new) result.saved_as = file_;
+        } else {
+            edited_at_ = now + 2.0;  // retried later
+        }
+    }
+    return result;
+}
 
+ParticleEditorWindow::Result ParticleEditorWindow::draw(double now, float x, float y, float width, float height) {
+    Result result;
+    if (!open_) return result;
     const ImGuiIO& io = ImGui::GetIO();
-    ImGui::SetNextWindowSize(ImVec2(860.0f, 660.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSizeConstraints(ImVec2(560.0f, 360.0f), ImVec2(FLT_MAX, FLT_MAX));
-    const std::string window_title = "Particles: " + title_ + "###particle_editor";
-    const bool visible = ImGui::Begin(window_title.c_str(), &open_, ImGuiWindowFlags_NoCollapse);
-    if (visible) {
+    ImGui::SetCursorScreenPos(ImVec2(x, y));
+    if (ImGui::BeginChild("##particle_editor", ImVec2(width, height), 0, ImGuiWindowFlags_NoBackground)) {
         const fx::EffectDesc before = desc_;
         g_changed = false;
         draw_toolbar(now, result);
@@ -354,26 +363,15 @@ ParticleEditorWindow::Result ParticleEditorWindow::draw(double now) {
             status_ = writable() ? "Unsaved changes" : builtin_ ? "Changed (built-in: \"Save as\" to keep it)" : "Changed (not saved yet)";
         }
         if (!ImGui::IsAnyItemActive()) gesture_open_ = false;
-        // Undo / redo keys while the window has focus and no field takes the keys.
-        if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !ImGui::IsAnyItemActive() && (io.KeySuper || io.KeyCtrl) &&
+        // Undo / redo keys while the editor has focus and no field takes the keys.
+        if (ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows) && !ImGui::IsAnyItemActive() && (io.KeySuper || io.KeyCtrl) &&
             ImGui::IsKeyPressed(ImGuiKey_Z, false)) {
             if (io.KeyShift) redo();
             else undo();
         }
         selected_ = std::clamp(selected_, static_cast<int>(kSummary), static_cast<int>(desc_.emitters.size()) - 1);
     }
-    ImGui::End();
-
-    // Saved shortly after the last edit (not while a text field is being typed in: names stay as typed).
-    if (dirty_ && writable() && now - edited_at_ >= kSaveDelay && !io.WantTextInput) {
-        const bool was_new = is_new_;
-        if (save(now)) {
-            result.saved = true;
-            if (was_new) result.saved_as = file_;
-        } else {
-            edited_at_ = now + 2.0;  // retried later
-        }
-    }
+    ImGui::EndChild();
     return result;
 }
 
@@ -473,7 +471,6 @@ void ParticleEditorWindow::draw_save_as(Result& result) {
         extends_.clear();
         if (save(0.0)) {
             reference_ = file_;
-            title_ = fs::path(file_).stem().string();
             result.saved = true;
             result.saved_as = file_;
             ImGui::CloseCurrentPopup();

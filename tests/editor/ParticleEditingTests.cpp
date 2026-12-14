@@ -172,10 +172,11 @@ TEST_CASE("Particle editor: the summary estimates particles alive at once", "[ed
 }
 
 TEST_CASE("Particle editor: paths, extends and files", "[editor][particles]") {
-    ReferenceRow row;
-    row.type = ReferenceType::Particles;
-    row.name = "Fogata Grande";
-    REQUIRE(effect_file_for_row(row, 0) == "effects/fogata-grande.json");
+    REQUIRE(new_effect_path("Fogata Grande") == "effects/fogata-grande.json");
+    REQUIRE(new_effect_path("  ") == "effects/effect.json");
+    REQUIRE(effect_preview_scene("effects/fogata.json") == "scenes/previews/effects/fogata.json");
+    REQUIRE(effect_preview_scene("effects/fx/fogata.json") == "scenes/previews/effects/fx-fogata.json");
+    REQUIRE(effect_preview_scene("builtin:fire") == "scenes/previews/effects/builtin-fire.json");
 
     REQUIRE(is_writable_effect_path("effects/fire.json"));
     REQUIRE(is_writable_effect_path("effects/sub/fire.json"));
@@ -199,6 +200,11 @@ TEST_CASE("Particle editor: paths, extends and files", "[editor][particles]") {
     std::ifstream in(game.path() / "effects/new/x.json");
     REQUIRE(std::string(std::istreambuf_iterator<char>(in), {}) == "{}\n");
     REQUIRE_FALSE(std::filesystem::exists(game.path() / "effects/new/x.json.tmp"));
+
+    // The Particles tab's list: every .json under effects/, sorted, nothing else.
+    REQUIRE(write_file_atomic(game.path() / "effects/a.json", "{}\n").empty());
+    REQUIRE(write_file_atomic(game.path() / "effects/textures/smoke.png", "x").empty());
+    REQUIRE(list_effect_files(game.path()) == std::vector<std::string>{"effects/a.json", "effects/new/x.json"});
 }
 
 TEST_CASE("Particle editor: the generated preview scene loads cleanly", "[editor][particles]") {

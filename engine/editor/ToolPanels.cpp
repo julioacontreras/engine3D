@@ -159,7 +159,7 @@ void ToolPanels::inspector(bool& open, ImVec2 pos, ImVec2 size) {
                 ImGui::TextUnformatted("Particles");
                 ImGui::TextDisabled("%s", p->effect.c_str());
                 if (ImGui::SmallButton("Edit effect...")) effect_request_ = p->effect;
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open the effect in the particle editor");
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open the effect file in the Particles tab (changes reach every entity that uses it)");
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Restart")) {
                     p->playing = true;

@@ -19,8 +19,10 @@
 // The right panel: the tabs Game (the running game, drawn by the renderer underneath), Design
 // (the game's design document, rendered markdown or a plain-markdown textarea to edit it) and Code (a read-only view of the game
 // folder) and Reference (a table of named prompts with reference images; "Create" asks Claude Code
-// for the asset and a scene showing it alone, "View" plays that scene in an area under the table). The Design and Code views follow the files on disk, so they update while Claude
-// Code writes.
+// for the asset and a scene showing it alone, "View" plays that scene in an area under the table) and
+// Particles (the game's effect files, the particle editor on the chosen one, and a viewer under it
+// that plays the effect as it is edited). The Design and Code views follow the files on disk, so
+// they update while Claude Code writes.
 namespace engine::editor {
 
 struct ToolPanelFlags {
@@ -34,7 +36,7 @@ struct ToolPanelFlags {
 
 class GamePanel {
 public:
-    enum class Tab { Game, Design, Code, Reference };
+    enum class Tab { Game, Design, Code, Reference, Particles };
 
     GamePanel(ChatController& controller, ChatPanel&) : controller_(controller) {}
 
@@ -53,9 +55,8 @@ public:
     Result draw(ImVec2 pos, ImVec2 size, double now_seconds, ToolPanelFlags& tools);
     // To show the Sketch window's generated images.
     void set_ui_images(UiImages images) { images_ = std::move(images); }
-    // The particle editor (docs/particles-editor.md) on an effect of the running scene (the
-    // Inspector's "Edit effect..."): "effects/x.json" or "builtin:<name>".
-    void open_effect_editor(const std::string& reference);
+    // The Particles tab on an effect (the Inspector's "Edit effect..."): "effects/x.json" or "builtin:<name>".
+    void open_effect_editor(const std::string& reference, double now);
     Tab tab() const { return tab_; }
     void set_tab(Tab t) { tab_ = t; }
     // The scene has nothing in it yet: the Game tab shows a blank canvas instead of the game.
@@ -76,20 +77,23 @@ private:
     void draw_references(ImVec2 pos, ImVec2 size, double now);
     void refresh_references(double now);
     void draw_preview_header(ImVec2 pos, float width, double now);
+    // The preview area of the current tab when it has one open (its header and the "Loading" note);
+    // returns the height left above it for the tab's content.
+    float draw_preview(ImVec2 pos, ImVec2 size, double now);
     // The rectangle the reference preview is drawn in (the game shows through it), for a panel at pos/size.
     void preview_rect(ImVec2 pos, ImVec2 size, ImVec2& mn, ImVec2& mx) const;
     // "Draw..." on a row: the Sketch window (docs/sketch.md) on the row's sketch, or a new one.
     void open_sketch(std::size_t row);
     void finish_sketch(double now);
-    // "Edit..." on a Particles row: the particle editor on the row's effect (a new one at
-    // effects/<slug>.json when it has none), and the row's preview.
-    void open_particle_editor(std::size_t row, double now);
-    // The particle editor wrote a new file for its row: record it as the row's asset.
-    void finish_particle_save(const std::string& saved_as, double now);
-    // Shows the row's preview scene, writing a simple one first when the row has none.
-    void show_particle_preview(std::size_t row, double now);
-    // The row the particle editor edits (found again by name if the rows were reloaded), or SIZE_MAX.
-    std::size_t particle_row() const;
+    // Particles tab: the effect list on the left, the editor on the right, the viewer below.
+    void draw_particles(ImVec2 pos, ImVec2 size, double now, Result& result);
+    void draw_effect_list(ImVec2 pos, ImVec2 size, double now);
+    // Opens an effect in the editor and plays it in the viewer.
+    void select_effect(const std::string& reference, const std::string& new_path, double now);
+    // Plays the edited effect in the viewer, writing its preview scene first when needed.
+    void show_effect_preview(double now);
+    // Opens the preview area of the current tab on `scene` (game-relative).
+    void open_preview(const std::string& scene, const std::string& name, double now);
 
     ChatController& controller_;
     Tab tab_ = Tab::Game;
@@ -152,17 +156,22 @@ private:
     std::size_t sketch_row_ = 0;
     std::string sketch_row_name_;
     std::string sketch_file_;  // game-relative PNG: the row's sketch, or where a new one goes
-    // The particle editor, and the row it edits (none when opened from the Inspector).
+    // Particles tab: the editor, the game's effect files (refreshed from disk), "New effect".
     ParticleEditorWindow particles_;
-    bool particles_row_bound_ = false;
-    std::size_t particles_row_ = 0;
-    std::string particles_row_name_;
+    std::vector<std::string> effect_files_;
+    double effects_checked_ = -10.0;
+    std::string new_effect_name_;
+    std::string particles_error_;
+    // The viewer should play the edited effect (off after "Close"; on again with the next effect).
+    bool particles_preview_wanted_ = false;
     // Which rows' preview scenes exist on disk ("View" is enabled, the build button says "Update").
     std::vector<char> refs_built_;
     double refs_built_checked_ = -10.0;
 
-    // The reference preview: an area under the table where the running game shows the row's scene.
+    // The preview: an area under the Elements table (a row's scene) or under the particle editor
+    // (the effect's scene) where the running game shows. It belongs to the tab that opened it.
     bool preview_open_ = false;
+    Tab preview_tab_ = Tab::Reference;
     std::string preview_scene_;  // game-relative
     std::string preview_name_;
     double preview_requested_ = 0.0;

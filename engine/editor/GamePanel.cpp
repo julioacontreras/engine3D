@@ -10,6 +10,7 @@
 #include "editor/MarkdownView.h"
 #include "editor/ParticleEditing.h"
 #include "platform/Platform.h"
+#include "rendering/ParticleLibrary.h"
 
 namespace engine::editor {
 namespace fs = std::filesystem;
@@ -60,7 +61,8 @@ void GamePanel::draw_tabs(ImVec2 pos, float width, ToolPanelFlags& tools) {
     static constexpr TabInfo kTabs[] = {{Tab::Game, "Simulation", ui::Icon::Game},
                                         {Tab::Design, "Design", ui::Icon::Document},
                                         {Tab::Code, "Code", ui::Icon::Code},
-                                        {Tab::Reference, "Elements", ui::Icon::Image}};
+                                        {Tab::Reference, "Elements", ui::Icon::Image},
+                                        {Tab::Particles, "Particles", ui::Icon::Sparkle}};
     float x = pos.x + 12.0f;
     const float y = pos.y + 10.0f, h = 38.0f;
     for (const TabInfo& ti : kTabs) {
@@ -131,7 +133,7 @@ GamePanel::Result GamePanel::draw(ImVec2 pos, ImVec2 size, double now, ToolPanel
         result.game_pos = ImVec2(pos.x, pos.y + kTabBarHeight);
         result.game_size = ImVec2(size.x, size.y - kTabBarHeight);
         ui::corner_masks(dl, result.game_pos, ImVec2(end.x, end.y), 16.0f, t.background, false, true);
-    } else if (tab_ == Tab::Reference && preview_open_) {
+    } else if (preview_open_ && tab_ == preview_tab_) {
         // The panel around the preview area; the game shows through the area itself.
         ImVec2 pmn, pmx;
         preview_rect(pos, size, pmn, pmx);
@@ -147,7 +149,7 @@ GamePanel::Result GamePanel::draw(ImVec2 pos, ImVec2 size, double now, ToolPanel
         dl->AddRectFilled(pos, end, t.panel, 16.0f);
     }
     draw_tabs(pos, size.x, tools);
-    if (tab_ != Tab::Reference && preview_open_) {
+    if (preview_open_ && tab_ != preview_tab_) {
         // Leaving the tab closes the preview: the game goes back to its own scene.
         preview_open_ = false;
         pending_end_ = true;
@@ -155,33 +157,14 @@ GamePanel::Result GamePanel::draw(ImVec2 pos, ImVec2 size, double now, ToolPanel
     if (tab_ == Tab::Design) draw_design(ImVec2(pos.x, pos.y + kTabBarHeight), ImVec2(size.x, size.y - kTabBarHeight), now);
     if (tab_ == Tab::Code) draw_code(ImVec2(pos.x, pos.y + kTabBarHeight), ImVec2(size.x, size.y - kTabBarHeight), now);
     if (tab_ == Tab::Reference) {
-        ImVec2 area(size.x, size.y - kTabBarHeight);
-        if (preview_open_) {
-            ImVec2 pmn, pmx;
-            preview_rect(pos, size, pmn, pmx);
-            area.y = pmn.y - kPreviewHeader - (pos.y + kTabBarHeight);
-            draw_preview_header(ImVec2(pos.x, pmn.y - kPreviewHeader), size.x, now);
-            if (preview_open_) {
-                // Until the preview scene runs, the old one would show: cover it with a note.
-                const bool shown = session_scene_ == preview_scene_ && !session_loading_;
-                if (!shown) {
-                    std::string note = "Loading " + preview_scene_ + "...";
-                    if (!session_loading_ && now - preview_requested_ > 1.0) note = "Could not open " + preview_scene_ + " (see the console).";
-                    dl->AddRectFilled(pmn, pmx, t.code_bg, 12.0f);
-                    draw_label(dl, ImVec2(pmn.x + (pmx.x - pmn.x - label_width(note, 14.0f)) * 0.5f, (pmn.y + pmx.y) * 0.5f - 9.0f),
-                               t.muted, note, 14.0f);
-                }
-            }
-        }
-        draw_references(ImVec2(pos.x, pos.y + kTabBarHeight), area, now);
+        const float h = draw_preview(pos, size, now);
+        draw_references(ImVec2(pos.x, pos.y + kTabBarHeight), ImVec2(size.x, h), now);
     }
+    if (tab_ == Tab::Particles) draw_particles(pos, size, now, result);
     ImGui::End();
     if (sketch_.draw() == SketchWindow::Result::Saved) finish_sketch(now);
-    {
-        const ParticleEditorWindow::Result pr = particles_.draw(now);
-        if (pr.restart) result.restart_effect = particles_.reference();
-        if (!pr.saved_as.empty()) finish_particle_save(pr.saved_as, now);
-    }
+    // The particle editor saves (and follows its file on disk) whichever tab is shown.
+    if (!particles_.update(now).saved_as.empty()) effects_checked_ = -10.0;
     if (!pending_view_.empty()) {
         result.view_scene = std::move(pending_view_);
         pending_view_.clear();
@@ -619,11 +602,44 @@ void GamePanel::refresh_references(double now) {
 
 void GamePanel::preview_rect(ImVec2 pos, ImVec2 size, ImVec2& mn, ImVec2& mx) const {
     const float content = size.y - kTabBarHeight;
-    // About half the tab, leaving the table at least 140 points.
-    float h = std::max(content * 0.55f, std::min(240.0f, content * 0.6f));
-    h = std::max(std::min(h, content - kPreviewHeader - 140.0f), 80.0f);
+    // Elements: about half the tab, leaving the table at least 140 points. Particles: a smaller
+    // viewer, leaving the editor at least 300.
+    const bool particles = tab_ == Tab::Particles;
+    float h = std::max(content * (particles ? 0.4f : 0.55f), std::min(240.0f, content * 0.6f));
+    h = std::max(std::min(h, content - kPreviewHeader - (particles ? 300.0f : 140.0f)), 80.0f);
     mx = ImVec2(pos.x + size.x - 16.0f, pos.y + size.y - 16.0f);
     mn = ImVec2(pos.x + 16.0f, mx.y - h);
+}
+
+float GamePanel::draw_preview(ImVec2 pos, ImVec2 size, double now) {
+    const float content = size.y - kTabBarHeight;
+    if (!preview_open_ || preview_tab_ != tab_) return content;
+    const ui::Theme& t = ui::theme();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 pmn, pmx;
+    preview_rect(pos, size, pmn, pmx);
+    draw_preview_header(ImVec2(pos.x, pmn.y - kPreviewHeader), size.x, now);
+    if (preview_open_) {
+        // Until the preview scene runs, the old one would show: cover it with a note.
+        const bool shown = session_scene_ == preview_scene_ && !session_loading_;
+        if (!shown) {
+            std::string note = "Loading " + preview_scene_ + "...";
+            if (!session_loading_ && now - preview_requested_ > 1.0) note = "Could not open " + preview_scene_ + " (see the console).";
+            dl->AddRectFilled(pmn, pmx, t.code_bg, 12.0f);
+            draw_label(dl, ImVec2(pmn.x + (pmx.x - pmn.x - label_width(note, 14.0f)) * 0.5f, (pmn.y + pmx.y) * 0.5f - 9.0f),
+                       t.muted, note, 14.0f);
+        }
+    }
+    return pmn.y - kPreviewHeader - (pos.y + kTabBarHeight);
+}
+
+void GamePanel::open_preview(const std::string& scene, const std::string& name, double now) {
+    preview_open_ = true;
+    preview_tab_ = tab_;
+    preview_scene_ = scene;
+    preview_name_ = name;
+    preview_requested_ = now;
+    pending_view_ = scene;  // asked again even when shown, to reload it
 }
 
 void GamePanel::draw_preview_header(ImVec2 pos, float width, double now) {
@@ -631,7 +647,8 @@ void GamePanel::draw_preview_header(ImVec2 pos, float width, double now) {
     const ui::Theme& t = ui::theme();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     dl->AddLine(ImVec2(pos.x + 16.0f, pos.y + 2.0f), ImVec2(pos.x + width - 16.0f, pos.y + 2.0f), t.border, 1.0f);
-    const std::string title = preview_name_.empty() ? "Preview" : "Preview: " + preview_name_;
+    const std::string kind = tab_ == Tab::Particles ? "Viewer" : "Preview";
+    const std::string title = preview_name_.empty() ? kind : kind + ": " + preview_name_;
     draw_label(dl, ImVec2(pos.x + 24.0f, pos.y + 13.0f), t.text, title, 14.0f, true);
     draw_label(dl, ImVec2(pos.x + 24.0f + label_width(title, 14.0f, true) + 12.0f, pos.y + 13.0f), t.faint, preview_scene_, 13.0f);
     const std::string label = "Close";
@@ -643,6 +660,7 @@ void GamePanel::draw_preview_header(ImVec2 pos, float width, double now) {
     if (ImGui::IsItemClicked()) {
         preview_open_ = false;
         pending_end_ = true;
+        if (tab_ == Tab::Particles) particles_preview_wanted_ = false;
     }
     if (hovered) ImGui::SetTooltip("Back to the simulation's own scene");
     dl->AddRectFilled(b, ImVec2(b.x + bw, b.y + bh), hovered ? t.selected : t.bubble, 14.0f);
@@ -820,25 +838,11 @@ void GamePanel::draw_references(ImVec2 pos, ImVec2 size, double now) {
             }
 
             ImGui::TableSetColumnIndex(5);
-            if (row.type == ReferenceType::Particles) {
-                if (ImGui::SmallButton("Edit...")) open_particle_editor(i, now);
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip(row.asset.empty() ? "Make the effect in the particle editor (from a template)"
-                                                        : "Edit %s in the particle editor, with the preview below",
-                                      row.asset.c_str());
-                }
-            }
             const bool built = i < refs_built_.size() && refs_built_[i] != 0;
             const std::string scene = reference_preview_scene(row, i);
             const bool viewing = preview_open_ && preview_scene_ == scene;
             ImGui::BeginDisabled(!built);
-            if (ImGui::SmallButton(viewing ? "Viewing" : "View")) {
-                preview_open_ = true;
-                preview_scene_ = scene;
-                preview_name_ = row.name;
-                preview_requested_ = now;
-                pending_view_ = scene;  // asked again even when shown, to reload it
-            }
+            if (ImGui::SmallButton(viewing ? "Viewing" : "View")) open_preview(scene, row.name, now);
             ImGui::EndDisabled();
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
                 ImGui::SetTooltip(built ? "Play %s in the preview below" : "Nothing to view yet: %s does not exist (\"Create\" makes it)",
@@ -872,81 +876,167 @@ void GamePanel::draw_references(ImVec2 pos, ImVec2 size, double now) {
     ImGui::EndChild();
 }
 
-// ---- Particle editor ----------------------------------------------------------------------------
+// ---- Particles tab --------------------------------------------------------------------------------
 
-void GamePanel::open_effect_editor(const std::string& reference) {
-    std::string new_path;
-    if (fx::is_builtin_reference(reference)) new_path = "effects/" + reference.substr(fx::kBuiltinPrefix.size()) + ".json";
-    particles_.open(controller_.game_folder(), reference, new_path, reference);
-    particles_row_bound_ = false;
-}
-
-void GamePanel::open_particle_editor(std::size_t row, double now) {
-    auto& rows = refs_.rows();
-    if (row >= rows.size()) return;
-    const ReferenceRow& r = rows[row];
-    const fs::path folder = controller_.game_folder();
-    const std::string new_path = effect_file_for_row(r, row);
-    // The row's effect: what Claude (or an earlier edit) recorded, else a new file.
-    std::string reference = r.asset;
-    if (!fx::is_builtin_reference(reference) && !is_writable_effect_path(reference)) reference = new_path;
-    particles_.open(folder, reference, new_path, r.name.empty() ? reference_slug(r, row) : r.name);
-    particles_row_bound_ = true;
-    particles_row_ = row;
-    particles_row_name_ = r.name;
-    std::error_code ec;
-    if (fx::is_builtin_reference(reference) || fs::is_regular_file(folder / reference, ec)) show_particle_preview(row, now);
-}
-
-std::size_t GamePanel::particle_row() const {
-    if (!particles_row_bound_) return SIZE_MAX;
-    const auto& rows = refs_.rows();
-    if (particles_row_ < rows.size() && rows[particles_row_].name == particles_row_name_) return particles_row_;
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-        if (rows[i].name == particles_row_name_ && rows[i].type == ReferenceType::Particles) return i;
+void GamePanel::draw_particles(ImVec2 pos, ImVec2 size, double now, Result& result) {
+    const ui::Theme& t = ui::theme();
+    // The viewer plays the edited effect once its file exists (a new effect: after its first save).
+    if (particles_preview_wanted_ && particles_.is_open() && particles_.exists_on_disk() &&
+        !(preview_open_ && preview_tab_ == Tab::Particles)) {
+        show_effect_preview(now);
     }
-    return SIZE_MAX;
-}
-
-void GamePanel::finish_particle_save(const std::string& saved_as, double now) {
-    const std::size_t row = particle_row();
-    if (row == SIZE_MAX) return;
-    ReferenceRow& r = refs_.rows()[row];
-    if (r.asset != saved_as) {
-        r.asset = saved_as;
-        refs_dirty_ = true;
-        refs_edited_ = now;
+    const float height = draw_preview(pos, size, now);
+    const ImVec2 top(pos.x, pos.y + kTabBarHeight);
+    constexpr float kListWidth = 230.0f;
+    draw_effect_list(top, ImVec2(kListWidth, height), now);
+    const float x = top.x + kListWidth + 8.0f, y = top.y + 8.0f;
+    const float w = size.x - kListWidth - 24.0f, h = height - 16.0f;
+    if (!particles_.is_open()) {
+        const std::string hint = "Choose an effect on the left, or \"New\" to make one.";
+        draw_label(ImGui::GetWindowDrawList(), ImVec2(x + 16.0f, y + 16.0f), t.muted, hint, 14.0f);
+        return;
     }
-    show_particle_preview(row, now);
+    ui::push_font(ui::regular(), 14.0f);
+    const ParticleEditorWindow::Result pr = particles_.draw(now, x, y, w, h);
+    ui::pop_font();
+    if (pr.restart) result.restart_effect = particles_.reference();
+    if (!pr.saved_as.empty()) {
+        // "Save as" (or a new effect's first save): the list and the viewer follow the new file.
+        effects_checked_ = -10.0;
+        particles_preview_wanted_ = true;
+        show_effect_preview(now);
+    }
 }
 
-void GamePanel::show_particle_preview(std::size_t row, double now) {
-    auto& rows = refs_.rows();
-    if (row >= rows.size()) return;
-    ReferenceRow& r = rows[row];
+void GamePanel::draw_effect_list(ImVec2 pos, ImVec2 size, double now) {
+    const ui::Theme& t = ui::theme();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
     const fs::path folder = controller_.game_folder();
-    const std::string scene = reference_preview_scene(r, row);
-    std::error_code ec;
-    if (!fs::is_regular_file(folder / scene, ec)) {
-        // No preview scene yet (Claude writes one on "Create"): a simple one showing the effect.
-        const std::string effect = particles_.reference().empty() ? r.asset : particles_.reference();
-        if (std::string e = write_file_atomic(folder / scene, preview_scene_text(effect, r.name.empty() ? effect : r.name)); !e.empty()) {
-            refs_error_ = "Could not write the preview scene: " + e;
+    if (now - effects_checked_ > 1.0 && !ImGui::IsAnyItemActive()) {
+        effects_checked_ = now;
+        effect_files_ = list_effect_files(folder);
+    }
+    draw_label(dl, ImVec2(pos.x + 24.0f, pos.y + 10.0f), t.muted,
+               std::to_string(effect_files_.size()) + (effect_files_.size() == 1 ? " effect" : " effects"), 13.0f);
+    {
+        const std::string label = "New";
+        const float bw = label_width(label, 14.0f, true) + 44.0f, bh = 32.0f;
+        const ImVec2 b(pos.x + size.x - 8.0f - bw, pos.y + 2.0f);
+        ImGui::SetCursorScreenPos(b);
+        ImGui::InvisibleButton("##new_effect_button", ImVec2(bw, bh));
+        const bool hovered = ImGui::IsItemHovered();
+        if (ImGui::IsItemClicked()) {
+            new_effect_name_.clear();
+            ImGui::OpenPopup("##new_effect");
+        }
+        if (hovered) ImGui::SetTooltip("A new effect file in effects/ (from a template)");
+        dl->AddRectFilled(b, ImVec2(b.x + bw, b.y + bh), hovered ? t.send_active : IM_COL32(60, 60, 66, 255), 16.0f);
+        ui::draw_icon(dl, ui::Icon::Plus, ImVec2(b.x + 18.0f, b.y + bh * 0.5f), 12.0f, IM_COL32(255, 255, 255, 255), 1.6f);
+        draw_label(dl, ImVec2(b.x + 30.0f, b.y + 7.0f), IM_COL32(255, 255, 255, 255), label, 14.0f, true);
+    }
+    ui::push_font(ui::regular(), 14.0f);
+    if (ImGui::BeginPopup("##new_effect")) {
+        ImGui::TextUnformatted("Name of the new effect:");
+        ImGui::SetNextItemWidth(260.0f);
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        ImGui::InputTextWithHint("##new_effect_name", "campfire", new_effect_name_.data(), new_effect_name_.capacity() + 1,
+                                 ImGuiInputTextFlags_CallbackResize, resize_callback, &new_effect_name_);
+        const std::string path = new_effect_path(new_effect_name_);
+        std::error_code ec;
+        const bool exists = fs::exists(folder / path, ec);
+        ImGui::TextDisabled("%s", path.c_str());
+        if (exists) ImGui::TextColored(ImVec4(0.7f, 0.43f, 0.0f, 1.0f), "That file exists: \"Open\" edits it.");
+        const bool named = new_effect_name_.find_first_not_of(" \t") != std::string::npos;
+        ImGui::BeginDisabled(!named);
+        if (ImGui::Button(exists ? "Open" : "Create")) {
+            select_effect(exists ? path : std::string(), path, now);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    constexpr float kHeader = 44.0f;
+    ImGui::SetCursorScreenPos(ImVec2(pos.x + 16.0f, pos.y + kHeader));
+    ImGui::BeginChild("##effect_list", ImVec2(size.x - 16.0f, size.y - kHeader - 12.0f), ImGuiChildFlags_Borders);
+    const std::string& current = particles_.is_open() ? particles_.reference() : std::string();
+    if (effect_files_.empty()) ImGui::TextDisabled("No files in effects/ yet.");
+    for (const std::string& file : effect_files_) {
+        const std::string label = file.starts_with("effects/") ? file.substr(8) : file;
+        if (ImGui::Selectable(label.c_str(), current == file) && current != file) select_effect(file, file, now);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", file.c_str());
+    }
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Text, t.muted);
+    ImGui::TextUnformatted("Built-in (read-only)");
+    ImGui::PopStyleColor();
+    for (std::string_view name : fx::builtin_effect_names()) {
+        const std::string ref = std::string(fx::kBuiltinPrefix) + std::string(name);
+        if (ImGui::Selectable(std::string(name).c_str(), current == ref) && current != ref) select_effect(ref, std::string(), now);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s: \"Save as\" in the editor makes an editable copy", ref.c_str());
+    }
+    if (particles_.is_open() && particles_.exists_on_disk() && !(preview_open_ && preview_tab_ == Tab::Particles)) {
+        ImGui::Spacing();
+        if (ImGui::SmallButton("Show viewer")) {
+            particles_preview_wanted_ = true;
+            show_effect_preview(now);
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Play the effect below the editor");
+    }
+    if (!particles_error_.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, t.error_text);
+        ImGui::TextWrapped("%s", particles_error_.c_str());
+        ImGui::PopStyleColor();
+    }
+    ImGui::EndChild();
+    ui::pop_font();
+}
+
+void GamePanel::open_effect_editor(const std::string& reference, double now) {
+    tab_ = Tab::Particles;
+    select_effect(reference, std::string(), now);
+}
+
+void GamePanel::select_effect(const std::string& reference, const std::string& new_path, double now) {
+    std::string path = new_path;
+    if (path.empty() && fx::is_builtin_reference(reference)) {
+        path = "effects/" + reference.substr(fx::kBuiltinPrefix.size()) + ".json";
+    }
+    particles_.open(controller_.game_folder(), reference, path);
+    particles_error_.clear();
+    particles_preview_wanted_ = true;
+    if (particles_.exists_on_disk()) {
+        show_effect_preview(now);
+    } else if (preview_open_ && preview_tab_ == Tab::Particles) {
+        // A new effect: the viewer opens once its file is written (the next frames).
+        preview_open_ = false;
+        pending_end_ = true;
+    }
+}
+
+void GamePanel::show_effect_preview(double now) {
+    const std::string& reference = particles_.reference();
+    if (reference.empty()) return;
+    const fs::path folder = controller_.game_folder();
+    const std::string scene = effect_preview_scene(reference);
+    const std::string name = fx::is_builtin_reference(reference) ? reference.substr(fx::kBuiltinPrefix.size())
+                                                                  : fs::path(reference).stem().string();
+    // A scene with only the effect (sky, sun, a camera on it), rewritten when it differs.
+    const std::string text = preview_scene_text(reference, name);
+    std::string on_disk;
+    {
+        std::ifstream in(folder / scene, std::ios::binary);
+        if (in) on_disk.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    if (on_disk != text) {
+        if (std::string e = write_file_atomic(folder / scene, text); !e.empty()) {
+            particles_error_ = "Could not write the viewer's scene: " + e;
             return;
         }
-        if (r.scene.empty()) {
-            r.scene = scene;
-            refs_dirty_ = true;
-            refs_edited_ = now;
-        }
-        refs_built_checked_ = -10.0;
     }
-    tab_ = Tab::Reference;
-    preview_open_ = true;
-    preview_scene_ = scene;
-    preview_name_ = r.name;
-    preview_requested_ = now;
-    pending_view_ = scene;
+    open_preview(scene, name, now);
 }
 
 // ---- Sketch -------------------------------------------------------------------------------------

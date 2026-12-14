@@ -1,12 +1,14 @@
 #include "editor/ParticleEditing.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <fstream>
 #include <limits>
 
 #include <nlohmann/json.hpp>
 
+#include "assets/EffectFile.h"
 #include "rendering/ParticleLibrary.h"
 
 namespace engine::editor {
@@ -207,8 +209,44 @@ EmitterEstimate estimate_emitter(const fx::EmitterDesc& e) {
     return out;
 }
 
-std::string effect_file_for_row(const ReferenceRow& row, std::size_t index) {
-    return "effects/" + reference_slug(row, index) + ".json";
+std::string new_effect_path(std::string_view name) {
+    ReferenceRow row;
+    row.name = std::string(name);
+    std::string slug = reference_slug(row, 0);
+    if (slug == "reference-1") slug = "effect";  // no letters or digits in the name
+    return "effects/" + slug + ".json";
+}
+
+std::string effect_preview_scene(std::string_view reference) {
+    std::string key;
+    if (fx::is_builtin_reference(reference)) {
+        key = "builtin-" + std::string(reference.substr(fx::kBuiltinPrefix.size()));
+    } else {
+        std::string_view rel = reference;
+        if (rel.starts_with("effects/")) rel.remove_prefix(8);
+        if (rel.ends_with(".json")) rel.remove_suffix(5);
+        key = std::string(rel);
+    }
+    for (char& c : key) {
+        const auto u = static_cast<unsigned char>(c);
+        if (!std::isalnum(u) && c != '-' && c != '_') c = '-';
+    }
+    if (key.empty()) key = "effect";
+    return "scenes/previews/effects/" + key + ".json";
+}
+
+std::vector<std::string> list_effect_files(const fs::path& game_folder) {
+    std::vector<std::string> out;
+    std::error_code ec;
+    const fs::path root = game_folder / "effects";
+    if (!fs::is_directory(root, ec)) return out;
+    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file(ec) || it->path().extension() != ".json") continue;
+        std::string rel = it->path().lexically_relative(game_folder).generic_string();
+        if (is_writable_effect_path(rel)) out.push_back(std::move(rel));
+    }
+    std::sort(out.begin(), out.end());
+    return out;
 }
 
 bool is_writable_effect_path(std::string_view rel) {
