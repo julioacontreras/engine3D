@@ -35,6 +35,7 @@ private:
     std::string name_;
     std::string error_;
     bool focus_input_ = true;
+    int confirm_delete_ = -1;  // index in projects_ of the row asking "Delete?"
 };
 
 }  // namespace engine::editor

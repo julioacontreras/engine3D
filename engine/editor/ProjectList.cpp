@@ -154,6 +154,38 @@ fs::path create_project(const fs::path& root, const std::string& name, std::stri
     return normalized(folder);
 }
 
+bool project_in_root(const fs::path& root, const fs::path& folder) {
+    if (root.empty() || folder.empty() || !is_project(folder)) return false;
+    const fs::path r = normalized(root), f = normalized(folder);
+    return f != r && f.parent_path() == r && !f.filename().empty();
+}
+
+bool delete_project(const fs::path& root, const fs::path& folder, std::string* error) {
+    if (root.empty() || folder.empty()) return false;
+    const bool in_root = project_in_root(root, folder);
+    if (in_root) {
+        std::error_code ec;
+        fs::remove_all(normalized(folder), ec);
+        if (ec) {
+            if (error) *error = "Could not delete the project: " + ec.message();
+            return false;
+        }
+    }
+    // Forget it (and any other project that is gone).
+    std::map<std::string, std::int64_t> recent = load_recent(root);
+    recent.erase(normalized(folder).string());
+    Json list = Json::array();
+    for (const auto& [f, opened] : recent) {
+        if (is_project(f)) list.push_back({{"folder", f}, {"opened", opened}});
+    }
+    std::error_code ec;
+    if (fs::exists(recent_file(root), ec)) {
+        std::ofstream out(recent_file(root), std::ios::binary | std::ios::trunc);
+        if (out) out << Json{{"projects", list}}.dump(2) << "\n";
+    }
+    return true;
+}
+
 void remember_project(const fs::path& root, const fs::path& folder, std::int64_t now_seconds) {
     if (root.empty() || folder.empty()) return;
     std::map<std::string, std::int64_t> recent = load_recent(root);

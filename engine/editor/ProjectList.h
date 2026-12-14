@@ -33,6 +33,14 @@ std::vector<ProjectInfo> list_projects(const std::filesystem::path& root);
 // Fails (returns an empty path, `error` set) for an empty name or when the folder exists.
 std::filesystem::path create_project(const std::filesystem::path& root, const std::string& name, std::string* error = nullptr);
 
+// True when `folder` is a project folder made in `root` (so deleting it is the editor's to do).
+bool project_in_root(const std::filesystem::path& root, const std::filesystem::path& folder);
+
+// Deletes a project: a project folder inside `root` is removed from disk with everything in it; a
+// project opened from elsewhere is only forgotten (its files stay). Returns false (`error` set)
+// when something could not be removed.
+bool delete_project(const std::filesystem::path& root, const std::filesystem::path& folder, std::string* error = nullptr);
+
 // Remembers that `folder` was opened at `now_seconds` (in <root>/.recent.json).
 void remember_project(const std::filesystem::path& root, const std::filesystem::path& folder, std::int64_t now_seconds);
 

@@ -62,3 +62,25 @@ TEST_CASE("ProjectList: projects opened from elsewhere are remembered until they
     root.write(".recent.json", "{ not json");
     CHECK(list_projects(root.path()).empty());
 }
+
+TEST_CASE("ProjectList: deleting removes a project of the projects folder, only forgets one from elsewhere", "[editor][projects]") {
+    engine::test::TempGameFolder root;
+    engine::test::TempGameFolder elsewhere;
+    elsewhere.write("main.json", R"({"name": "Outside"})");
+    const auto mine = create_project(root.path(), "Mine");
+    REQUIRE_FALSE(mine.empty());
+    remember_project(root.path(), elsewhere.path(), 100);
+    CHECK(list_projects(root.path()).size() == 2);
+
+    CHECK(project_in_root(root.path(), mine));
+    CHECK_FALSE(project_in_root(root.path(), elsewhere.path()));
+    CHECK_FALSE(project_in_root(root.path(), root.path()));
+
+    CHECK(delete_project(root.path(), mine));
+    CHECK_FALSE(std::filesystem::exists(mine));
+    CHECK(list_projects(root.path()).size() == 1);
+
+    CHECK(delete_project(root.path(), elsewhere.path()));
+    CHECK(std::filesystem::is_regular_file(elsewhere.path() / "main.json"));  // its files stay
+    CHECK(list_projects(root.path()).empty());
+}

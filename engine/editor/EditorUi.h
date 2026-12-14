@@ -43,7 +43,7 @@ float display_scale();
 void push_font(ImFont* font, float points);
 void pop_font();
 
-enum class Icon { Chat, History, NewChat, Plus, ArrowUp, Stop, ChevronRight, ChevronDown, Game, Document, Code, Close, Folder, File, Menu, Check, Reload, Image, Copy };
+enum class Icon { Chat, History, NewChat, Plus, ArrowUp, Stop, ChevronRight, ChevronDown, Game, Document, Code, Close, Folder, File, Menu, Check, Reload, Image, Copy, Trash };
 void draw_icon(ImDrawList* dl, Icon icon, ImVec2 center, float size, ImU32 color, float thickness = 1.6f);
 // A square icon button; returns true when clicked. `size` is the hit box, `icon_size` the icon.
 bool icon_button(const char* id, Icon icon, float size, float icon_size, ImU32 color, float rounding = 8.0f);

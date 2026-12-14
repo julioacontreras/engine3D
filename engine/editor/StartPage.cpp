@@ -216,11 +216,62 @@ std::optional<fs::path> StartPage::draw(ImVec2 pos, ImVec2 size, double now) {
                 const ProjectInfo& p = projects_[i];
                 const ImVec2 r0 = ImGui::GetCursorScreenPos();
                 const float w = ImGui::GetContentRegionAvail().x;
-                ImGui::PushID(static_cast<int>(i));
-                if (ImGui::InvisibleButton("##row", ImVec2(w, kRowHeight))) chosen = p.folder;
-                const bool hovered = ImGui::IsItemHovered();
-                ImGui::PopID();
                 const ImVec2 a(r0.x + 6.0f, r0.y + 2.0f), b(r0.x + w - 6.0f, r0.y + kRowHeight - 2.0f);
+                if (confirm_delete_ == static_cast<int>(i)) {
+                    // "Delete?" in place of the row.
+                    const bool in_root = project_in_root(root_, p.folder);
+                    ldl->AddRectFilled(a, b, t.error_bg, 12.0f);
+                    const std::string q = in_root ? "Delete \"" + p.name + "\" and all its files?" : "Remove \"" + p.name + "\" from the list?";
+                    const std::string sub = in_root ? "This cannot be undone." : "Its files stay where they are.";
+                    const float bw = 84.0f, bh = 32.0f;
+                    const float bx = b.x - 12.0f - bw * 2.0f - 8.0f;
+                    draw_text(ldl, ImVec2(a.x + 16.0f, r0.y + 13.0f), t.error_text, fit_text(q, 15.0f, bx - a.x - 28.0f, true), 15.0f, true);
+                    draw_text(ldl, ImVec2(a.x + 16.0f, r0.y + 34.0f), t.muted, sub, 13.0f);
+                    ImGui::PushID(static_cast<int>(i));
+                    ImGui::SetCursorScreenPos(ImVec2(bx, r0.y + (kRowHeight - bh) * 0.5f));
+                    const bool del = ImGui::InvisibleButton("##del", ImVec2(bw, bh));
+                    const bool del_hover = ImGui::IsItemHovered();
+                    ImGui::SameLine(0.0f, 8.0f);
+                    const bool cancel = ImGui::InvisibleButton("##cancel", ImVec2(bw, bh));
+                    const bool cancel_hover = ImGui::IsItemHovered();
+                    ImGui::PopID();
+                    const float by = r0.y + (kRowHeight - bh) * 0.5f;
+                    ldl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bw, by + bh), del_hover ? IM_COL32(185, 28, 28, 255) : t.error_text, 16.0f);
+                    draw_text(ldl, ImVec2(bx + (bw - text_width(in_root ? "Delete" : "Remove", 14.0f, true)) * 0.5f, by + 7.0f),
+                              IM_COL32(255, 255, 255, 255), in_root ? "Delete" : "Remove", 14.0f, true);
+                    ldl->AddRectFilled(ImVec2(bx + bw + 8.0f, by), ImVec2(bx + 2.0f * bw + 8.0f, by + bh), cancel_hover ? t.hover : t.panel, 16.0f);
+                    ldl->AddRect(ImVec2(bx + bw + 8.0f, by), ImVec2(bx + 2.0f * bw + 8.0f, by + bh), t.border, 16.0f);
+                    draw_text(ldl, ImVec2(bx + bw + 8.0f + (bw - text_width("Cancel", 14.0f, true)) * 0.5f, by + 7.0f), t.text, "Cancel", 14.0f, true);
+                    // Leave the cursor below the row with an item: a cursor set at the end of a window with
+                    // nothing submitted after it trips an ImGui assertion (the crash on the last row).
+                    ImGui::SetCursorScreenPos(r0);
+                    ImGui::Dummy(ImVec2(w, kRowHeight));
+                    if (del) {
+                        std::string why;
+                        if (!delete_project(root_, p.folder, &why)) error_ = why;
+                        confirm_delete_ = -1;
+                        listed_at_ = -1.0;
+                        projects_ = list_projects(root_);
+                        break;  // the list changed
+                    }
+                    if (cancel) confirm_delete_ = -1;
+                    if (i + 1 < projects_.size()) {
+                        ldl->AddLine(ImVec2(a.x + 62.0f, r0.y + kRowHeight - 0.5f), ImVec2(b.x - 16.0f, r0.y + kRowHeight - 0.5f), t.border);
+                    }
+                    continue;
+                }
+                ImGui::PushID(static_cast<int>(i));
+                // The trash button goes first: of two overlapping items ImGui gives the hover to the first
+                // one submitted, so a click on the trash does not also open the project.
+                const float tb = 30.0f;
+                const ImVec2 t0(b.x - 12.0f - tb, r0.y + (kRowHeight - tb) * 0.5f);
+                ImGui::SetCursorScreenPos(t0);
+                if (ImGui::InvisibleButton("##trash", ImVec2(tb, tb))) confirm_delete_ = static_cast<int>(i);
+                const bool trash_hover = ImGui::IsItemHovered();
+                ImGui::SetCursorScreenPos(r0);
+                if (ImGui::InvisibleButton("##row", ImVec2(w, kRowHeight)) && confirm_delete_ != static_cast<int>(i)) chosen = p.folder;
+                const bool hovered = ImGui::IsItemHovered() || trash_hover;
+                ImGui::PopID();
                 if (hovered) {
                     ldl->AddRectFilled(a, b, t.hover, 12.0f);
                     ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -230,10 +281,14 @@ std::optional<fs::path> StartPage::draw(ImVec2 pos, ImVec2 size, double now) {
                 const std::string when = p.opened > 0 ? ui::time_ago(now_s - p.opened) : "";
                 const float when_w = text_width(when, 13.0f);
                 const float text_x = a.x + 62.0f;
-                const float text_w = b.x - 16.0f - when_w - 16.0f - text_x;
+                const float text_w = b.x - 16.0f - 40.0f - when_w - 16.0f - text_x;
                 draw_text(ldl, ImVec2(text_x, r0.y + 13.0f), t.text, fit_text(p.name, 15.0f, text_w, true), 15.0f, true);
                 draw_text(ldl, ImVec2(text_x, r0.y + 34.0f), t.muted, fit_text(display_path(p.folder), 13.0f, text_w), 13.0f);
-                draw_text(ldl, ImVec2(b.x - 16.0f - when_w, r0.y + 23.0f), t.faint, when, 13.0f);
+                draw_text(ldl, ImVec2(b.x - 16.0f - 40.0f - when_w, r0.y + 23.0f), t.faint, when, 13.0f);
+                if (hovered) {
+                    if (trash_hover) ldl->AddRectFilled(t0, ImVec2(t0.x + tb, t0.y + tb), t.border, 8.0f);
+                    ui::draw_icon(ldl, ui::Icon::Trash, ImVec2(t0.x + tb * 0.5f, t0.y + tb * 0.5f), 16.0f, trash_hover ? t.error_text : t.muted, 1.4f);
+                }
                 if (i + 1 < projects_.size()) {
                     ldl->AddLine(ImVec2(text_x, r0.y + kRowHeight - 0.5f), ImVec2(b.x - 16.0f, r0.y + kRowHeight - 0.5f), t.border);
                 }
