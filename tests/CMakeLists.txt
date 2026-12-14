@@ -27,6 +27,7 @@ add_executable(engine_tests
     editor/ImageBackendTests.cpp
     editor/LocalBackendTests.cpp
     editor/MarkdownTests.cpp
+    editor/ParticleEditingTests.cpp
     editor/ProjectListTests.cpp
     editor/ReferenceStoreTests.cpp
     editor/SessionStoreTests.cpp

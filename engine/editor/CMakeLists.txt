@@ -8,6 +8,7 @@ add_library(engine_editor STATIC
     ChatPanel.cpp
     ClaudeProcess.cpp
     ClaudeProtocol.cpp
+    CurveWidgets.cpp
     Editor.cpp
     EditorUi.cpp
     GamePanel.cpp
@@ -15,6 +16,8 @@ add_library(engine_editor STATIC
     ImageAnnotation.cpp
     Markdown.cpp
     MarkdownView.cpp
+    ParticleEditing.cpp
+    ParticleEditorWindow.cpp
     ProjectContext.cpp
     ProjectList.cpp
     ReferenceStore.cpp

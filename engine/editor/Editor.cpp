@@ -10,6 +10,7 @@
 
 #include "core/Application.h"
 #include "core/Log.h"
+#include "ecs/Components.h"
 #include "editor/ChatController.h"
 #include "editor/ChatPanel.h"
 #include "editor/EditorUi.h"
@@ -19,6 +20,7 @@
 #include "platform/FileSystem.h"
 #include "rendering/Renderer.h"
 #include "runtime/GameSession.h"
+#include "scene/Scene.h"
 
 #ifndef ENGINE_EDITOR_SOURCE_ROOT
 #define ENGINE_EDITOR_SOURCE_ROOT ""
@@ -152,6 +154,8 @@ public:
             }
         }
         tools_->draw(tool_flags_, game_pos, game_size);
+        if (std::string effect = tools_->take_effect_request(); !effect.empty()) game_->open_effect_editor(effect);
+        if (session && !g.restart_effect.empty()) restart_effect(*session, g.restart_effect);
         shortcuts();
         if (tool_flags_.open_projects) {
             tool_flags_.open_projects = false;
@@ -180,6 +184,18 @@ public:
     Vec2f game_origin() const override { return game_origin_; }
 
 private:
+    // The particle editor's "Restart": every instance of the effect in the running scene plays again.
+    static void restart_effect(GameSession& session, const std::string& reference) {
+        const std::string want = std::filesystem::path(reference).lexically_normal().generic_string();
+        for (auto [e, p] : session.scene().registry().view<Particles>().each()) {
+            if (std::filesystem::path(p.effect).lexically_normal().generic_string() != want) continue;
+            p.playing = true;
+            ++p.play_generation;
+            p.age = 0.0f;
+            p.idle_time = 0.0f;
+        }
+    }
+
     void draw_start_page() {
         ImGuiIO& io = ImGui::GetIO();
         if (Renderer* r = app_->renderer()) {

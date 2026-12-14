@@ -5,8 +5,10 @@
 #include <fstream>
 #include <sstream>
 
+#include "assets/EffectFile.h"
 #include "editor/EditorUi.h"
 #include "editor/MarkdownView.h"
+#include "editor/ParticleEditing.h"
 #include "platform/Platform.h"
 
 namespace engine::editor {
@@ -175,6 +177,11 @@ GamePanel::Result GamePanel::draw(ImVec2 pos, ImVec2 size, double now, ToolPanel
     }
     ImGui::End();
     if (sketch_.draw() == SketchWindow::Result::Saved) finish_sketch(now);
+    {
+        const ParticleEditorWindow::Result pr = particles_.draw(now);
+        if (pr.restart) result.restart_effect = particles_.reference();
+        if (!pr.saved_as.empty()) finish_particle_save(pr.saved_as, now);
+    }
     if (!pending_view_.empty()) {
         result.view_scene = std::move(pending_view_);
         pending_view_.clear();
@@ -813,6 +820,14 @@ void GamePanel::draw_references(ImVec2 pos, ImVec2 size, double now) {
             }
 
             ImGui::TableSetColumnIndex(5);
+            if (row.type == ReferenceType::Particles) {
+                if (ImGui::SmallButton("Edit...")) open_particle_editor(i, now);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip(row.asset.empty() ? "Make the effect in the particle editor (from a template)"
+                                                        : "Edit %s in the particle editor, with the preview below",
+                                      row.asset.c_str());
+                }
+            }
             const bool built = i < refs_built_.size() && refs_built_[i] != 0;
             const std::string scene = reference_preview_scene(row, i);
             const bool viewing = preview_open_ && preview_scene_ == scene;
@@ -855,6 +870,83 @@ void GamePanel::draw_references(ImVec2 pos, ImVec2 size, double now) {
         edited();
     }
     ImGui::EndChild();
+}
+
+// ---- Particle editor ----------------------------------------------------------------------------
+
+void GamePanel::open_effect_editor(const std::string& reference) {
+    std::string new_path;
+    if (fx::is_builtin_reference(reference)) new_path = "effects/" + reference.substr(fx::kBuiltinPrefix.size()) + ".json";
+    particles_.open(controller_.game_folder(), reference, new_path, reference);
+    particles_row_bound_ = false;
+}
+
+void GamePanel::open_particle_editor(std::size_t row, double now) {
+    auto& rows = refs_.rows();
+    if (row >= rows.size()) return;
+    const ReferenceRow& r = rows[row];
+    const fs::path folder = controller_.game_folder();
+    const std::string new_path = effect_file_for_row(r, row);
+    // The row's effect: what Claude (or an earlier edit) recorded, else a new file.
+    std::string reference = r.asset;
+    if (!fx::is_builtin_reference(reference) && !is_writable_effect_path(reference)) reference = new_path;
+    particles_.open(folder, reference, new_path, r.name.empty() ? reference_slug(r, row) : r.name);
+    particles_row_bound_ = true;
+    particles_row_ = row;
+    particles_row_name_ = r.name;
+    std::error_code ec;
+    if (fx::is_builtin_reference(reference) || fs::is_regular_file(folder / reference, ec)) show_particle_preview(row, now);
+}
+
+std::size_t GamePanel::particle_row() const {
+    if (!particles_row_bound_) return SIZE_MAX;
+    const auto& rows = refs_.rows();
+    if (particles_row_ < rows.size() && rows[particles_row_].name == particles_row_name_) return particles_row_;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i].name == particles_row_name_ && rows[i].type == ReferenceType::Particles) return i;
+    }
+    return SIZE_MAX;
+}
+
+void GamePanel::finish_particle_save(const std::string& saved_as, double now) {
+    const std::size_t row = particle_row();
+    if (row == SIZE_MAX) return;
+    ReferenceRow& r = refs_.rows()[row];
+    if (r.asset != saved_as) {
+        r.asset = saved_as;
+        refs_dirty_ = true;
+        refs_edited_ = now;
+    }
+    show_particle_preview(row, now);
+}
+
+void GamePanel::show_particle_preview(std::size_t row, double now) {
+    auto& rows = refs_.rows();
+    if (row >= rows.size()) return;
+    ReferenceRow& r = rows[row];
+    const fs::path folder = controller_.game_folder();
+    const std::string scene = reference_preview_scene(r, row);
+    std::error_code ec;
+    if (!fs::is_regular_file(folder / scene, ec)) {
+        // No preview scene yet (Claude writes one on "Create"): a simple one showing the effect.
+        const std::string effect = particles_.reference().empty() ? r.asset : particles_.reference();
+        if (std::string e = write_file_atomic(folder / scene, preview_scene_text(effect, r.name.empty() ? effect : r.name)); !e.empty()) {
+            refs_error_ = "Could not write the preview scene: " + e;
+            return;
+        }
+        if (r.scene.empty()) {
+            r.scene = scene;
+            refs_dirty_ = true;
+            refs_edited_ = now;
+        }
+        refs_built_checked_ = -10.0;
+    }
+    tab_ = Tab::Reference;
+    preview_open_ = true;
+    preview_scene_ = scene;
+    preview_name_ = r.name;
+    preview_requested_ = now;
+    pending_view_ = scene;
 }
 
 // ---- Sketch -------------------------------------------------------------------------------------

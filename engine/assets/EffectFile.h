@@ -45,6 +45,13 @@ EffectParseResult parse_effect(std::string_view text, std::string_view file, con
 // "effects/campfire.json" (read and parsed, "extends" followed).
 EffectParseResult load_effect(const std::filesystem::path& game_folder, std::string_view reference);
 
+// The inverse of parse_effect (the particle editor saves with it): JSON text that parse_effect
+// reads back to the same description, without errors or warnings. Only the fields that differ
+// from the defaults are written, so the file stays short and readable; never an "extends" (the
+// effect is written whole). Custom textures are written by path. Emitter names must be unique
+// and not empty: in a file, an emitter named like an earlier one patches it.
+std::string write_effect(const EffectDesc& desc);
+
 // Copy of `desc` with every emitter's `loop` forced (the particles component's "loop"
 // override). Forcing a loop off also makes bursts that repeat forever (cycles 0) run once.
 EffectDesc with_loop_override(const EffectDesc& desc, bool loop);

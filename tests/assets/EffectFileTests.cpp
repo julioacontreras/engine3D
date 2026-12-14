@@ -363,3 +363,233 @@ TEST_CASE("Effect file: a custom flipbook image from the game folder", "[effects
     REQUIRE(has_message(m.errors, "nope.png"));
     REQUIRE_FALSE(m.effect->emitters[0].render.custom_texture);
 }
+
+// ---- write_effect ---------------------------------------------------------------------------------
+namespace {
+
+// The first difference between two descriptions ("" when they are the same), field by field, so a
+// field write_effect forgets is caught (comparing the written text twice would not catch it).
+std::string effect_difference(const fx::EffectDesc& a, const fx::EffectDesc& b) {
+    std::string diff;
+    auto check = [&](bool same, const std::string& what) {
+        if (!same && diff.empty()) diff = what;
+    };
+    auto curve = [&](const fx::Curve& x, const fx::Curve& y, const std::string& what) {
+        bool same = x.count == y.count;
+        for (std::uint32_t i = 0; same && i < x.count; ++i) same = x.keys[i].t == y.keys[i].t && x.keys[i].value == y.keys[i].value;
+        check(same, what);
+    };
+    auto gradient = [&](const fx::Gradient& x, const fx::Gradient& y, const std::string& what) {
+        bool same = x.count == y.count;
+        for (std::uint32_t i = 0; same && i < x.count; ++i) same = x.keys[i].t == y.keys[i].t && x.keys[i].color == y.keys[i].color;
+        check(same, what);
+    };
+    check(a.name == b.name, "name");
+    check(a.light.enabled == b.light.enabled && a.light.color == b.light.color && a.light.intensity == b.light.intensity &&
+              a.light.radius == b.light.radius && a.light.flicker == b.light.flicker &&
+              a.light.flicker_speed == b.light.flicker_speed && a.light.offset == b.light.offset,
+          "light");
+    check(a.emitters.size() == b.emitters.size(), "emitter count");
+    for (std::size_t i = 0; diff.empty() && i < a.emitters.size(); ++i) {
+        const fx::EmitterDesc& x = a.emitters[i];
+        const fx::EmitterDesc& y = b.emitters[i];
+        const std::string e = "emitters[" + std::to_string(i) + "] (" + x.name + ").";
+        check(x.name == y.name, e + "name");
+        check(x.local_space == y.local_space, e + "local_space");
+        const fx::ShapeDesc &s = x.shape, &t = y.shape;
+        check(s.type == t.type && s.radius == t.radius && s.thickness == t.thickness && s.angle_degrees == t.angle_degrees &&
+                  s.box_half_extents == t.box_half_extents && s.offset == t.offset && s.mesh_name == t.mesh_name &&
+                  s.normal_offset == t.normal_offset,
+              e + "shape");
+        const fx::SpawnDesc &p = x.spawn, &q = y.spawn;
+        check(p.rate == q.rate && p.duration == q.duration && p.loop == q.loop && p.start_delay == q.start_delay &&
+                  p.max_particles == q.max_particles && p.bursts.size() == q.bursts.size(),
+              e + "spawn");
+        for (std::size_t k = 0; k < std::min(p.bursts.size(), q.bursts.size()); ++k) {
+            const fx::BurstDesc &u = p.bursts[k], &v = q.bursts[k];
+            check(u.time == v.time && u.count == v.count && u.cycles == v.cycles && u.interval == v.interval, e + "spawn.bursts");
+        }
+        const fx::MotionDesc &m = x.motion, &n = y.motion;
+        check(m.lifetime_min == n.lifetime_min && m.lifetime_max == n.lifetime_max && m.speed_min == n.speed_min &&
+                  m.speed_max == n.speed_max && m.velocity == n.velocity && m.inherit_velocity == n.inherit_velocity &&
+                  m.gravity == n.gravity && m.acceleration == n.acceleration && m.drag == n.drag && m.wind == n.wind &&
+                  m.turbulence == n.turbulence && m.turbulence_frequency == n.turbulence_frequency &&
+                  m.turbulence_speed == n.turbulence_speed,
+              e + "motion");
+        const fx::AppearanceDesc &ap = x.appearance, &aq = y.appearance;
+        check(ap.size_min == aq.size_min && ap.size_max == aq.size_max && ap.rotation_min == aq.rotation_min &&
+                  ap.rotation_max == aq.rotation_max && ap.spin_min == aq.spin_min && ap.spin_max == aq.spin_max &&
+                  ap.emissive_intensity == aq.emissive_intensity && ap.emission == aq.emission &&
+                  ap.color_variation == aq.color_variation,
+              e + "appearance");
+        gradient(ap.color, aq.color, e + "appearance.color");
+        curve(ap.opacity, aq.opacity, e + "appearance.opacity");
+        curve(ap.size, aq.size, e + "appearance.size_over_life");
+        curve(ap.rotation, aq.rotation, e + "appearance.rotation_over_life");
+        curve(ap.emissive, aq.emissive, e + "appearance.emissive");
+        const fx::RenderDesc &r = x.render, &w = y.render;
+        check(r.mode == w.mode && r.blend == w.blend && r.texture == w.texture && r.stretch == w.stretch &&
+                  r.soft_fade == w.soft_fade && r.camera_fade == w.camera_fade && r.lighting == w.lighting &&
+                  r.lit_wrap == w.lit_wrap && r.lit_translucency == w.lit_translucency && r.distortion == w.distortion &&
+                  r.sort == w.sort && r.draw_order == w.draw_order,
+              e + "render");
+        check((r.custom_texture == nullptr) == (w.custom_texture == nullptr) &&
+                  (!r.custom_texture || r.custom_texture->path == w.custom_texture->path),
+              e + "render.texture (custom)");
+        const fx::FlipbookDesc &f = r.flipbook, &g = w.flipbook;
+        check(f.columns == g.columns && f.rows == g.rows && f.frame_count == g.frame_count && f.frame_rate == g.frame_rate &&
+                  f.random_start == g.random_start && f.blend_frames == g.blend_frames,
+              e + "render.flipbook");
+        check(x.ribbon.points_per_second == y.ribbon.points_per_second && x.ribbon.width == y.ribbon.width &&
+                  x.ribbon.lifetime == y.ribbon.lifetime && x.ribbon.min_distance == y.ribbon.min_distance,
+              e + "ribbon");
+        const fx::CollisionDesc &c = x.collision, &d = y.collision;
+        check(c.mode == d.mode && c.bounce == d.bounce && c.friction == d.friction && c.kill == d.kill &&
+                  c.splash_emitter == d.splash_emitter && c.splash_count == d.splash_count && c.shapes == d.shapes,
+              e + "collision");
+        check(x.camera_volume.enabled == y.camera_volume.enabled && x.camera_volume.half_extents == y.camera_volume.half_extents &&
+                  x.camera_volume.height_offset == y.camera_volume.height_offset,
+              e + "camera_volume");
+    }
+    return diff;
+}
+
+fx::EffectDesc round_trip(const fx::EffectDesc& d, std::vector<std::string>* problems = nullptr) {
+    const std::string text = fx::write_effect(d);
+    const auto r = fx::parse_effect(text, "effects/written.json", {});
+    INFO(text);
+    REQUIRE(r.ok());
+    if (problems) {
+        problems->insert(problems->end(), r.errors.begin(), r.errors.end());
+        problems->insert(problems->end(), r.warnings.begin(), r.warnings.end());
+    } else {
+        REQUIRE(r.errors.empty());
+        REQUIRE(r.warnings.empty());
+    }
+    return *r.effect;
+}
+
+}  // namespace
+
+TEST_CASE("Effect file: write_effect reads back every built-in effect unchanged", "[effects]") {
+    for (std::string_view name : fx::builtin_effect_names()) {
+        INFO(name);
+        const fx::EffectDesc original = *fx::builtin_effect(name);
+        const fx::EffectDesc back = round_trip(original);
+        REQUIRE(effect_difference(original, back).empty());
+        // Writing again gives the same text.
+        REQUIRE(fx::write_effect(back) == fx::write_effect(original));
+    }
+}
+
+TEST_CASE("Effect file: write_effect reads back the example effects unchanged", "[effects]") {
+    const std::filesystem::path root = std::filesystem::path(ENGINE_SOURCE_DIR) / "examples";
+    std::size_t files = 0;
+    for (const auto& game : std::filesystem::directory_iterator(root)) {
+        const std::filesystem::path dir = game.path() / "effects";
+        if (!std::filesystem::is_directory(dir)) continue;
+        for (const auto& f : std::filesystem::directory_iterator(dir)) {
+            if (f.path().extension() != ".json") continue;
+            const std::string rel = "effects/" + f.path().filename().string();
+            INFO(f.path().string());
+            // Parsed without reading the textures' pixels (the written file names them by path).
+            std::ifstream in(f.path());
+            const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const auto r = fx::parse_effect(text, rel, game.path());
+            REQUIRE(r.ok());
+            const fx::EffectDesc back = round_trip(*r.effect);
+            REQUIRE(effect_difference(*r.effect, back).empty());
+            ++files;
+        }
+    }
+    REQUIRE(files > 0);
+}
+
+TEST_CASE("Effect file: write_effect covers every field", "[effects]") {
+    fx::EffectDesc d;
+    d.name = "everything";
+    d.light.enabled = true;
+    d.light.color = {0.2f, 0.4f, 1.0f};
+    d.light.intensity = 12.5f;
+    d.light.radius = 3.0f;
+    d.light.flicker = 0.1f;
+    d.light.flicker_speed = 4.0f;
+    d.light.offset = {0.0f, 1.0f, 0.0f};
+    fx::EmitterDesc a;
+    a.name = "a";
+    a.local_space = true;
+    a.shape = {fx::EmitterShape::Box, 0.3f, 0.5f, 40.0f, {1.0f, 2.0f, 3.0f}, {0.1f, 0.2f, 0.3f}, "", 0.01f};
+    a.spawn.rate = 0.0f;
+    a.spawn.bursts = {{0.0f, 30, 1, 1.0f}, {0.5f, 5, 0, 0.25f}};
+    a.spawn.duration = 2.0f;
+    a.spawn.loop = false;
+    a.spawn.start_delay = 0.1f;
+    a.spawn.max_particles = 64;
+    a.motion = {0.5f, 0.75f, -1.0f, 3.0f, {0, 1, 0}, 0.5f, -0.2f, {1, 0, 0}, 0.3f, 0.4f, 1.5f, 2.0f, 0.7f};
+    a.appearance.size_min = a.appearance.size_max = 0.25f;
+    a.appearance.rotation_min = -30.0f;
+    a.appearance.rotation_max = 30.0f;
+    a.appearance.spin_min = -90.0f;
+    a.appearance.spin_max = 90.0f;
+    a.appearance.color = fx::Gradient::from({{0.0f, {2.0f, 1.0f, 0.5f}}, {1.0f, {0.0f, 0.0f, 0.0f}}});
+    a.appearance.opacity = fx::Curve::from({{0.0f, 0.0f}, {0.1f, 1.0f}, {1.0f, 0.0f}});
+    a.appearance.size = fx::Curve::constant(2.0f);
+    a.appearance.rotation = fx::Curve::from({{0.0f, 0.0f}, {1.0f, 180.0f}});
+    a.appearance.emissive = fx::Curve::from({{0.5f, 3.0f}});  // one key not at 0: written as a list
+    a.appearance.emissive_intensity = 4.0f;
+    a.appearance.emission = 0.5f;
+    a.appearance.color_variation = 0.2f;
+    a.render.mode = fx::RenderMode::Stretched;
+    a.render.blend = fx::BlendMode::Premultiplied;
+    a.render.texture = fx::BuiltinTexture::Smoke;
+    a.render.flipbook = {4, 4, 12, 24.0f, true, false};
+    a.render.stretch = 0.1f;
+    a.render.soft_fade = 0.0f;
+    a.render.camera_fade = 1.0f;
+    a.render.lighting = fx::LightingMode::Lit;
+    a.render.lit_wrap = 0.2f;
+    a.render.lit_translucency = 0.6f;
+    a.render.distortion = 1.5f;
+    a.render.sort = false;
+    a.render.draw_order = 3;
+    a.ribbon = {30.0f, 0.2f, 1.0f, 0.05f};
+    a.collision = {fx::CollisionMode::HeightMap, 0.1f, 0.9f, true, 1, 3, true};
+    a.camera_volume = {true, {4.0f, 5.0f, 6.0f}, 2.0f};
+    fx::EmitterDesc b;
+    b.name = "b";
+    b.shape.type = fx::EmitterShape::Mesh;
+    b.shape.mesh_name = "Body";
+    b.shape.normal_offset = 0.05f;
+    b.shape.box_half_extents = glm::vec3(2.0f);
+    b.render.texture = fx::BuiltinTexture::Trail;
+    auto tex = std::make_shared<fx::TextureImage>();
+    tex->path = "effects/textures/atlas.png";
+    b.render.custom_texture = tex;
+    b.camera_volume.enabled = false;
+    b.camera_volume.height_offset = 9.0f;  // off but changed: written with "enabled": false
+    d.emitters = {a, b};
+    fx::EffectDesc back = round_trip(d);
+    // The custom texture is a path; the built-in under it is not written (it is not used).
+    back.emitters[1].render.texture = fx::BuiltinTexture::Trail;
+    REQUIRE(effect_difference(d, back).empty());
+    REQUIRE(back.emitters[0].collision.splash_emitter == 1);
+    REQUIRE(fx::write_effect(d).find("\"splash_emitter\": \"b\"") != std::string::npos);  // by name
+}
+
+TEST_CASE("Effect file: write_effect keeps the file short", "[effects]") {
+    fx::EffectDesc d;
+    d.name = "small";
+    fx::EmitterDesc e;
+    e.name = "puff";
+    e.spawn.rate = 25.0f;
+    e.motion.acceleration = {0.0f, 1.6f, 0.0f};
+    d.emitters.push_back(e);
+    const std::string text = fx::write_effect(d);
+    INFO(text);
+    // Defaults are left out; whole numbers are integers; short lists stay on one line.
+    REQUIRE(text.find("max_particles") == std::string::npos);
+    REQUIRE(text.find("\"rate\": 25 ") != std::string::npos);
+    REQUIRE(text.find("[0, 1.6, 0]") != std::string::npos);
+    REQUIRE(text.find("light") == std::string::npos);
+    REQUIRE(round_trip(d).emitters[0].spawn.rate == 25.0f);
+}

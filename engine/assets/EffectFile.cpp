@@ -841,6 +841,332 @@ EffectParseResult load_effect(const std::filesystem::path& game_folder, std::str
     return r;
 }
 
+// ---- Writing (write_effect) -------------------------------------------------------------------
+namespace {
+
+// A float as parse_effect reads it back exactly: the shortest decimal form, whole numbers as
+// integers ("70", not "70.0").
+Value num(float f) {
+    const double d = json::tidy(f);
+    if (std::abs(d) < 1.0e9 && d == std::floor(d)) return Value(static_cast<std::int64_t>(d));
+    return Value(d);
+}
+
+Value vec3(const glm::vec3& v) { return Value::array({num(v.x), num(v.y), num(v.z)}); }
+
+Value range(float lo, float hi) { return lo == hi ? num(lo) : Value::array({num(lo), num(hi)}); }
+
+template <typename E, std::size_t N>
+Value enum_name(E value, const EnumName<E> (&table)[N]) {
+    for (const auto& e : table) {
+        if (e.value == value) return Value(std::string(e.name));
+    }
+    return Value(std::string(table[0].name));
+}
+
+bool same_curve(const Curve& a, const Curve& b) {
+    if (a.count != b.count) return false;
+    for (std::uint32_t i = 0; i < a.count; ++i) {
+        if (a.keys[i].t != b.keys[i].t || a.keys[i].value != b.keys[i].value) return false;
+    }
+    return true;
+}
+
+bool same_gradient(const Gradient& a, const Gradient& b) {
+    if (a.count != b.count) return false;
+    for (std::uint32_t i = 0; i < a.count; ++i) {
+        if (a.keys[i].t != b.keys[i].t || a.keys[i].color != b.keys[i].color) return false;
+    }
+    return true;
+}
+
+// A single key at t = 0 is a constant (a number); anything else the list of keys.
+Value curve(const Curve& c) {
+    if (c.count == 1 && c.keys[0].t == 0.0f) return num(c.keys[0].value);
+    Value out = Value::array();
+    for (std::uint32_t i = 0; i < c.count; ++i) out.push_back(Value::array({num(c.keys[i].t), num(c.keys[i].value)}));
+    return out;
+}
+
+Value gradient(const Gradient& g) {
+    if (g.count == 1 && g.keys[0].t == 0.0f) return vec3(g.keys[0].color);
+    Value out = Value::array();
+    for (std::uint32_t i = 0; i < g.count; ++i) out.push_back(Value::array({num(g.keys[i].t), vec3(g.keys[i].color)}));
+    return out;
+}
+
+// Adds `key` to `obj` when the value differs from the default.
+template <typename T>
+void put_if(Value& obj, const char* key, const T& value, const T& def, Value json_value) {
+    if (!(value == def)) obj[key] = std::move(json_value);
+}
+
+Value write_shape(const ShapeDesc& s) {
+    const ShapeDesc d;
+    Value o = Value::object();
+    put_if(o, "type", s.type, d.type, enum_name(s.type, kShapes));
+    put_if(o, "radius", s.radius, d.radius, num(s.radius));
+    put_if(o, "thickness", s.thickness, d.thickness, num(s.thickness));
+    put_if(o, "angle", s.angle_degrees, d.angle_degrees, num(s.angle_degrees));
+    if (s.box_half_extents != d.box_half_extents) {
+        const glm::vec3& h = s.box_half_extents;
+        o["half_extents"] = h.x == h.y && h.y == h.z ? num(h.x) : vec3(h);
+    }
+    put_if(o, "offset", s.offset, d.offset, vec3(s.offset));
+    if (!s.mesh_name.empty()) o["mesh"] = s.mesh_name;
+    put_if(o, "normal_offset", s.normal_offset, d.normal_offset, num(s.normal_offset));
+    return o;
+}
+
+Value write_spawn(const SpawnDesc& s) {
+    const SpawnDesc d;
+    Value o = Value::object();
+    put_if(o, "rate", s.rate, d.rate, num(s.rate));
+    if (!s.bursts.empty()) {
+        const BurstDesc db;
+        Value list = Value::array();
+        for (const BurstDesc& b : s.bursts) {
+            Value bo = Value::object({{"time", num(b.time)}, {"count", b.count}});
+            put_if(bo, "cycles", b.cycles, db.cycles, Value(b.cycles));
+            put_if(bo, "interval", b.interval, db.interval, num(b.interval));
+            list.push_back(std::move(bo));
+        }
+        o["bursts"] = std::move(list);
+    }
+    put_if(o, "duration", s.duration, d.duration, num(s.duration));
+    put_if(o, "loop", s.loop, d.loop, Value(s.loop));
+    put_if(o, "start_delay", s.start_delay, d.start_delay, num(s.start_delay));
+    put_if(o, "max_particles", s.max_particles, d.max_particles, Value(s.max_particles));
+    return o;
+}
+
+Value write_motion(const MotionDesc& m) {
+    const MotionDesc d;
+    Value o = Value::object();
+    if (m.lifetime_min != d.lifetime_min || m.lifetime_max != d.lifetime_max) o["lifetime"] = range(m.lifetime_min, m.lifetime_max);
+    if (m.speed_min != d.speed_min || m.speed_max != d.speed_max) o["speed"] = range(m.speed_min, m.speed_max);
+    put_if(o, "velocity", m.velocity, d.velocity, vec3(m.velocity));
+    put_if(o, "inherit_velocity", m.inherit_velocity, d.inherit_velocity, num(m.inherit_velocity));
+    put_if(o, "gravity", m.gravity, d.gravity, num(m.gravity));
+    put_if(o, "acceleration", m.acceleration, d.acceleration, vec3(m.acceleration));
+    put_if(o, "drag", m.drag, d.drag, num(m.drag));
+    put_if(o, "wind", m.wind, d.wind, num(m.wind));
+    put_if(o, "turbulence", m.turbulence, d.turbulence, num(m.turbulence));
+    put_if(o, "turbulence_frequency", m.turbulence_frequency, d.turbulence_frequency, num(m.turbulence_frequency));
+    put_if(o, "turbulence_speed", m.turbulence_speed, d.turbulence_speed, num(m.turbulence_speed));
+    return o;
+}
+
+Value write_appearance(const AppearanceDesc& a) {
+    const AppearanceDesc d;
+    Value o = Value::object();
+    if (a.size_min != d.size_min || a.size_max != d.size_max) o["size"] = range(a.size_min, a.size_max);
+    if (a.rotation_min != d.rotation_min || a.rotation_max != d.rotation_max) o["rotation"] = range(a.rotation_min, a.rotation_max);
+    if (a.spin_min != d.spin_min || a.spin_max != d.spin_max) o["spin"] = range(a.spin_min, a.spin_max);
+    // A curve without keys cannot be written; it reads back as the field's default.
+    if (a.color.count > 0 && !same_gradient(a.color, d.color)) o["color"] = gradient(a.color);
+    if (a.opacity.count > 0 && !same_curve(a.opacity, d.opacity)) o["opacity"] = curve(a.opacity);
+    if (a.size.count > 0 && !same_curve(a.size, d.size)) o["size_over_life"] = curve(a.size);
+    if (a.rotation.count > 0 && !same_curve(a.rotation, d.rotation)) o["rotation_over_life"] = curve(a.rotation);
+    if (a.emissive.count > 0 && !same_curve(a.emissive, d.emissive)) o["emissive"] = curve(a.emissive);
+    put_if(o, "emissive_intensity", a.emissive_intensity, d.emissive_intensity, num(a.emissive_intensity));
+    put_if(o, "emission", a.emission, d.emission, num(a.emission));
+    put_if(o, "color_variation", a.color_variation, d.color_variation, num(a.color_variation));
+    return o;
+}
+
+Value write_render(const RenderDesc& r) {
+    const RenderDesc d;
+    Value o = Value::object();
+    put_if(o, "mode", r.mode, d.mode, enum_name(r.mode, kModes));
+    put_if(o, "blend", r.blend, d.blend, enum_name(r.blend, kBlends));
+    if (r.custom_texture && !r.custom_texture->path.empty()) {
+        o["texture"] = r.custom_texture->path;
+    } else if (r.texture != d.texture) {
+        o["texture"] = enum_name(r.texture, kTextures);
+    }
+    const FlipbookDesc& f = r.flipbook;
+    const FlipbookDesc df;
+    Value fb = Value::object();
+    if (f.columns != df.columns || f.rows != df.rows || f.frame_count != df.frame_count) {
+        // With a grid, "frames" is always written: without it the whole grid plays.
+        fb["columns"] = f.columns;
+        fb["rows"] = f.rows;
+        fb["frames"] = f.frame_count;
+    }
+    put_if(fb, "frame_rate", f.frame_rate, df.frame_rate, num(f.frame_rate));
+    put_if(fb, "random_start", f.random_start, df.random_start, Value(f.random_start));
+    put_if(fb, "blend_frames", f.blend_frames, df.blend_frames, Value(f.blend_frames));
+    if (!fb.empty()) o["flipbook"] = std::move(fb);
+    put_if(o, "stretch", r.stretch, d.stretch, num(r.stretch));
+    put_if(o, "soft_fade", r.soft_fade, d.soft_fade, num(r.soft_fade));
+    put_if(o, "camera_fade", r.camera_fade, d.camera_fade, num(r.camera_fade));
+    put_if(o, "lighting", r.lighting, d.lighting, enum_name(r.lighting, kLightings));
+    put_if(o, "lit_wrap", r.lit_wrap, d.lit_wrap, num(r.lit_wrap));
+    put_if(o, "lit_translucency", r.lit_translucency, d.lit_translucency, num(r.lit_translucency));
+    put_if(o, "distortion", r.distortion, d.distortion, num(r.distortion));
+    put_if(o, "sort", r.sort, d.sort, Value(r.sort));
+    put_if(o, "draw_order", r.draw_order, d.draw_order, Value(r.draw_order));
+    return o;
+}
+
+Value write_ribbon(const RibbonDesc& r) {
+    const RibbonDesc d;
+    Value o = Value::object();
+    put_if(o, "points_per_second", r.points_per_second, d.points_per_second, num(r.points_per_second));
+    put_if(o, "width", r.width, d.width, num(r.width));
+    put_if(o, "lifetime", r.lifetime, d.lifetime, num(r.lifetime));
+    put_if(o, "min_distance", r.min_distance, d.min_distance, num(r.min_distance));
+    return o;
+}
+
+Value write_collision(const CollisionDesc& c, const EffectDesc& effect) {
+    const CollisionDesc d;
+    Value o = Value::object();
+    put_if(o, "mode", c.mode, d.mode, enum_name(c.mode, kCollisions));
+    put_if(o, "bounce", c.bounce, d.bounce, num(c.bounce));
+    put_if(o, "friction", c.friction, d.friction, num(c.friction));
+    put_if(o, "kill", c.kill, d.kill, Value(c.kill));
+    if (c.splash_emitter >= 0) {
+        // By name when it names one emitter, else by index.
+        const auto i = static_cast<std::size_t>(c.splash_emitter);
+        std::size_t same = 0;
+        for (const EmitterDesc& e : effect.emitters) same += i < effect.emitters.size() && e.name == effect.emitters[i].name ? 1 : 0;
+        if (i < effect.emitters.size() && same == 1 && !effect.emitters[i].name.empty()) {
+            o["splash_emitter"] = effect.emitters[i].name;
+        } else {
+            o["splash_emitter"] = c.splash_emitter;
+        }
+    }
+    put_if(o, "splash_count", c.splash_count, d.splash_count, Value(c.splash_count));
+    put_if(o, "shapes", c.shapes, d.shapes, Value(c.shapes));
+    return o;
+}
+
+// Reading the object turns the volume on unless "enabled": false, so "enabled" is written when off.
+Value write_camera_volume(const CameraVolumeDesc& c) {
+    const CameraVolumeDesc d;
+    Value o = Value::object();
+    if (!c.enabled) o["enabled"] = false;
+    put_if(o, "half_extents", c.half_extents, d.half_extents, vec3(c.half_extents));
+    put_if(o, "height_offset", c.height_offset, d.height_offset, num(c.height_offset));
+    return o;
+}
+
+Value write_light(const LightDesc& l) {
+    const LightDesc d;
+    Value o = Value::object();
+    if (!l.enabled) o["enabled"] = false;
+    put_if(o, "color", l.color, d.color, vec3(l.color));
+    put_if(o, "intensity", l.intensity, d.intensity, num(l.intensity));
+    put_if(o, "radius", l.radius, d.radius, num(l.radius));
+    put_if(o, "flicker", l.flicker, d.flicker, num(l.flicker));
+    put_if(o, "flicker_speed", l.flicker_speed, d.flicker_speed, num(l.flicker_speed));
+    put_if(o, "offset", l.offset, d.offset, vec3(l.offset));
+    return o;
+}
+
+Value write_emitter(const EmitterDesc& e, const EffectDesc& effect) {
+    const EmitterDesc d;
+    Value o = Value::object();
+    o["name"] = e.name;
+    if (e.local_space) o["local_space"] = true;
+    auto section = [&](const char* key, Value v) {
+        if (!v.empty()) o[key] = std::move(v);
+    };
+    section("shape", write_shape(e.shape));
+    section("spawn", write_spawn(e.spawn));
+    section("motion", write_motion(e.motion));
+    section("appearance", write_appearance(e.appearance));
+    section("render", write_render(e.render));
+    section("ribbon", write_ribbon(e.ribbon));
+    section("collision", write_collision(e.collision, effect));
+    const CameraVolumeDesc& cv = e.camera_volume;
+    if (cv.enabled || cv.half_extents != d.camera_volume.half_extents || cv.height_offset != d.camera_volume.height_offset) {
+        o["camera_volume"] = write_camera_volume(cv);
+    }
+    return o;
+}
+
+// One line: { "a": 1, "b": [0, 1, 0] }.
+std::string inline_text(const Value& v) {
+    if (v.is_object()) {
+        if (v.empty()) return "{}";
+        std::string s = "{ ";
+        bool first = true;
+        for (auto it = v.begin(); it != v.end(); ++it) {
+            if (!first) s += ", ";
+            first = false;
+            s += Value(it.key()).dump() + ": " + inline_text(it.value());
+        }
+        return s + " }";
+    }
+    if (v.is_array()) {
+        std::string s = "[";
+        for (std::size_t i = 0; i < v.size(); ++i) s += (i ? ", " : "") + inline_text(v[i]);
+        return s + "]";
+    }
+    return v.dump();
+}
+
+constexpr std::size_t kLineWidth = 100;
+
+// Objects and lists on one line when they fit; `expand` forces the root, the emitter list and
+// each emitter onto several lines.
+void pretty(const Value& v, std::size_t indent, std::size_t used, bool expand, std::string& out, int depth) {
+    if (!v.is_object() && !v.is_array()) {
+        out += v.dump();
+        return;
+    }
+    const std::string one = inline_text(v);
+    if (!expand && used + one.size() <= kLineWidth) {
+        out += one;
+        return;
+    }
+    const std::string pad(indent + 2, ' ');
+    if (v.is_object()) {
+        out += "{\n";
+        std::size_t i = 0;
+        for (auto it = v.begin(); it != v.end(); ++it, ++i) {
+            const std::string key = Value(it.key()).dump() + ": ";
+            out += pad + key;
+            const bool child_expand = depth == 0 && it.key() == "emitters";
+            pretty(it.value(), indent + 2, indent + 2 + key.size(), child_expand, out, depth + 1);
+            out += i + 1 < v.size() ? ",\n" : "\n";
+        }
+        out += std::string(indent, ' ') + "}";
+    } else {
+        out += "[\n";
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            out += pad;
+            // The emitters (depth 1 = the "emitters" list) each on several lines.
+            pretty(v[i], indent + 2, indent + 2, depth == 1 && expand, out, depth + 1);
+            out += i + 1 < v.size() ? ",\n" : "\n";
+        }
+        out += std::string(indent, ' ') + "]";
+    }
+}
+
+}  // namespace
+
+std::string write_effect(const EffectDesc& desc) {
+    Value root = Value::object();
+    if (!desc.name.empty()) root["name"] = desc.name;
+    const LightDesc dl;
+    const LightDesc& l = desc.light;
+    if (l.enabled || l.color != dl.color || l.intensity != dl.intensity || l.radius != dl.radius ||
+        l.flicker != dl.flicker || l.flicker_speed != dl.flicker_speed || l.offset != dl.offset) {
+        root["light"] = write_light(l);
+    }
+    Value emitters = Value::array();
+    for (const EmitterDesc& e : desc.emitters) emitters.push_back(write_emitter(e, desc));
+    root["emitters"] = std::move(emitters);
+    std::string out;
+    pretty(root, 0, 0, true, out, 0);
+    out += '\n';
+    return out;
+}
+
 EffectDesc with_loop_override(const EffectDesc& desc, bool loop) {
     EffectDesc out = desc;
     for (EmitterDesc& e : out.emitters) {

@@ -152,6 +152,42 @@ void ToolPanels::inspector(bool& open, ImVec2 pos, ImVec2 size) {
                 if (ImGui::SliderFloat("Intensity", &edit.intensity, 0.0f, 50.0f)) reg.get<Light>(selected_).intensity = edit.intensity;
                 if (ImGui::ColorEdit3("Color", &edit.color.x, ImGuiColorEditFlags_NoInputs)) reg.get<Light>(selected_).color = edit.color;
             }
+            if (Particles* p = reg.try_get<Particles>(selected_)) {
+                // The instance's settings (the scene's "particles" component); the effect itself is
+                // edited in the particle editor.
+                ImGui::Separator();
+                ImGui::TextUnformatted("Particles");
+                ImGui::TextDisabled("%s", p->effect.c_str());
+                if (ImGui::SmallButton("Edit effect...")) effect_request_ = p->effect;
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open the effect in the particle editor");
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Restart")) {
+                    p->playing = true;
+                    ++p->play_generation;
+                    p->age = 0.0f;
+                    p->idle_time = 0.0f;
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton(p->playing ? "Stop" : "Play")) {
+                    if (p->playing) {
+                        p->idle_time = 0.0f;
+                        p->playing = false;
+                    } else {
+                        p->playing = true;
+                        ++p->play_generation;
+                        p->age = 0.0f;
+                    }
+                }
+                constexpr auto clamp = ImGuiSliderFlags_AlwaysClamp;
+                ImGui::DragFloat("Rate x", &p->rate_scale, 0.01f, 0.0f, 1000.0f, "%.2f", clamp);
+                ImGui::ColorEdit4("Tint", &p->tint.x, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_Float);
+                ImGui::DragFloat("Intensity", &p->intensity, 0.01f, 0.0f, 1000.0f, "%.2f", clamp);
+                ImGui::DragFloat("Scale", &p->scale, 0.01f, 0.001f, 1000.0f, "%.2f", clamp);
+                static const char* kLoop[] = {"Effect's own", "On", "Off"};
+                int loop = static_cast<int>(p->loop);
+                if (ImGui::Combo("Loop", &loop, kLoop, IM_ARRAYSIZE(kLoop))) p->loop = static_cast<Particles::LoopOverride>(loop);
+                ImGui::DragFloat3("Offset", &p->offset.x, 0.01f, -1000.0f, 1000.0f, "%.2f", clamp);
+            }
             ImGui::Separator();
             ImGui::TextWrapped("Changes here affect the running simulation only. Ask Claude to make them permanent.");
         }
