@@ -135,3 +135,14 @@ TEST_CASE("Claude protocol: input lines", "[editor][protocol]") {
     // One line each: the protocol is line based.
     CHECK(make_user_message("a\nb", {}).find('\n') == std::string::npos);
 }
+
+TEST_CASE("AskUserQuestion tool calls carry their questions", "[editor][protocol]") {
+    const auto events = parse_claude_line(
+        R"({"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"t1","name":"AskUserQuestion","input":{"questions":[{"header":"Style","question":"Which style?","multiSelect":false,"options":[{"label":"Low poly","description":"Flat colors"},{"label":"Realistic"}]}]}}]}})");
+    REQUIRE(events.size() == 1);
+    REQUIRE(events[0].questions.size() == 1);
+    CHECK(events[0].questions[0].question == "Which style?");
+    REQUIRE(events[0].questions[0].options.size() == 2);
+    CHECK(events[0].questions[0].options[0].label == "Low poly");
+    CHECK(events[0].questions[0].options[0].description == "Flat colors");
+}

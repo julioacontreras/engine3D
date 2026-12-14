@@ -10,6 +10,18 @@
 // builds the input lines. No ImGui, no process: it is tested with canned lines.
 namespace engine::editor {
 
+// One question of Claude Code's AskUserQuestion tool.
+struct AskOption {
+    std::string label;
+    std::string description;
+};
+struct AskQuestion {
+    std::string header;
+    std::string question;
+    bool multi_select = false;
+    std::vector<AskOption> options;
+};
+
 struct ChatEvent {
     enum class Kind {
         SessionInit,    // system/init: session_id, model
@@ -31,6 +43,7 @@ struct ChatEvent {
     std::string tool_id;
     std::string tool_name;
     std::string tool_summary;  // one line: "Edit scripts/game.lua", "Run ls", "Read scenes/main.json"
+    std::vector<AskQuestion> questions;  // ToolUse of AskUserQuestion
     std::string file_path;     // for tools that write a file (Write, Edit, MultiEdit, NotebookEdit)
     bool is_error = false;
     double duration_ms = 0.0;

@@ -217,6 +217,16 @@ void draw_icon(ImDrawList* dl, Icon icon, ImVec2 c, float s, ImU32 col, float th
             dl->PathLineTo(P(0.46f, 0.3f));
             dl->PathStroke(col, 0, th);
             break;
+        case Icon::Copy:
+            dl->AddRect(P(-0.1f, -0.1f), P(0.42f, 0.44f), col, s * 0.08f, 0, th);
+            dl->PathClear();
+            dl->PathLineTo(P(-0.22f, 0.2f));
+            dl->PathLineTo(P(-0.42f, 0.2f));
+            dl->PathLineTo(P(-0.42f, -0.44f));
+            dl->PathLineTo(P(0.2f, -0.44f));
+            dl->PathLineTo(P(0.2f, -0.26f));
+            dl->PathStroke(col, 0, th);
+            break;
         case Icon::Menu:
             for (float y : {-0.28f, 0.0f, 0.28f}) dl->AddLine(P(-0.4f, y), P(0.4f, y), col, th);
             break;

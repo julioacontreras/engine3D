@@ -152,7 +152,11 @@ std::string system_prompt_addition(const EngineDocs& docs) {
     std::string t =
         "You are the simulation maker inside the engine's editor. The current folder is a simulation; the person "
         "chatting with you is not a programmer. Your edits reload in the running simulation next to this "
-        "chat. Follow CLAUDE.md in this folder.";
+        "chat. Follow CLAUDE.md in this folder. "
+        "Run commands, installs and checks yourself with your tools; never ask the person to copy something into a "
+        "terminal. Decide by yourself whenever a sensible default exists and ask as little as possible. When only the person can "
+        "decide (taste, direction, a choice that changes the result a lot), call AskUserQuestion with 2-4 short options "
+        "and then end your turn: the chat shows the options as buttons and the answer arrives as the next message.";
     if (docs.found()) t += " Engine documents: " + docs.making_a_game.string() + ".";
     return t;
 }

@@ -82,6 +82,14 @@ void ChatModel::apply(const ChatEvent& e, double now_seconds) {
                 w->tools.push_back(std::move(t));
                 if (!e.file_path.empty() && !contains(turn_files_, e.file_path)) turn_files_.push_back(e.file_path);
             }
+            if (!e.questions.empty()) {
+                ChatMessage q;
+                q.kind = ChatMessage::Kind::Question;
+                q.questions = e.questions;
+                q.selected.resize(e.questions.size());
+                messages_.push_back(std::move(q));
+                assistant_index_ = -1;  // text after the card is a new reply below it
+            }
             // Text after a tool call is a new paragraph of the reply.
             if (assistant_index_ >= 0) {
                 ChatMessage& a = messages_[assistant_index_];

@@ -25,7 +25,7 @@ struct ClaudeOptions {
     std::string model;                    // --model; empty = Claude Code's default
     std::string resume_session;           // --resume <id>; empty = a new conversation
     std::string system_prompt;            // --append-system-prompt
-    std::string permission_mode = "acceptEdits";
+    std::string permission_mode = "auto";
     std::vector<std::string> allowed_tools;  // --allowedTools entries, e.g. "Read(//path/**)"
     std::vector<std::string> extra_args;
 };

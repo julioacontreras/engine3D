@@ -5,6 +5,7 @@
 #include <cmath>
 
 #include "editor/EditorUi.h"
+#include "platform/Platform.h"
 
 namespace engine::editor {
 
@@ -213,6 +214,28 @@ float layout_markdown(const std::vector<MdBlock>& blocks, ImVec2 origin, float w
                     }
                     dl->PopClipRect();
                     ui::pop_font();
+                    if (b.kind == MdBlock::Kind::Code) {
+                        // The copy button: puts the block on the clipboard (a command to paste in the terminal).
+                        static std::size_t copied_hash = 0;
+                        static double copied_until = 0.0;
+                        const std::size_t hash = std::hash<std::string>{}(b.code);
+                        const bool copied = copied_hash == hash && ImGui::GetTime() < copied_until;
+                        const float bs = 26.0f;
+                        const ImVec2 b0(at.x + width - bs - 6.0f, at.y + 6.0f);
+                        ImGui::SetCursorScreenPos(b0);
+                        ImGui::PushID(&b);
+                        ImGui::InvisibleButton("##copy", ImVec2(bs, bs));
+                        const bool hovered = ImGui::IsItemHovered();
+                        if (ImGui::IsItemClicked()) {
+                            Platform::set_clipboard_text(b.code);
+                            copied_hash = hash;
+                            copied_until = ImGui::GetTime() + 1.5;
+                        }
+                        ImGui::PopID();
+                        if (hovered) dl->AddRectFilled(b0, ImVec2(b0.x + bs, b0.y + bs), ui::theme().border, 6.0f);
+                        ui::draw_icon(dl, copied ? ui::Icon::Check : ui::Icon::Copy, ImVec2(b0.x + bs * 0.5f, b0.y + bs * 0.5f), 14.0f,
+                                      copied ? ui::theme().ok : ui::theme().muted, 1.4f);
+                    }
                 }
                 if (max_line_width != nullptr) *max_line_width = std::max(*max_line_width, width);
                 break;

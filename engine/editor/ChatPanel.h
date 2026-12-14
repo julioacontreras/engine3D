@@ -53,6 +53,8 @@ private:
 
     float message_height(std::size_t index, float width, double now);
     void draw_message(std::size_t index, ImVec2 at, float width, double now);
+    float question_height(const ChatMessage& m, float width) const;
+    void draw_question(std::size_t index, ImVec2 at, float width, double now);
     void draw_header(ImVec2 pos, float width);
     void draw_messages(ImVec2 pos, ImVec2 size, double now);
     void draw_input(ImVec2 pos, ImVec2 size, double now);

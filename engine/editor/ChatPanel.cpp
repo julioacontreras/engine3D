@@ -103,7 +103,7 @@ float ChatPanel::message_height(std::size_t index, float width, double now) {
     if (cache_.size() <= index) cache_.resize(index + 1);
     Cache& c = cache_[index];
     const std::size_t items = m.tools.size() + m.files.size() + (m.expanded ? 1000 : 0) + (m.running ? 2000 : 0) +
-                              static_cast<std::size_t>(m.count) * 4000;
+                              static_cast<std::size_t>(m.count) * 4000 + (m.answered ? 7000 : 0);
     const MarkdownStyle style = default_markdown_style();
     // The reply being written changes every frame; everything else only when its content does.
     if (c.text_size == m.text.size() && c.items == items && c.width == width && m.kind != ChatMessage::Kind::Work) {
@@ -147,6 +147,7 @@ float ChatPanel::message_height(std::size_t index, float width, double now) {
             break;
         }
         case ChatMessage::Kind::Info: h = 22.0f; break;
+        case ChatMessage::Kind::Question: h = question_height(m, width); break;
     }
     c.height = h;
     return h;
@@ -249,6 +250,108 @@ void ChatPanel::draw_message(std::size_t index, ImVec2 at, float width, double n
             break;
         }
         case ChatMessage::Kind::Info: draw_text(dl, ImVec2(at.x, at.y + 3.0f), t.faint, m.text, kSmallSize); break;
+        case ChatMessage::Kind::Question: draw_question(index, at, width, now); break;
+    }
+}
+
+// ---- Questions (AskUserQuestion) -----------------------------------------------------------------
+
+namespace {
+constexpr float kOptionHeight = 44.0f;
+constexpr float kSendHeight = 30.0f;
+}  // namespace
+
+float ChatPanel::question_height(const ChatMessage& m, float width) const {
+    const MarkdownStyle style = default_markdown_style();
+    float h = 12.0f;
+    for (const AskQuestion& q : m.questions) {
+        const std::vector<MdSpan> spans = {{q.question, false, false, false}};
+        h += layout_spans(spans, ImVec2(0, 0), width - 28.0f, style, style.text, kBodySize, false) + 8.0f;
+        h += static_cast<float>(q.options.size()) * (kOptionHeight + 6.0f) + 10.0f;
+    }
+    if (!m.answered && !(m.questions.size() == 1 && !m.questions[0].multi_select)) h += kSendHeight + 8.0f;
+    return h + 18.0f;  // the hint line
+}
+
+void ChatPanel::draw_question(std::size_t index, ImVec2 at, float width, double now) {
+    ChatMessage& m = controller_.chat().messages()[index];
+    const ui::Theme& t = ui::theme();
+    const MarkdownStyle style = default_markdown_style();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float h = cache_[index].height;
+    dl->AddRectFilled(at, ImVec2(at.x + width, at.y + h), t.panel, 14.0f);
+    dl->AddRect(at, ImVec2(at.x + width, at.y + h), t.border, 14.0f);
+    const bool single = m.questions.size() == 1 && !m.questions[0].multi_select;
+    const bool can_click = !m.answered && !controller_.chat().running();
+    bool send_now = false;
+    float y = at.y + 12.0f;
+    ImGui::PushID(static_cast<int>(index));
+    for (std::size_t qi = 0; qi < m.questions.size(); ++qi) {
+        const AskQuestion& q = m.questions[qi];
+        const std::vector<MdSpan> spans = {{q.question, false, false, false}};
+        y += layout_spans(spans, ImVec2(at.x + 14.0f, y), width - 28.0f, style, t.text, kBodySize, true) + 8.0f;
+        for (std::size_t oi = 0; oi < q.options.size(); ++oi) {
+            const AskOption& o = q.options[oi];
+            const ImVec2 p0(at.x + 14.0f, y), p1(at.x + width - 14.0f, y + kOptionHeight);
+            ImGui::SetCursorScreenPos(p0);
+            ImGui::PushID(static_cast<int>(qi * 64 + oi));
+            ImGui::InvisibleButton("##opt", ImVec2(p1.x - p0.x, kOptionHeight));
+            const bool hovered = can_click && ImGui::IsItemHovered();
+            const bool clicked = can_click && ImGui::IsItemClicked();
+            ImGui::PopID();
+            std::vector<int>& sel = m.selected[qi];
+            const auto it = std::find(sel.begin(), sel.end(), static_cast<int>(oi));
+            const bool chosen = it != sel.end();
+            if (clicked) {
+                if (q.multi_select) {
+                    if (chosen) sel.erase(it); else sel.push_back(static_cast<int>(oi));
+                } else {
+                    sel.assign(1, static_cast<int>(oi));
+                    if (single) send_now = true;
+                }
+            }
+            dl->AddRectFilled(p0, p1, hovered ? t.bubble : t.background, 10.0f);
+            dl->AddRect(p0, p1, chosen ? t.accent : t.border, 10.0f, 0, chosen ? 1.8f : 1.0f);
+            const float tx = p0.x + 12.0f;
+            draw_text(dl, ImVec2(tx, p0.y + (o.description.empty() ? 12.0f : 5.0f)), t.text,
+                      fit_text(o.label, kBodySize - 1.0f, p1.x - tx - 12.0f), kBodySize - 1.0f, true);
+            if (!o.description.empty()) {
+                draw_text(dl, ImVec2(tx, p0.y + 24.0f), t.muted, fit_text(o.description, kSmallSize - 1.0f, p1.x - tx - 12.0f), kSmallSize - 1.0f);
+            }
+            y += kOptionHeight + 6.0f;
+        }
+        y += 10.0f;
+    }
+    if (!m.answered && !single) {
+        bool all = true;
+        for (const std::vector<int>& s : m.selected) all = all && !s.empty();
+        const std::string label = "Send";
+        const float bw = text_width(label, 14.0f) + 36.0f;
+        ImGui::SetCursorScreenPos(ImVec2(at.x + 14.0f, y));
+        ImGui::InvisibleButton("##send", ImVec2(bw, kSendHeight));
+        const bool ready = all && can_click;
+        const bool hovered = ready && ImGui::IsItemHovered();
+        if (ready && ImGui::IsItemClicked()) send_now = true;
+        dl->AddRectFilled(ImVec2(at.x + 14.0f, y), ImVec2(at.x + 14.0f + bw, y + kSendHeight), ready ? (hovered ? t.send_active : t.accent) : t.border, 15.0f);
+        draw_text(dl, ImVec2(at.x + 32.0f, y + 6.0f), IM_COL32(255, 255, 255, 255), label, 14.0f, true);
+        y += kSendHeight + 8.0f;
+    }
+    ImGui::PopID();
+    draw_text(dl, ImVec2(at.x + 14.0f, y), t.faint,
+              m.answered ? "Answered" : "Pick an option, or type another answer below.", kSmallSize - 1.0f);
+
+    if (send_now) {
+        std::string reply;
+        for (std::size_t qi = 0; qi < m.questions.size(); ++qi) {
+            const AskQuestion& q = m.questions[qi];
+            std::string chosen;
+            for (int oi : m.selected[qi]) chosen += (chosen.empty() ? "" : ", ") + q.options[static_cast<std::size_t>(oi)].label;
+            if (!reply.empty()) reply += "\n";
+            reply += (m.questions.size() > 1 ? q.question + " " : std::string()) + chosen;
+        }
+        m.answered = true;
+        stick_to_bottom_ = true;
+        controller_.send(reply, {}, now);
     }
 }
 

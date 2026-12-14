@@ -61,10 +61,10 @@ TEST_CASE("ClaudeProcess: the command line", "[editor][process]") {
     CHECK(has("stream-json"));
     CHECK(has("--include-partial-messages"));
     CHECK(has("--verbose"));
-    // The permission mode is acceptEdits unless asked otherwise: never a bypass mode.
+    // The permission mode is auto unless asked otherwise: never a bypass mode.
     const auto mode = std::find(args.begin(), args.end(), "--permission-mode");
     REQUIRE(mode != args.end());
-    CHECK(*(mode + 1) == "acceptEdits");
+    CHECK(*(mode + 1) == "auto");
     CHECK_FALSE(has("--dangerously-skip-permissions"));
     const auto model = std::find(args.begin(), args.end(), "--model");
     REQUIRE(model != args.end());

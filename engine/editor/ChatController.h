@@ -24,7 +24,7 @@ struct ChatControllerConfig {
     std::filesystem::path claude_path;   // empty = look for `claude` (PATH and the usual install folders)
     std::filesystem::path home;          // where ~/.claude lives; empty = $HOME
     EngineDocs docs;
-    std::string permission_mode = "acceptEdits";
+    std::string permission_mode = "auto";
     bool write_claude_md = true;
 };
 

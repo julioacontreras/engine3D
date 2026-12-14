@@ -31,6 +31,7 @@ struct ChatMessage {
         Changed,    // files: the files a turn wrote
         Reloaded,   // text: what the engine hot reloaded (one line)
         Error,      // text; fix_text non-empty = "Ask Claude to fix it" is offered
+        Question,   // questions: Claude asked the user to choose (AskUserQuestion)
         Info,       // text: a plain note ("Stopped", "Resumed an earlier chat")
     };
     Kind kind = Kind::Info;
@@ -42,6 +43,9 @@ struct ChatMessage {
     double started_s = 0.0;  // Work: when the turn began (the caller's clock)
     bool running = false;
     bool expanded = false;
+    std::vector<AskQuestion> questions;      // Question
+    std::vector<std::vector<int>> selected;  // Question: chosen option indices per question
+    bool answered = false;                   // Question: the answer was sent
     std::string fix_text;    // Error: what to send to Claude Code to fix it
     int count = 1;           // Error: how often the same error was reported
 };

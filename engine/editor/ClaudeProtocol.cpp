@@ -153,6 +153,22 @@ std::vector<ChatEvent> parse_claude_line(std::string_view line, std::string_view
                     e.tool_id = str(block, "id");
                     e.tool_name = str(block, "name");
                     e.tool_summary = summarize_tool(e.tool_name, member(block, "input").dump(), game_folder, &e.file_path);
+                    if (e.tool_name == "AskUserQuestion") {
+                        const Json& qs = member(member(block, "input"), "questions");
+                        if (qs.is_array()) {
+                            for (const Json& q : qs) {
+                                AskQuestion aq;
+                                aq.header = str(q, "header");
+                                aq.question = str(q, "question");
+                                aq.multi_select = q.value("multiSelect", false);
+                                const Json& opts = member(q, "options");
+                                if (opts.is_array()) {
+                                    for (const Json& o : opts) aq.options.push_back({str(o, "label"), str(o, "description")});
+                                }
+                                if (!aq.question.empty() && !aq.options.empty()) e.questions.push_back(std::move(aq));
+                            }
+                        }
+                    }
                     out.push_back(std::move(e));
                 }
             }
