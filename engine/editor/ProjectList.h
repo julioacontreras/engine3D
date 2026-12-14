@@ -9,14 +9,14 @@
 // project from a name, in the projects folder, and lists the ones made or opened before.
 //
 // The projects folder is ENGINE_EDITOR_PROJECTS_DIR, else ~/Documents/EngineProjects. A project
-// is a folder with a game.json. The list is every project in that folder plus the ones opened
+// is a folder with a main.json. The list is every project in that folder plus the ones opened
 // from elsewhere (`engine path/to/game --editor`), remembered in <projects folder>/.recent.json.
 namespace engine::editor {
 
 struct ProjectInfo {
-    std::string name;              // game.json "name", else the folder's name
+    std::string name;              // main.json "name", else the folder's name
     std::filesystem::path folder;  // absolute
-    std::int64_t opened = 0;       // seconds since the epoch: last opened, else game.json's write time
+    std::int64_t opened = 0;       // seconds since the epoch: last opened, else main.json's write time
 };
 
 // The projects folder (see above). Empty if neither the variable nor HOME is set.
@@ -26,10 +26,10 @@ std::filesystem::path projects_root();
 // spaces become '-', everything else is dropped. Empty if nothing is left.
 std::string project_folder_name(const std::string& name);
 
-// Every project, most recently opened first. Projects that no longer have a game.json are left out.
+// Every project, most recently opened first. Projects that no longer have a main.json are left out.
 std::vector<ProjectInfo> list_projects(const std::filesystem::path& root);
 
-// Creates <root>/<project_folder_name(name)> as an empty project whose game.json carries `name`.
+// Creates <root>/<project_folder_name(name)> as an empty project whose main.json carries `name`.
 // Fails (returns an empty path, `error` set) for an empty name or when the folder exists.
 std::filesystem::path create_project(const std::filesystem::path& root, const std::string& name, std::string* error = nullptr);
 

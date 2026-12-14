@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -10,7 +11,7 @@
 
 namespace engine {
 
-// A game's game.json (the game folder's manifest):
+// A game's main.json (the game folder's manifest):
 //
 //   {
 //     "name": "Hello",
@@ -111,7 +112,17 @@ struct GameConfigResult {
     bool ok() const { return error.empty(); }
 };
 
-// Parses the text of a game.json. On an error, config holds the defaults.
+// Parses the text of a main.json. On an error, config holds the defaults.
 GameConfigResult parse_game_config(std::string_view json);
+
+// The manifest of a simulation folder: main.json, or the old name game.json when only that exists
+// (projects made before the rename). main.json when neither exists.
+inline std::filesystem::path manifest_path(const std::filesystem::path& folder) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(folder / "main.json", ec) && std::filesystem::is_regular_file(folder / "game.json", ec)) {
+        return folder / "game.json";
+    }
+    return folder / "main.json";
+}
 
 }  // namespace engine

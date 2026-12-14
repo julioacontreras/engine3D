@@ -27,7 +27,7 @@ TEST_CASE("ProjectList: create, list newest first, refuse duplicates", "[editor]
     REQUIRE_FALSE(a.empty());
     CHECK(error.empty());
     CHECK(a.filename() == "First-Game");
-    CHECK(std::filesystem::is_regular_file(a / "game.json"));
+    CHECK(std::filesystem::is_regular_file(a / "main.json"));
     CHECK(std::filesystem::is_regular_file(a / "scenes" / "main.json"));
 
     CHECK_FALSE(create_project(root.path(), "Second game!", &error).empty());
@@ -35,13 +35,13 @@ TEST_CASE("ProjectList: create, list newest first, refuse duplicates", "[editor]
     CHECK_FALSE(error.empty());
     CHECK(create_project(root.path(), "???", &error).empty());
 
-    // A folder without game.json is not a project.
+    // A folder without main.json is not a project.
     root.write("notes/readme.txt", "hi");
 
     remember_project(root.path(), a, 5'000'000'000);  // opened last
     const auto list = list_projects(root.path());
     REQUIRE(list.size() == 2);
-    CHECK(list[0].name == "First Game");  // the name in game.json, not the folder's
+    CHECK(list[0].name == "First Game");  // the name in main.json, not the folder's
     CHECK(list[0].opened == 5'000'000'000);
     CHECK(list[1].name == "Second game!");
 }
@@ -49,14 +49,14 @@ TEST_CASE("ProjectList: create, list newest first, refuse duplicates", "[editor]
 TEST_CASE("ProjectList: projects opened from elsewhere are remembered until they are gone", "[editor][projects]") {
     engine::test::TempGameFolder root;
     engine::test::TempGameFolder elsewhere;
-    elsewhere.write("game.json", R"({"name": "Outside"})");
+    elsewhere.write("main.json", R"({"name": "Outside"})");
     remember_project(root.path(), elsewhere.path(), 100);
     auto list = list_projects(root.path());
     REQUIRE(list.size() == 1);
     CHECK(list[0].name == "Outside");
     CHECK(list[0].opened == 100);
 
-    std::filesystem::remove(elsewhere.path() / "game.json");
+    std::filesystem::remove(elsewhere.path() / "main.json");
     CHECK(list_projects(root.path()).empty());
     // A broken recent file is an empty list.
     root.write(".recent.json", "{ not json");

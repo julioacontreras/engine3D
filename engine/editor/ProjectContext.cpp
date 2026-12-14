@@ -1,3 +1,4 @@
+#include "core/GameConfig.h"
 #include "editor/ProjectContext.h"
 
 #include <cstdlib>
@@ -67,7 +68,7 @@ std::string claude_md_text(const EngineDocs& docs, const fs::path& game_folder) 
          "  when the simulation changes in a way that matters; it is shown in the Design tab.\n"
          "- Only edit files inside this folder.\n\n";
     t += "## Layout\n\n"
-         "- `game.json`: name, window, start scene, render settings.\n"
+         "- `main.json`: name, window, start scene, render settings.\n"
          "- `scenes/`: scene files (entities and their components).\n"
          "- `scripts/`: Lua scripts, attached to entities by the scenes.\n"
          "- `effects/`: particle effects. `animations/`: animation state machines. `assets/`: models,\n"
@@ -127,7 +128,7 @@ std::string json_string(const std::string& s) {
 
 bool ensure_empty_project(const fs::path& game_folder, std::string* error, const std::string& given_name) {
     if (game_folder.empty()) return false;
-    if (file_exists(game_folder / "game.json")) return false;
+    if (file_exists(manifest_path(game_folder))) return false;
     std::error_code ec;
     for (const char* dir : {"", "scenes", "scripts", "assets"}) {
         fs::create_directories(game_folder / dir, ec);
@@ -143,9 +144,9 @@ bool ensure_empty_project(const fs::path& game_folder, std::string* error, const
                                   ",\n  \"start_scene\": \"scenes/main.json\",\n  \"window\": { \"title\": " + json_string(name) +
                                   " }\n}\n";
     const std::string scene_json = "{\n  \"format_version\": 1,\n  \"name\": \"Main\",\n  \"entities\": []\n}\n";
-    // The scene first: game.json is what marks the folder as a project.
+    // The scene first: main.json is what marks the folder as a project.
     return write_new_file(game_folder / "scenes" / "main.json", scene_json, error) &&
-           write_new_file(game_folder / "game.json", game_json, error);
+           write_new_file(game_folder / "main.json", game_json, error);
 }
 
 std::string system_prompt_addition(const EngineDocs& docs) {

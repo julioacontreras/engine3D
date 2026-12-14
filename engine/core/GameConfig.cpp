@@ -228,7 +228,7 @@ GameConfigResult parse_game_config(std::string_view text) {
     }
     const json::Value& root = parsed.value;
     if (!root.is_object()) {
-        result.error = std::format("the top level of game.json must be an object, got {}", json::describe(root));
+        result.error = std::format("the top level of main.json must be an object, got {}", json::describe(root));
         return result;
     }
 

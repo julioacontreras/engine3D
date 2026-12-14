@@ -883,7 +883,7 @@ VoiceHandle AudioEngine::play(ClipHandle clip, const PlayParams& in) {
         ++m.dropped;
         if (!m.warned_full) {
             m.warned_full = true;
-            ENGINE_LOG_WARN("Audio: {} not played: all {} {} busy (raise game.json \"audio\": {{ \"voices\": N }}, or play "
+            ENGINE_LOG_WARN("Audio: {} not played: all {} {} busy (raise main.json \"audio\": {{ \"voices\": N }}, or play "
                             "fewer sounds at once); further drops are counted, not logged",
                             s->path, s->stream ? kStreamSlots : m.voice_count, s->stream ? "stream slots are" : "voices are");
         }

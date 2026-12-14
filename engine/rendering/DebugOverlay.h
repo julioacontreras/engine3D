@@ -148,7 +148,7 @@ struct RenderSettings {
     bool gpu_culling = true;        // compute culling + indirect draws; off = CPU culling (fallback)
     bool occlusion_culling = true;  // GPU only: two-phase Hi-Z occlusion culling
     bool lod = true;                // levels of detail (generated at load)
-    float lod_bias = 0.0f;          // log2 of the error threshold in pixels (game.json render.lod_bias)
+    float lod_bias = 0.0f;          // log2 of the error threshold in pixels (main.json render.lod_bias)
     float lod_hysteresis = 0.25f;   // fraction of the threshold an object must undercut to coarsen
     bool lod_crossfade = false;     // dithered cross-fade between levels (LodCrossFade.h)
     // Phase 6b shadows.
@@ -221,7 +221,7 @@ struct UiFont {
     float size_points = 15.0f;  // baked at size_points x the display scale, drawn at size_points
 };
 
-// The game UI's fonts and images (game.json "ui"; DebugOverlay::build_game_ui). Fonts are
+// The game UI's fonts and images (main.json "ui"; DebugOverlay::build_game_ui). Fonts are
 // baked into the overlay's atlas at init, once per size in `sizes` (points); text of other
 // sizes uses the nearest bake, scaled. Images are decoded and uploaded at init.
 struct GameUiFont {

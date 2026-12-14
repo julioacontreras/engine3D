@@ -250,7 +250,7 @@ TEST_CASE("ProjectContext: the editor turns a folder that is not a game into an 
     engine::test::TempGameFolder root;
     const fs::path game = root.path() / "my game";  // does not exist yet
     REQUIRE(ensure_empty_project(game));
-    CHECK(fs::is_regular_file(game / "game.json"));
+    CHECK(fs::is_regular_file(game / "main.json"));
     CHECK(fs::is_regular_file(game / "scenes" / "main.json"));
     CHECK(fs::is_directory(game / "scripts"));
     CHECK(fs::is_directory(game / "assets"));
@@ -259,13 +259,13 @@ TEST_CASE("ProjectContext: the editor turns a folder that is not a game into an 
     CHECK(scene.find("\"entities\": []") != std::string::npos);
     CHECK_FALSE(ensure_empty_project(game));  // a project already: nothing to do
 
-    // A folder with other files but no game.json keeps them; an existing game is never touched.
+    // A folder with other files but no main.json keeps them; an existing game is never touched.
     engine::test::TempGameFolder notes;
     notes.write("plan.md", "# plan");
     REQUIRE(ensure_empty_project(notes.path()));
     CHECK(fs::is_regular_file(notes.path() / "plan.md"));
     engine::test::TempGameFolder existing;
-    existing.write("game.json", "{\"name\": \"X\"}");
+    existing.write("main.json", "{\"name\": \"X\"}");
     std::string error;
     CHECK_FALSE(ensure_empty_project(existing.path(), &error));
     CHECK(error.empty());

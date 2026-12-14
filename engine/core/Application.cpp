@@ -214,7 +214,7 @@ bool Application::init_renderer() {
 
 GameUiAssets Application::game_ui_assets() const {
     GameUiAssets out;
-    if (!game_config_.ui) return out;  // no "ui" in game.json: ui.* uses the overlay's font
+    if (!game_config_.ui) return out;  // no "ui" in main.json: ui.* uses the overlay's font
     const std::filesystem::path inter = config_.editor_font_dir;
     out.fonts.push_back({"default", inter / "Inter-Regular.ttf", {}});
     out.fonts.push_back({"bold", inter / "Inter-SemiBold.ttf", {}});
@@ -227,7 +227,7 @@ GameUiAssets Application::game_ui_assets() const {
         std::error_code ec;
         const std::filesystem::path root = game_folder_ / folder;
         if (!std::filesystem::is_directory(root, ec)) {
-            ENGINE_LOG_WARN("game.json ui.images: no folder {}", root.string());
+            ENGINE_LOG_WARN("main.json ui.images: no folder {}", root.string());
             continue;
         }
         std::vector<std::filesystem::path> files;
@@ -241,7 +241,7 @@ GameUiAssets Application::game_ui_assets() const {
         std::sort(files.begin(), files.end());
         for (const auto& path : files) {
             if (out.images.size() >= kMaxImages) {
-                ENGINE_LOG_WARN("game.json ui.images: more than {} images; the rest are not loaded", kMaxImages);
+                ENGINE_LOG_WARN("main.json ui.images: more than {} images; the rest are not loaded", kMaxImages);
                 break;
             }
             out.images.push_back({std::filesystem::relative(path, game_folder_, ec).generic_string(), path});
@@ -263,23 +263,23 @@ bool Application::load_game_config() {
         game_folder_ = *folder;
         ENGINE_LOG_INFO("Game folder: {}", game_folder_.string());
 
-        const auto manifest = game_folder_ / "game.json";
+        const auto manifest = manifest_path(game_folder_);
         if (!fs::is_regular_file(manifest)) {
-            ENGINE_LOG_WARN("No game.json in the game folder; using default settings");
+            ENGINE_LOG_WARN("No main.json in the game folder; using default settings");
         } else if (auto text = fs::read_text_file(manifest, error); !text) {
-            ENGINE_LOG_WARN("game.json: {}; using default settings", error);
+            ENGINE_LOG_WARN("main.json: {}; using default settings", error);
         } else {
             GameConfigResult result = parse_game_config(*text);
             if (!result.ok()) {
-                ENGINE_LOG_WARN("game.json is not valid JSON ({}); using default settings", result.error);
+                ENGINE_LOG_WARN("main.json is not valid JSON ({}); using default settings", result.error);
             } else {
-                for (const auto& w : result.warnings) ENGINE_LOG_WARN("game.json: {}", w);
+                for (const auto& w : result.warnings) ENGINE_LOG_WARN("main.json: {}", w);
                 game_config_ = std::move(result.config);
                 ENGINE_LOG_INFO("Game '{}' ({})", game_config_.name,
-                                result.name_from_file ? "from game.json" : "default name");
+                                result.name_from_file ? "from main.json" : "default name");
                 ENGINE_LOG_INFO("Window settings: title '{}' ({}), size {}x{} ({})", game_config_.window_title,
-                                result.title_from_file ? "from game.json" : "default", game_config_.window_width,
-                                game_config_.window_height, result.size_from_file ? "from game.json" : "default");
+                                result.title_from_file ? "from main.json" : "default", game_config_.window_width,
+                                game_config_.window_height, result.size_from_file ? "from main.json" : "default");
                 return true;
             }
         }

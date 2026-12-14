@@ -1,3 +1,4 @@
+#include "core/GameConfig.h"
 #include "editor/StartPage.h"
 
 #include <algorithm>
@@ -84,7 +85,7 @@ std::optional<fs::path> StartPage::create() {
 std::optional<fs::path> StartPage::create_or_open(const std::string& name) {
     const std::string folder_name = project_folder_name(name);
     std::error_code ec;
-    if (!folder_name.empty() && fs::is_regular_file(root_ / folder_name / "game.json", ec)) return root_ / folder_name;
+    if (!folder_name.empty() && fs::is_regular_file(manifest_path(root_ / folder_name), ec)) return root_ / folder_name;
     name_ = name;
     return create();
 }

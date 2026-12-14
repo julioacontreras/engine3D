@@ -55,7 +55,7 @@ TEST_CASE("Claude protocol: tool summaries", "[editor][protocol]") {
     CHECK(summarize_tool("Write", R"({"file_path":"/g/scenes/main.json","content":"{}"})", "/g", &file) == "Write scenes/main.json");
     CHECK(file == "scenes/main.json");
     file.clear();
-    CHECK(summarize_tool("Read", R"({"file_path":"/g/game.json"})", "/g", &file) == "Read game.json");
+    CHECK(summarize_tool("Read", R"({"file_path":"/g/main.json"})", "/g", &file) == "Read main.json");
     CHECK(file.empty());  // only tools that write report a file
     CHECK(summarize_tool("Bash", R"({"command":"ls -la\necho"})", "/g") == "Run ls -la");
     CHECK(summarize_tool("Grep", R"({"pattern":"hud"})", "/g") == "Search hud");

@@ -1,7 +1,7 @@
 #pragma once
 
 // Audio (plan 3.9): plain data shared by the scene format (the `audio_source` and
-// `audio_listener` components), game.json ("audio"), the audio engine (audio/AudioEngine.h),
+// `audio_listener` components), main.json ("audio"), the audio engine (audio/AudioEngine.h),
 // the session (audio/SceneAudio.h) and the Lua bindings (audio.*). No miniaudio, Lua or JSON
 // types: miniaudio stays inside engine/audio/*.cpp.
 
@@ -22,7 +22,7 @@ inline constexpr std::array<std::string_view, kBusCount> kBusNames = {"master", 
 bool bus_from_name(std::string_view name, Bus& out);
 inline std::string_view bus_name(Bus b) { return kBusNames[static_cast<std::size_t>(b)]; }
 
-// Linear gains of the buses (0 = silent, 1 = unchanged; up to 4 allowed). game.json "audio".
+// Linear gains of the buses (0 = silent, 1 = unchanged; up to 4 allowed). main.json "audio".
 struct BusVolumes {
     std::array<float, kBusCount> gain = {1.0f, 1.0f, 1.0f, 1.0f};
     float& operator[](Bus b) { return gain[static_cast<std::size_t>(b)]; }
@@ -30,7 +30,7 @@ struct BusVolumes {
     bool operator==(const BusVolumes&) const = default;
 };
 
-// game.json "audio": { "master": 1, "music": 0.8, "sfx": 1, "ambient": 1, "voices": 64 }.
+// main.json "audio": { "master": 1, "music": 0.8, "sfx": 1, "ambient": 1, "voices": 64 }.
 struct AudioSettings {
     static constexpr std::uint32_t kMinVoices = 8;
     static constexpr std::uint32_t kMaxVoices = 256;

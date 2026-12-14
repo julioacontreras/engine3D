@@ -78,7 +78,7 @@ bool GameSession::init(const GameSessionDesc& desc) {
     }
 
     if (desc.start_scene.empty()) {
-        ENGINE_LOG_INFO("No start_scene in game.json; running an empty scene");
+        ENGINE_LOG_INFO("No start_scene in main.json; running an empty scene");
         start_physics();
         animation_.start(*scene_, assets_);
         scene_audio_.start(*scene_, {});

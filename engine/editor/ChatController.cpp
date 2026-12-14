@@ -24,6 +24,8 @@ void ChatController::init(const ChatControllerConfig& config) {
     }
     claude_path_ = config.claude_path.empty() ? find_executable("claude") : config.claude_path;
     store_.load(config.game_folder);
+    // The editor opens on the last conversation of this simulation (the history button has the older ones).
+    if (!store_.sessions().empty()) resume(store_.sessions().front().id);
     if (config.write_claude_md && !config.game_folder.empty()) {
         wrote_claude_md_ = ensure_claude_md(config.docs, config.game_folder);
     }

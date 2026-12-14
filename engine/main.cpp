@@ -63,7 +63,7 @@ int main(int argc, char** argv) {
         if (cl.options.editor) {
             if (!config.game_folder.empty()) {
                 // The editor starts from an empty project: a folder that is not a game yet gets the
-                // bare files (game.json, an empty scene), before the runtime reads game.json.
+                // bare files (main.json, an empty scene), before the runtime reads main.json.
                 std::string error;
                 if (engine::editor::ensure_empty_project(config.game_folder, &error)) {
                     ENGINE_LOG_INFO("Editor: created an empty project in {}", config.game_folder);

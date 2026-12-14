@@ -1,6 +1,6 @@
 #pragma once
 
-// Internal helpers around nlohmann/json for the engine's own readers (game.json, scene
+// Internal helpers around nlohmann/json for the engine's own readers (main.json, scene
 // files). Include only from .cpp files: nlohmann types stay out of the public headers.
 //
 // Every reader reports problems the same way, so that a person or an AI assistant

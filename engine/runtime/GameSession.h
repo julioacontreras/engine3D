@@ -100,11 +100,11 @@ struct GameSessionDesc {
     // The swap of a loaded scene waits for render_assets_uploaded() (asynchronous GPU
     // upload). False: it happens in apply_pending() (tests, tools without a renderer).
     bool swap_after_upload = false;
-    // Audio (plan 3.9): bus volumes and voice count (game.json "audio"); whether to open the
+    // Audio (plan 3.9): bus volumes and voice count (main.json "audio"); whether to open the
     // output device (false: sounds run silently, as in headless runs and tests).
     audio::AudioSettings audio;
     bool audio_device = false;
-    // Game UI (Lua ui.*): the game's own font names (game.json ui.fonts), which follow the
+    // Game UI (Lua ui.*): the game's own font names (main.json ui.fonts), which follow the
     // built-in "default" and "bold" in the renderer's order (GameUiAssets::fonts); and
     // game.quit(). Null request_quit = game.quit is unavailable.
     std::vector<std::string> ui_fonts;

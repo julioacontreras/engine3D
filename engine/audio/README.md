@@ -12,7 +12,7 @@ How simulation makers use it: `docs/making-a-simulation.md` ("Sound"), `docs/sce
 
 | File | What it does |
 |---|---|
-| `AudioTypes.h/.cpp` | Buses, `AudioSettings` (game.json `audio`), attenuation models and `attenuation_gain()`, `AudioSourceDesc`, handles. No miniaudio. |
+| `AudioTypes.h/.cpp` | Buses, `AudioSettings` (main.json `audio`), attenuation models and `attenuation_gain()`, `AudioSourceDesc`, handles. No miniaudio. |
 | `AudioEngine.h/.cpp` | The mixer: clip cache, voice pool, streams, buses, listener. Pimpl; miniaudio is only in the .cpp. |
 | `MiniaudioImpl.cpp` | The one miniaudio implementation unit, with stb_vorbis for Ogg Vorbis. Built as the `miniaudio_impl` library with warnings off. |
 | `SceneAudio.h/.cpp` | The ECS bridge: `audio_source` and `audio_listener` components, the listener, autoplay, positions and doppler velocities, the clips a scene holds, and helpers for scripts. |
@@ -20,7 +20,7 @@ How simulation makers use it: `docs/making-a-simulation.md` ("Sound"), `docs/sce
 
 ## Design
 
-- **Buses.** Master, then music, sfx and ambient under it. game.json sets their volumes
+- **Buses.** Master, then music, sfx and ambient under it. main.json sets their volumes
   (`"audio": { "master": 1, "music": 0.7, "sfx": 1, "ambient": 1, "voices": 64 }`). Lua can
   change them at run time.
 - **Clip cache.** A clip is keyed by its normalized simulation-relative path and reference counted.

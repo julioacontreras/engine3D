@@ -34,13 +34,13 @@ warns if it is a Debug build. For release use `Release` and the `release` preset
     engine [simulation-folder] [--frames N] [--screenshot PATH.png] [--headless [--size WxH]]
            [--fixed-dt DT] [--background | --foreground] [--log-level LEVEL] [--no-frame-limit] [--help]
 
-- `simulation-folder`: a folder with a `game.json`, `scenes/` (JSON), `scripts/` (Lua) and `assets/`
-  (see "Simulation Project Structure" in `docs/plan.md`). `game.json` gives the name, the window,
+- `simulation-folder`: a folder with a `main.json`, `scenes/` (JSON), `scripts/` (Lua) and `assets/`
+  (see "Simulation Project Structure" in `docs/plan.md`). `main.json` gives the name, the window,
   render settings and the `start_scene` (`engine/core/GameConfig.h`). The scene format is in
   [docs/scene-format.md](docs/scene-format.md) and the Lua API is in
   [engine/scripting/README.md](engine/scripting/README.md). To make a simulation, start with
   [docs/making-a-simulation.md](docs/making-a-simulation.md). Scenes and scripts reload while the
-  simulation runs. Without a folder, or without a `game.json`, the engine runs with defaults (1280x720).
+  simulation runs. Without a folder, or without a `main.json`, the engine runs with defaults (1280x720).
 - `--frames N`: run N frames, then exit with code 0 (for automated runs). The window opens
   quietly: behind other windows, without activating the app or taking focus, and input is
   ignored (`--foreground` gives a normal window, for frame-pacing measurements).
@@ -70,14 +70,14 @@ rendering ones are listed in [engine/rendering/README.md](engine/rendering/READM
 - `ENGINE_HEADLESS_HZ=60`: with `--headless`, paces the frames like a display of that refresh rate
   (the GPU idles between frames, as in a window), to measure GPU time at that cadence. Without
   it headless frames run as fast as the GPU allows. Simulation time is unaffected (still `--fixed-dt` per frame).
-- `ENGINE_DEBUG_OVERLAY=0|1`: overrides `render.show_debug_overlay` of `game.json`.
+- `ENGINE_DEBUG_OVERLAY=0|1`: overrides `render.show_debug_overlay` of `main.json`.
 - `ENGINE_PHYSICS_VIEW=1`: starts with the physics debug view on.
 - `ENGINE_AA`, `ENGINE_RENDER_SCALE`, `ENGINE_VSYNC`, `ENGINE_DEBUG_VIEW`, ...: override the render settings
   (see the rendering README).
 
 ## Layout
 
-    engine/core       application loop, time, events, logging, command line, game.json reading
+    engine/core       application loop, time, events, logging, command line, main.json reading
     engine/platform   SDL3 window, OS events, input state, filesystem, file watcher (the only code that sees SDL)
     engine/ecs        components (EnTT) and the transform hierarchy system
     engine/scene      Scene (registry, ids, hierarchy), scene JSON loading and saving

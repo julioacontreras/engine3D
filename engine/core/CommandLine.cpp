@@ -219,7 +219,7 @@ CommandLineResult parse_command_line(int argc, const char* const* argv) {
     } else if (opt.headless && opt.max_frames == 0) {
         result.error = "--headless needs --frames N (nothing can close a run without a window)";
     } else if (opt.width != 0 && !opt.headless) {
-        result.error = "--size needs --headless (a window's size comes from game.json)";
+        result.error = "--size needs --headless (a window's size comes from main.json)";
     } else if (opt.headless && (opt.background || opt.foreground)) {
         result.error = "--headless opens no window: --background and --foreground do not apply";
     } else if (opt.background && opt.foreground) {
@@ -230,7 +230,7 @@ CommandLineResult parse_command_line(int argc, const char* const* argv) {
 
 std::string_view command_line_usage() {
     return "usage: engine [simulation-folder] [options]\n"
-           "  simulation-folder    folder with game.json (defaults are used if omitted)\n"
+           "  simulation-folder    folder with main.json (defaults are used if omitted)\n"
            "  --frames N           run N frames, then exit with code 0\n"
            "  --screenshot PATH    with --frames: save the last frame (with the debug overlay) as PNG\n"
            "  --headless           no window (needs --frames): render offscreen on the GPU, for automated checks\n"
@@ -243,7 +243,7 @@ std::string_view command_line_usage() {
            "  --no-frame-limit     for measurements: turn off the frame limiter and vsync (frames run as fast as possible)\n"
            "  --mute               no sound: no audio device is opened (sounds still run silently); headless and\n"
            "                       quiet-window (--frames) runs are always muted\n"
-           "  --scene PATH         start with this scene (game-relative) instead of game.json's start_scene\n"
+           "  --scene PATH         start with this scene (game-relative) instead of main.json's start_scene\n"
            "  --editor             open the editor: a chat with Claude Code next to the running game (docs/editor.md)\n"
            "  --bake-lighting      bake the scene's lightmaps and light probes into the game folder, headless,\n"
            "                       then exit (docs/making-a-simulation.md, \"Baked lighting\")\n"

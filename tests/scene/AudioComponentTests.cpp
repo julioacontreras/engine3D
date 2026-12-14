@@ -1,5 +1,5 @@
 // The audio scene components (`audio_source`, `audio_listener`) and "preload_sounds": parsing,
-// defaults, errors and the save round trip; game.json "audio".
+// defaults, errors and the save round trip; main.json "audio".
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -107,7 +107,7 @@ TEST_CASE("audio_source: bad values are reported with their key path", "[scene][
     CHECK_FALSE(reg.all_of<AudioListener>(r.scene->find("e")));
 }
 
-TEST_CASE("game.json audio: bus volumes and voices", "[core][audio]") {
+TEST_CASE("main.json audio: bus volumes and voices", "[core][audio]") {
     const GameConfigResult r =
         parse_game_config(R"({ "audio": { "master": 0.5, "music": 0.25, "ambient": 2, "voices": 32 } })");
     REQUIRE(r.ok());

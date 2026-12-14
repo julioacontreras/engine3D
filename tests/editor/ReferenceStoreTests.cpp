@@ -22,7 +22,7 @@ TEST_CASE("ReferenceStore: rows persist in assets.json with name, prompt, images
         CHECK(store.add_image(0, src).empty());
         CHECK(store.add_image(0, src).empty());  // same name again: a free name is picked
         CHECK_FALSE(store.add_image(0, folder.path() / "missing.png").empty());
-        CHECK_FALSE(store.add_image(0, folder.path() / "game.json").empty());  // not an image
+        CHECK_FALSE(store.add_image(0, folder.path() / "main.json").empty());  // not an image
         CHECK(store.save());
     }
     CHECK(std::filesystem::exists(folder.path() / "assets.json"));

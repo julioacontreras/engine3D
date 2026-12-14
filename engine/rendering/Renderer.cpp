@@ -106,7 +106,7 @@ Renderer::~Renderer() { shutdown(); }
 
 namespace {
 
-// Development overrides read once at init (until game.json / command-line options exist
+// Development overrides read once at init (until main.json / command-line options exist
 // for them): ENGINE_AA = off | taa | upscaler (or metalfx), ENGINE_RENDER_SCALE = 0.34..1,
 // ENGINE_BLOOM = 0 | 1, ENGINE_SSAO = 0 | 1, ENGINE_DEBUG_VIEW = n (overlay debug view),
 // ENGINE_CAMERA_MOTION = 1 (slow automatic orbit, for judging TAA ghosting),

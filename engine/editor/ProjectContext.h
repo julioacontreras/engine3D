@@ -29,10 +29,10 @@ std::string claude_md_text(const EngineDocs& docs, const std::filesystem::path& 
 bool ensure_claude_md(const EngineDocs& docs, const std::filesystem::path& game_folder);
 
 // Makes `game_folder` an empty project ready to be built on, if it is not a project yet (no
-// game.json): creates the folder, game.json (start scene scenes/main.json), an empty
+// main.json): creates the folder, main.json (start scene scenes/main.json), an empty
 // scenes/main.json and the scripts/ and assets/ folders. Never overwrites a file. Returns true
-// if it created the project; false if game.json already existed or on error (`error` set).
-// `name` is the game's name in game.json (default: the folder's name).
+// if it created the project; false if main.json already existed or on error (`error` set).
+// `name` is the game's name in main.json (default: the folder's name).
 bool ensure_empty_project(const std::filesystem::path& game_folder, std::string* error = nullptr,
                           const std::string& name = {});
 

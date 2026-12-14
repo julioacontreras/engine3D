@@ -307,7 +307,7 @@ void DebugOverlay::build_game_ui(const ui::UiFrame& frame) {
                 const ImVec2 a = p0(c.rect), b = p1(c.rect);
                 if (it == ui_images_.end()) {
                     if (std::find(missing_images_.begin(), missing_images_.end(), key) == missing_images_.end()) {
-                        ENGINE_LOG_WARN("Game UI: no image '{}' (images load at startup from game.json ui.images)", key);
+                        ENGINE_LOG_WARN("Game UI: no image '{}' (images load at startup from main.json ui.images)", key);
                         missing_images_.push_back(key);
                     }
                     dl->AddRectFilled(a, b, IM_COL32(200, 40, 160, 120), c.radius);

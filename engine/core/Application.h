@@ -38,7 +38,7 @@ struct ApplicationConfig {
     std::uint32_t headless_height = 1440;
     // Game time per frame in seconds; 0 = measured wall-clock time. Headless runs use 1/60.
     double fixed_dt = 0.0;
-    std::string start_scene;       // non-empty: replaces game.json's start_scene (--scene)
+    std::string start_scene;       // non-empty: replaces main.json's start_scene (--scene)
     // --bake-lighting (Phase 10b): after the start scene runs a few hundred frames (the light
     // probes converge), bake its lightmaps into the game folder and exit (runtime/LightBake.h).
     bool bake_lighting = false;
@@ -129,7 +129,7 @@ private:
     void subscribe_core_events();
     void pace_frame();
     bool init_renderer();
-    // The game UI's fonts and images from game.json "ui" (empty without that section).
+    // The game UI's fonts and images from main.json "ui" (empty without that section).
     GameUiAssets game_ui_assets() const;
     void run_startup_phase();
     void upload_scene_assets();  // blocking (startup phase)

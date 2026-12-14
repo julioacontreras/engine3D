@@ -30,7 +30,7 @@ class EngineConan(ConanFile):
         self.requires("mikktspace/cci.20200325")   # zlib (tangent generation for glTF meshes without tangents)
         # Phase 4: ECS, scene format and scripting
         self.requires("entt/4.0.0")            # MIT (ECS registry; engine/ecs and engine/scene only)
-        self.requires("nlohmann_json/3.12.0")  # MIT (game.json and scene files)
+        self.requires("nlohmann_json/3.12.0")  # MIT (main.json and scene files)
         self.requires("sol2/3.5.0")            # MIT (Lua binding; engine/scripting only)
         # sol2/3.5.0 pins lua/5.4.6; force the newest 5.4 release (same API, bug fixes).
         self.requires("lua/5.4.8", force=True)  # MIT

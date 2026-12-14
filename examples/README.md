@@ -1,13 +1,13 @@
 # examples
 
 Sample simulation folders that the engine opens, for example `engine examples/hello/`.
-A simulation folder holds `game.json`, `scenes/`, `scripts/` and `assets/` and contains no C++
+A simulation folder holds `main.json`, `scenes/`, `scripts/` and `assets/` and contains no C++
 (see "Simulation Project Structure" in `docs/plan.md`). **To make a simulation of your own, start with
 [docs/making-a-simulation.md](../docs/making-a-simulation.md)**: the folder layout, a complete minimal
 example, recipes (first-person camera, collectibles, score), how to run and screenshot a simulation,
 and common errors.
 
-- `hello/`: `game.json`, `scenes/main.json` (environment, camera, the WaterBottle) and
+- `hello/`: `main.json`, `scenes/main.json` (environment, camera, the WaterBottle) and
   `scripts/rotate.lua`, which spins the bottle. The smallest complete simulation: scene, script, assets.
 - `hello/assets/WaterBottle/`: CC0 textured glTF (Khronos sample asset, by Microsoft), kept
   in the repository.
@@ -15,7 +15,7 @@ and common errors.
   and KTX2 textures; since Phase 10a lit with bounced light (a `light_probes` volume and four
   `reflection_probe` boxes, also in `collector/` and `animation/`); since Phase 10b Sponza and the
   collector use baked lightmaps: run `engine examples/sponza --bake-lighting` (and the same for
-  `examples/collector`) after fetching the assets (the bake is not stored: `baked/` is ignored). `game.json` and `scenes/main.json` are in the repository; the assets are
+  `examples/collector`) after fetching the assets (the bake is not stored: `baked/` is ignored). `main.json` and `scenes/main.json` are in the repository; the assets are
   downloaded (below).
 - `collector/`: a first-person collector simulation (Phase 4, physics in Phase 7): walk through Sponza
   (a solid level mesh; Space jumps) and collect 12 floating water bottles (triggers) against the
@@ -108,6 +108,6 @@ built-in sky (with a warning), and a missing model falls back to the test triang
 
 Guide: [docs/making-a-simulation.md](../docs/making-a-simulation.md). Scenes:
 [docs/scene-format.md](../docs/scene-format.md). Scripts (the Lua API reference):
-[engine/scripting/README.md](../engine/scripting/README.md). `game.json`: `engine/core/GameConfig.h` (also described in the guide).
+[engine/scripting/README.md](../engine/scripting/README.md). `main.json`: `engine/core/GameConfig.h` (also described in the guide).
 The Phase 2-3 keys `preview_model`, `environment`, `environment_rotation` and `camera` were
 removed; scenes provide models, the environment and the camera.

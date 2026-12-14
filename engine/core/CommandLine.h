@@ -47,7 +47,7 @@ struct CommandLineOptions {
     std::uint32_t width = 0;            // --size (headless only); 0 = default
     std::uint32_t height = 0;
     double fixed_dt = 0.0;              // --fixed-dt in seconds; 0 = not given
-    std::string scene;                  // --scene: start with this scene instead of game.json's
+    std::string scene;                  // --scene: start with this scene instead of main.json's
     bool editor = false;                // --editor: the chat + game window (engine/editor)
     bool bake_lighting = false;         // --bake-lighting: bake and exit (implies --headless)
     std::string quality = "medium";     // --quality for the bake: low, medium, high

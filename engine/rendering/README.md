@@ -847,7 +847,7 @@ fireflies in prefiltering. `extract_sun()` finds the peak (if > 50x the mean), c
 pixels within 6° of it to the mean luminance of the 6-12° ring, and turns the removed energy
 into a directional light (direction = energy-weighted centroid, RGB illuminance = removed
 radiance x solid angle). `rotate_environment()` rotates the map about +Y first
-(`environment_rotation` in game.json) so a scene can place the sun. Equirect convention
+(`environment_rotation` in main.json) so a scene can place the sun. Equirect convention
 (shared by C++ and `common.slang`): u = 0.5 looks toward -Z, u = 0.75 toward +X, v = 0 is +Y.
 Prefer HDRIs with real ground: "pure sky" variants have a black lower hemisphere, which leaves
 downward-facing surfaces without sky or bounce light (in Sponza the arch undersides went flat
@@ -1147,7 +1147,7 @@ thread inserts). Vulkan: the same mutex; `vkCreate*Pipelines` is thread-safe per
 ## Development overrides (environment variables)
 
 Read once at startup by the renderer. `ENGINE_AA`, `ENGINE_RENDER_SCALE` and `ENGINE_VSYNC`
-override game.json's `render.anti_aliasing`, `render.render_scale` and `render.vsync`:
+override main.json's `render.anti_aliasing`, `render.render_scale` and `render.vsync`:
 `ENGINE_AA=off|taa|metalfx`, `ENGINE_RENDER_SCALE=0.34..1`, `ENGINE_BLOOM=0|1`,
 `ENGINE_SSAO=0|1`, `ENGINE_DEBUG_VIEW=n`, `ENGINE_CAMERA_MOTION=1` (slow automatic orbit, to
 judge ghosting), `ENGINE_VSYNC=0` (uncapped: see measurements), `ENGINE_SHADER_SOURCE_DIR`.
@@ -3424,7 +3424,7 @@ the bottle 4510 -> ~2250/1130/560. Collision meshes still use LOD 0.
 
 Selection (`select_lod`, per cull object, on the CPU): the coarsest level whose error x
 instance scale, projected at the distance to the object's bounds, is at most
-`2^lod_bias` output pixels (game.json `render.lod_bias`, overlay "LOD bias",
+`2^lod_bias` output pixels (main.json `render.lod_bias`, overlay "LOD bias",
 `ENGINE_LOD_BIAS`). Hysteresis 0.25: refine as soon as the current level exceeds the
 threshold, coarsen only below 0.75 x threshold, so objects at a boundary do not flip. With a
 1 px threshold transitions are below the pixel and TAA, so the dithered cross-fade below is off by
@@ -3432,7 +3432,7 @@ default (no popping seen at the default bias); it matters with a coarser `lod_bi
 error is below half a shadow texel, never finer than the camera's (no distance dependence,
 so no hysteresis needed). Debug view "Level of detail" (10): white 0, green 1, yellow 2, red 3.
 
-**Dithered cross-fade** (`LodCrossFade.h`, `shaders/include/lod_dither.slang`; game.json
+**Dithered cross-fade** (`LodCrossFade.h`, `shaders/include/lod_dither.slang`; main.json
 `render.lod_crossfade`, overlay "LOD cross-fade", `ENGINE_LOD_CROSSFADE=1`; off by default). When an
 object's level changes, the old level stays as a second cull object (appended after the others, so
 object indices, which key the hysteresis state, do not move) for 15 frames. The two copies carry
@@ -3850,7 +3850,7 @@ pacing (Tracy, the per-second frame log) with a window.
 
 ## Scene input (Phase 4)
 
-The renderer does not read game.json keys for content. `GameSession` (engine/runtime) builds
+The renderer does not read main.json keys for content. `GameSession` (engine/runtime) builds
 the input from the scene (see `RenderWorld.h`):
 
 - `Renderer::init(desc)` starts without scene content (built-in sky). A `SceneRenderAssets`

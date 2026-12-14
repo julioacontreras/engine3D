@@ -89,8 +89,8 @@ struct RendererDesc {
     // Internal resolution with TAA: below 1, TAA upsamples to the output resolution (README
     // "Temporal anti-aliasing"). ENGINE_TAA_SCALE overrides it.
     float taa_render_scale = 1.0f;
-    float lod_bias = 0.0f;  // game.json render.lod_bias (DrawBatching.h lod_threshold_pixels)
-    bool lod_crossfade = false;  // game.json render.lod_crossfade (LodCrossFade.h)
+    float lod_bias = 0.0f;  // main.json render.lod_bias (DrawBatching.h lod_threshold_pixels)
+    bool lod_crossfade = false;  // main.json render.lod_crossfade (LodCrossFade.h)
     bool vsync = true;
     // Present rate with vsync (README "Present rate"): Auto presents at a steady divisor of
     // the display rate (60 Hz on a 120 Hz display) while the GPU cannot hold the full rate,
@@ -115,7 +115,7 @@ struct RendererDesc {
     // text input for ImGui text fields.
     std::vector<UiFont> ui_fonts;
     bool ui_keyboard = false;
-    // The game UI's fonts and images (game.json "ui"), loaded at init.
+    // The game UI's fonts and images (main.json "ui"), loaded at init.
     GameUiAssets game_ui;
     // Compiled shaders; empty = "shaders" next to the executable (tests pass the build's folder).
     std::filesystem::path shader_dir;

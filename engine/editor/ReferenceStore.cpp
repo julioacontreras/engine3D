@@ -100,7 +100,7 @@ std::string reference_build_prompt(const ReferenceRow& row, std::size_t index, b
     t += "What to do:\n";
     switch (row.type) {
         case ReferenceType::Scene:
-            t += "1. The asset is a scene: write it at `" + scene + "`. Do not change game.json's start scene.\n"
+            t += "1. The asset is a scene: write it at `" + scene + "`. Do not change main.json's start scene.\n"
                  "2. It is also the preview, so it must work on its own: a camera, light and everything it needs.\n";
             break;
         case ReferenceType::Model3D:
@@ -108,7 +108,7 @@ std::string reference_build_prompt(const ReferenceRow& row, std::size_t index, b
             break;
         case ReferenceType::UI:
             t += "1. The asset is a piece of simulation UI: a Lua script `scripts/ui/" + slug +
-                 ".lua` drawing it with ui.* (with any fonts or images it needs, listed in game.json \"ui\").\n";
+                 ".lua` drawing it with ui.* (with any fonts or images it needs, listed in main.json \"ui\").\n";
             break;
         case ReferenceType::Particles:
             t += "1. The asset is a particle effect: `effects/" + slug + ".json`.\n";
@@ -117,7 +117,7 @@ std::string reference_build_prompt(const ReferenceRow& row, std::size_t index, b
     if (row.type != ReferenceType::Scene) {
         t += "2. Write a small scene at `" + scene +
              "` that shows only this asset, so it can be checked alone: a plain ground or backdrop, light, and a camera "
-             "framing it (slowly orbiting it is nice). Do not change game.json's start scene or the simulation's other scenes.\n";
+             "framing it (slowly orbiting it is nice). Do not change main.json's start scene or the simulation's other scenes.\n";
     }
     if (update && !row.asset.empty()) t += "It was made before: change `" + row.asset + "` in place rather than starting a new file.\n";
     t += "3. In assets.json, on this row only, set \"asset\" to the main file you made, \"scene\" to `" + scene +

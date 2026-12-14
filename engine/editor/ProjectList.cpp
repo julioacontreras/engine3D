@@ -1,3 +1,4 @@
+#include "core/GameConfig.h"
 #include "editor/ProjectList.h"
 
 #include <algorithm>
@@ -42,7 +43,7 @@ std::map<std::string, std::int64_t> load_recent(const fs::path& root) {
 }
 
 std::string read_name(const fs::path& folder) {
-    std::ifstream in(folder / "game.json");
+    std::ifstream in(manifest_path(folder));
     if (in) {
         const Json j = Json::parse(in, nullptr, false);
         if (j.is_object() && j.contains("name") && j["name"].is_string() && !j["name"].get<std::string>().empty()) {
@@ -63,7 +64,7 @@ std::int64_t write_time_seconds(const fs::path& file) {
 
 bool is_project(const fs::path& folder) {
     std::error_code ec;
-    return fs::is_regular_file(folder / "game.json", ec);
+    return fs::is_regular_file(manifest_path(folder), ec);
 }
 
 }  // namespace
@@ -110,7 +111,7 @@ std::vector<ProjectInfo> list_projects(const fs::path& root) {
         p.folder = abs;
         p.name = read_name(abs);
         const auto it = recent.find(key);
-        p.opened = it != recent.end() && it->second > 0 ? it->second : write_time_seconds(abs / "game.json");
+        p.opened = it != recent.end() && it->second > 0 ? it->second : write_time_seconds(manifest_path(abs));
         found[key] = std::move(p);
     };
     std::error_code ec;

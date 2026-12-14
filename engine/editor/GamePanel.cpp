@@ -388,7 +388,7 @@ void GamePanel::refresh_tree(double now) {
             // The game's own files come first at the top level; heavy asset folders last.
             auto rank = [&](const fs::directory_entry& e) {
                 if (depth != 0) return 0;
-                static const char* kFirst[] = {"scripts", "scenes", "effects", "animations", "game.json", "design.md", "CLAUDE.md"};
+                static const char* kFirst[] = {"scripts", "scenes", "effects", "animations", "main.json", "design.md", "CLAUDE.md"};
                 const std::string n = e.path().filename().string();
                 for (int i = 0; i < 7; ++i) {
                     if (n == kFirst[i]) return i;

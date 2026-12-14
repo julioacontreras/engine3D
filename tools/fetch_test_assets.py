@@ -396,7 +396,7 @@ def generate_effects_props(dest):
 def place_animation_assets():
     """examples/animation/assets/ gets the animated models, Sponza and the sky, if that game folder exists (gitignored there)."""
     game = ROOT / "examples/animation"
-    if not (game / "game.json").is_file():
+    if not (game / "main.json").is_file():
         return
     sponza = game / "assets" / "Sponza"
     sponza.mkdir(parents=True, exist_ok=True)
@@ -524,7 +524,7 @@ def build_ktx2(ktx):
 def place_terrain_assets():
     """examples/terrain/assets/ gets the Fox (the walking character), if that game folder exists (gitignored there)."""
     game = ROOT / "examples/terrain"
-    if not (game / "game.json").is_file():
+    if not (game / "main.json").is_file():
         return
     dest = game / "assets" / FOX_DIR.name
     dest.mkdir(parents=True, exist_ok=True)
@@ -643,7 +643,7 @@ def pbr(color, roughness, metallic=0.0):
 def place_ocean_assets():
     """examples/ocean/assets/ gets the Fox and two generated props, if that game folder exists (gitignored there)."""
     game = ROOT / "examples/ocean"
-    if not (game / "game.json").is_file():
+    if not (game / "main.json").is_file():
         return
     dest = game / "assets" / FOX_DIR.name
     dest.mkdir(parents=True, exist_ok=True)
@@ -995,7 +995,7 @@ def place_vegetation_assets():
     """examples/vegetation/assets/ gets the Fox, two generated trees and the Poly Haven rock and fern, if that game
     folder exists (gitignored there)."""
     game = ROOT / "examples/vegetation"
-    if not (game / "game.json").is_file():
+    if not (game / "main.json").is_file():
         return
     dest = game / "assets" / FOX_DIR.name
     dest.mkdir(parents=True, exist_ok=True)
@@ -1018,7 +1018,7 @@ def place_ui_assets():
     the generated trees, the Poly Haven rock and fern), the Cinzel title font and the UI images
     painted by tools/paint_ui_icons.py, if that game folder exists (gitignored there)."""
     game = ROOT / "examples/ui"
-    if not (game / "game.json").is_file():
+    if not (game / "main.json").is_file():
         return
     dest = game / "assets" / FOX_DIR.name
     dest.mkdir(parents=True, exist_ok=True)
@@ -1095,7 +1095,7 @@ def paint_tiles(path, size, tiles, base, variation, grout, grout_px, seed):
 def place_fluid_assets():
     """examples/fluid/assets/ gets the generated courtyard, fountain, bucket and ball (gitignored there)."""
     game = ROOT / "examples/fluid"
-    if not (game / "game.json").is_file():
+    if not (game / "main.json").is_file():
         return
     dest = game / "assets"
     dest.mkdir(parents=True, exist_ok=True)
@@ -1167,7 +1167,7 @@ def place_destruction_assets():
     """examples/destruction/assets/ gets generated walls, pillars, a ground slab and a cannonball (gitignored there).
     Every destructible model is one box mesh with one textured material, origin at its centre."""
     game = ROOT / "examples/destruction"
-    if not (game / "game.json").is_file():
+    if not (game / "main.json").is_file():
         return
     dest = game / "assets"
     dest.mkdir(parents=True, exist_ok=True)
@@ -1194,7 +1194,7 @@ def place_drone_assets():
     (all gitignored there). Runs after place_destruction_assets() and generate_sounds.py."""
     game = ROOT / "examples/drone"
     src = ROOT / "examples/destruction/assets"
-    if not (game / "game.json").is_file() or not (src / "wall.gltf").is_file():
+    if not (game / "main.json").is_file() or not (src / "wall.gltf").is_file():
         return
     arena = game / "assets/arena"
     arena.mkdir(parents=True, exist_ok=True)

@@ -928,7 +928,7 @@ end
 
 Music, ambience and 3D sound effects. Sound files are paths relative to the simulation folder:
 `.wav`, `.ogg` (Vorbis), `.mp3` or `.flac`. Scene files place sounds with the `audio_source` and
-`audio_listener` components (`docs/scene-format.md`). game.json sets the bus volumes
+`audio_listener` components (`docs/scene-format.md`). main.json sets the bus volumes
 (`docs/making-a-simulation.md`, "Sound"). Headless runs, `--frames` runs (unless `--foreground`) and `--mute` open no output
 device: everything below still works, but nothing is heard (`audio.has_device()` is false).
 `audio.available()` is false only when the session has no audio engine at all; then the other
@@ -945,7 +945,7 @@ first time. List the one-shots your scripts play in `preload_sounds`.
 | `audio.has_device()` | bool | Sound is heard: false in headless runs, `--frames` runs without `--foreground`, and with `--mute`. |
 | `audio.play(clip, [opts])` | sound or nil | Plays `clip` once, or looping. `opts` keys, all optional: `position` (vec3, world: makes the sound spatial, attenuated and panned; without it the sound is not positioned, as for music and interface sounds), `volume` (linear gain, 0 to 4, default 1), `pitch` (0.05 to 8, default 1; speed and pitch together), `loop` (default false; a looping sound plays until `stop()`), `bus` (`"sfx"` (default), `"music"` or `"ambient"`), `stream` (decode while playing: long music; default false), `pan` (-1 left to 1 right, non-spatial sounds only), and the spatial settings of `audio_source`: `min_distance`, `max_distance`, `rolloff`, `attenuation`, `doppler`, `velocity` (vec3, m/s, for doppler). Returns nil when the sound did not start: a spatial one-shot too far away to be heard, or every voice busy (a warning says so). A missing file, an unknown key or an out-of-range value is an error. |
 | `audio.stop_all()` | | Stops every sound of the scene, `audio_source` components included (5 ms fade). |
-| `audio.set_bus_volume(bus, v)` | | `bus`: `"master"`, `"music"`, `"sfx"` or `"ambient"`; `v`: 0 to 4. Starts from game.json's `audio` values. |
+| `audio.set_bus_volume(bus, v)` | | `bus`: `"master"`, `"music"`, `"sfx"` or `"ambient"`; `v`: 0 to 4. Starts from main.json's `audio` values. |
 | `audio.bus_volume(bus)` | number | |
 | `audio.pause_all()`, `audio.resume_all()` | | Pauses what is playing now (a pause menu) and resumes it where it was. Sounds started while paused play normally. |
 | `audio.paused()` | bool | |
@@ -1038,7 +1038,7 @@ reloads.
   drawn every frame that a script calls it (the text is cleared at the start of each frame).
   There are no fonts, positions or styles yet; it is a stopgap until there is simulation UI.
 - **F1** toggles the engine's debug overlay (frame statistics and a "Rendering" window). The start
-  state is `render.show_debug_overlay` in `game.json` (default true); the environment variable
+  state is `render.show_debug_overlay` in `main.json` (default true); the environment variable
   `ENGINE_DEBUG_OVERLAY=0|1` overrides it. The HUD is drawn either way. A screenshot shows what
   is on screen, so a simulation that wants clean screenshots sets `"show_debug_overlay": false`.
 - **F2** (debug builds) switches between the scene camera and the engine's debug orbit camera

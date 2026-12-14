@@ -4,7 +4,7 @@
 
 local M = {}
 
-M.font_title = "title"  -- game.json ui.fonts
+M.font_title = "title"  -- main.json ui.fonts
 
 function M.apply()
   ui.set_theme{

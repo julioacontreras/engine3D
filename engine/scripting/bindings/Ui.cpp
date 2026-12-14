@@ -194,7 +194,7 @@ std::optional<std::uint8_t> font(const ui::UiContext& ctx, const sol::table& t, 
     const std::string_view name = str(t, "font", fn);
     if (name.empty()) return std::nullopt;
     const auto i = ctx.font_index(name);
-    if (!i) fail(fn, std::format("unknown font \"{}\"; fonts are \"default\", \"bold\" and those of game.json ui.fonts", name));
+    if (!i) fail(fn, std::format("unknown font \"{}\"; fonts are \"default\", \"bold\" and those of main.json ui.fonts", name));
     return i;
 }
 
