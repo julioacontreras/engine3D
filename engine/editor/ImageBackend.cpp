@@ -4,13 +4,18 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <fstream>
+#include <optional>
 #include <random>
 #include <sstream>
 
 #include <nlohmann/json.hpp>
+
+#include "platform/FileSystem.h"
 
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -203,6 +208,16 @@ bool CurlRunner::wait(int ms) const {
     return !cancelled_;
 }
 
+void JobContext::report(std::string stage, int completed, int total) {
+    std::lock_guard lock(mutex_);
+    progress_ = {std::move(stage), completed, total};
+}
+
+GenerationProgress JobContext::progress() const {
+    std::lock_guard lock(mutex_);
+    return progress_;
+}
+
 // ---- ComfyUI ---------------------------------------------------------------------------------------
 
 fs::path comfy_settings_file() {
@@ -228,7 +243,7 @@ ComfySettings load_comfy_settings() {
     return s;
 }
 
-std::string comfy_edit_prompt(const std::string& prompt, float influence) {
+std::string sketch_edit_prompt(const std::string& prompt, float influence) {
     std::string p = trim(prompt);
     std::string t = "Turn this rough black line sketch into a finished, fully rendered image";
     t += p.empty() ? "." : ": " + p + (p.back() == '.' ? "" : ".");
@@ -357,7 +372,8 @@ ComfyHistory comfy_parse_history(const std::string& body, const std::string& pro
     return ComfyHistory::Failed;
 }
 
-std::string ComfyBackend::generate(const SketchRequest& r, CurlRunner& curl) const {
+std::string ComfyBackend::generate(const SketchRequest& r, JobContext& job) const {
+    CurlRunner& curl = job.curl;
     const ComfySettings s = fixed_ ? settings_ : load_comfy_settings();
     const std::string service = "ComfyUI at " + s.url;
     const std::string not_running = "ComfyUI is not running (" + s.url + "). Start it with: comfy launch --background";
@@ -383,7 +399,7 @@ std::string ComfyBackend::generate(const SketchRequest& r, CurlRunner& curl) con
     // 2. The workflow into the queue.
     std::uint64_t seed = r.seed;
     if (seed == 0) seed = std::random_device{}() & 0xFFFFFFFFFFFFull;
-    const std::string workflow = comfy_sketch_workflow(s, image, comfy_edit_prompt(r.prompt, r.influence), r.width, r.height, seed);
+    const std::string workflow = comfy_sketch_workflow(s, image, sketch_edit_prompt(r.prompt, r.influence), r.width, r.height, seed);
     const fs::path payload = r.output.parent_path() / "comfy-prompt.json";
     {
         std::ofstream out(payload, std::ios::trunc);
@@ -441,6 +457,320 @@ std::string ComfyBackend::generate(const SketchRequest& r, CurlRunner& curl) con
     return {};
 }
 
+// ---- Built in (local) ------------------------------------------------------------------------------
+
+namespace {
+
+// The running engine-imagegen, one for the editor: every LocalBackend uses it, so the models stay
+// loaded between generations and Sketch windows. A reader thread collects its output lines.
+class ImageWorker {
+public:
+    static ImageWorker& shared() {
+        static ImageWorker worker;
+        return worker;
+    }
+    ~ImageWorker() { stop(); }
+
+    // Starts the program with `command` unless it already runs with it (else restarts it), and
+    // waits for its {"ready"} line. Empty on success, else why not.
+    std::string ensure(const std::vector<std::string>& command, const JobContext& job, int ready_seconds) {
+        {
+            std::lock_guard lock(mutex_);
+            if (process_ && !closed_ && command == command_) return {};
+        }
+        stop();
+        auto process = std::make_unique<Process>();
+        Process::Config cfg;
+        cfg.args = command;
+        cfg.merge_stderr = false;  // its log text; errors come as JSON lines
+        std::string err;
+        if (!process->start(cfg, err)) return "Could not start the image generator: " + err;
+        {
+            std::lock_guard lock(mutex_);
+            process_ = std::move(process);
+            command_ = command;
+            closed_ = false;
+            lines_.clear();
+            reader_ = std::thread([this, p = process_.get()] { read_loop(p); });
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(ready_seconds);
+        while (std::chrono::steady_clock::now() < deadline && !job.cancelled()) {
+            bool closed = false;
+            const std::optional<std::string> line = next(100, closed);
+            if (line) {
+                const Json j = Json::parse(*line, nullptr, false);
+                if (j.is_object() && j.value("ready", false)) return {};
+                if (j.is_object() && j.contains("error") && j["error"].is_string()) {
+                    stop();
+                    return j["error"].get<std::string>();
+                }
+            } else if (closed) {
+                stop();
+                return "The image generator stopped while starting.";
+            }
+        }
+        stop();
+        return job.cancelled() ? "cancelled" : "The image generator did not start.";
+    }
+
+    bool send(const std::string& line) {
+        std::lock_guard lock(mutex_);
+        return process_ && !closed_ && process_->write(line + "\n");
+    }
+
+    // The next line within `ms`; none on timeout. `closed`: the program has exited and every
+    // line has been taken.
+    std::optional<std::string> next(int ms, bool& closed) {
+        std::unique_lock lock(mutex_);
+        cv_.wait_for(lock, std::chrono::milliseconds(ms), [this] { return !lines_.empty() || closed_; });
+        closed = lines_.empty() && closed_;
+        if (lines_.empty()) return std::nullopt;
+        std::string line = std::move(lines_.front());
+        lines_.pop_front();
+        return line;
+    }
+
+    bool running() {
+        std::lock_guard lock(mutex_);
+        return process_ && !closed_;
+    }
+
+    // Ends the program (its models leave memory).
+    void stop() {
+        std::unique_ptr<Process> process;
+        std::thread reader;
+        {
+            std::lock_guard lock(mutex_);
+            process = std::move(process_);
+            reader = std::move(reader_);
+            command_.clear();
+        }
+        if (process) process->kill(true);
+        if (reader.joinable()) reader.join();
+        if (process) process->destroy();
+        std::lock_guard lock(mutex_);
+        closed_ = true;
+        lines_.clear();
+    }
+
+private:
+    ImageWorker() = default;
+
+    void read_loop(Process* p) {
+        std::string pending;
+        char buffer[4096];
+        for (;;) {
+            const std::size_t got = p->read(buffer, sizeof(buffer));
+            if (got == 0) break;
+            pending.append(buffer, got);
+            std::size_t nl;
+            while ((nl = pending.find('\n')) != std::string::npos) {
+                std::string line = trim(pending.substr(0, nl));
+                pending.erase(0, nl + 1);
+                if (line.empty()) continue;
+                std::lock_guard lock(mutex_);
+                lines_.push_back(std::move(line));
+                cv_.notify_all();
+            }
+        }
+        std::lock_guard lock(mutex_);
+        closed_ = true;
+        cv_.notify_all();
+    }
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::unique_ptr<Process> process_;
+    std::thread reader_;
+    std::vector<std::string> command_;
+    std::deque<std::string> lines_;
+    bool closed_ = true;
+};
+
+// One generation at a time through the shared program.
+std::mutex g_local_generation;
+std::atomic<std::int64_t> g_local_next_id{1};
+// A cancelled request the program may still be finishing (cancel does not wait for it, so the
+// UI never blocks for a sampling step): the next generation first waits for its last answer.
+// Guarded by g_local_generation.
+std::int64_t g_abandoned_id = 0;
+fs::path g_abandoned_output;
+
+bool is_answer_to(const Json& j, std::int64_t id) {
+    return j.is_object() && j.contains("id") && j["id"].is_number_integer() && j["id"].get<std::int64_t>() == id &&
+           (j.contains("done") || j.contains("error"));
+}
+
+fs::path model_path(const fs::path& p) { return p.has_parent_path() ? p : local_models_dir() / p; }
+
+}  // namespace
+
+fs::path local_settings_file() {
+    const fs::path home = home_dir();
+    return home.empty() ? fs::path{} : home / ".config" / "engine" / "imagegen.json";
+}
+
+fs::path local_models_dir() {
+    const fs::path home = home_dir();
+    return home.empty() ? fs::path{} : home / ".local" / "share" / "engine" / "models";
+}
+
+LocalSettings load_local_settings() {
+    LocalSettings s;
+    const fs::path file = local_settings_file();
+    if (file.empty()) return s;
+    const Json j = Json::parse(read_text(file), nullptr, false);
+    if (!j.is_object()) return s;
+    auto path = [&](const char* key, fs::path& out) {
+        std::string v = trim(json_string(j, key));
+        if (v.empty()) return;
+        if (v.rfind("~/", 0) == 0) v = (home_dir() / v.substr(2)).string();
+        out = v;
+    };
+    path("program", s.program);
+    path("diffusion_model", s.diffusion_model);
+    path("text_encoder", s.text_encoder);
+    path("vae", s.vae);
+    if (j.contains("steps") && j["steps"].is_number_integer()) s.steps = std::clamp(j["steps"].get<int>(), 1, 50);
+    return s;
+}
+
+fs::path local_program(const LocalSettings& s) {
+    if (!s.program.empty()) return s.program;
+#if defined(_WIN32)
+    const char* name = "engine-imagegen.exe";
+#else
+    const char* name = "engine-imagegen";
+#endif
+    std::error_code ec;
+    const fs::path next_to_editor = engine::fs::executable_directory() / name;
+    if (fs::is_regular_file(next_to_editor, ec)) return next_to_editor;
+    return find_executable(name);
+}
+
+std::vector<std::string> local_worker_command(const LocalSettings& s) {
+    return {local_program(s).string(),
+            "--diffusion-model", model_path(s.diffusion_model).string(),
+            "--llm", model_path(s.text_encoder).string(),
+            "--vae", model_path(s.vae).string()};
+}
+
+std::string local_generate_line(std::int64_t id, const SketchRequest& r, int steps, std::uint64_t seed) {
+    return Json{{"op", "generate"},
+                {"id", id},
+                {"sketch", r.sketch_png.string()},
+                {"output", r.output.string()},
+                {"prompt", sketch_edit_prompt(r.prompt, r.influence)},
+                {"width", r.width},
+                {"height", r.height},
+                {"steps", steps},
+                {"seed", seed}}
+        .dump();
+}
+
+LocalSettings LocalBackend::settings() const { return fixed_ ? settings_ : load_local_settings(); }
+
+std::string LocalBackend::setup_problem() const {
+    const LocalSettings s = settings();
+    std::error_code ec;
+    const fs::path program = local_program(s);
+    if (program.empty() || !fs::is_regular_file(program, ec)) {
+        return "The built-in generator (engine-imagegen) was not built: configure with -DENGINE_IMAGEGEN=ON.";
+    }
+    for (const auto& [what, file] : {std::pair<const char*, fs::path>{"diffusion model", s.diffusion_model},
+                                     {"text encoder", s.text_encoder},
+                                     {"VAE", s.vae}}) {
+        const fs::path p = model_path(file);
+        if (!fs::is_regular_file(p, ec)) {
+            return std::string("The ") + what + " " + p.filename().string() + " is missing: put it in " +
+                   (file.has_parent_path() ? p.parent_path() : local_models_dir()).string() + ", or name it in " +
+                   local_settings_file().string() + ".";
+        }
+    }
+    return {};
+}
+
+bool LocalBackend::model_loaded() const { return ImageWorker::shared().running(); }
+
+void LocalBackend::unload_model() const {
+    // Not while a generation runs (it holds the lock and would see the program vanish).
+    std::unique_lock lock(g_local_generation, std::try_to_lock);
+    if (!lock.owns_lock()) return;
+    ImageWorker::shared().stop();
+    g_abandoned_id = 0;
+}
+
+std::string LocalBackend::generate(const SketchRequest& r, JobContext& job) const {
+    std::unique_lock lock(g_local_generation, std::try_to_lock);
+    if (!lock.owns_lock()) return "Another image is being generated.";
+    const LocalSettings s = settings();
+    ImageWorker& worker = ImageWorker::shared();
+
+    job.report("starting", 0, 0);
+    if (g_abandoned_id != 0) {
+        // The last cancelled request ends within a sampling step; past a minute, start over.
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        bool finished = false;
+        while (!finished && std::chrono::steady_clock::now() < until && !job.cancelled()) {
+            bool closed = false;
+            const std::optional<std::string> line = worker.next(100, closed);
+            if (closed) break;
+            finished = line && is_answer_to(Json::parse(*line, nullptr, false), g_abandoned_id);
+        }
+        if (job.cancelled()) return "cancelled";
+        if (!finished) worker.stop();
+        std::error_code ec;
+        fs::remove(g_abandoned_output, ec);  // it may have finished after all
+        g_abandoned_id = 0;
+    }
+    if (std::string e = worker.ensure(local_worker_command(s), job, 60); !e.empty()) return e;
+
+    std::uint64_t seed = r.seed;
+    if (seed == 0) seed = std::random_device{}() & 0x7FFFFFFFull;
+    const std::int64_t id = g_local_next_id++;
+    if (!worker.send(local_generate_line(id, r, s.steps, seed))) {
+        worker.stop();
+        return "The image generator stopped.";
+    }
+
+    auto last_word = std::chrono::steady_clock::now();
+    for (;;) {
+        if (job.cancelled()) {
+            // Tell it to stop and leave without waiting; the next generation collects its answer.
+            worker.send(R"({"op":"cancel"})");
+            g_abandoned_id = id;
+            g_abandoned_output = r.output;
+            return "cancelled";
+        }
+        bool closed = false;
+        const std::optional<std::string> line = worker.next(100, closed);
+        if (closed) {
+            worker.stop();
+            return "The image generator stopped unexpectedly (out of memory?).";
+        }
+        if (!line) {
+            if (std::chrono::steady_clock::now() - last_word > std::chrono::seconds(silence_timeout_seconds)) {
+                worker.stop();  // stuck: the next generation starts it again
+                return "The image generator stopped answering.";
+            }
+            continue;
+        }
+        last_word = std::chrono::steady_clock::now();
+        const Json j = Json::parse(*line, nullptr, false);
+        if (!j.is_object() || !j.contains("id") || !j["id"].is_number_integer() || j["id"].get<std::int64_t>() != id) continue;
+        if (j.value("done", false)) return {};
+        if (j.contains("error")) {
+            if (j.value("cancelled", false)) return "cancelled";
+            return j["error"].is_string() ? j["error"].get<std::string>() : std::string("The image could not be generated.");
+        }
+        if (j.contains("stage") && j["stage"].is_string()) {
+            const int completed = j.contains("completed") && j["completed"].is_number_integer() ? j["completed"].get<int>() : 0;
+            const int total = j.contains("total") && j["total"].is_number_integer() ? j["total"].get<int>() : 0;
+            job.report(j["stage"].get<std::string>(), completed, total);
+        }
+    }
+}
+
 // ---- Stability AI ----------------------------------------------------------------------------------
 
 fs::path StabilityBackend::key_file() {
@@ -480,7 +810,8 @@ CurlCommand StabilityBackend::command(const SketchRequest& r) const {
     return c;
 }
 
-std::string StabilityBackend::generate(const SketchRequest& r, CurlRunner& curl) const {
+std::string StabilityBackend::generate(const SketchRequest& r, JobContext& job) const {
+    CurlRunner& curl = job.curl;
     const CurlCommand c = command(r);
     const CurlRunner::Reply reply = curl.run(c.args, c.secrets, r.output, 180);
     if (curl.cancelled()) return "cancelled";
@@ -526,7 +857,7 @@ std::string StabilityBackend::describe_error(int status, const std::string& body
 }
 
 std::vector<std::shared_ptr<ImageBackend>> make_image_backends() {
-    return {std::make_shared<ComfyBackend>(), std::make_shared<StabilityBackend>()};
+    return {std::make_shared<LocalBackend>(), std::make_shared<ComfyBackend>(), std::make_shared<StabilityBackend>()};
 }
 
 // ---- The job ---------------------------------------------------------------------------------------
@@ -547,8 +878,8 @@ bool GenerationJob::start(std::shared_ptr<const ImageBackend> backend, const Ske
         state_ = State::Failed;
         return false;
     }
-    const fs::path program = curl.empty() ? find_executable("curl") : curl;
-    if (program.empty()) {
+    const fs::path program = curl.empty() && backend_->uses_curl() ? find_executable("curl") : curl;
+    if (program.empty() && backend_->uses_curl()) {
         error_ = "curl was not found (it is needed to reach the image generator).";
         state_ = State::Failed;
         return false;
@@ -558,13 +889,14 @@ bool GenerationJob::start(std::shared_ptr<const ImageBackend> backend, const Ske
     fs::remove(request.output, ec);  // a stale image must not pass for this one's
 
     runner_ = std::make_unique<CurlRunner>(program, request.output.parent_path());
+    context_ = std::make_unique<JobContext>(*runner_);
     finished_ = false;
     result_.clear();
     state_ = State::Running;
-    worker_ = std::thread([this, backend = backend_, runner = runner_.get(), req = request_] {
+    worker_ = std::thread([this, backend = backend_, context = context_.get(), req = request_] {
         std::string r;
         try {
-            r = backend->generate(req, *runner);
+            r = backend->generate(req, *context);
         } catch (const std::exception& e) {
             r = std::string("Generation failed: ") + e.what();
         }
@@ -590,8 +922,14 @@ GenerationJob::State GenerationJob::poll() {
     } else {
         state_ = State::Done;
     }
+    context_.reset();
     runner_.reset();
     return state_;
+}
+
+GenerationProgress GenerationJob::progress() const {
+    if (state_ != State::Running || !context_) return {};
+    return context_->progress();
 }
 
 void GenerationJob::cancel() {
@@ -602,6 +940,7 @@ void GenerationJob::cancel() {
         std::error_code ec;
         fs::remove(request_.output, ec);
     }
+    context_.reset();
     runner_.reset();
 }
 

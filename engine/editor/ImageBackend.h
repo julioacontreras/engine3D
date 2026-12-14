@@ -12,12 +12,14 @@
 #include "platform/Process.h"
 
 // Image generation for the Sketch window (docs/sketch.md): a sketch PNG and a prompt go to an
-// image generator, which sends back an image. Requests are `curl` child processes run on the
-// job's own thread, so nothing blocks the frame loop and "Cancel" just ends the process. No HTTP
-// library: curl ships with macOS, Windows 10+ and Linux.
+// image generator, which sends back an image. Each generation runs on the job's own thread, so
+// nothing blocks the frame loop. Servers are reached with `curl` child processes ("Cancel" just
+// ends the process); no HTTP library: curl ships with macOS, Windows 10+ and Linux.
 //
 // Providers are ImageBackend implementations; the window only sees the interface:
-// - ComfyBackend: a ComfyUI running on this computer (free, no account), FLUX.2 Klein image edit.
+// - LocalBackend: built in (engine-imagegen, tools/imagegen), FLUX.2 Klein image edit on this
+//   computer, no server, no account. The default.
+// - ComfyBackend: a ComfyUI running on this computer (free, no account), the same model.
 // - StabilityBackend: Stability AI's hosted "control/sketch" (paid credits, an API key).
 namespace engine::editor {
 
@@ -72,6 +74,30 @@ private:
     int counter_ = 0;
 };
 
+// How a generation is going, as the backend last reported it. `stage` empty: nothing reported.
+struct GenerationProgress {
+    std::string stage;  // "loading", "sampling", ... (the backend's words)
+    int completed = 0;
+    int total = 0;      // 0 = unknown
+};
+
+// What a backend gets while it runs, on the job's thread: curl, whether the user cancelled,
+// and where to report progress (read from the UI thread).
+class JobContext {
+public:
+    explicit JobContext(CurlRunner& runner) : curl(runner) {}
+    CurlRunner& curl;
+    bool cancelled() const { return curl.cancelled(); }
+    // Sleeps up to `ms`, returning early (false) when cancelled.
+    bool wait(int ms) const { return curl.wait(ms); }
+    void report(std::string stage, int completed, int total);
+    GenerationProgress progress() const;
+
+private:
+    mutable std::mutex mutex_;
+    GenerationProgress progress_;
+};
+
 class ImageBackend {
 public:
     virtual ~ImageBackend() = default;
@@ -79,8 +105,13 @@ public:
     // Cheap (called every frame): empty when it can try to generate; otherwise what the user has to do.
     virtual std::string setup_problem() const = 0;
     // Runs on the job's thread: makes the image at request.output. Empty on success, else why not
-    // (when the runner was cancelled the text does not matter).
-    virtual std::string generate(const SketchRequest& request, CurlRunner& curl) const = 0;
+    // (when the job was cancelled the text does not matter).
+    virtual std::string generate(const SketchRequest& request, JobContext& job) const = 0;
+    // False when it never runs curl (GenerationJob then does not need it).
+    virtual bool uses_curl() const { return true; }
+    // A model kept in memory between generations (LocalBackend): whether one is, and freeing it.
+    virtual bool model_loaded() const { return false; }
+    virtual void unload_model() const {}
 };
 
 // ---- ComfyUI (local) ---------------------------------------------------------------------------
@@ -98,9 +129,9 @@ struct ComfySettings {
 ComfySettings load_comfy_settings();
 std::filesystem::path comfy_settings_file();
 
-// The prompt the edit model gets: the user's description, framed as "turn this sketch into...",
-// with how strictly to follow the sketch taken from the influence.
-std::string comfy_edit_prompt(const std::string& prompt, float influence);
+// The prompt the edit model (FLUX.2 Klein, local or in ComfyUI) gets: the user's description,
+// framed as "turn this sketch into...", with how strictly to follow the sketch taken from the influence.
+std::string sketch_edit_prompt(const std::string& prompt, float influence);
 // The API-format workflow (FLUX.2 Klein image edit, from ComfyUI's template
 // "image_flux2_klein_image_edit_4b_distilled") as JSON text. Its SaveImage node is "19".
 std::string comfy_sketch_workflow(const ComfySettings& settings, const std::string& image_name, const std::string& prompt,
@@ -122,7 +153,7 @@ public:
     explicit ComfyBackend(ComfySettings settings) : settings_(std::move(settings)), fixed_(true) {}
     std::string name() const override { return "ComfyUI (local)"; }
     std::string setup_problem() const override { return {}; }
-    std::string generate(const SketchRequest& request, CurlRunner& curl) const override;
+    std::string generate(const SketchRequest& request, JobContext& job) const override;
     // How long to wait for one image (the first one also loads the models).
     int timeout_seconds = 900;
     int poll_ms = 500;
@@ -130,6 +161,54 @@ public:
 private:
     ComfySettings settings_;
     bool fixed_ = false;  // settings given (tests); otherwise read on each generation
+};
+
+// ---- Built in (local) -------------------------------------------------------------------------
+
+// engine-imagegen (tools/imagegen/main.cpp): stable-diffusion.cpp running FLUX.2 Klein 4B image
+// edit, the sketch as the reference image. The editor starts it on the first generation and keeps
+// it running (one for the whole editor, shared by every Sketch window), so the models load once;
+// "Unload model" or quitting ends it. It speaks JSON lines (see main.cpp).
+//
+// Settings: ~/.config/engine/imagegen.json ({"program", "diffusion_model", "text_encoder", "vae",
+// "steps"}). Model names without a folder are looked for in local_models_dir(). The program:
+// next to the editor's executable when not given.
+struct LocalSettings {
+    std::filesystem::path program;  // empty = engine-imagegen next to the editor
+    std::filesystem::path diffusion_model = "flux-2-klein-4b-fp8.safetensors";
+    std::filesystem::path text_encoder = "qwen_3_4b.safetensors";
+    std::filesystem::path vae = "flux2-vae.safetensors";
+    int steps = 4;
+};
+LocalSettings load_local_settings();
+std::filesystem::path local_settings_file();
+// ~/.local/share/engine/models: where model files named without a folder are.
+std::filesystem::path local_models_dir();
+// The program to run: settings.program, else engine-imagegen next to the editor (empty if missing).
+std::filesystem::path local_program(const LocalSettings& settings);
+// The command line that starts the program with the settings' models (full paths).
+std::vector<std::string> local_worker_command(const LocalSettings& settings);
+// The request line for one generation (without the newline).
+std::string local_generate_line(std::int64_t id, const SketchRequest& request, int steps, std::uint64_t seed);
+
+class LocalBackend : public ImageBackend {
+public:
+    LocalBackend() = default;
+    explicit LocalBackend(LocalSettings settings) : settings_(std::move(settings)), fixed_(true) {}
+    std::string name() const override { return "Built-in (local)"; }
+    // Cheap enough per frame: a few file checks.
+    std::string setup_problem() const override;
+    std::string generate(const SketchRequest& request, JobContext& job) const override;
+    bool uses_curl() const override { return false; }
+    bool model_loaded() const override;
+    void unload_model() const override;
+    // Longest wait without any word from the program (loading the models can take a minute).
+    int silence_timeout_seconds = 300;
+
+private:
+    LocalSettings settings() const;
+    LocalSettings settings_;
+    bool fixed_ = false;  // settings given (tests); otherwise read on each call
 };
 
 // ---- Stability AI (hosted) ---------------------------------------------------------------------
@@ -150,7 +229,7 @@ public:
     explicit StabilityBackend(std::string key = {}) : key_(std::move(key)) {}
     std::string name() const override { return "Stability AI"; }
     std::string setup_problem() const override;
-    std::string generate(const SketchRequest& request, CurlRunner& curl) const override;
+    std::string generate(const SketchRequest& request, JobContext& job) const override;
     CurlCommand command(const SketchRequest& request) const;  // without -o
     std::string describe_error(int status, const std::string& body) const;
 
@@ -161,7 +240,7 @@ private:
     std::string key_;
 };
 
-// The providers the editor offers, the default first (ComfyUI: free, local).
+// The providers the editor offers, the default first (built in: free, local, nothing to start).
 std::vector<std::shared_ptr<ImageBackend>> make_image_backends();
 
 // ---- The job -------------------------------------------------------------------------------------
@@ -176,12 +255,15 @@ public:
     GenerationJob(const GenerationJob&) = delete;
     GenerationJob& operator=(const GenerationJob&) = delete;
 
-    // `curl`: the program (find_executable("curl") when empty). False (and error()) if it cannot start.
+    // `curl`: the program (find_executable("curl") when empty; only needed when the backend
+    // uses_curl()). False (and error()) if it cannot start.
     // The backend must outlive the job's run (the window keeps it in a shared_ptr).
     bool start(std::shared_ptr<const ImageBackend> backend, const SketchRequest& request, const std::filesystem::path& curl = {});
     // Call once per frame: Running until the backend returns, then Done (request().output holds the image) or Failed.
     State poll();
     State state() const { return state_; }
+    // What the backend last reported while Running (empty stage otherwise).
+    GenerationProgress progress() const;
     const std::string& error() const { return error_; }
     const SketchRequest& request() const { return request_; }
     // Ends a running generation (the state becomes Cancelled). Safe to call any time. May wait a
@@ -191,6 +273,7 @@ public:
 private:
     std::thread worker_;
     std::unique_ptr<CurlRunner> runner_;
+    std::unique_ptr<JobContext> context_;
     std::shared_ptr<const ImageBackend> backend_;
     std::atomic<bool> finished_{false};
     std::string result_;  // the backend's answer, written by the worker before finished_

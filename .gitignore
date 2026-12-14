@@ -11,6 +11,8 @@ Testing/
 
 # Downloaded Slang compiler (see cmake/EngineSlang.cmake)
 third_party/slang/
+# Downloaded stable-diffusion.cpp source (see cmake/EngineImageGen.cmake)
+third_party/stable-diffusion.cpp/
 game/
 docs/
 # Claude Code agent worktrees

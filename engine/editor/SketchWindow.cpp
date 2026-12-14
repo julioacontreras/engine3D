@@ -500,10 +500,18 @@ void SketchWindow::draw_results(float w, float h) {
     }
     if (running || !has) {
         // A note in the middle: progress, or what will appear here.
-        char note[96];
+        char note[128];
         if (running) {
-            std::snprintf(note, sizeof(note), "Generating with %s... %d s", job_backend_.c_str(),
-                          static_cast<int>(ImGui::GetTime() - job_started_));
+            const GenerationProgress pr = job_.progress();
+            const int secs = static_cast<int>(ImGui::GetTime() - job_started_);
+            if (pr.stage == "sampling" && pr.total > 0) {
+                std::snprintf(note, sizeof(note), "Generating with %s... step %d of %d, %d s", job_backend_.c_str(),
+                              std::min(pr.completed + 1, pr.total), pr.total, secs);
+            } else if (pr.stage == "vae_decode") {
+                std::snprintf(note, sizeof(note), "Generating with %s... finishing, %d s", job_backend_.c_str(), secs);
+            } else {
+                std::snprintf(note, sizeof(note), "Generating with %s... %d s", job_backend_.c_str(), secs);
+            }
         } else {
             std::snprintf(note, sizeof(note), "The generated image will appear here");
         }
@@ -610,7 +618,8 @@ void SketchWindow::draw_sidebar(float x, float y, float w, float h) {
         }
         ImGui::EndDisabled();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-            ImGui::SetTooltip("ComfyUI (local): free, runs on this computer (start it with: comfy launch --background).\n"
+            ImGui::SetTooltip("Built-in (local): free, runs inside the editor, nothing to start.\n"
+                              "ComfyUI (local): free, runs on this computer (start it with: comfy launch --background).\n"
                               "Stability AI: hosted, paid credits, needs an API key.");
         }
     }
@@ -644,6 +653,11 @@ void SketchWindow::draw_sidebar(float x, float y, float w, float h) {
                 ImGui::SetTooltip("Send the sketch and the prompt to %s", backend_->name().c_str());
             }
         }
+    }
+    if (!running && backend_ && backend_->model_loaded()) {
+        // The built-in generator keeps its model in memory (about 8 GB) between images.
+        if (ui::pill("Unload model", false)) backend_->unload_model();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Free the memory the image model uses; the next image loads it again");
     }
     if (!problem.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, t.muted);

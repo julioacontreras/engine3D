@@ -38,6 +38,12 @@ endif()
 
 add_subdirectory(engine)
 
+# The editor's built-in image generator (engine-imagegen, next to the engine executable).
+include(cmake/EngineImageGen.cmake)
+if(ENGINE_IMAGEGEN)
+    add_dependencies(engine_runtime engine_imagegen)
+endif()
+
 if(ENGINE_BUILD_TESTS)
     enable_testing()
     find_package(Catch2 3 REQUIRED CONFIG)

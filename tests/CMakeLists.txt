@@ -25,6 +25,7 @@ add_executable(engine_tests
     editor/ClaudeProtocolTests.cpp
     editor/ImageAnnotationTests.cpp
     editor/ImageBackendTests.cpp
+    editor/LocalBackendTests.cpp
     editor/MarkdownTests.cpp
     editor/ProjectListTests.cpp
     editor/ReferenceStoreTests.cpp
@@ -124,5 +125,7 @@ target_compile_definitions(engine_tests PRIVATE ENGINE_SOURCE_DIR="${PROJECT_SOU
 # engine runtime target builds.
 target_compile_definitions(engine_tests PRIVATE ENGINE_SHADER_DIR="${PROJECT_BINARY_DIR}/engine/shaders")
 add_dependencies(engine_tests engine_runtime)
+# The live built-in generator test ("[imagegen-live]") runs the engine-imagegen built next to the engine.
+target_compile_definitions(engine_tests PRIVATE ENGINE_IMAGEGEN_TEST_PROGRAM="${PROJECT_BINARY_DIR}/engine/engine-imagegen")
 
 catch_discover_tests(engine_tests)

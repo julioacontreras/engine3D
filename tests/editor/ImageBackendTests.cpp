@@ -202,8 +202,8 @@ TEST_CASE("ComfyUI: the workflow is the FLUX.2 Klein image edit with the request
             if (value.is_array()) CHECK(w.contains(value[0].get<std::string>()));
         }
     }
-    CHECK(comfy_edit_prompt("a chest", 0.9f).find("exactly the same shapes") != std::string::npos);
-    CHECK(comfy_edit_prompt("a chest", 0.2f).find("loosely") != std::string::npos);
+    CHECK(sketch_edit_prompt("a chest", 0.9f).find("exactly the same shapes") != std::string::npos);
+    CHECK(sketch_edit_prompt("a chest", 0.2f).find("loosely") != std::string::npos);
 }
 
 TEST_CASE("ComfyUI: answers are read", "[editor][sketch]") {
