@@ -11,11 +11,11 @@
 #include "editor/Sketch.h"
 #include "editor/UiImages.h"
 
-// The Sketch window (docs/sketch.md), opened by "Draw..." on a row of the Reference tab: a modal
+// The Sketch window (docs/sketch.md), opened by "Draw..." on a row of the Elements tab: a modal
 // over the editor with a freehand canvas, the prompt, the generation settings and the results.
 // It edits a SketchDocument and runs generations (GenerationJob: curl on a thread, so the frame
 // loop never waits). Generated images are written to a work folder; the ones marked "Keep" are
-// copied into the game by the Reference tab when the user presses "Save".
+// copied into the game by the Elements tab when the user presses "Save".
 namespace engine::editor {
 
 class SketchWindow {

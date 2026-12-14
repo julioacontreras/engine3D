@@ -113,7 +113,7 @@ private:
     std::string file_note_;
     float file_widest_ = 0.0f;
 
-    // Reference tab. Edits are saved shortly after the last keystroke; the file is reloaded when
+    // Elements tab. Edits are saved shortly after the last keystroke; the file is reloaded when
     // assets.json changes on disk (Claude marking a row resolved) unless an edit is pending.
     ReferenceStore refs_;
     bool refs_loaded_ = false;

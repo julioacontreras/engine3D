@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-// The Reference tab's table: rows with a type, a name, a prompt, reference images, whether it
+// The Elements tab's table: rows with a type, a name, a prompt, reference images, whether it
 // is resolved and what Claude Code made from it (an asset and a preview scene), kept in
 // <game>/assets.json. Uploaded images are copied into
 // <game>/assets/references/,

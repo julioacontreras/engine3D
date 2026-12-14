@@ -58,7 +58,7 @@ void GamePanel::draw_tabs(ImVec2 pos, float width, ToolPanelFlags& tools) {
     static constexpr TabInfo kTabs[] = {{Tab::Game, "Simulation", ui::Icon::Game},
                                         {Tab::Design, "Design", ui::Icon::Document},
                                         {Tab::Code, "Code", ui::Icon::Code},
-                                        {Tab::Reference, "Reference", ui::Icon::Image}};
+                                        {Tab::Reference, "Elements", ui::Icon::Image}};
     float x = pos.x + 12.0f;
     const float y = pos.y + 10.0f, h = 38.0f;
     for (const TabInfo& ti : kTabs) {
