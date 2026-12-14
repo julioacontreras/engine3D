@@ -10,7 +10,7 @@ namespace engine::editor {
 
 struct EngineDocs {
     std::filesystem::path root;               // the engine source tree ("" = not found)
-    std::filesystem::path making_a_game;      // docs/making-a-game.md
+    std::filesystem::path making_a_game;      // docs/making-a-simulation.md
     std::filesystem::path scene_format;       // docs/scene-format.md
     std::filesystem::path scripting_readme;   // engine/scripting/README.md
     std::filesystem::path effects;            // docs/effects.md
@@ -20,7 +20,7 @@ struct EngineDocs {
 
 // Looks for the engine's documents starting at `hint` (the source tree the editor was built
 // from) and walking up; docs/ may live in a parent of a git worktree. ENGINE_DOCS_DIR (the
-// folder that holds making-a-game.md) overrides.
+// folder that holds making-a-simulation.md) overrides.
 EngineDocs find_engine_docs(const std::filesystem::path& hint);
 
 // The text of CLAUDE.md for a game folder.

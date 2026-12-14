@@ -1,4 +1,4 @@
-// Audio (plan 3.9; docs/making-a-game.md "Sound", docs/scene-format.md "audio_source"). Sound files
+// Audio (plan 3.9; docs/making-a-simulation.md "Sound", docs/scene-format.md "audio_source"). Sound files
 // are paths relative to the game folder (.wav, .ogg, .mp3, .flac). Without the audio engine (a
 // session that has none) audio.available() is false and the other functions raise an error. In
 // headless runs, --frames runs without --foreground, and with --mute, everything works but nothing is heard.

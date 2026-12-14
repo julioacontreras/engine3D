@@ -107,7 +107,7 @@ std::string reference_build_prompt(const ReferenceRow& row, std::size_t index, b
             t += "1. The asset is a 3D model: put it under `assets/models/" + slug + "/`.\n";
             break;
         case ReferenceType::UI:
-            t += "1. The asset is a piece of game UI: a Lua script `scripts/ui/" + slug +
+            t += "1. The asset is a piece of simulation UI: a Lua script `scripts/ui/" + slug +
                  ".lua` drawing it with ui.* (with any fonts or images it needs, listed in game.json \"ui\").\n";
             break;
         case ReferenceType::Particles:
@@ -117,7 +117,7 @@ std::string reference_build_prompt(const ReferenceRow& row, std::size_t index, b
     if (row.type != ReferenceType::Scene) {
         t += "2. Write a small scene at `" + scene +
              "` that shows only this asset, so it can be checked alone: a plain ground or backdrop, light, and a camera "
-             "framing it (slowly orbiting it is nice). Do not change game.json's start scene or the game's other scenes.\n";
+             "framing it (slowly orbiting it is nice). Do not change game.json's start scene or the simulation's other scenes.\n";
     }
     if (update && !row.asset.empty()) t += "It was made before: change `" + row.asset + "` in place rather than starting a new file.\n";
     t += "3. In assets.json, on this row only, set \"asset\" to the main file you made, \"scene\" to `" + scene +

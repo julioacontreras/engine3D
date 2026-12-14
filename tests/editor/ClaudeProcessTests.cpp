@@ -225,14 +225,14 @@ TEST_CASE("ChatController: the engine's log feeds the chat and the console", "[e
 
 TEST_CASE("ProjectContext: CLAUDE.md names the engine documents", "[editor][context]") {
     engine::test::TempGameFolder docs_root;
-    docs_root.write("docs/making-a-game.md", "# x");
+    docs_root.write("docs/making-a-simulation.md", "# x");
     docs_root.write("docs/scene-format.md", "# x");
     docs_root.write("engine/scripting/README.md", "# x");
     const EngineDocs docs = find_engine_docs(docs_root.path() / "engine" / "scripting");  // found by walking up
     REQUIRE(docs.found());
     CHECK(docs.root == docs_root.path());
     const std::string text = claude_md_text(docs, "/games/my-game");
-    CHECK(text.find("making-a-game.md") != std::string::npos);
+    CHECK(text.find("making-a-simulation.md") != std::string::npos);
     CHECK(text.find("scene-format.md") != std::string::npos);
     CHECK(text.find("README.md") != std::string::npos);
     CHECK(text.find("reloads by itself") != std::string::npos);

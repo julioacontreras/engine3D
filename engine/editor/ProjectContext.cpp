@@ -16,7 +16,7 @@ bool file_exists(const fs::path& p) {
 EngineDocs docs_from(const fs::path& root, const fs::path& docs_dir) {
     EngineDocs d;
     d.root = root;
-    d.making_a_game = docs_dir / "making-a-game.md";
+    d.making_a_game = docs_dir / "making-a-simulation.md";
     d.scene_format = docs_dir / "scene-format.md";
     d.effects = docs_dir / "effects.md";
     d.animation = docs_dir / "animation.md";
@@ -30,7 +30,7 @@ EngineDocs docs_from(const fs::path& root, const fs::path& docs_dir) {
 EngineDocs find_engine_docs(const fs::path& hint) {
     if (const char* env = std::getenv("ENGINE_DOCS_DIR"); env != nullptr && *env != '\0') {
         const fs::path dir(env);
-        if (file_exists(dir / "making-a-game.md")) {
+        if (file_exists(dir / "making-a-simulation.md")) {
             // docs/ sits in the source tree root: <root>/docs.
             return docs_from(dir.parent_path(), dir);
         }
@@ -38,7 +38,7 @@ EngineDocs find_engine_docs(const fs::path& hint) {
     std::error_code ec;
     fs::path p = hint;
     for (int i = 0; i < 8 && !p.empty(); ++i) {
-        if (file_exists(p / "docs" / "making-a-game.md")) return docs_from(p, p / "docs");
+        if (file_exists(p / "docs" / "making-a-simulation.md")) return docs_from(p, p / "docs");
         const fs::path parent = p.parent_path();
         if (parent == p) break;
         p = parent;
@@ -49,22 +49,22 @@ EngineDocs find_engine_docs(const fs::path& hint) {
 std::string claude_md_text(const EngineDocs& docs, const fs::path& game_folder) {
     std::string t;
     t += "# " + game_folder.filename().string() + "\n\n";
-    t += "This folder is a game for our own 3D game engine, and you are the game maker: the person\n"
-         "talking to you describes what they want in plain words, and you change the game by editing\n"
-         "the files in this folder. The game runs next to this chat and **reloads by itself every time\n"
+    t += "This folder is a simulation for our own 3D simulation engine, and you are the simulation maker: the person\n"
+         "talking to you describes what they want in plain words, and you change the simulation by editing\n"
+         "the files in this folder. The simulation runs next to this chat and **reloads by itself every time\n"
          "you save a file**: scenes (`scenes/*.json`), scripts (`scripts/*.lua`), effects\n"
          "(`effects/*.json`), animation state machines (`animations/*.json`) and assets (`assets/`).\n"
          "There is no build step and nothing to restart.\n\n";
     t += "## How to work\n\n"
-         "- Make the change the person asked for, in small steps, and keep the game working after each\n"
+         "- Make the change the person asked for, in small steps, and keep the simulation working after each\n"
          "  file you write (a broken scene or script shows an error in their chat).\n"
          "- Read the engine documents below before you write a scene or a script for the first time.\n"
          "  They are the truth about what components, properties and Lua functions exist; do not\n"
          "  invent any.\n"
          "- Tell them in a sentence or two what you changed and how to see it. They are not\n"
          "  programmers: no file lists, no jargon.\n"
-         "- Keep `design.md` (what the game is, how it plays, what is done and what is next) up to date\n"
-         "  when the game changes in a way that matters; it is shown in the Design tab.\n"
+         "- Keep `design.md` (what the simulation is, how it plays, what is done and what is next) up to date\n"
+         "  when the simulation changes in a way that matters; it is shown in the Design tab.\n"
          "- Only edit files inside this folder.\n\n";
     t += "## Layout\n\n"
          "- `game.json`: name, window, start scene, render settings.\n"
@@ -77,14 +77,14 @@ std::string claude_md_text(const EngineDocs& docs, const fs::path& game_folder) 
         auto line = [&](const char* what, const fs::path& p) {
             if (!p.empty()) t += std::string("- ") + what + ": `" + p.string() + "`\n";
         };
-        line("How a game is made (start here)", docs.making_a_game);
+        line("How a simulation is made (start here)", docs.making_a_game);
         line("Scene file format and components", docs.scene_format);
         line("Lua scripting API", docs.scripting_readme);
         line("Particle effects", docs.effects);
         line("Animation", docs.animation);
         t += "\nThe examples in `" + (docs.root / "examples").string() + "` are complete games to learn from.\n";
     } else {
-        t += "The engine's documents were not found on this machine; look for `docs/making-a-game.md`\n"
+        t += "The engine's documents were not found on this machine; look for `docs/making-a-simulation.md`\n"
              "in the engine's source tree.\n";
     }
     return t;
@@ -138,7 +138,7 @@ bool ensure_empty_project(const fs::path& game_folder, std::string* error, const
     }
     fs::path abs = fs::weakly_canonical(fs::absolute(game_folder, ec), ec);
     std::string name = given_name.empty() ? abs.filename().string() : given_name;
-    if (name.empty()) name = "New Game";
+    if (name.empty()) name = "New Simulation";
     const std::string game_json = "{\n  \"name\": " + json_string(name) +
                                   ",\n  \"start_scene\": \"scenes/main.json\",\n  \"window\": { \"title\": " + json_string(name) +
                                   " }\n}\n";
@@ -150,8 +150,8 @@ bool ensure_empty_project(const fs::path& game_folder, std::string* error, const
 
 std::string system_prompt_addition(const EngineDocs& docs) {
     std::string t =
-        "You are the game maker inside the engine's editor. The current folder is a game; the person "
-        "chatting with you is not a programmer. Your edits reload in the running game next to this "
+        "You are the simulation maker inside the engine's editor. The current folder is a simulation; the person "
+        "chatting with you is not a programmer. Your edits reload in the running simulation next to this "
         "chat. Follow CLAUDE.md in this folder.";
     if (docs.found()) t += " Engine documents: " + docs.making_a_game.string() + ".";
     return t;

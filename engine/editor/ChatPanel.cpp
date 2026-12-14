@@ -280,7 +280,7 @@ void ChatPanel::draw_header(ImVec2 pos, float width) {
     if (ImGui::BeginPopup("##history_popup")) {
         const auto& sessions = controller_.store().sessions();
         if (sessions.empty()) {
-            ImGui::TextDisabled("No earlier chats in this game yet.");
+            ImGui::TextDisabled("No earlier chats in this simulation yet.");
         }
         const long long now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         std::string to_resume;
@@ -315,12 +315,12 @@ void ChatPanel::draw_empty_state(ImVec2 pos, float width) {
             "The chat talks to Claude Code, which was not found on this computer. Install it, then reopen the editor:\n\n"
             "```\ncurl -fsSL https://claude.ai/install.sh | bash\n```\n\n"
             "or `npm install -g @anthropic-ai/claude-code`. Sign in once by running `claude` in a terminal. "
-            "The game on the right works without it.");
+            "The simulation on the right works without it.");
         y += layout_markdown(blocks, ImVec2(pos.x, y), width, default_markdown_style(), true);
         return;
     }
     const std::vector<MdBlock> blocks = parse_markdown(
-        "**Describe a change to your game.** Claude Code edits the files of this game and the game on the right "
+        "**Describe a change to your simulation.** Claude Code edits the files of this simulation and the simulation on the right "
         "updates as it works.\n\nTry: *make the sky orange*, *add a door that opens with E*, *show the score at the top*.");
     layout_markdown(blocks, ImVec2(pos.x, y), width, default_markdown_style(), true);
     (void)dl;

@@ -12,7 +12,7 @@ namespace engine {
 
 // Parsed command line of the `engine` executable:
 //
-//   engine [game-folder] [--frames N] [--screenshot PATH.png] [--headless [--size WxH]]
+//   engine [simulation-folder] [--frames N] [--screenshot PATH.png] [--headless [--size WxH]]
 //          [--background | --foreground] [--fixed-dt DT] [--log-level LEVEL] [--no-frame-limit]
 //          [--scene PATH] [--editor] [--bake-lighting [--quality low|medium|high]] [--mute]
 //          [--backend metal|vulkan] [--help]

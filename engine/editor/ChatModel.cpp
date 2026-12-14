@@ -172,7 +172,7 @@ void ChatModel::add_game_error(const std::string& text) {
     ChatMessage m;
     m.kind = ChatMessage::Kind::Error;
     m.text = text;
-    m.fix_text = "The game reported this error. Please fix it:\n\n" + text;
+    m.fix_text = "The simulation reported this error. Please fix it:\n\n" + text;
     messages_.push_back(std::move(m));
     ++revision_;
 }

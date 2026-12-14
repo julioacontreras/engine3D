@@ -1,7 +1,7 @@
 #pragma once
 
 // The headless lighting bake (Phase 10b; `engine <game> --bake-lighting [--scene S]
-// [--quality low|medium|high]`, docs/making-a-game.md "Baked lighting", engine/rendering/README.md
+// [--quality low|medium|high]`, docs/making-a-simulation.md "Baked lighting", engine/rendering/README.md
 // "Baked lightmaps"). Runs after the scene has rendered a few hundred frames (the light probes
 // converged), then:
 //   1. per model of the scene's static whole-model instances: its lightmap UVs (its own

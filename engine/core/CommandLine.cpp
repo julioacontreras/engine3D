@@ -229,8 +229,8 @@ CommandLineResult parse_command_line(int argc, const char* const* argv) {
 }
 
 std::string_view command_line_usage() {
-    return "usage: engine [game-folder] [options]\n"
-           "  game-folder          folder with game.json (defaults are used if omitted)\n"
+    return "usage: engine [simulation-folder] [options]\n"
+           "  simulation-folder    folder with game.json (defaults are used if omitted)\n"
            "  --frames N           run N frames, then exit with code 0\n"
            "  --screenshot PATH    with --frames: save the last frame (with the debug overlay) as PNG\n"
            "  --headless           no window (needs --frames): render offscreen on the GPU, for automated checks\n"
@@ -246,7 +246,7 @@ std::string_view command_line_usage() {
            "  --scene PATH         start with this scene (game-relative) instead of game.json's start_scene\n"
            "  --editor             open the editor: a chat with Claude Code next to the running game (docs/editor.md)\n"
            "  --bake-lighting      bake the scene's lightmaps and light probes into the game folder, headless,\n"
-           "                       then exit (docs/making-a-game.md, \"Baked lighting\")\n"
+           "                       then exit (docs/making-a-simulation.md, \"Baked lighting\")\n"
            "  --quality Q          with --bake-lighting: low, medium (default) or high\n"
            "  --backend B          rendering backend: metal (default on macOS) or vulkan (default elsewhere;\n"
            "                       MoltenVK on macOS). ENGINE_BACKEND=metal|vulkan does the same\n"

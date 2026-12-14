@@ -1,10 +1,10 @@
 # engine/audio
 
-Sound for games (plan 3.9): music, ambience and 3D sound effects. This module is the only place
+Sound for simulations (plan 3.9): music, ambience and 3D sound effects. This module is the only place
 where miniaudio is visible. Its headers expose engine types only (`ClipHandle`, `VoiceHandle`,
 `AudioSourceDesc`).
 
-How game makers use it: `docs/making-a-game.md` ("Sound"), `docs/scene-format.md`
+How simulation makers use it: `docs/making-a-simulation.md` ("Sound"), `docs/scene-format.md`
 (`audio_source`, `audio_listener`, `preload_sounds`), and the Lua API in
 `engine/scripting/README.md` ("Audio").
 
@@ -23,7 +23,7 @@ How game makers use it: `docs/making-a-game.md` ("Sound"), `docs/scene-format.md
 - **Buses.** Master, then music, sfx and ambient under it. game.json sets their volumes
   (`"audio": { "master": 1, "music": 0.7, "sfx": 1, "ambient": 1, "voices": 64 }`). Lua can
   change them at run time.
-- **Clip cache.** A clip is keyed by its normalized game-relative path and reference counted.
+- **Clip cache.** A clip is keyed by its normalized simulation-relative path and reference counted.
   Clips are shared across scenes: a clip the next scene also uses is not reloaded. Decoding to
   32-bit float at the mixer rate runs on the job system at Background priority. A scene becomes
   active only once its clips are settled (ready or failed), so `autoplay` never starts late.

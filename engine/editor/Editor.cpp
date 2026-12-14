@@ -73,7 +73,7 @@ public:
         } else {
             ENGINE_LOG_INFO("Editor: Claude Code at {} (permission mode: {})", controller_->claude_path().string(), cfg.permission_mode);
         }
-        if (controller_->wrote_claude_md()) ENGINE_LOG_INFO("Editor: wrote CLAUDE.md into the game folder");
+        if (controller_->wrote_claude_md()) ENGINE_LOG_INFO("Editor: wrote CLAUDE.md into the simulation folder");
         chat_ = std::make_unique<ChatPanel>(*controller_);
         if (Renderer* r = app.renderer()) {
             chat_->set_ui_images({[r](std::uint32_t w, std::uint32_t h, const std::uint8_t* rgba) { return r->create_ui_image(w, h, rgba); },
@@ -244,7 +244,7 @@ private:
         (void)io;
         if (!g.game_visible || !controller_) return;
         const ui::Theme& t = ui::theme();
-        const char* text = game_focus_ ? "Esc to return to the chat" : "Click the game to play";
+        const char* text = game_focus_ ? "Esc to return to the chat" : "Click the simulation to play";
         ImDrawList* dl = ImGui::GetForegroundDrawList();
         ui::push_font(ui::regular(), 13.0f);
         const ImVec2 sz = ImGui::CalcTextSize(text);

@@ -153,7 +153,7 @@ void ToolPanels::inspector(bool& open, ImVec2 pos, ImVec2 size) {
                 if (ImGui::ColorEdit3("Color", &edit.color.x, ImGuiColorEditFlags_NoInputs)) reg.get<Light>(selected_).color = edit.color;
             }
             ImGui::Separator();
-            ImGui::TextWrapped("Changes here affect the running game only. Ask Claude to make them permanent.");
+            ImGui::TextWrapped("Changes here affect the running simulation only. Ask Claude to make them permanent.");
         }
     }
     ImGui::End();
@@ -194,7 +194,7 @@ void ToolPanels::performance(bool& open, ImVec2 pos, ImVec2 size) {
             ImGui::Text("%s | %s", i.backend, i.device);
             ImGui::Text("%.1f fps   frame %.2f ms (worst %.2f)", cpu > 0.0f ? 1000.0f / cpu : 0.0f, cpu, h.cpu_worst());
             if (h.gpu_average() >= 0.0f) ImGui::Text("GPU %.2f ms (worst %.2f)", h.gpu_average(), h.gpu_worst());
-            ImGui::Text("game view %u x %u px (render %u x %u)", i.width, i.height, i.render_width, i.render_height);
+            ImGui::Text("simulation view %u x %u px (render %u x %u)", i.width, i.height, i.render_width, i.render_height);
             ImGui::Text("%u triangles, %u draws, GPU memory %.0f MB", i.triangles, i.draws, i.gpu_memory_mb);
             ImGui::PlotLines("##cpu", h.cpu_samples(), static_cast<int>(FrameHistory::kSize), static_cast<int>(h.offset()), "frame ms", 0.0f,
                              33.3f, ImVec2(-1.0f, 70.0f));

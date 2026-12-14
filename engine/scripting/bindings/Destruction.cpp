@@ -1,4 +1,4 @@
-// Destruction (Phase 11; docs/scene-format.md "destructible", docs/making-a-game.md "Destruction"):
+// Destruction (Phase 11; docs/scene-format.md "destructible", docs/making-a-simulation.md "Destruction"):
 // entities with a `destructible` component break into Voronoi pieces on a hard enough contact or
 // when a script asks. Everything goes through the session's destruction system
 // (simulation/FractureDesc.h `DestructionControl`); without one (a scene with no destructible

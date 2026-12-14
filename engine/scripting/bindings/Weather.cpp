@@ -21,7 +21,7 @@
 //   weather.states() -> table               the state names
 //   weather.parameters() -> table           the parameter names
 // Parameters: cloud_coverage, cloud_density, cloud_darkness, sun, sky, exposure, fog,
-// wind_speed, gusts, turbulence, rain, snow, lightning (ranges in docs/making-a-game.md).
+// wind_speed, gusts, turbulence, rain, snow, lightning (ranges in docs/making-a-simulation.md).
 
 #include <cmath>
 #include <format>

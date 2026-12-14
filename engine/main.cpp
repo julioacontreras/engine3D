@@ -11,7 +11,7 @@
 #include "editor/ProjectContext.h"
 #include "editor/ProjectList.h"
 
-// The engine runtime: `engine [game-folder] [--frames N] [--screenshot PATH] [--headless [--size WxH]]
+// The engine runtime: `engine [simulation-folder] [--frames N] [--screenshot PATH] [--headless [--size WxH]]
 // [--background | --foreground] [--editor] [--fixed-dt DT] [--log-level LEVEL] [--no-frame-limit] [--mute]`.
 // Exit codes: 0 success, 1 startup failure, 2 bad command line.
 int main(int argc, char** argv) {

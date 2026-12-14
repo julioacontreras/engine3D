@@ -4,7 +4,7 @@
 // the session's destruction system (runtime/SceneDestruction.h), the fracture geometry
 // (simulation/Fracture.h), the renderer (chunk meshes) and the Lua bindings (destructible.*).
 // No GPU, Jolt, Lua or JSON types. See docs/scene-format.md ("destructible") and
-// docs/making-a-game.md ("Destruction").
+// docs/making-a-simulation.md ("Destruction").
 //
 // A destructible entity draws its intact model until it fractures. The fracture swaps the model
 // for `chunks` Voronoi pieces (precomputed at load on the job system, with interior faces) that

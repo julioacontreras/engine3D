@@ -1221,7 +1221,7 @@ def print_bake_reminder():
                    if '"lightmaps"' in g.read_text(encoding="utf-8", errors="replace"))
     names = sorted(set(names))
     if names:
-        print("\nReminder: these examples have a `lightmaps` component; bake after fetching (see docs/making-a-game.md, "
+        print("\nReminder: these examples have a `lightmaps` component; bake after fetching (see docs/making-a-simulation.md, "
               "\"Baked lighting\"):")
         for name in names:
             print(f"  engine examples/{name} --bake-lighting")

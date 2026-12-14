@@ -57,7 +57,7 @@ Build wiring is in
 | `UniformRing.h/.cpp` | Per-frame linear allocator for uniform data. |
 | `TemporalJitter.h/.cpp` | Halton (2, 3) sub-pixel jitter and jittered projections (pure math, unit tested). |
 | `ShaderHotReload.h/.cpp` | Debug-build shader watcher: recompiles on a worker thread, swaps pipelines between frames. |
-| `DebugOverlay.h/.cpp` | Dear ImGui overlay: frame stats, per-pass GPU times, memory, "Rendering" settings window, and the game HUD (`hud.text`). |
+| `DebugOverlay.h/.cpp` | Dear ImGui overlay: frame stats, per-pass GPU times, memory, "Rendering" settings window, and the simulation HUD (`hud.text`). |
 | `shaders/*.slang` | `pbr`, `shadow`, `sky`, `ssao_depth`, `ssao_gtao`, `ssao_blur`, `taa`, `bloom`, `tonemap`, `ibl_equirect`, `ibl_convolve`, `ibl_brdf_lut`, `imgui`, `triangle`. |
 | `shaders/include/common.slang` | Shared BRDF, sampling, direction mappings, motion vectors and the frame uniform layout (`#include`d). |
 | `shaders/include/pbr_lighting.slang` | The forward lighting shared by `pbr.slang` and `terrain.slang`: frame and lighting bindings (b0, t5..t12, s1..s3), SSAO upsample, cascaded sun shadows, BRDF of the sun and punctual lights, SSR inputs. Moved out of `pbr.slang` unchanged (the generated MSL is identical except `#line` directives). |
@@ -298,7 +298,7 @@ Settings: `RendererDesc::present_rate` (`PresentRateMode::Auto` default, `Displa
 refresh, the old behaviour, `Fixed` = the display rate divided down to at most
 `present_fixed_hz`, default 60), `ENGINE_PRESENT_RATE=auto|display|<Hz>`. Inactive headless
 and without vsync. `Renderer::present_period_seconds()` gives the expected present period
-(interval / refresh) for game time. Vulkan: CPU-side pacing before `vkQueuePresentKHR`
+(interval / refresh) for simulation time. Vulkan: CPU-side pacing before `vkQueuePresentKHR`
 (`VK_EXT_present_timing` is not used yet).
 
 Not verified on screen: frames of a quiet background window are never presented, and test
@@ -337,7 +337,7 @@ temporal and composite), SSAO 1.4 ms, contact shadows 1.24 ms (now ~0.9).
   ivy in motion. Fast motion was not compared.
 - **Default kept at native (taa_render_scale 1)**: the plan's target is 60 fps at 1440p
   internal resolution, which native TAA meets (9.6 ms), and with the auto present rate the
-  heavy scene now runs at a steady 60 Hz instead of an irregular 120 Hz. A game that wants
+  heavy scene now runs at a steady 60 Hz instead of an irregular 120 Hz. A simulation that wants
   120 Hz on this scene sets the TAA render scale to 0.8 (7.3 ms, 12% under the 8.33 ms
   period). 0.85 (7.8 ms) leaves too little room for the window server's compositing and
   frame-to-frame variation.
@@ -1616,7 +1616,7 @@ scene component, physics and Lua sides are in `docs/scene-format.md` ("ocean", "
 `engine/physics/README.md` ("Water") and `engine/scripting/README.md` ("Ocean").
 
 **Data flow.** The session builds `RenderWorld::ocean` every frame (`RenderOcean`: description with
-the wind scripts set, sea level, wave clock = the scene's game time, a generation that changes per
+the wind scripts set, sea level, wave clock = the scene's simulation time, a generation that changes per
 scene, the camera-under-water flag from the CPU waves). `OceanRenderer::set` recomputes the
 spectrum's derived tables (slope variance, foam thresholds, Gerstner waves: about 0.1 ms) only when
 the waves change, so a script can change the wind every frame. Everything GPU-side is created at
@@ -2759,7 +2759,7 @@ frozen volumes), `shaders/probe_trace.slang` (`bakeLightmap`), `shaders/pbr.slan
 `assets/LightmapUv.*` (UV2), `assets/LightmapFile.*` (files), `runtime/LightBake.*` (the CLI),
 `runtime/SceneLightmaps.*` (loading). Scene component `lightmaps` (`docs/scene-format.md`), Lua
 `lightmaps.*`, `engine <game> --bake-lighting [--scene S] [--quality low|medium|high]`
-(`docs/making-a-game.md` "Baked lighting"). The same lighting path as 10a: lightmaps light the static
+(`docs/making-a-simulation.md` "Baked lighting"). The same lighting path as 10a: lightmaps light the static
 geometry, the probes (dynamic or baked) what moves.
 
 ### Bake (`--bake-lighting`)
@@ -3112,7 +3112,7 @@ M4 Pro, 120 Hz display, AC power, Release, examples/destruction copied to a scra
 `demo` true (ball at 1 s breaks `wall_west`, detonation of the other 6 objects at 2 s, restore at
 6 s); `ENGINE_FRAME_LOG` on every run; no other engine process or build running. Headless runs:
 `--headless` (2560x1440), `ENGINE_HEADLESS_HZ=60|120|45|40|30` with `--fixed-dt` matching the rate
-(game time = wall time, as in a window), or unpaced (game time 1/60 s per frame, frames ~3.4 ms).
+(simulation time = wall time, as in a window), or unpaced (simulation time 1/60 s per frame, frames ~3.4 ms).
 Variants: the example as shipped (2 walls with `impact_fracture`), none, all 7.
 
 **Crash found and fixed.** Headless at 60 Hz the demo crashed (SIGSEGV in `read_gpu_draw_stats`)
@@ -3141,10 +3141,10 @@ model finishes on the job system and is requested the frame after, the models-on
 resident one frame later, and the swap happens in that frame: 4 frames at every rate. In fixed steps
 that is 4 at 45 Hz, 3 at 60 Hz and 1-2 at 120 Hz, so the former deadline of 4 steps left no margin at
 45 Hz, one step at 60 Hz (one late frame or the 5-frame detonation case falls back) and failed every
-hit at 40 Hz. **Deadline now 6 steps (100 ms of game time)**: verified headless, unpaced 0 fallbacks
+hit at 40 Hz. **Deadline now 6 steps (100 ms of simulation time)**: verified headless, unpaced 0 fallbacks
 in 20 (swaps at 4-7 frames, 3-6 steps), 45 Hz 0 of 10, 40 Hz 0 of 10 (5 steps, 74-77 ms), 30 Hz half
 fall back (6 steps, 101-104 ms: the intended limit; below ~40 fps the load-time pieces break at once
-instead of a hit that visibly waits). Steps rather than frames: they are game time, so the bound
+instead of a hit that visibly waits). Steps rather than frames: they are simulation time, so the bound
 on the visible delay is the same at every refresh rate; the effect plays at the hit and covers the
 50 ms (60 Hz) / 25 ms (120 Hz) typical wait.
 
@@ -3666,7 +3666,7 @@ body's velocity: bounce, friction, kill, splash requests.
 
 ### Custom flipbooks (2026-12-10)
 
-`render.texture` may name a PNG / KTX2 file of the game folder; `load_effect` decodes it
+`render.texture` may name a PNG / KTX2 file of the simulation folder; `load_effect` decodes it
 (RGBA8 or Basis -> RGBA8, up to 8192^2) with the effect, in the background. At the scene upload the
 particle system puts up to 16 distinct images (shared by path) into one RGBA8 sRGB 2D array
 with mips, sized to the largest image (power of two, at most 2048; every image is resampled to it,
@@ -3731,7 +3731,7 @@ Causes found:
    drawables. Fix (Metal backend): `nextDrawable` runs on a dedicated thread (user-interactive
    QoS). The main thread waits at most 100 ms for it; past that the frame is not presented,
    and `Device::swapchain_visible()` returns false while the request is still pending.
-   `Renderer::render` then records nothing, sleeps to a 60 Hz tick so the game keeps a sane
+   `Renderer::render` then records nothing, sleeps to a 60 Hz tick so the simulation keeps a sane
    rate (dt about 16.7 ms; the application's 100 ms dt clamp covers the one long frame), and
    invalidates the TAA, fog and SSR histories for when frames resume. The same scenario now
    gives one 109-111 ms frame, then 60 Hz idle frames until drawables come back, with no
@@ -3844,7 +3844,7 @@ screenshot readback are the same as with a window. Nothing waits for a display, 
 as fast as the GPU allows, at most 3 frames in flight (`begin_frame()` still waits for the
 slot). Metal: private `MTLTexture`s. Vulkan (planned): `VkImage`s with `COLOR_ATTACHMENT |
 TRANSFER_SRC` usage, no surface or present queue; the `Present` state becomes
-`COLOR_ATTACHMENT_OPTIMAL`. Game time advances a fixed 1/60 s per frame (`--fixed-dt`), so
+`COLOR_ATTACHMENT_OPTIMAL`. Simulation time advances a fixed 1/60 s per frame (`--fixed-dt`), so
 results are repeatable. Headless frame times say nothing about pacing on a display: measure
 pacing (Tracy, the per-second frame log) with a window.
 
@@ -3943,14 +3943,14 @@ world bounds. Unknown model ids and bad meshes are logged a few times and skippe
 
 ### HUD and overlay
 
-- `RenderWorld::overlay_text` (Lua `hud.text`) is the **game HUD**: large text (the overlay's
+- `RenderWorld::overlay_text` (Lua `hud.text`) is the **simulation HUD**: large text (the overlay's
   font baked at 26 points, crisp at any density) centred at the top of the window on a subtle
   rounded panel, drawn whether or not the debug overlay is visible. With the debug overlay
   visible and too wide, it moves below the stats window so they never overlap.
 - **F1** toggles the debug overlay (stats and "Rendering" windows). `RendererDesc::
   show_debug_overlay` sets the start state (default visible); `ENGINE_DEBUG_OVERLAY=0|1`
   overrides it. Screenshots show what is on screen, so `ENGINE_DEBUG_OVERLAY=0` gives a clean
-  game image.
+  simulation image.
 
 ## Available includes
 

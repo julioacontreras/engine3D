@@ -230,7 +230,7 @@ if player and player.health < 10 then ... end
 | `scene.entities([filter])` | list of entities | In scene-file order; entities marked for destruction are left out. `filter` is a table whose keys are all optional and must all match: `id_prefix` (the id starts with it), `name_prefix`, `tag`. An unknown key or a non-string value is an error. A new table is built on every call: call it once in `on_start` and keep the list (check `e:valid()` when you use it later). |
 | `scene.spawn(desc)` | entity, or `nil, message` | Creates an entity from a table in the same form as an entity in a scene file (see `docs/scene-format.md`; `tags` and `light.enabled` work too). `vec3` values and entities are accepted where the file has `[x, y, z]` and ids. `"id"` is optional (one is generated). A `mesh_renderer.model` must already be used by an entity in the scene file: models load with the scene (in the background), not during play. Add a hidden entity (`"visible": false`) to the scene to preload a model you spawn later. The new entity's world transform is ready at the end of the frame, and its script starts at the beginning of the next update. |
 | `scene.destroy(e)` | | The same as `e:destroy()`. |
-| `scene.load(path, [data])` | | Loads the scene file `path` (relative to the game folder) in the background and switches to it at a frame boundary once its models and environment are ready. Until then the current scene keeps running and drawing (show a "Loading..." text with `scene.loading()`). If the file does not parse, the current scene keeps running. A new scene gets new script instances: all `self` state, timers and queued messages of the old one are gone; pass what the next scene needs in `data`. `data` is a table of plain values: `nil`, booleans, numbers, strings and tables of those (a list with keys 1..n, or string keys only). It is copied when `scene.load` is called (later changes to your table do not travel); functions, `vec3`, entities and tables that contain themselves are errors. A second `scene.load` before the first finished replaces it. |
+| `scene.load(path, [data])` | | Loads the scene file `path` (relative to the simulation folder) in the background and switches to it at a frame boundary once its models and environment are ready. Until then the current scene keeps running and drawing (show a "Loading..." text with `scene.loading()`). If the file does not parse, the current scene keeps running. A new scene gets new script instances: all `self` state, timers and queued messages of the old one are gone; pass what the next scene needs in `data`. `data` is a table of plain values: `nil`, booleans, numbers, strings and tables of those (a list with keys 1..n, or string keys only). It is copied when `scene.load` is called (later changes to your table do not travel); functions, `vec3`, entities and tables that contain themselves are errors. A second `scene.load` before the first finished replaces it. |
 | `scene.data()` | table | The `data` that the `scene.load` which started this scene passed; an empty table if none (the start scene, or `scene.load(path)` without data). The same table on every call. A hot reload of the scene file starts it again with the same data. Whole numbers come back as integers. |
 | `scene.loading()` | boolean | True while a `scene.load` is loading in the background. |
 | `scene.load_progress()` | number | Progress of the pending `scene.load`, 0 to 1 (1 when nothing loads). For loading screens. |
@@ -270,7 +270,7 @@ Scripts talk to each other with messages, or by reading each other's `self` (`e:
 
 Messages are not delivered inside the call. They are queued and delivered after every
 `on_update` of the frame, in the order they were sent. A message sent while delivering is
-delivered in the same pass (at most 1000 per frame, so a message loop cannot hang the game;
+delivered in the same pass (at most 1000 per frame, so a message loop cannot hang the simulation;
 the log warns and the rest waits for the next frame). A message for an entity that is gone, or
 for a script without `on_message`, is dropped without an error. Table payloads are passed by
 reference, not copied.
@@ -304,7 +304,7 @@ Timers are owned by the script instance that made them (call them from `on_start
 another callback, or the script's top level). They are cancelled when the entity is destroyed,
 when the script reloads and when an error disables the instance. Calling `timer.*` outside a script
 is an error. `fn` gets no arguments (keep `self` as an upvalue). Timers run at the start of the
-frame's update, before `on_update`. Time is game time (`time.elapsed()`): it advances with the
+frame's update, before `on_update`. Time is simulation time (`time.elapsed()`): it advances with the
 frames. A timer made inside a timer callback with `seconds = 0` runs in the next frame. An error in
 `fn` disables the instance, like an error in `on_update`.
 
@@ -351,7 +351,7 @@ self.entity:translate(forward * speed * dt)
 ### Random: `random.*`
 
 One generator per scene. It starts with a random seed; `random.seed(n)` restarts it from `n`, so
-a game plays the same each time (the same seed gives the same numbers on every platform). Use
+a simulation plays the same each time (the same seed gives the same numbers on every platform). Use
 these and not `math.random`.
 
 | Function | Returns |
@@ -673,7 +673,7 @@ that point. On a hole (`terrain.holes`, "Terrain holes") there is no ground on t
 | `terrain.contains(x, z [, id])` | boolean | (x, z) is on a terrain's square. |
 | `terrain.size([id])` | number | Side of the (first or named) square in metres; 0 without a terrain. |
 | `terrain.center([id])` | vec3 or nil | The (first or named) square's centre at the terrain's base height (the entity's position). |
-| `terrain.erode(x, z, radius [, options [, id]])` | integer | Erodes a disc of the ground while the game runs (below); returns the request's id, 0 when (x, z) is on no terrain. |
+| `terrain.erode(x, z, radius [, options [, id]])` | integer | Erodes a disc of the ground while the simulation runs (below); returns the request's id, 0 when (x, z) is on no terrain. |
 | `terrain.erosion_pending()` | integer | Erosion requests not finished yet (queued or running). |
 
 **Run-time erosion** (`engine/rendering/README.md`, "Run-time erosion"). `terrain.erode` queues
@@ -926,10 +926,10 @@ end
 
 ### Audio: `audio.*`, sound values and entity methods
 
-Music, ambience and 3D sound effects. Sound files are paths relative to the game folder:
+Music, ambience and 3D sound effects. Sound files are paths relative to the simulation folder:
 `.wav`, `.ogg` (Vorbis), `.mp3` or `.flac`. Scene files place sounds with the `audio_source` and
 `audio_listener` components (`docs/scene-format.md`). game.json sets the bus volumes
-(`docs/making-a-game.md`, "Sound"). Headless runs, `--frames` runs (unless `--foreground`) and `--mute` open no output
+(`docs/making-a-simulation.md`, "Sound"). Headless runs, `--frames` runs (unless `--foreground`) and `--mute` open no output
 device: everything below still works, but nothing is heard (`audio.has_device()` is false).
 `audio.available()` is false only when the session has no audio engine at all; then the other
 functions raise "audio is not available".
@@ -1034,13 +1034,13 @@ reloads.
 
 ## HUD and debug overlay
 
-- `hud.text` is the game HUD: large text centred at the top of the window on a subtle panel,
+- `hud.text` is the simulation HUD: large text centred at the top of the window on a subtle panel,
   drawn every frame that a script calls it (the text is cleared at the start of each frame).
-  There are no fonts, positions or styles yet; it is a stopgap until there is in-game UI.
+  There are no fonts, positions or styles yet; it is a stopgap until there is simulation UI.
 - **F1** toggles the engine's debug overlay (frame statistics and a "Rendering" window). The start
   state is `render.show_debug_overlay` in `game.json` (default true); the environment variable
   `ENGINE_DEBUG_OVERLAY=0|1` overrides it. The HUD is drawn either way. A screenshot shows what
-  is on screen, so a game that wants clean screenshots sets `"show_debug_overlay": false`.
+  is on screen, so a simulation that wants clean screenshots sets `"show_debug_overlay": false`.
 - **F2** (debug builds) switches between the scene camera and the engine's debug orbit camera
   (which starts from the scene camera's view). The scene camera always drives the view otherwise;
   the engine never moves it, so scripts can use the mouse and keys freely. Without a camera in
@@ -1055,7 +1055,7 @@ These are not available: `io`, `os.execute` and the rest of `os` except `os.cloc
 `os.time`, `os.date` and `os.difftime`, `loadfile`, `dofile`, `load`, `string.dump`
 (bytecode), `debug`, `package` and `collectgarbage`. The engine replaces `require` with
 the version above. Scripts cannot read or write files, start processes or reach outside the
-game folder. Lua runs with the generational garbage collector, which has short pauses for
+simulation folder. Lua runs with the generational garbage collector, which has short pauses for
 per-frame garbage. Each script instance has its own global environment; global variables are not
 shared between scripts (use `e:script()`, messages or `require`d modules).
 
@@ -1080,7 +1080,7 @@ An endless loop is stopped by an instruction budget: 200 million instructions pe
 checked every 10,000 instructions (`ScriptContext::instruction_budget`). The instance is then
 disabled in the same way. Functions that report failure as a value, not an error:
 `scene.spawn` (`nil, message`), `scene.send` (`false`). Look for `Script error:` in the log when
-a game does not behave.
+a simulation does not behave.
 
 ## Hot reload
 

@@ -217,7 +217,7 @@ endif()
 target_link_libraries(engine PRIVATE spdlog::spdlog ${ENGINE_SDL_TARGET})
 engine_set_warnings(engine)
 
-# The runtime executable: `engine <game-folder>`.
+# The runtime executable: `engine <simulation-folder>`.
 add_executable(engine_runtime main.cpp)
 set_target_properties(engine_runtime PROPERTIES OUTPUT_NAME engine)
 target_link_libraries(engine_runtime PRIVATE engine::engine)

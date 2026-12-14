@@ -55,7 +55,7 @@ void GamePanel::draw_tabs(ImVec2 pos, float width, ToolPanelFlags& tools) {
         const char* label;
         ui::Icon icon;
     };
-    static constexpr TabInfo kTabs[] = {{Tab::Game, "Game", ui::Icon::Game},
+    static constexpr TabInfo kTabs[] = {{Tab::Game, "Simulation", ui::Icon::Game},
                                         {Tab::Design, "Design", ui::Icon::Document},
                                         {Tab::Code, "Code", ui::Icon::Code},
                                         {Tab::Reference, "Reference", ui::Icon::Image}};
@@ -118,7 +118,7 @@ GamePanel::Result GamePanel::draw(ImVec2 pos, ImVec2 size, double now, ToolPanel
         // An empty project: a blank canvas until the scene has something in it.
         dl->AddRectFilled(pos, end, t.panel, 16.0f);
         const std::string title = "Empty project";
-        const std::string hint = "Describe your game in the chat; it appears here as Claude builds it.";
+        const std::string hint = "Describe your simulation in the chat; it appears here as Claude builds it.";
         const float cy = pos.y + kTabBarHeight + (size.y - kTabBarHeight) * 0.5f;
         draw_label(dl, ImVec2(pos.x + (size.x - label_width(title, 18.0f, true)) * 0.5f, cy - 26.0f), t.text, title, 18.0f, true);
         draw_label(dl, ImVec2(pos.x + (size.x - label_width(hint, 14.0f)) * 0.5f, cy + 4.0f), t.muted, hint, 14.0f);
@@ -331,7 +331,7 @@ void GamePanel::draw_design(ImVec2 pos, ImVec2 size, double now) {
             }
             const bool can_ask = controller_.claude_available() && !controller_.chat().running();
             if (button("##write_design", "Ask Claude to write it", can_ask, false)) {
-                controller_.send("Write design.md for this game: what it is, how it plays, what exists now and what could come next. "
+                controller_.send("Write design.md for this simulation: what it is, how it plays, what exists now and what could come next. "
                                  "Keep it short and plain.",
                                  {}, now);
             }
@@ -636,7 +636,7 @@ void GamePanel::draw_preview_header(ImVec2 pos, float width, double now) {
         preview_open_ = false;
         pending_end_ = true;
     }
-    if (hovered) ImGui::SetTooltip("Back to the game's own scene");
+    if (hovered) ImGui::SetTooltip("Back to the simulation's own scene");
     dl->AddRectFilled(b, ImVec2(b.x + bw, b.y + bh), hovered ? t.selected : t.bubble, 14.0f);
     draw_label(dl, ImVec2(b.x + 14.0f, b.y + 6.0f), t.text, label, 13.0f, true);
 }

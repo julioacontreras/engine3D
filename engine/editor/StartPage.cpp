@@ -114,7 +114,7 @@ std::optional<fs::path> StartPage::draw(ImVec2 pos, ImVec2 size, double now) {
     // Title.
     draw_text(dl, ImVec2(x, y), t.text, "Projects", 30.0f, true);
     y += 44.0f;
-    draw_text(dl, ImVec2(x, y), t.muted, "Name a new game to start it, or open one you made before.", 15.0f);
+    draw_text(dl, ImVec2(x, y), t.muted, "Name a new simulation to start it, or open one you made before.", 15.0f);
     y += 40.0f;
 
     // New project: name field and Create button.
@@ -146,7 +146,7 @@ std::optional<fs::path> StartPage::draw(ImVec2 pos, ImVec2 size, double now) {
             ImGui::SetKeyboardFocusHere();
             focus_input_ = false;
         }
-        const bool entered = ImGui::InputTextWithHint("##project_name", "My game", name_.data(), name_.capacity() + 1,
+        const bool entered = ImGui::InputTextWithHint("##project_name", "My simulation", name_.data(), name_.capacity() + 1,
                                                       ImGuiInputTextFlags_CallbackResize | ImGuiInputTextFlags_EnterReturnsTrue,
                                                       resize_callback, &name_);
         if (ImGui::IsItemEdited()) error_.clear();

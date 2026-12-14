@@ -40,7 +40,7 @@ in this folder: only `JoltCommon.h` (internal) and the `.cpp` files that include
   pair is filtered out by object layer (a trigger bit next to the static bit), so a moving
   trigger that overlaps a static triangle mesh costs nothing (before: 3-4 ms per step for
   the collector's twelve bottles against Sponza). Triggers also never detect other
-  triggers, so overlapping pickup zones produce no pairs or events; a game that needs
+  triggers, so overlapping pickup zones produce no pairs or events; a simulation that needs
   zone-vs-zone overlap can use a non-trigger kinematic body.
 - **Layers.** 8 layers. Jolt's 16-bit object layer holds the mask (8 bits), the layer (3 bits)
   and a static bit; two broad-phase layers (static, moving).
@@ -99,7 +99,7 @@ scene has an `ocean`; physics knows nothing about oceans. Each fixed step, befor
   rise toward that depth (vertical speed eased toward `min(3 x depth, 1.5)` m/s plus the water's,
   and the step's gravity cancelled), so it floats with its head out and can swim to shore; in
   shallower water it walks on the ground. It never stands on the water (no collider). Walking speed
-  is unchanged in water (a game can slow it from its script: `ocean.height` tells whether it swims).
+  is unchanged in water (a simulation can slow it from its script: `ocean.height` tells whether it swims).
   The motion is the same at 60 and 120 frames per second (it happens in the fixed steps).
 
 With a particle fluid (Phase 9d, `engine/rendering/README.md` "Fluid") the water query is the
