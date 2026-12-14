@@ -1,0 +1,13 @@
+{
+  "assets": [
+    {
+      "images": [
+        "assets/references/llave-sketch.png"
+      ],
+      "name": "llave",
+      "prompt": "crear una llave",
+      "resolved": false,
+      "type": "model3d"
+    }
+  ]
+}
