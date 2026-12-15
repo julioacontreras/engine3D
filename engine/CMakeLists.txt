@@ -14,6 +14,7 @@ add_library(engine STATIC
     assets/GeneratedModel.cpp
     assets/GltfLoader.cpp
     assets/Bc6h.cpp
+    assets/ClusterLod.cpp
     assets/LightmapFile.cpp
     assets/LightmapUv.cpp
     assets/Image.cpp
@@ -239,6 +240,11 @@ target_link_libraries(engine PRIVATE KTX::ktx mikktspace::mikktspace)
 # cache/fetch optimization at asset load (assets/MeshLod.cpp only). PRIVATE.
 find_package(meshoptimizer REQUIRED CONFIG)
 target_link_libraries(engine PRIVATE meshoptimizer::meshoptimizer)
+# Virtual geometry: meshoptimizer's cluster LOD builder (`#include <clusterlod.h>`, MIT, vendored in
+# third_party/meshoptimizer_clusterlod: not part of the Conan package; header-only, implemented in
+# engine/assets/ClusterLod.cpp only).
+target_include_directories(engine PRIVATE ${PROJECT_SOURCE_DIR}/third_party/meshoptimizer_clusterlod)
+set_source_files_properties(assets/ClusterLod.cpp PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w,-w>")
 # Phase 10b: xatlas (MIT, vendored in third_party/xatlas: not on ConanCenter) for lightmap UV
 # generation (`#include <xatlas.h>`, engine/assets/LightmapUv.cpp only). Third-party code: built
 # without the engine's warning flags; single-threaded, so the charts and their packing are the

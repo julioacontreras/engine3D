@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "assets/AssetHandle.h"
+#include "assets/ClusterLod.h"
 #include "assets/TextureLoader.h"
 #include "rendering/ParticleEffect.h"  // plain data (effect descriptions)
 
@@ -67,6 +68,7 @@ struct AssetLoadTask {
     std::string key;                    // effects: "builtin:fire" or "effects/x.json"
     float rotation_degrees = 0.0f;  // environments
     TranscodeTarget transcode_target = TranscodeTarget::RGBA8;  // models
+    VirtualGeometryOptions virtual_geometry;                    // models (assets/ClusterLod.h)
     JobSystem* jobs = nullptr;
     std::atomic<bool> cancel{false};
     std::atomic<std::uint32_t> steps_total{1};
@@ -134,6 +136,10 @@ public:
     void set_job_system(JobSystem* jobs) { jobs_ = jobs; }
     // What KTX2 / Basis textures are transcoded to (the renderer's device decides).
     void set_transcode_target(TranscodeTarget target) { transcode_target_ = target; }
+    // Virtual geometry of the models loaded from now on (README "Virtual geometry"): which primitives
+    // get a cluster DAG (cached in <game>/baked/clusters/). Default: Auto, 8192 triangles.
+    void set_virtual_geometry(const VirtualGeometryOptions& options) { virtual_geometry_ = options; }
+    const VirtualGeometryOptions& virtual_geometry() const { return virtual_geometry_; }
 
     // ---- Models ---------------------------------------------------------------------
     // Returns the handle for the model at `relative` (registering it and starting its load
@@ -255,6 +261,7 @@ private:
     std::filesystem::path game_folder_;
     JobSystem* jobs_ = nullptr;
     TranscodeTarget transcode_target_ = TranscodeTarget::RGBA8;
+    VirtualGeometryOptions virtual_geometry_;
     std::vector<AssetSlot> slots_;
 };
 

@@ -60,6 +60,7 @@
 #include <glm/glm.hpp>
 
 #include "assets/AssetHandle.h"
+#include "assets/ClusterLod.h"
 #include "assets/TextureLoader.h"
 
 namespace engine {
@@ -217,6 +218,9 @@ struct ModelData {
     ModelHandle texture_model;
     std::filesystem::path texture_model_path;
     std::uint64_t texture_model_version = 0;
+    // Virtual geometry (assets/ClusterLod.h; README "Virtual geometry"): the cluster DAG of the
+    // dense static primitives, or null. Built after the LODs (it indexes the final vertex order).
+    std::shared_ptr<const VirtualGeometryData> virtual_geometry;
 };
 
 struct GltfLoadOptions {
@@ -227,6 +231,11 @@ struct GltfLoadOptions {
     // Simplified levels of detail and vertex cache/fetch order (assets/MeshLod.h), on
     // `parallel_for` like the textures.
     bool generate_lods = true;
+    // Virtual geometry (assets/ClusterLod.h): off by default here; the asset pipeline turns it on
+    // (AssetManager::set_virtual_geometry). `virtual_geometry_cache`: the cache file to read and
+    // write (empty = build every time, write nothing).
+    VirtualGeometryOptions virtual_geometry{VirtualGeometryMode::Off, 8192};
+    std::filesystem::path virtual_geometry_cache;
     // Lightmap UVs from a bake (assets/LightmapUv.h): applied when the file exists and was made
     // for this geometry (else logged and skipped). Empty = none.
     std::filesystem::path uv2_file;

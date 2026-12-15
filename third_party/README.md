@@ -14,4 +14,9 @@ Reserved for dependencies that cannot come from Conan (vendored or patched sourc
   Upstream https://github.com/jpcy/xatlas, commit f700c7790aaa030e794b52ba7791a05c085faf0c,
   `source/xatlas/xatlas.{h,cpp}` unmodified.
 
+- `meshoptimizer_clusterlod/`: `clusterlod.h` from meshoptimizer v1.3 (MIT, `LICENSE.md` next to
+  it), the cluster LOD DAG builder of the virtual geometry (`engine/assets/ClusterLod.cpp`).
+  Upstream https://github.com/zeux/meshoptimizer, tag v1.3, `demo/clusterlod.h` unmodified
+  (it is not part of the library the Conan package installs).
+
 Anything vendored here must also be listed in `THIRD_PARTY_NOTICES.md`.

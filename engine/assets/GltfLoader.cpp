@@ -22,6 +22,7 @@
 
 #include "core/Log.h"
 #include "core/Profiler.h"
+#include "core/Time.h"
 
 namespace engine {
 namespace {
@@ -382,6 +383,45 @@ void load_clips(const fastgltf::Asset& asset, const std::filesystem::path& path,
         ENGINE_LOG_WARN("glTF {}: {} morph weight channels target nodes without morph targets; ignored", path.string(),
                         skipped_weights);
     }
+}
+
+// Virtual geometry (assets/ClusterLod.h): from the cache file when it was made for this geometry
+// and these options, else built here and written back.
+void load_virtual_geometry(const std::filesystem::path& path, const GltfLoadOptions& options, ModelData& out) {
+    const std::uint64_t key = virtual_geometry_key(out, options.virtual_geometry);
+    if (!options.virtual_geometry_cache.empty()) {
+        auto cached = std::make_shared<VirtualGeometryData>();
+        std::string why;
+        if (read_virtual_geometry_file(options.virtual_geometry_cache, key, *cached, why)) {
+            ENGINE_LOG_INFO("glTF {}: virtual geometry from {} ({} primitives, {} clusters, {:.1f} MB)",
+                            path.filename().string(), options.virtual_geometry_cache.filename().string(),
+                            cached->primitives.size(), cached->clusters.size(),
+                            static_cast<double>(cached->byte_size()) / (1024.0 * 1024.0));
+            out.virtual_geometry = std::move(cached);
+            return;
+        }
+        std::error_code ec;
+        if (std::filesystem::exists(options.virtual_geometry_cache, ec)) {
+            ENGINE_LOG_INFO("glTF {}: virtual geometry cache not used ({}); building it again", path.filename().string(), why);
+        }
+    }
+    const std::int64_t start = Clock::now_ns();
+    std::shared_ptr<VirtualGeometryData> built = build_virtual_geometry(out, options.virtual_geometry, options.parallel_for);
+    if (!built) return;
+    std::uint64_t leaf = 0;
+    for (const VirtualPrimitive& p : built->primitives) leaf += p.leaf_triangles;
+    ENGINE_LOG_INFO("glTF {}: virtual geometry built in {:.0f} ms: {} primitives, {} full-detail triangles, {} clusters, "
+                    "{} hierarchy nodes (depth {}), {:.1f} MB",
+                    path.filename().string(), static_cast<double>(Clock::now_ns() - start) / 1e6,
+                    built->primitives.size(), leaf, built->clusters.size(), built->nodes.size(), built->tree_depth,
+                    static_cast<double>(built->byte_size()) / (1024.0 * 1024.0));
+    if (!options.virtual_geometry_cache.empty()) {
+        std::string error;
+        if (!write_virtual_geometry_file(options.virtual_geometry_cache, *built, error)) {
+            ENGINE_LOG_WARN("glTF {}: virtual geometry cache not written: {}", path.filename().string(), error);
+        }
+    }
+    out.virtual_geometry = std::move(built);
 }
 
 }  // namespace
@@ -951,6 +991,10 @@ bool load_gltf_model(const std::filesystem::path& path, const GltfLoadOptions& o
     if (options.generate_lods) {
         ENGINE_PROFILE_SCOPE("Generate LODs");
         lod_stats = generate_model_lods(out, LodOptions{}, options.parallel_for);
+    }
+    if (options.virtual_geometry.mode != VirtualGeometryMode::Off) {
+        ENGINE_PROFILE_SCOPE("Virtual geometry");
+        load_virtual_geometry(path, options, out);
     }
     std::size_t texture_bytes = 0;
     for (const TextureData& t : out.textures) texture_bytes += t.byte_size();

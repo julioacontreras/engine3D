@@ -16,6 +16,7 @@ add_executable(engine_tests
     assets/Bc6hTests.cpp
     assets/LightmapUvTests.cpp
     assets/MeshLodTests.cpp
+    assets/ClusterLodTests.cpp
     assets/Ktx2TranscodeTests.cpp
     assets/TangentTests.cpp
     audio/AudioEngineTests.cpp

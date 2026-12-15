@@ -52,6 +52,9 @@ void run_load(AssetKind kind, AssetLoadTask& task) {
         options.cancel = &task.cancel;
         // Lightmap UVs of a bake (Phase 10b; assets/LightmapUv.h), when the game has them.
         if (!task.game_folder.empty()) options.uv2_file = lightmap::uv2_file_path(task.game_folder, task.key);
+        // Virtual geometry (README "Virtual geometry"), cached next to the bakes.
+        options.virtual_geometry = task.virtual_geometry;
+        if (!task.game_folder.empty()) options.virtual_geometry_cache = virtual_geometry_file_path(task.game_folder, task.key);
         if (JobSystem* js = task.jobs; js != nullptr && js->running()) {
             options.parallel_for = [js](std::uint32_t count, const std::function<void(std::uint32_t)>& body) {
                 js->parallel_for(count, body, JobPriority::Background);
@@ -180,6 +183,7 @@ void AssetManager::start_load(std::uint32_t index) {
     task->key = s.path;
     task->rotation_degrees = s.rotation_degrees;
     task->transcode_target = transcode_target_;
+    task->virtual_geometry = virtual_geometry_;
     task->jobs = jobs_;
     s.task = task;
     const AssetKind kind = s.kind;
