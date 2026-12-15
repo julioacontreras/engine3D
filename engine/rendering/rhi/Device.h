@@ -67,6 +67,11 @@ public:
     // vkCmdDrawIndexedIndirect(drawCount 1). (Merging consecutive draws that share all
     // bindings into one vkCmdDrawIndexedIndirectCount is not done.)
     virtual void draw_indexed_indirect(BufferHandle args, std::size_t offset) = 0;
+    // Non-indexed draw whose arguments the GPU reads from `args` at `offset` (a multiple of 4):
+    // DrawIndirectArgs, same rules as draw_indexed_indirect. Metal: drawPrimitives:indirectBuffer:
+    // (MTLDrawPrimitivesIndirectArguments). Vulkan: vkCmdDrawIndirect (drawCount 1). Used by the
+    // virtual geometry, whose vertex shaders fetch their vertices themselves (README "Virtual geometry").
+    virtual void draw_indirect(BufferHandle args, std::size_t offset) = 0;
 
     // Binds a storage buffer (StructuredBuffer / RWStructuredBuffer) range at slot
     // kFirstStorageBufferSlot..kMaxStorageBufferSlots-1, visible to every stage of render
@@ -175,6 +180,15 @@ struct DrawIndexedIndirectArgs {
     std::uint32_t first_instance = 0;
 };
 static_assert(sizeof(DrawIndexedIndirectArgs) == 20);
+
+// Arguments of draw_indirect (16 bytes): MTLDrawPrimitivesIndirectArguments and VkDrawIndirectCommand.
+struct DrawIndirectArgs {
+    std::uint32_t vertex_count = 0;
+    std::uint32_t instance_count = 0;
+    std::uint32_t first_vertex = 0;
+    std::uint32_t first_instance = 0;
+};
+static_assert(sizeof(DrawIndirectArgs) == 16);
 
 // Graphics API behind the RHI. Default: Metal on Apple, Vulkan elsewhere; the ENGINE_BACKEND
 // environment variable (metal | vulkan) overrides Default (resolve_backend()). Vulkan on Apple

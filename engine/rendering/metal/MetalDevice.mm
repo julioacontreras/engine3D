@@ -306,6 +306,7 @@ public:
     void barrier(TextureHandle, ResourceState, ResourceState) override {}  // automatic hazard tracking
     void buffer_barrier(BufferHandle, ResourceState, ResourceState) override {}  // tracked buffers
     void draw_indexed_indirect(BufferHandle args, std::size_t offset) override;
+    void draw_indirect(BufferHandle args, std::size_t offset) override;
     void set_storage_buffer(std::uint32_t slot, BufferHandle buffer, std::size_t offset) override;
     void upscale(UpscalerHandle upscaler, const UpscaleParams& params) override;
     void copy_texture_to_buffer(TextureHandle src, BufferHandle dst, std::size_t dst_offset,
@@ -965,6 +966,12 @@ void MetalCommandList::draw_indexed_indirect(BufferHandle args, std::size_t offs
                   indexBufferOffset:index_offset_
                      indirectBuffer:b->buffer
                indirectBufferOffset:offset];
+}
+
+void MetalCommandList::draw_indirect(BufferHandle args, std::size_t offset) {
+    const MetalBuffer* b = device_.buffer(args);
+    if (pipeline_ == nullptr || b == nullptr || encoder_ == nil) return;
+    [encoder_ drawPrimitives:pipeline_->primitive indirectBuffer:b->buffer indirectBufferOffset:offset];
 }
 
 void MetalCommandList::copy_texture_to_buffer(TextureHandle src, BufferHandle dst, std::size_t dst_offset,

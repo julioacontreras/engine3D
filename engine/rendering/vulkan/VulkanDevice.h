@@ -203,6 +203,7 @@ public:
     void draw_indexed(std::uint32_t index_count, std::uint32_t instance_count, std::uint32_t first_index,
                       std::int32_t vertex_offset, std::uint32_t first_instance) override;
     void draw_indexed_indirect(BufferHandle args, std::size_t offset) override;
+    void draw_indirect(BufferHandle args, std::size_t offset) override;
     void set_storage_buffer(std::uint32_t slot, BufferHandle buffer, std::size_t offset) override;
     void begin_compute_pass(std::string_view label, std::uint32_t timing_slot) override;
     void end_compute_pass() override;

@@ -623,6 +623,13 @@ void VulkanCommandList::draw_indexed_indirect(BufferHandle args, std::size_t off
     vkCmdDrawIndexedIndirect(cb_, b->buffer, offset, 1, sizeof(DrawIndexedIndirectArgs));
 }
 
+void VulkanCommandList::draw_indirect(BufferHandle args, std::size_t offset) {
+    const VulkanBuffer* b = device_.buffer(args);
+    if (!in_render_pass_ || pipeline_ == nullptr || b == nullptr) return;
+    flush_graphics();
+    vkCmdDrawIndirect(cb_, b->buffer, offset, 1, sizeof(DrawIndirectArgs));
+}
+
 // ---- Compute ----------------------------------------------------------------------------------------
 
 void VulkanCommandList::begin_compute_pass(std::string_view label, std::uint32_t timing_slot) {
