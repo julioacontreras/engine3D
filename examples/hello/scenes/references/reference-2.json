@@ -1,0 +1,47 @@
+{
+  "format_version": 1,
+  "name": "Reference 2: flying war robot",
+  "entities": [
+    {
+      "id": "environment",
+      "environment": { "hdri": "assets/environment/studio_small_09_1k.hdr", "rotation": 30, "exposure": 0 }
+    },
+    {
+      "id": "key_light",
+      "transform": { "rotation": [-50, 35, 0] },
+      "light": { "type": "directional", "color": [1, 0.97, 0.92], "intensity": 3, "casts_shadows": true }
+    },
+    {
+      "id": "ground",
+      "name": "Ground",
+      "transform": { "position": [0, 0, 0] },
+      "mesh_renderer": { "model": "assets/models/reference-2/ground.glb" }
+    },
+    {
+      "id": "robot",
+      "name": "War Robot",
+      "transform": { "position": [0, 1.1, -0.5] },
+      "mesh_renderer": { "model": "assets/models/reference-2/robot.glb" },
+      "script": { "path": "scripts/hover.lua", "properties": { "bob_height": 0.06, "bob_period": 3.2, "sway_degrees": 3 } }
+    },
+    {
+      "id": "cannon_glow",
+      "parent": "robot",
+      "transform": { "position": [0, -0.12, 1.95] },
+      "light": { "type": "point", "color": [0.4, 0.85, 1.0], "intensity": 0.8, "range": 2.5, "casts_shadows": false }
+    },
+    {
+      "id": "orbit",
+      "name": "Camera Orbit",
+      "transform": { "position": [0, 1.1, 0] },
+      "script": { "path": "scripts/rotate.lua", "properties": { "degrees_per_second": 12, "axis": [0, 1, 0] } }
+    },
+    {
+      "id": "camera",
+      "name": "Main Camera",
+      "parent": "orbit",
+      "transform": { "position": [0, 0.6, 4.4], "rotation": [-4, 0, 0] },
+      "camera": { "fov": 40, "near": 0.05 }
+    }
+  ]
+}

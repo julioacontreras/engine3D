@@ -8,6 +8,17 @@
       "prompt": "crear una llave",
       "resolved": false,
       "type": "model3d"
+    },
+    {
+      "asset": "assets/models/reference-2/robot.glb",
+      "images": [
+        "assets/references/reference-2-sketch.png"
+      ],
+      "name": "",
+      "prompt": "Robo de guerra volador que tiene un cañon de plasma\nvidro negro y el robo es todo metalico plateado",
+      "resolved": true,
+      "scene": "scenes/references/reference-2.json",
+      "type": "model3d"
     }
   ]
 }
