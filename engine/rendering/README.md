@@ -86,7 +86,7 @@ Build wiring is in
 
 | Target | Format | Size | Usage | Notes |
 |---|---|---|---|---|
-| Shadow map | D16Unorm, 2D array of 4 | 2048² | depth + sampled | one view per layer as attachment |
+| Shadow map | D16Unorm, 2D array of 4 | 4096² (quality) | depth + sampled | one view per layer as attachment |
 | Scene depth | D32Float | internal | depth + sampled, stored | reverse Z, written by the prepass only |
 | Scene color | RGBA16Float | internal | color + sampled | linear, scene-referred radiance, jittered |
 | Motion vectors | RG16Float | internal | color + sampled | UV units, current -> previous (x right, y down) |
@@ -855,7 +855,8 @@ and dark; with the ground-included map they pick up warm ground bounce).
 
 ## Shadows
 
-Four cascades of a 2048² `D16Unorm` array (16-bit is enough for linear orthographic depth:
+Four cascades of a 4096² `D16Unorm` array (`shadow_resolution`, set by the render quality: 1024²
+low, 4096² medium and high; 2048² before 2026-12-15; recreated when it changes) (16-bit is enough for linear orthographic depth:
 ~0.6 mm over 40 m, at half of D32's bandwidth). Splits: practical scheme (lambda 0.75) up to
 a fixed distance (the scene's bounding-box diagonal, so splits never move). Stability: each
 cascade covers the bounding sphere of its frustum slice (size independent of camera rotation),
@@ -1181,7 +1182,8 @@ Vulkan, which does not report it). Used for the destruction hitch measurements (
 (see "Local light shadows" and "Other shadow casters").
 2026-12-15: `ENGINE_VIRTUAL_GEOMETRY=0|1`, `ENGINE_VGEO_PIXEL_ERROR=x` (see "Virtual geometry"),
 `ENGINE_VGEO_VISIBILITY=0|1`, `ENGINE_VGEO_SOFTWARE=0|1`, `ENGINE_VGEO_SOFTWARE_PIXELS=1..128`
-(see "Visibility buffer").
+(see "Visibility buffer"), `ENGINE_RENDER_QUALITY=low|medium|high`, `ENGINE_SHADOW_RESOLUTION=512..4096`
+(see "Render quality").
 
 ## Reference measurements (Phase 3a)
 
@@ -3436,7 +3438,8 @@ error is below half a shadow texel, never finer than the camera's (no distance d
 so no hysteresis needed). Debug view "Level of detail" (10): white 0, green 1, yellow 2, red 3.
 
 **Dithered cross-fade** (`LodCrossFade.h`, `shaders/include/lod_dither.slang`; main.json
-`render.lod_crossfade`, overlay "LOD cross-fade", `ENGINE_LOD_CROSSFADE=1`; off by default). When an
+`render.lod_crossfade`, overlay "LOD cross-fade", `ENGINE_LOD_CROSSFADE=0|1`; on in the medium and
+high render quality since 2026-12-15, off before and in low). When an
 object's level changes, the old level stays as a second cull object (appended after the others, so
 object indices, which key the hysteresis state, do not move) for 15 frames. The two copies carry
 the fade in their visible-list entries (bits 26..29: frames since the change, bit 30: outgoing;
@@ -3705,8 +3708,8 @@ not draw a particle (pipelines are created at init, but their first GPU use is i
 ## Virtual geometry (2026-12-15, Phase A)
 
 Dense static models drawn by cluster: the GPU picks, per frame and per view, the level of detail
-of every 128-triangle cluster so that its error projects below `vgeo_pixel_error` pixels (1 by
-default), culls clusters by frustum and occlusion, and draws them with vertex pulling. The models'
+of every 128-triangle cluster so that its error projects below `vgeo_pixel_error` pixels (0.75 by
+default, the medium render quality; 1 before 2026-12-15), culls clusters by frustum and occlusion, and draws them with vertex pulling. The models'
 vertex buffers and level-0 ranges are untouched (clusters are an extra index buffer over the same
 vertices), so ray tracing, lightmaps (`uv2` by vertex id), physics, mesh particles and the classic
 LODs keep working; the classic path remains the fallback for passes the clusters do not draw.
@@ -3864,6 +3867,52 @@ hardware raster takes 0.95 ms, the tiles 0.24 ms) and the frame rate rises from 
 (3 frames in flight: 96 to 111 fps; classic 80). The software rasterizer moves work from
 "vgeo_raster" to "vgeo_software" (at 32 px 0.31 + 0.52 ms against 0.95 ms) but the frame is
 0.1-0.4 ms slower at every threshold, repeated on a second run: it stays off by default.
+
+## Render quality (2026-12-15)
+
+One choice that sets the settings trading image quality for GPU time (`RenderQuality.h/.cpp`):
+main.json `"render": { "quality": "low" | "medium" | "high" }` (default medium),
+`ENGINE_RENDER_QUALITY`, and the overlay's "Quality" combo, which re-applies a whole preset.
+Order at start-up: the preset, then the game's explicit `render` values (`lod_bias`,
+`taa_render_scale`, `lod_crossfade`), then the `ENGINE_*` overrides. The `RenderSettings`
+defaults are the medium preset (a test keeps them equal). Scene-derived values (shadow distance,
+fog, SSAO radius) and the scenes' own `quality` of clouds and ocean are not touched.
+
+| setting | low | medium (default) | high |
+|---|---|---|---|
+| `taa_render_scale` | 0.75 | 1 | 1 |
+| SSR, contact shadows | off | on | on |
+| `shadow_resolution` (per cascade) | 1024² | 4096² | 4096² |
+| `vgeo_pixel_error` | 2 px | 0.75 px | 0.5 px |
+| `lod_bias` | +0.5 | -0.5 | -1 |
+| `lod_crossfade` | off | on | on |
+| `grass_shadow_scale` | 0.5 | 1 | 1.5 |
+| `local_shadow_lights` | 4 | 8 | 8 |
+| `probe_budget_scale` | 0.5 | 1 | 2 |
+| `fluid_resolution` | half | the scene's | full |
+
+**Medium is sized for 60 fps**: the worst example stays under about 12 ms of GPU time at the
+95th percentile at 2560x1440 (16.6 ms is a 60 Hz frame). Before the presets the defaults were
+lighter (2048² shadows, 1 px clusters, LOD bias 0, no cross-fade): every example then had at least
+6 ms to spare, which medium now spends on detail. The shadow map is recreated when its size
+changes (wait for idle, every cascade re-rendered; the size is part of the graph key).
+
+### Measurements (2026-12-15, M4 Pro, Release, headless 2560x1440 TAA, one frame in flight, frames 300-900)
+
+GPU time, 95th percentile (ms); "before" = the defaults before the presets.
+
+| example | low | before | **medium** | high |
+|---|---|---|---|---|
+| `scan_cove` (flythrough) | 6.30 | 9.83 | **11.65** | 13.55 |
+| `virtual_geometry` (flythrough) | 6.41 | 7.86 | **9.89** | 11.82 |
+| `vegetation` | 6.29 | 8.55 | **9.03** | 9.30 |
+| `sponza` (`Sponza.gltf`, no lightmaps) | 6.55 | 7.12 | **7.84** | 8.01 |
+| `terrain`, `ocean`, `fluid` | 6.3-6.6 | 6.2-6.5 | **6.2-6.5** | 6.2-6.3 |
+
+Each step from "before" measured alone (worst scene, p95): cross-fade and LOD bias -0.5 about
+free; 0.75 px clusters +0.65 ms; 4096² shadows +2.1 ms (scan_cove; +1.1 virtual_geometry, +1.0
+vegetation); 0.5 px clusters +2.35 ms (high only). The light scenes stay at 5-7 ms on every level:
+paced at 120 Hz, the GPU lowers its clock to fit, so their time does not show the cost.
 
 ## Shaders
 
