@@ -19,6 +19,7 @@
 #include "editor/StartPage.h"
 #include "editor/ToolPanels.h"
 #include "platform/FileSystem.h"
+#include "platform/Platform.h"
 #include "rendering/Renderer.h"
 #include "runtime/GameSession.h"
 #include "scene/Scene.h"
@@ -96,9 +97,12 @@ public:
         ChatController* c = controller_.get();
         log::set_callback([c](log::Level level, std::string_view text) { c->on_log(level, text); });
         chat_->focus_input();
+        // engine > Home: back to the start page (the list of projects).
+        Platform::add_app_menu_item("Home", [this] { home_requested_ = true; });
     }
 
     void detach() override {
+        Platform::remove_app_menu_item("Home");
         log::set_callback({});
         start_.reset();
         if (scene_) scene_->draw(false, {}, {}, now_seconds());  // leaves the tab: resumes the game
@@ -119,6 +123,11 @@ public:
             return;
         }
         if (!controller_) return;
+        if (home_requested_) {
+            home_requested_ = false;
+            open_project({});
+            return;
+        }
         const double now = now_seconds();
         controller_->update(now);
         if (!autosend_.empty() && ++frames_ == 20) {
@@ -311,6 +320,7 @@ private:
     std::unique_ptr<SceneEditorWindow> scene_;
     std::unique_ptr<StartPage> start_;  // no game folder: the start page instead of the panels
     std::string open_name_;             // ENGINE_EDITOR_OPEN_PROJECT: create or open it at frame 20
+    bool home_requested_ = false;       // engine > Home was chosen (handled in build_ui)
     bool leaving_ = false;              // another project was chosen: the window closes
     ToolPanelFlags tool_flags_;
     bool previewing_ = false;   // a reference preview replaced the game's scene...

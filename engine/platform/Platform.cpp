@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string_view>
 
 #if defined(__APPLE__)
@@ -784,6 +785,120 @@ void Platform::pump_events(const Window& window, Input& input, EventDispatcher& 
     if (scale_changed) {
         events.publish(WindowDisplayScaleChangedEvent{window.display_scale()});
     }
+}
+
+// ---- Application menu items -------------------------------------------------------------------
+
+#if defined(__APPLE__)
+namespace {
+struct AppMenuItem {
+    id item = nullptr;  // the NSMenuItem (retained)
+    std::function<void()> on_choose;
+};
+std::map<std::string, AppMenuItem>& app_menu_items() {
+    static std::map<std::string, AppMenuItem> items;
+    return items;
+}
+
+SEL app_menu_action() { return sel_registerName("engineAppMenuItem:"); }
+
+// The menu items' action: the item's title says which callback to run.
+void app_menu_item_chosen(id, SEL, id sender) {
+    const auto send = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend);
+    id title = send(sender, sel_registerName("title"));
+    const char* utf8 = title != nullptr ? reinterpret_cast<const char* (*)(id, SEL)>(objc_msgSend)(title, sel_registerName("UTF8String")) : nullptr;
+    if (utf8 == nullptr) return;
+    const auto it = app_menu_items().find(utf8);
+    if (it == app_menu_items().end() || !it->second.on_choose) return;
+    const std::function<void()> f = it->second.on_choose;  // the callback may remove the item
+    f();
+}
+
+// One object, of a class made at run time, is the target of every item.
+id app_menu_target() {
+    static id target = [] {
+        Class cls = objc_getClass("EngineAppMenuTarget");
+        if (cls == nullptr) {
+            cls = objc_allocateClassPair(objc_getClass("NSObject"), "EngineAppMenuTarget", 0);
+            class_addMethod(cls, app_menu_action(), reinterpret_cast<IMP>(app_menu_item_chosen), "v@:@");
+            objc_registerClassPair(cls);
+        }
+        const auto send = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend);
+        return send(send(reinterpret_cast<id>(cls), sel_registerName("alloc")), sel_registerName("init"));
+    }();
+    return target;
+}
+
+// The submenu of the first item of the menu bar: the application menu.
+id app_menu() {
+    const auto send = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend);
+    id app = send(reinterpret_cast<id>(objc_getClass("NSApplication")), sel_registerName("sharedApplication"));
+    id main_menu = app != nullptr ? send(app, sel_registerName("mainMenu")) : nullptr;
+    if (main_menu == nullptr || reinterpret_cast<long (*)(id, SEL)>(objc_msgSend)(main_menu, sel_registerName("numberOfItems")) == 0) {
+        return nullptr;
+    }
+    id first = reinterpret_cast<id (*)(id, SEL, long)>(objc_msgSend)(main_menu, sel_registerName("itemAtIndex:"), 0l);
+    return first != nullptr ? send(first, sel_registerName("submenu")) : nullptr;
+}
+}  // namespace
+#endif
+
+void Platform::add_app_menu_item(const std::string& title, std::function<void()> on_choose) {
+#if defined(__APPLE__)
+    auto& items = app_menu_items();
+    if (auto it = items.find(title); it != items.end()) {
+        it->second.on_choose = std::move(on_choose);
+        return;
+    }
+    id menu = app_menu();
+    if (menu == nullptr) return;
+    const auto send = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend);
+    const auto string = [&](const char* s) {
+        return reinterpret_cast<id (*)(id, SEL, const char*)>(objc_msgSend)(reinterpret_cast<id>(objc_getClass("NSString")),
+                                                                            sel_registerName("stringWithUTF8String:"), s);
+    };
+    id item = reinterpret_cast<id (*)(id, SEL, id, SEL, id)>(objc_msgSend)(
+        send(reinterpret_cast<id>(objc_getClass("NSMenuItem")), sel_registerName("alloc")),
+        sel_registerName("initWithTitle:action:keyEquivalent:"), string(title.c_str()), app_menu_action(), string(""));
+    reinterpret_cast<void (*)(id, SEL, id)>(objc_msgSend)(item, sel_registerName("setTarget:"), app_menu_target());
+    // Above "About ...": the items added first stay on top.
+    reinterpret_cast<void (*)(id, SEL, id, long)>(objc_msgSend)(menu, sel_registerName("insertItem:atIndex:"), item,
+                                                               static_cast<long>(items.size()));
+    items[title] = AppMenuItem{item, std::move(on_choose)};  // keeps the reference from alloc
+    if (items.size() == 1) {  // a separator between the engine's items and the system's
+        id sep = send(reinterpret_cast<id>(objc_getClass("NSMenuItem")), sel_registerName("separatorItem"));
+        reinterpret_cast<void (*)(id, SEL, id, long)>(objc_msgSend)(menu, sel_registerName("insertItem:atIndex:"), sep, 1l);
+    }
+#else
+    (void)title;
+    (void)on_choose;
+#endif
+}
+
+void Platform::remove_app_menu_item(const std::string& title) {
+#if defined(__APPLE__)
+    auto& items = app_menu_items();
+    const auto it = items.find(title);
+    if (it == items.end()) return;
+    id item = it->second.item;
+    items.erase(it);
+    const auto send = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend);
+    if (id menu = send(item, sel_registerName("menu")); menu != nullptr) {
+        const long index = reinterpret_cast<long (*)(id, SEL, id)>(objc_msgSend)(menu, sel_registerName("indexOfItem:"), item);
+        reinterpret_cast<void (*)(id, SEL, id)>(objc_msgSend)(menu, sel_registerName("removeItem:"), item);
+        // The separator under the last engine item goes with it.
+        if (items.empty() && index >= 0 &&
+            index < reinterpret_cast<long (*)(id, SEL)>(objc_msgSend)(menu, sel_registerName("numberOfItems"))) {
+            id next = reinterpret_cast<id (*)(id, SEL, long)>(objc_msgSend)(menu, sel_registerName("itemAtIndex:"), index);
+            if (reinterpret_cast<signed char (*)(id, SEL)>(objc_msgSend)(next, sel_registerName("isSeparatorItem"))) {
+                reinterpret_cast<void (*)(id, SEL, long)>(objc_msgSend)(menu, sel_registerName("removeItemAtIndex:"), index);
+            }
+        }
+    }
+    send(item, sel_registerName("release"));
+#else
+    (void)title;
+#endif
 }
 
 }  // namespace engine

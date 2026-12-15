@@ -86,6 +86,13 @@ public:
     // cancelled), maybe on another thread, during a later pump_events.
     static void show_save_image_dialog(std::function<void(std::string)> done, const std::string& default_path = {});
 
+    // macOS: adds an item at the top of the application menu (the one named after the app, next
+    // to the Apple menu). Choosing it calls `on_choose` on the main thread, during pump_events.
+    // Adding a title that is already there replaces its action. Elsewhere, and without a menu
+    // bar (Background, Headless), it does nothing.
+    static void add_app_menu_item(const std::string& title, std::function<void()> on_choose);
+    static void remove_app_menu_item(const std::string& title);
+
 private:
     struct GamepadSlot {
         void* handle = nullptr;        // SDL_Gamepad*
