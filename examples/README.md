@@ -89,7 +89,9 @@ and common errors.
   in `engine/rendering/README.md`). A free camera (`scripts/fly.lua`: WASD and the mouse);
   `scenes/flythrough.json` flies a loop on its own (for measurements). Compare with the overlay's
   "Virtual geometry" checkbox (or `ENGINE_VIRTUAL_GEOMETRY=0`) and look at the clusters with
-  debug view 19 (`ENGINE_DEBUG_VIEW=19`). **Needs `python3 -I tools/fetch_test_assets.py`
+  debug view 19 (`ENGINE_DEBUG_VIEW=19`); the "Visibility buffer" and "Software raster"
+  checkboxes (or `ENGINE_VGEO_VISIBILITY=0`, `ENGINE_VGEO_SOFTWARE=1`) switch the Phase B paths.
+  **Needs `python3 -I tools/fetch_test_assets.py`
   first** (generates the models, no downloads, into the gitignored `virtual_geometry/assets/`);
   the first run builds the cluster cache in `baked/` (seconds per model).
 

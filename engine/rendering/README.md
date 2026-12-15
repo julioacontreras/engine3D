@@ -1170,7 +1170,7 @@ Vulkan backend: `ENGINE_BACKEND=metal|vulkan` (as `--backend`), `ENGINE_GPU_VALI
 implementations); see "Vulkan backend".
 2026-12-05: `ENGINE_FRAME_LOG=<file.csv>`: one row per rendered frame (up to 36000, in a list
 reserved at init) written at shutdown: frame, interval, main-thread time outside `render()`,
-`render()` time, recording time without waits, GPU time and the 26 pass groups of the most recent
+`render()` time, recording time without waits, GPU time and the pass groups (26; 31 since 2026-12-15) of the most recent
 completed frame (about frames-in-flight earlier), instances, batches, models, upload in progress,
 commit this frame, and (2026-12-10) `present_hz` (the present rate chosen for the frame, 0 headless)
 and `onscreen_ms` (time between this frame and the previous one actually appearing on screen, from
@@ -1179,7 +1179,9 @@ Vulkan, which does not report it). Used for the destruction hitch measurements (
 "Hitch around the detonation").
 2026-12-10: `ENGINE_LOCAL_SHADOWS=0`, `ENGINE_FLUID_SHADOWS=0`, `ENGINE_TERRAIN_FAR_SHADOWS=0`
 (see "Local light shadows" and "Other shadow casters").
-2026-12-15: `ENGINE_VIRTUAL_GEOMETRY=0|1`, `ENGINE_VGEO_PIXEL_ERROR=x` (see "Virtual geometry").
+2026-12-15: `ENGINE_VIRTUAL_GEOMETRY=0|1`, `ENGINE_VGEO_PIXEL_ERROR=x` (see "Virtual geometry"),
+`ENGINE_VGEO_VISIBILITY=0|1`, `ENGINE_VGEO_SOFTWARE=0|1`, `ENGINE_VGEO_SOFTWARE_PIXELS=1..128`
+(see "Visibility buffer").
 
 ## Reference measurements (Phase 3a)
 
@@ -3807,9 +3809,61 @@ are drawn with vertex pulling from storage buffers and keep more detail near the
 classic LODs. At 1920x1080 the overlay shows 7,090 of 66,043 clusters drawn (0.82 M triangles,
 1.85 M in the shadows); the image differs from the classic path by 0.32 levels mean.
 
-### Not done (Phase B)
+### Visibility buffer (2026-12-15, Phase B)
 
-Visibility buffer, software rasterizer for small clusters and the material resolve.
+The camera's clusters are rasterized once into a visibility buffer and shaded per material in
+the forward pass; the classic draws keep their depth prepass and forward `Equal` test in the same
+passes. Files: `shaders/vgeo_raster.slang` (software rasterizer), `vgeo_merge.slang`,
+`vgeo_tiles.slang`, the `vertexClusterVisibility`, `fragmentVisibility*`, `vertexResolveTile`
+and `fragmentResolve*` entry points of `pbr.slang`; the RHI gained `Format::R32Uint` (Metal
+`MTLPixelFormatR32Uint`, Vulkan `VK_FORMAT_R32_UINT`).
+
+- **Visibility id**: `((entry << 7) | triangle) + 1` in an `R32Uint` target ("Visibility
+  buffer"), 0 = empty; an entry is (instance, cluster, batch), 3 uints.
+- **Hardware raster**: "Virtual geometry raster" (phase 1 clusters, clears the target) after the
+  depth prepass, "Virtual geometry raster (phase 2)" after the phase 2 cull; depth and id, MASK
+  materials alpha-tested in the fragment shader (they always take this path).
+- **Software raster** (optional, off by default): the cull sends a cluster of an opaque object to
+  draw sets 18/19 when its bounding sphere projects under `vgeo_software_pixels` across. Three
+  compute kernels, one 128-thread group per cluster: clear, `InterlockedMax` of the depth bits
+  (reverse Z) in a screen-sized buffer, then `InterlockedMax` of the id where the depth matches:
+  deterministic, no 64-bit atomics. "Virtual geometry merge" writes the result into the scene
+  depth (`SV_Depth`, `GreaterEqual`) and the visibility buffer, so SSAO, SSR, fog, contact
+  shadows and the Hi-Z see it.
+- **Material resolve**: 8x8 tiles classified in compute (the distinct batches of each tile, at
+  most 4096 batches), one `draw_indirect` of tile quads per batch inside "Forward (HDR)". The
+  fragment rebuilds the triangle by vertex pulling, computes perspective-correct barycentrics
+  from the homogeneous clip positions and the UV gradients from one-pixel differences
+  (`SampleGrad`), and runs the same lighting as the forward path (`sampleMaterialGrad` +
+  `shadeSample`); HDR, motion vectors and the SSR targets as usual.
+- **Switches**: overlay checkboxes "Visibility buffer" (default on) and "Software raster"
+  (default off) with the slider "Software below" (4..96 px, default 32); `ENGINE_VGEO_VISIBILITY`,
+  `ENGINE_VGEO_SOFTWARE`, `ENGINE_VGEO_SOFTWARE_PIXELS`. Pass groups `vgeo_raster`,
+  `vgeo_software` (raster and merge) and `vgeo_tiles`; overlay line "Visibility buffer: N
+  clusters (M tri) in software".
+- **Vulkan** (MoltenVK, `ENGINE_GPU_VALIDATION=1`): same image as Metal (0.010 levels); MoltenVK
+  warns "Blending is enabled for attachment with format VK_FORMAT_R32_UINT" for the visibility
+  pipelines and the merge although `blendEnable` is 0: a false positive, no validation errors.
+- **Not done**: `RG32Uint` and a `supports_int64_atomics()` query (a 64-bit depth+id software
+  raster in one pass); the software rasterizer does no alpha test.
+
+Test: `[vgeo]` "visibility buffer: the same image with and without the software rasterizer"
+(software against hardware raster, and the visibility buffer against Phase A's forward draws).
+
+### Measurements (2026-12-15, M4 Pro, Release, headless 2560x1440, flythroughs, frames 300-1200)
+
+Median GPU time, one frame in flight (ms):
+
+| | classic LODs | Phase A | visibility buffer | + software 8 px | 16 px | 32 px | 64 px |
+|---|---|---|---|---|---|---|---|
+| `virtual_geometry` | 10.50 | 8.33 | **7.17** | 7.40 | 7.32 | 7.32 | 7.50 |
+| `scan_cove` | 12.33 | 11.31 | **8.75** | 9.04 | 9.01 | 9.03 | 9.16 |
+
+On `scan_cove` the forward pass falls from 3.46 ms (Phase A) to 0.91 ms (resolve included; the
+hardware raster takes 0.95 ms, the tiles 0.24 ms) and the frame rate rises from 84 to 108 fps
+(3 frames in flight: 96 to 111 fps; classic 80). The software rasterizer moves work from
+"vgeo_raster" to "vgeo_software" (at 32 px 0.31 + 0.52 ms against 0.95 ms) but the frame is
+0.1-0.4 ms slower at every threshold, repeated on a second run: it stays off by default.
 
 ## Shaders
 
