@@ -19,6 +19,17 @@
       "resolved": true,
       "scene": "scenes/references/reference-2.json",
       "type": "model3d"
+    },
+    {
+      "asset": "assets/models/reference-3/building.glb",
+      "images": [
+        "assets/references/reference-3-sketch.png"
+      ],
+      "name": "",
+      "prompt": "Crear una construccion futuristica scyfi , metal",
+      "resolved": true,
+      "scene": "scenes/references/reference-3.json",
+      "type": "model3d"
     }
   ]
 }
