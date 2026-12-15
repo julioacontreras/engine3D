@@ -3787,6 +3787,26 @@ cull dispatches take about 0.25 ms in total. Debug, 1280x720, same frame: 0.49 M
 mean, 0.7 % of the pixels above 16 levels (the LOD choice differs at silhouettes); the GPU test's
 icosphere: 0.15.
 
+### Measurements (2026-12-15, M4 Pro, Release, headless 2560x1440, `examples/scan_cove/scenes/flythrough.json`, frames 300-1200)
+
+36 instances of four Poly Haven scans (about 49 M triangles instanced, 4.6 M unique), ocean,
+clouds and fog. Frame rate unpaced; GPU time with one frame in flight (with three, the pass
+times absorb the waits between overlapping frames and are not comparable).
+
+| | virtual | classic LODs |
+|---|---|---|
+| Frames per second, 3 frames in flight | 97 | 80 |
+| Frames per second, 1 frame in flight | 85 | 75 |
+| GPU, 1 frame in flight (median / p95) | 11.27 / 12.59 ms | 12.82 / 13.71 ms |
+| Shadows, 1 frame in flight | 0.30 ms | 1.88 ms |
+| Depth prepass, 1 frame in flight | 0.81 ms | 1.40 ms |
+| Virtual geometry culling | 0.84 ms | |
+
+The forward pass is about 1.2 ms slower on the virtual path (3.43 against 2.21 ms): the clusters
+are drawn with vertex pulling from storage buffers and keep more detail near the camera than the
+classic LODs. At 1920x1080 the overlay shows 7,090 of 66,043 clusters drawn (0.82 M triangles,
+1.85 M in the shadows); the image differs from the classic path by 0.32 levels mean.
+
 ### Not done (Phase B)
 
 Visibility buffer, software rasterizer for small clusters and the material resolve.
