@@ -2302,7 +2302,8 @@ void Renderer::resolve_instances(const RenderWorld& world) {
     // Skinning palettes, parallel to world.meshes (README "Skinning"); ignored if malformed.
     skin_frame_ = world.skinning != nullptr && world.skinning->meshes.size() == world.meshes.size() ? world.skinning
                                                                                                      : nullptr;
-    bool have_bounds = false;
+    bool have_bounds = false, have_casters = false;
+    glm::vec3 cmin(0.0f), cmax(0.0f);  // bounds of the shadow casters
     glm::vec3 bmin(0.0f), bmax(0.0f);
     for (std::size_t wi = 0; wi < world.meshes.size(); ++wi) {
         const RenderMeshInstance& m = world.meshes[wi];
@@ -2390,24 +2391,38 @@ void Renderer::resolve_instances(const RenderWorld& world) {
         bmin = have_bounds ? glm::min(bmin, box.min) : box.min;
         bmax = have_bounds ? glm::max(bmax, box.max) : box.max;
         have_bounds = true;
+        if (fi.casts_shadows) {
+            cmin = have_casters ? glm::min(cmin, box.min) : box.min;
+            cmax = have_casters ? glm::max(cmax, box.max) : box.max;
+            have_casters = true;
+        }
         push_logged(instances_, fi, "instances");
     }
+    // Terrain and vegetation cast shadows: their bounds join both unions.
+    auto add_caster_bounds = [&](const glm::vec3& lo, const glm::vec3& hi) {
+        cmin = have_casters ? glm::min(cmin, lo) : lo;
+        cmax = have_casters ? glm::max(cmax, hi) : hi;
+        have_casters = true;
+    };
     if (glm::vec3 tmin, tmax; terrain_.world_bounds(tmin, tmax)) {
         bmin = have_bounds ? glm::min(bmin, tmin) : tmin;
         bmax = have_bounds ? glm::max(bmax, tmax) : tmax;
         have_bounds = true;
+        add_caster_bounds(tmin, tmax);
     }
     for (const TerrainRenderer& t : more_terrains_) {
         if (glm::vec3 tmin, tmax; t.world_bounds(tmin, tmax)) {
             bmin = have_bounds ? glm::min(bmin, tmin) : tmin;
             bmax = have_bounds ? glm::max(bmax, tmax) : tmax;
             have_bounds = true;
+            add_caster_bounds(tmin, tmax);
         }
     }
     if (glm::vec3 vmin, vmax; vegetation_.world_bounds(vmin, vmax)) {
         bmin = have_bounds ? glm::min(bmin, vmin) : vmin;
         bmax = have_bounds ? glm::max(bmax, vmax) : vmax;
         have_bounds = true;
+        add_caster_bounds(vmin, vmax);
     }
     if (have_bounds) {
         scene_min_ = bmin;
@@ -2416,6 +2431,8 @@ void Renderer::resolve_instances(const RenderWorld& world) {
         scene_min_ = glm::vec3(-1.0f);
         scene_max_ = glm::vec3(1.0f);
     }
+    caster_min_ = have_casters ? cmin : scene_min_;
+    caster_max_ = have_casters ? cmax : scene_max_;
 }
 
 void Renderer::apply_lights(const RenderWorld& world) {
@@ -2817,8 +2834,12 @@ void Renderer::update_frame_data(float aspect) {
     if (atmosphere_mode_) update_atmosphere_ibl();
     f.sun_color *= weather_.sun;
 
-    // Shadow casters' depth range: the scene bounds since load (only grows, so the
-    // cascades' depth mapping stays put while objects move inside it).
+    // Shadow casters' depth range: the casters' bounds since load (only grows, so the cascades'
+    // depth mapping stays put while objects move inside it). Objects with casts_shadows false are
+    // left out: a horizon-sized ground would spend the 16-bit depth on empty space, and
+    // compute_cascades adds the receivers of each cascade itself.
+    caster_bounds_min_ = glm::min(caster_bounds_min_, caster_min_);
+    caster_bounds_max_ = glm::max(caster_bounds_max_, caster_max_);
     shadow_bounds_min_ = glm::min(shadow_bounds_min_, scene_min_);
     shadow_bounds_max_ = glm::max(shadow_bounds_max_, scene_max_);
     CascadeSettings cs;
@@ -2836,7 +2857,7 @@ void Renderer::update_frame_data(float aspect) {
     // that is not rendered this frame keeps the matrix its map was rendered with, and a
     // little margin keeps the moving view slice inside it.
     if (settings_.shadow_cache) cs.radius_scale = {1.0f, 1.0f, 1.06f, 1.06f};
-    cascades_ = compute_cascades(cv, sun_dir, shadow_bounds_min_, shadow_bounds_max_, cs);
+    cascades_ = compute_cascades(cv, sun_dir, caster_bounds_min_, caster_bounds_max_, cs);
     // No shadows when the sun is below the horizon or its light has casts_shadows off.
     const bool shadows = settings_.shadows && sun_casts_shadows_ && sun_dir.y < 0.0f;
     if (!shadows) shadow_cache_valid_ = 0;
@@ -3065,8 +3086,8 @@ void Renderer::warm_up() {
         bmax = i == 0 ? fi.bounds_max : glm::max(bmax, fi.bounds_max);
         instances_.push_back(fi);
     }
-    scene_min_ = shadow_bounds_min_ = bmin;
-    scene_max_ = shadow_bounds_max_ = bmax;
+    scene_min_ = shadow_bounds_min_ = caster_min_ = caster_bounds_min_ = bmin;
+    scene_max_ = shadow_bounds_max_ = caster_max_ = caster_bounds_max_ = bmax;
     if (!models_.empty()) {
         // Look at the models so the GPU runs every pass with real coverage.
         camera_.frame_bounds(bmin, bmax);

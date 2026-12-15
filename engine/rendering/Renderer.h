@@ -775,7 +775,9 @@ private:
     std::uint64_t texture_bytes_ = 0;
     std::uint32_t triangles_drawn_ = 0;
     glm::vec3 scene_min_{-1.0f}, scene_max_{1.0f};  // world bounds of this frame's instances
-    glm::vec3 shadow_bounds_min_{-1.0f}, shadow_bounds_max_{1.0f};  // union since load (cascade depth range)
+    glm::vec3 shadow_bounds_min_{-1.0f}, shadow_bounds_max_{1.0f};  // union since load
+    glm::vec3 caster_min_{-1.0f}, caster_max_{1.0f};  // world bounds of this frame's shadow casters
+    glm::vec3 caster_bounds_min_{-1.0f}, caster_bounds_max_{1.0f};  // union since load (cascade depth range)
     bool scene_calibrated_ = false;  // calibrate_scene() ran since the last scene load
     bool warming_up_ = false;        // warm_up(): draw everything, no culling
     std::uint32_t warned_missing_model_ = 0;  // log-once flags for bad instance references
