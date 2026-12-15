@@ -30,7 +30,8 @@ namespace engine {
 //   is whether the debug overlay (stats windows) is visible at start; F1 toggles it, and the
 //   game HUD (hud.text) is drawn either way. "present_rate" is "auto" (default), "display" or a
 //   number of Hz; "taa_render_scale" in [0.5, 1] renders below native resolution with TAA
-//   reconstructing the full image (default 1).
+//   reconstructing the full image (default 1). "quality" is "low", "medium" (default) or
+//   "high" (engine/rendering/RenderQuality.h); the other "render" values win over its settings.
 // - "ui": the game UI's assets (Lua ui.*, engine/scripting/README.md "Game UI"):
 //     "ui": { "fonts": { "title": { "file": "assets/fonts/Title.ttf", "sizes": [32, 72] },
 //                        "body": "assets/fonts/Body.ttf" },
@@ -69,12 +70,16 @@ struct GameConfig {
     std::string start_scene;            // relative to the game folder; empty = none
 
     AntiAliasing anti_aliasing = AntiAliasing::Default;  // Default = the renderer's choice
+    // Render quality preset (engine/rendering/RenderQuality.h); Default = medium.
+    enum class Quality : std::uint8_t { Default, Low, Medium, High };
+    Quality quality = Quality::Default;
     std::optional<float> render_scale;                    // empty = the renderer's default
     // Level-of-detail bias: log2 of the screen-space error threshold in pixels (0 = 1 px,
-    // +1 = coarser levels at half the distance). "render": { "lod_bias": 0.5 }, in [-4, 6].
+    // +1 = coarser levels at half the distance). "render": { "lod_bias": 0.5 }, in [-4, 6];
+    // empty = the render quality's (-0.5 in medium).
     std::optional<float> lod_bias;
-    // Dithered cross-fade between levels of detail (engine/rendering/LodCrossFade.h), off by
-    // default. "render": { "lod_crossfade": true }.
+    // Dithered cross-fade between levels of detail (engine/rendering/LodCrossFade.h); empty =
+    // the render quality's (on in medium and high). "render": { "lod_crossfade": false }.
     std::optional<bool> lod_crossfade;
     // Present rate with vsync: Auto (default) drops to a steady divisor of the display rate
     // (120 -> 60 Hz) while the GPU cannot hold it; Display presents at every refresh; Fixed

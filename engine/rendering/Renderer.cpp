@@ -226,6 +226,10 @@ void apply_environment_overrides(RenderSettings& rs, StartupSettings& s) {
         rs.vgeo_software_pixels = std::clamp(std::strtof(e, nullptr), 1.0f, 128.0f);
         ENGINE_LOG_INFO("ENGINE_VGEO_SOFTWARE_PIXELS={:.1f} (development override)", rs.vgeo_software_pixels);
     }
+    if (const char* r = std::getenv("ENGINE_SHADOW_RESOLUTION"); r != nullptr) {
+        rs.shadow_resolution = std::clamp(std::atoi(r), 512, 4096);
+        ENGINE_LOG_INFO("ENGINE_SHADOW_RESOLUTION={} (development override)", rs.shadow_resolution);
+    }
     if (const char* b = std::getenv("ENGINE_LOD_BIAS"); b != nullptr) {
         rs.lod_bias = std::clamp(std::strtof(b, nullptr), -4.0f, 6.0f);
         ENGINE_LOG_INFO("ENGINE_LOD_BIAS={:.2f} (development override)", rs.lod_bias);
@@ -281,9 +285,22 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
     allow_screenshots_ = desc.allow_screenshots;
     settings_.anti_aliasing = desc.anti_aliasing;
     settings_.render_scale = desc.render_scale;
-    settings_.taa_render_scale = desc.taa_render_scale;
-    settings_.lod_bias = desc.lod_bias;
-    settings_.lod_crossfade = desc.lod_crossfade;
+    // Quality preset first (README "Render quality"), then the game's explicit values, then the
+    // ENGINE_* development overrides (apply_environment_overrides).
+    RenderQuality quality = desc.quality;
+    if (const char* q = std::getenv("ENGINE_RENDER_QUALITY"); q != nullptr) {
+        if (const auto parsed = parse_render_quality(q)) {
+            quality = *parsed;
+            ENGINE_LOG_INFO("ENGINE_RENDER_QUALITY={} (development override)", render_quality_name(quality));
+        } else {
+            ENGINE_LOG_WARN("ENGINE_RENDER_QUALITY: expected low, medium or high, got '{}'; ignored", q);
+        }
+    }
+    apply_render_quality(settings_, quality);
+    ENGINE_LOG_INFO("Render quality: {}", render_quality_name(quality));
+    if (desc.taa_render_scale) settings_.taa_render_scale = *desc.taa_render_scale;
+    if (desc.lod_bias) settings_.lod_bias = *desc.lod_bias;
+    if (desc.lod_crossfade) settings_.lod_crossfade = *desc.lod_crossfade;
     settings_.present_rate = static_cast<int>(desc.present_rate);
     settings_.present_fixed_hz = static_cast<float>(std::max(desc.present_fixed_hz, 1.0));
     StartupSettings startup;
@@ -773,6 +790,7 @@ bool Renderer::create_render_targets(std::uint32_t output_width, std::uint32_t o
 
 bool Renderer::create_shadow_map() {
     rhi::TextureDesc td;
+    shadow_resolution_ = static_cast<std::uint32_t>(std::clamp(settings_.shadow_resolution, 512, 4096));
     td.width = td.height = shadow_resolution_;
     td.array_layers = kShadowCascades;
     td.type = rhi::TextureType::Texture2DArray;
@@ -781,6 +799,7 @@ bool Renderer::create_shadow_map() {
     td.debug_name = "Cascaded shadow map";
     shadow_map_ = device_->create_texture(td);
     if (!shadow_map_.valid()) return false;
+    overlay_info_.shadow_resolution = shadow_resolution_;
     for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
         rhi::TextureViewDesc v;
         v.texture = shadow_map_;
@@ -3228,6 +3247,22 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
     overlay_.prepare(device_->frame_index(), uniforms_);
     // Physics view lines, plus the particle emitter gizmos when that debug view is on.
     debug_lines_.prepare(*device_, device_->frame_index(), world.debug_lines, particles_.debug_lines());
+
+    if (static_cast<std::uint32_t>(std::clamp(settings_.shadow_resolution, 512, 4096)) != shadow_resolution_) {
+        // The shadow resolution changed (overlay "Quality"): not steady state. The map is
+        // recreated and every cascade re-rendered; its size is in the graph key, so the graph
+        // binds the new map below.
+        device_->wait_idle();
+        for (auto& v : shadow_layers_) {
+            if (v.valid()) device_->destroy(v);
+            v = {};
+        }
+        if (shadow_map_.valid()) device_->destroy(shadow_map_);
+        shadow_map_ = {};
+        if (!create_shadow_map()) ENGINE_LOG_ERROR("Renderer: could not recreate the shadow map");
+        shadow_cache_valid_ = 0;
+        ENGINE_LOG_INFO("Shadow map: {} x {} per cascade", shadow_resolution_, shadow_resolution_);
+    }
 
     // Editor: the game's render targets have the size of its viewport rectangle.
     applied_viewport_ = viewport_pixels();

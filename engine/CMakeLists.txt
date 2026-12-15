@@ -50,6 +50,7 @@ add_library(engine STATIC
     rendering/Camera.cpp
     rendering/DebugLineRenderer.cpp
     rendering/DebugOverlay.cpp
+    rendering/RenderQuality.cpp
     rendering/GameUiDraw.cpp
     rendering/Environment.cpp
     rendering/Impostor.cpp

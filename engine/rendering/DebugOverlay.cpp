@@ -11,6 +11,7 @@
 #include "core/Profiler.h"
 #include "platform/Input.h"
 #include "platform/Platform.h"
+#include "rendering/RenderQuality.h"
 
 namespace engine {
 namespace {
@@ -480,6 +481,10 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
                                    ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoMove;
     if (ImGui::Begin("Rendering", nullptr, flags)) {
         ImGui::PushItemWidth(180.0f);
+        // The quality preset (RenderQuality.h): choosing one re-applies all its settings.
+        static const char* kQualities[] = {"Low", "Medium (60 fps)", "High"};
+        int quality = std::clamp(s.quality, 0, 2);
+        if (ImGui::Combo("Quality", &quality, kQualities, 3)) apply_render_quality(s, static_cast<RenderQuality>(quality));
         ImGui::SeparatorText("Camera");
         ImGui::SliderFloat("Exposure (EV)", &s.exposure_ev, -6.0f, 6.0f, "%+.2f");
         ImGui::Checkbox("Automatic exposure", &s.auto_exposure);
@@ -595,6 +600,9 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::Checkbox("Shadows", &s.shadows);
         ImGui::SameLine();
         ImGui::Checkbox("Show cascades", &s.show_cascades);
+        static const char* kShadowSizes[] = {"1024", "2048", "4096"};
+        int shadow_size = s.shadow_resolution <= 1024 ? 0 : s.shadow_resolution <= 2048 ? 1 : 2;
+        if (ImGui::Combo("Shadow map", &shadow_size, kShadowSizes, 3)) s.shadow_resolution = 1024 << shadow_size;
         ImGui::SliderFloat("Distance", &s.shadow_distance, 1.0f, 200.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("Split lambda", &s.split_lambda, 0.0f, 1.0f, "%.2f");
         ImGui::SliderFloat("Cascade blend", &s.cascade_blend, 0.0f, 0.5f, "%.2f");

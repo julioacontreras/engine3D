@@ -158,3 +158,16 @@ TEST_CASE("render.present_rate and render.taa_render_scale", "[gameconfig]") {
     REQUIRE(r.config.present_rate == GameConfig::PresentRate::Default);
     REQUIRE_FALSE(r.config.taa_render_scale.has_value());
 }
+
+TEST_CASE("render.quality picks the render quality preset", "[gameconfig]") {
+    auto r = parse_game_config(R"({ "render": {} })");
+    REQUIRE(r.config.quality == GameConfig::Quality::Default);
+    r = parse_game_config(R"({ "render": { "quality": "low" } })");
+    REQUIRE(r.warnings.empty());
+    REQUIRE(r.config.quality == GameConfig::Quality::Low);
+    r = parse_game_config(R"({ "render": { "quality": "high" } })");
+    REQUIRE(r.config.quality == GameConfig::Quality::High);
+    r = parse_game_config(R"({ "render": { "quality": "ultra" } })");
+    REQUIRE(r.config.quality == GameConfig::Quality::Default);
+    REQUIRE(r.warnings.size() == 1);
+}

@@ -58,6 +58,7 @@ add_executable(engine_tests
     rendering/ParticleMeshTests.cpp
     rendering/ParticleTests.cpp
     rendering/PresentPacerTests.cpp
+    rendering/RenderQualityTests.cpp
     rendering/ProbeGpuTests.cpp
     rendering/ProbeGridTests.cpp
     rendering/RenderGraphTests.cpp

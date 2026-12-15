@@ -171,10 +171,16 @@ bool Application::init_renderer() {
         case GameConfig::AntiAliasing::Upscaler: desc.anti_aliasing = AntiAliasing::TemporalUpscaler; break;
         case GameConfig::AntiAliasing::Off: desc.anti_aliasing = AntiAliasing::Off; break;
     }
+    switch (game_config_.quality) {
+        case GameConfig::Quality::Default:
+        case GameConfig::Quality::Medium: desc.quality = RenderQuality::Medium; break;
+        case GameConfig::Quality::Low: desc.quality = RenderQuality::Low; break;
+        case GameConfig::Quality::High: desc.quality = RenderQuality::High; break;
+    }
     if (game_config_.render_scale) desc.render_scale = *game_config_.render_scale;
-    if (game_config_.lod_bias) desc.lod_bias = *game_config_.lod_bias;
-    if (game_config_.lod_crossfade) desc.lod_crossfade = *game_config_.lod_crossfade;
-    if (game_config_.taa_render_scale) desc.taa_render_scale = *game_config_.taa_render_scale;
+    desc.lod_bias = game_config_.lod_bias;
+    desc.lod_crossfade = game_config_.lod_crossfade;
+    desc.taa_render_scale = game_config_.taa_render_scale;
     switch (game_config_.present_rate) {
         case GameConfig::PresentRate::Default: break;  // the renderer's default (auto)
         case GameConfig::PresentRate::Auto: desc.present_rate = PresentRateMode::Auto; break;

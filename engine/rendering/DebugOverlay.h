@@ -71,6 +71,7 @@ struct OverlayInfo {
     std::uint32_t vgeo_objects = 0, vgeo_clusters = 0, vgeo_tested = 0, vgeo_retried = 0;
     std::uint32_t vgeo_triangles = 0, vgeo_shadow_triangles = 0, vgeo_dropped = 0;
     bool vgeo_visibility = false;  // through the visibility buffer
+    std::uint32_t shadow_resolution = 0;  // texels per cascade side of the shadow map in use
     std::uint32_t vgeo_soft_clusters = 0, vgeo_soft_triangles = 0;
     float vgeo_mb = 0.0f;
     const char* model = "";
@@ -103,6 +104,9 @@ enum class AntiAliasing : int { Auto = -1, Off = 0, Taa = 1, TemporalUpscaler = 
 
 // Renderer settings the overlay edits. Plain data: no ImGui or RHI types.
 struct RenderSettings {
+    // Render quality preset (RenderQuality.h): 0 low, 1 medium, 2 high. The defaults below are
+    // the medium preset; the overlay's "Quality" combo re-applies a whole preset.
+    int quality = 1;
     AntiAliasing anti_aliasing = AntiAliasing::Auto;
     bool upscaler_available = false;  // set by the renderer: the device has a temporal upscaler
     float render_scale = 0.67f;     // internal / output resolution with the upscaler
@@ -136,6 +140,7 @@ struct RenderSettings {
     float sun_elevation_offset = 0.0f;  // degrees, for testing shadows
     float sun_azimuth_offset = 0.0f;    // degrees
     bool shadows = true;
+    int shadow_resolution = 4096;   // texels per cascade side (1024..4096; recreated on change)
     bool show_cascades = false;
     float shadow_distance = 40.0f;  // view distance covered by the cascades
     float split_lambda = 0.75f;
@@ -158,7 +163,7 @@ struct RenderSettings {
     // Virtual geometry (README "Virtual geometry"; GPU culling only): dense static meshes drawn as
     // clusters picked per frame on the GPU, at most `vgeo_pixel_error` pixels of error.
     bool virtual_geometry = true;
-    float vgeo_pixel_error = 1.0f;
+    float vgeo_pixel_error = 0.75f;
     // Phase B: the main view rasterized once into a visibility buffer and shaded per material in
     // the forward pass; clusters under `vgeo_software_pixels` across rasterized in compute. The
     // software rasterizer is off by default: measured slower than the hardware one on both
@@ -166,9 +171,9 @@ struct RenderSettings {
     bool vgeo_visibility_buffer = true;
     bool vgeo_software_raster = false;
     float vgeo_software_pixels = 32.0f;
-    float lod_bias = 0.0f;          // log2 of the error threshold in pixels (main.json render.lod_bias)
+    float lod_bias = -0.5f;         // log2 of the error threshold in pixels (main.json render.lod_bias)
     float lod_hysteresis = 0.25f;   // fraction of the threshold an object must undercut to coarsen
-    bool lod_crossfade = false;     // dithered cross-fade between levels (LodCrossFade.h)
+    bool lod_crossfade = true;      // dithered cross-fade between levels (LodCrossFade.h)
     // Phase 6b shadows.
     bool shadow_cache = true;       // far cascades (2, 3) update on alternate frames
     bool contact_shadows = true;    // screen-space short rays toward the sun

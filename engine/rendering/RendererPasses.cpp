@@ -35,6 +35,7 @@ Renderer::GraphKey Renderer::graph_key() const {
     k.bloom = settings_.bloom && bloom_level_count_ > 0;
     k.alias = settings_.alias_transients;
     k.lines_depth = settings_.physics_lines_depth_tested;
+    k.shadow_resolution = shadow_resolution_;
     k.atmosphere = atmosphere_mode_;
     // A scene with weather keeps the fog volume: the weather may bring fog in at any time.
     k.fog = settings_.fog && (settings_.fog_density > 0.0f || weather_scene_);

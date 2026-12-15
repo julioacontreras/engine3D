@@ -20,6 +20,7 @@
 #include "assets/GltfLoader.h"
 #include "assets/Image.h"
 #include "platform/Input.h"
+#include "rendering/RenderQuality.h"
 #include "rendering/Renderer.h"
 
 using namespace engine;
@@ -286,6 +287,33 @@ TEST_CASE("Virtual geometry draws dense meshes as GPU-selected clusters", "[rend
         };
         compare(software, hardware, "software vs hardware raster");
         compare(hardware, forward, "visibility buffer vs forward draws");
+    }
+
+    SECTION("changing the render quality at run time recreates the shadow map") {
+        h.place(4, false);
+        h.look(glm::vec3(4.5f, 1.8f, 4.0f), glm::vec3(4.5f, 1.0f, 0.0f));
+        auto mean_difference = [](const ImageRgba8& a, const ImageRgba8& b) {
+            REQUIRE(a.mips[0].size() == b.mips[0].size());
+            double sum = 0.0;
+            for (std::size_t i = 0; i < a.mips[0].size(); ++i) sum += std::abs(int{a.mips[0][i]} - int{b.mips[0][i]});
+            return sum / static_cast<double>(a.mips[0].size());
+        };
+        apply_render_quality(s, RenderQuality::Medium);
+        h.frames(30);
+        const ImageRgba8 before = h.shot(dir / "quality_before.png");
+        CHECK(h.renderer.overlay_info().shadow_resolution == 4096);
+        apply_render_quality(s, RenderQuality::Low);
+        h.frames(30);
+        const ImageRgba8 low = h.shot(dir / "quality_low.png");
+        CHECK(h.renderer.overlay_info().shadow_resolution == 1024);
+        apply_render_quality(s, RenderQuality::Medium);
+        h.frames(30);
+        const ImageRgba8 after = h.shot(dir / "quality_after.png");
+        CHECK(h.renderer.overlay_info().shadow_resolution == 4096);
+        const double there = mean_difference(before, low), back = mean_difference(before, after);
+        INFO("medium vs low " << there << ", medium before vs after " << back);
+        CHECK(there < 6.0);  // the same scene, lit and shadowed
+        CHECK(back < 0.5);   // and back to the same image
     }
 
     SECTION("far spheres draw coarser clusters") {

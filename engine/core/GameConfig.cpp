@@ -28,7 +28,21 @@ void read_render(const json::Value& render, GameConfig& cfg, json::Diagnostics& 
         return;
     }
     json::warn_unknown_keys(render, "render", {"anti_aliasing", "render_scale", "vsync", "show_debug_overlay", "lod_bias", "present_rate",
-                                         "taa_render_scale", "lod_crossfade"}, diag);
+                                         "taa_render_scale", "lod_crossfade", "quality"}, diag);
+    if (const auto it = render.find("quality"); it != render.end()) {
+        const std::string v = it->is_string() ? it->get<std::string>() : std::string();
+        if (v == "low") {
+            cfg.quality = GameConfig::Quality::Low;
+        } else if (v == "medium") {
+            cfg.quality = GameConfig::Quality::Medium;
+        } else if (v == "high") {
+            cfg.quality = GameConfig::Quality::High;
+        } else {
+            diag.warn("render.quality", std::format("expected \"low\", \"medium\" or \"high\", got {}; using the "
+                                                    "default (medium)",
+                                                    it->is_string() ? it->dump() : json::describe(*it)));
+        }
+    }
     if (const auto it = render.find("anti_aliasing"); it != render.end()) {
         const std::string v = it->is_string() ? it->get<std::string>() : std::string();
         if (v == "taa") {

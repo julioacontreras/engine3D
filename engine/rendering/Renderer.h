@@ -43,6 +43,7 @@
 #include "rendering/GrassTrail.h"
 #include "rendering/DebugLineRenderer.h"
 #include "rendering/DebugOverlay.h"
+#include "rendering/RenderQuality.h"
 #include "rendering/DrawBatching.h"
 #include "rendering/LodCrossFade.h"
 #include "rendering/DrawCulling.h"
@@ -88,10 +89,13 @@ struct RendererDesc {
     // upscaler (TAA and "off" render at native resolution). 0.67 = 1715 x 965 for 1440p.
     float render_scale = 0.67f;
     // Internal resolution with TAA: below 1, TAA upsamples to the output resolution (README
-    // "Temporal anti-aliasing"). ENGINE_TAA_SCALE overrides it.
-    float taa_render_scale = 1.0f;
-    float lod_bias = 0.0f;  // main.json render.lod_bias (DrawBatching.h lod_threshold_pixels)
-    bool lod_crossfade = false;  // main.json render.lod_crossfade (LodCrossFade.h)
+    // "Temporal anti-aliasing"). ENGINE_TAA_SCALE overrides it. Empty: the quality preset's.
+    // Render quality preset (RenderQuality.h; main.json render.quality); ENGINE_RENDER_QUALITY
+    // overrides it. The explicit values below, when set, win over the preset.
+    RenderQuality quality = RenderQuality::Medium;
+    std::optional<float> taa_render_scale;
+    std::optional<float> lod_bias;  // main.json render.lod_bias (DrawBatching.h lod_threshold_pixels)
+    std::optional<bool> lod_crossfade;  // main.json render.lod_crossfade (LodCrossFade.h)
     bool vsync = true;
     // Present rate with vsync (README "Present rate"): Auto presents at a steady divisor of
     // the display rate (60 Hz on a 120 Hz display) while the GPU cannot hold the full rate,
@@ -605,6 +609,7 @@ private:
         bool atmosphere = false;
         bool fog = false;
         bool ssr = false;
+        std::uint32_t shadow_resolution = 0;  // the cascaded shadow map is bound at build time
         bool lines_depth = false;  // the output pass samples scene depth (depth-tested physics lines)
         bool gpu_cull = false;     // GPU culling passes (phase 1 before the shadows)
         bool vgeo = false;         // virtual geometry culling passes (README "Virtual geometry")
