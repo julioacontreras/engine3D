@@ -1246,7 +1246,9 @@ void MetalDevice::read_frame_timings(std::uint32_t slot) {
     for (std::uint32_t i = 0; i < kMaxTimedPasses; ++i) {
         if ((mask & (std::uint64_t{1} << i)) == 0) continue;
         const std::uint64_t t0 = r[i * 2].timestamp, t1 = r[i * 2 + 1].timestamp;
-        if (t0 == MTLCounterErrorValue || t1 == MTLCounterErrorValue || t1 < t0) continue;
+        // A sample the GPU did not write reads as 0 (seen on the first encoder of a frame
+        // with several frames in flight): it would turn into the GPU's uptime.
+        if (t0 == MTLCounterErrorValue || t1 == MTLCounterErrorValue || t0 == 0 || t1 < t0) continue;
         spans[n++] = {i, t0, t1};
     }
     std::sort(spans.begin(), spans.begin() + n, [](const Span& a, const Span& b) { return a.end < b.end; });
