@@ -71,6 +71,11 @@ examples/drone/ (if that game folder exists) then gets copies of the destruction
 (assets/arena/), its sounds (assets/sounds/) and the studio HDR (assets/environment/). The drone
 model itself (assets/drone/drone.glb) is in the repository, made by examples/drone/tools/make_drone.py.
 
+examples/scan_cove/ (if that game folder exists) gets four CC0 Poly Haven scans of the "Smugglers Cove"
+collection (https://polyhaven.com/a/coastal_cliff_04, coast_land_rocks_02, coast_rocks_02,
+coast_line_01; 2k textures, full-resolution meshes, about 165 MB), downloaded next to the vegetation
+models and copied to assets/scans/; they are drawn as virtual geometry.
+
 At the end it lists the examples whose scenes have a `lightmaps` component: they need
 `engine examples/<name> --bake-lighting` after fetching (the bake is not stored).
 """
@@ -235,6 +240,54 @@ VEGETATION_FILES = [
      "45bce132c6e96a0864bc89ab5da51361ab3f4afa83a6669ae499ab5ca811f621"),
 ]
 FILES += [(url, VEGETATION_DL / dest, digest) for url, dest, digest in VEGETATION_FILES]
+
+# Virtual geometry: CC0 Poly Haven coastal scans (collection "Smugglers Cove", 2k textures; the
+# meshes are the full scans, 0.5 to 1.5 M triangles each), for examples/scan_cove/.
+SCAN_DL = ROOT / "examples/sponza/assets/polyhaven"
+SCAN_MODELS = ("coastal_cliff_04", "coast_land_rocks_02", "coast_rocks_02", "coast_line_01")
+SCAN_FILES = [
+    (f"{PH_MODELS}/gltf/2k/coastal_cliff_04/coastal_cliff_04_2k.gltf", "coastal_cliff_04/coastal_cliff_04_2k.gltf",
+     "b0b1298ae7399404a8be7e894ae68c120ebe55835b6ea6bba6c29bbc211b2919"),
+    (f"{PH_MODELS}/gltf/8k/coastal_cliff_04/coastal_cliff_04.bin", "coastal_cliff_04/coastal_cliff_04.bin",
+     "f7c3a18acc848552b91b0de931ba8439d5f2a8849bd0d4ac718878aa4a90abcf"),
+    (f"{PH_MODELS}/jpg/2k/coastal_cliff_04/coastal_cliff_04_diff_2k.jpg", "coastal_cliff_04/textures/coastal_cliff_04_diff_2k.jpg",
+     "ffb03e9b43a4c5c44b5894bb79db473acd1b9119a3243c60ccee2a3d834bec75"),
+    (f"{PH_MODELS}/jpg/2k/coastal_cliff_04/coastal_cliff_04_arm_2k.jpg", "coastal_cliff_04/textures/coastal_cliff_04_arm_2k.jpg",
+     "d341cd1cbb32d3d5e06d4f17bc500fe50d330cef5546fd3559f2a8aa08714446"),
+    (f"{PH_MODELS}/jpg/2k/coastal_cliff_04/coastal_cliff_04_nor_gl_2k.jpg", "coastal_cliff_04/textures/coastal_cliff_04_nor_gl_2k.jpg",
+     "66c0d6e808c9f4d5ce36608b253e54eea3bfff913f80902d64fe52ff2f5ee571"),
+    (f"{PH_MODELS}/gltf/2k/coast_land_rocks_02/coast_land_rocks_02_2k.gltf", "coast_land_rocks_02/coast_land_rocks_02_2k.gltf",
+     "976262bd7e645710ae85d94b76f5c84538684a0fede22ccfcdda5c49a6e21c4b"),
+    (f"{PH_MODELS}/gltf/8k/coast_land_rocks_02/coast_land_rocks_02.bin", "coast_land_rocks_02/coast_land_rocks_02.bin",
+     "e981af395c1a546c2244d95954b8d4406bd11e26047975772b88418f3728adc6"),
+    (f"{PH_MODELS}/jpg/2k/coast_land_rocks_02/coast_land_rocks_02_diff_2k.jpg", "coast_land_rocks_02/textures/coast_land_rocks_02_diff_2k.jpg",
+     "a8561f7a988646fb76d2d837c11fa76dbc88c52c7d9ed615ac6eb094cf47a666"),
+    (f"{PH_MODELS}/jpg/2k/coast_land_rocks_02/coast_land_rocks_02_arm_2k.jpg", "coast_land_rocks_02/textures/coast_land_rocks_02_arm_2k.jpg",
+     "e2271f9b0db4646b5d38586495c7ecba627d880f80706048751e5a61ec7736bd"),
+    (f"{PH_MODELS}/jpg/2k/coast_land_rocks_02/coast_land_rocks_02_nor_gl_2k.jpg", "coast_land_rocks_02/textures/coast_land_rocks_02_nor_gl_2k.jpg",
+     "cd2090efca0ec0faa94d67bd1c1e188b6452910d67a756244ef91fc19066b56d"),
+    (f"{PH_MODELS}/gltf/2k/coast_rocks_02/coast_rocks_02_2k.gltf", "coast_rocks_02/coast_rocks_02_2k.gltf",
+     "e88d65fbdd495c60078b8e61362e2d02d51916a13f19f37fa861907fde33195e"),
+    (f"{PH_MODELS}/gltf/8k/coast_rocks_02/coast_rocks_02.bin", "coast_rocks_02/coast_rocks_02.bin",
+     "ed06872c8d06f415cde38f6093dc555b175e73b54838f8f16c163c9bdfca05be"),
+    (f"{PH_MODELS}/jpg/2k/coast_rocks_02/coast_rocks_02_diff_2k.jpg", "coast_rocks_02/textures/coast_rocks_02_diff_2k.jpg",
+     "b8a1766dc3c665d2d4de3180d8ee616e4276be538fc7ab804e2b85d8ab2c5c04"),
+    (f"{PH_MODELS}/jpg/2k/coast_rocks_02/coast_rocks_02_arm_2k.jpg", "coast_rocks_02/textures/coast_rocks_02_arm_2k.jpg",
+     "9843167f68c1944285384d19c2ab48813cb05da0adc370c08f541382e61152d0"),
+    (f"{PH_MODELS}/jpg/2k/coast_rocks_02/coast_rocks_02_nor_gl_2k.jpg", "coast_rocks_02/textures/coast_rocks_02_nor_gl_2k.jpg",
+     "8fcab773d0b4e36c26b7ec3d7e3af9944252462e6896e0246fd4483b244b4a38"),
+    (f"{PH_MODELS}/gltf/2k/coast_line_01/coast_line_01_2k.gltf", "coast_line_01/coast_line_01_2k.gltf",
+     "7bccff2e6888782f447bf93915236c2cd5113473439427616598aa78e06dc998"),
+    (f"{PH_MODELS}/gltf/8k/coast_line_01/coast_line_01.bin", "coast_line_01/coast_line_01.bin",
+     "bc718c04d8fe6d9f305ea99b1de9ec91ab254d02cf2491255dc5d2cd9f16dd8e"),
+    (f"{PH_MODELS}/jpg/2k/coast_line_01/coast_line_01_diff_2k.jpg", "coast_line_01/textures/coast_line_01_diff_2k.jpg",
+     "958d85c53ea58081357c248544f65914d825abec09dfcd23a2178e2b6a959d98"),
+    (f"{PH_MODELS}/jpg/2k/coast_line_01/coast_line_01_arm_2k.jpg", "coast_line_01/textures/coast_line_01_arm_2k.jpg",
+     "f9685dbb5d849d00ca1789ea8bfaf9177554106034b2907b590b33f0c4733a98"),
+    (f"{PH_MODELS}/jpg/2k/coast_line_01/coast_line_01_nor_gl_2k.jpg", "coast_line_01/textures/coast_line_01_nor_gl_2k.jpg",
+     "5b88aee85b0d79f9a5b096614fad794d74c600e423a64ce7c0b5bf80152578c9"),
+]
+FILES += [(url, SCAN_DL / dest, digest) for url, dest, digest in SCAN_FILES]
 
 # Game UI example: the Cinzel title font (SIL Open Font License 1.1), google/fonts pinned.
 FONTS_COMMIT = "c64935d1d8d5d77cdc359e99f57ee2252e6ce07d"
@@ -1405,6 +1458,23 @@ def place_virtual_geometry_assets():
     print("placed examples/virtual_geometry/assets/ (generated dense rocks and column, ground)")
 
 
+def place_scan_cove_assets():
+    """examples/scan_cove/assets/scans/ gets the four Poly Haven coastal scans (gitignored there)."""
+    game = ROOT / "examples/scan_cove"
+    if not (game / "main.json").is_file():
+        return
+
+    def copy_if_changed(src, dst):
+        if pathlib.Path(dst).is_file() and pathlib.Path(dst).stat().st_size == pathlib.Path(src).stat().st_size:
+            return dst
+        return shutil.copy2(src, dst)
+
+    for name in SCAN_MODELS:
+        shutil.copytree(SCAN_DL / name, game / "assets" / "scans" / name, dirs_exist_ok=True,
+                        copy_function=copy_if_changed)
+    print("placed examples/scan_cove/assets/scans/ (Poly Haven coastal cliff, rocks and coastline scans)")
+
+
 def print_bake_reminder():
     """Examples whose scenes have a `lightmaps` component need a bake after fetching (baked/ is not stored)."""
     names = sorted(g.parent.parent.name for g in (ROOT / "examples").glob("*/scenes/*.json")
@@ -1439,6 +1509,7 @@ def main():
     subprocess.run([sys.executable, "-I", str(ROOT / "tools/generate_sounds.py")], check=True)
     place_drone_assets()
     place_virtual_geometry_assets()
+    place_scan_cove_assets()
     print_bake_reminder()
     return 0
 

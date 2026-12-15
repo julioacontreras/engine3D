@@ -93,6 +93,14 @@ and common errors.
   first** (generates the models, no downloads, into the gitignored `virtual_geometry/assets/`);
   the first run builds the cluster cache in `baked/` (seconds per model).
 
+- `scan_cove/`: real scans as virtual geometry (2026-12-15): a cove ringed by cliffs, with rock
+  shelves, boulders in the shallows and a strip of coastline, built from four CC0 Poly Haven scans
+  of the "Smugglers Cove" collection (0.5 to 1.5 M triangles each, about 49 M instanced), with the
+  FFT ocean, volumetric clouds and fog. `scripts/fly.lua` as in `virtual_geometry/`;
+  `scenes/flythrough.json` flies a loop around the cove. **Needs
+  `python3 -I tools/fetch_test_assets.py` first** (downloads the scans, about 165 MB with 2k
+  textures, SHA256-pinned, into the gitignored `scan_cove/assets/scans/`).
+
 ## Test assets (not in the repository)
 
 Test assets are for local testing only. They are not stored in the repository and not

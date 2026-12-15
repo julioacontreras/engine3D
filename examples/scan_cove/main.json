@@ -1,0 +1,6 @@
+{
+  "name": "Scan cove",
+  "start_scene": "scenes/main.json",
+  "window": { "title": "Scan cove (Poly Haven coastal scans as virtual geometry)", "width": 1280, "height": 720 },
+  "render": { "anti_aliasing": "taa", "vsync": true, "show_debug_overlay": true }
+}
