@@ -17,3 +17,6 @@ game/
 docs/
 # Claude Code agent worktrees
 .claude/worktrees/
+
+# Per-game caches written at run time (lightmap bakes, virtual geometry clusters).
+examples/*/baked/
