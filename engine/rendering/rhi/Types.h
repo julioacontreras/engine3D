@@ -78,7 +78,7 @@ inline constexpr std::uint32_t kMaxColorTargets = 4;
 inline constexpr std::uint32_t kMaxFramesInFlight = 3;
 // GPU pass timing: passes may carry a timing slot (RenderPassDesc::timing_slot,
 // begin_compute_pass); Device::read_pass_timings() returns each slot's GPU time.
-inline constexpr std::uint32_t kMaxTimedPasses = 40;
+inline constexpr std::uint32_t kMaxTimedPasses = 44;
 inline constexpr std::uint32_t kNoTiming = ~0u;
 
 // ---- Formats -----------------------------------------------------------------------------
@@ -115,6 +115,10 @@ enum class Format : std::uint8_t {
     // BC6H_UFLOAT_BLOCK (textureCompressionBC). Check supports_format(); the lightmap loader falls
     // back to RGB9E5 where it is missing.
     BC6HUfloat,
+    // 32-bit unsigned integer (render target, sampled with Load, storage): the virtual geometry's
+    // visibility buffer (README "Virtual geometry"). Not blendable, not filterable. Metal: R32Uint.
+    // Vulkan: R32_UINT.
+    R32Uint,
 };
 
 // Size of one texel block: 1x1 for uncompressed formats, 4x4 for BC7 and ASTC 4x4.

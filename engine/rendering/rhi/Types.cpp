@@ -17,6 +17,7 @@ FormatBlock format_block(Format format) {
         case Format::RG11B10Float:
         case Format::RGB9E5Float:
         case Format::R32Float:
+        case Format::R32Uint:
         case Format::D32Float: return {1, 1, 4};
         case Format::RGBA16Float:
         case Format::RG32Float: return {1, 1, 8};
@@ -66,6 +67,7 @@ std::string_view format_name(Format format) {
         case Format::RGBA16Float: return "RGBA16Float";
         case Format::RG11B10Float: return "RG11B10Float";
         case Format::R32Float: return "R32Float";
+        case Format::R32Uint: return "R32Uint";
         case Format::RG32Float: return "RG32Float";
         case Format::RGB32Float: return "RGB32Float";
         case Format::RGBA32Float: return "RGBA32Float";
