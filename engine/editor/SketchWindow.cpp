@@ -64,16 +64,18 @@ void section_label(const char* text) {
     ui::pop_font();
 }
 
-// Draws a stroke on screen: `origin` + canvas pixels * `scale` (as burn_annotations() paints it).
+// Draws a pen stroke on screen: `origin` + canvas pixels * `scale`. One polyline with round ends
+// (a few vertices per point; burn_annotations() paints the round-capped segments into the
+// canvas image once the stroke is finished).
 void draw_stroke(ImDrawList* dl, const AnnotationShape& s, ImVec2 origin, float scale) {
+    if (s.points.empty()) return;
     const float w = std::max(s.width * scale, 1.0f);
-    for (const AnnotationSegment& seg : annotation_segments(s)) {
-        const ImVec2 a(origin.x + seg.a.x * scale, origin.y + seg.a.y * scale);
-        const ImVec2 b(origin.x + seg.b.x * scale, origin.y + seg.b.y * scale);
-        if (a.x != b.x || a.y != b.y) dl->AddLine(a, b, s.color, w);
-        dl->AddCircleFilled(a, w * 0.5f, s.color, 12);
-        dl->AddCircleFilled(b, w * 0.5f, s.color, 12);
-    }
+    std::vector<ImVec2> pts;
+    pts.reserve(s.points.size());
+    for (const AnnotationPoint& p : s.points) pts.emplace_back(origin.x + p.x * scale, origin.y + p.y * scale);
+    if (pts.size() > 1) dl->AddPolyline(pts.data(), static_cast<int>(pts.size()), s.color, ImDrawFlags_None, w);
+    dl->AddCircleFilled(pts.front(), w * 0.5f, s.color, 12);
+    if (pts.size() > 1) dl->AddCircleFilled(pts.back(), w * 0.5f, s.color, 12);
 }
 
 bool load_png(const std::filesystem::path& path, ImageRgba8& image) {
@@ -98,6 +100,34 @@ int resize_callback(ImGuiInputTextCallbackData* data) {
 SketchWindow::~SketchWindow() {
     job_.cancel();
     forget_results();
+    release_canvas_texture();
+}
+
+void SketchWindow::release_canvas_texture() {
+    if (canvas_texture_ != 0 && images_.destroy) images_.destroy(canvas_texture_);
+    canvas_texture_ = 0;
+    canvas_stale_ = true;
+}
+
+void SketchWindow::update_canvas_texture() {
+    if (!images_.create || (!canvas_stale_ && canvas_revision_ == doc_.revision())) return;
+    release_canvas_texture();
+    canvas_image_ = doc_.render();
+    if (!doc_.empty()) canvas_texture_ = images_.create(canvas_image_.width, canvas_image_.height, canvas_image_.mips[0].data());
+    canvas_revision_ = doc_.revision();
+    canvas_stale_ = false;
+}
+
+void SketchWindow::commit_stroke(AnnotationShape stroke) {
+    const bool current = images_.create && !canvas_stale_ && canvas_revision_ == doc_.revision() &&
+                         canvas_image_.width == doc_.width() && canvas_image_.height == doc_.height();
+    const std::uint64_t before = doc_.revision();
+    doc_.add_stroke(std::move(stroke));
+    if (!current || doc_.revision() == before) return;  // else update_canvas_texture() renders it all
+    burn_annotations(canvas_image_, {doc_.strokes().back()});
+    if (canvas_texture_ != 0 && images_.destroy) images_.destroy(canvas_texture_);
+    canvas_texture_ = images_.create(canvas_image_.width, canvas_image_.height, canvas_image_.mips[0].data());
+    canvas_revision_ = doc_.revision();
 }
 
 void SketchWindow::set_services(UiImages images, std::filesystem::path work_dir, std::vector<std::shared_ptr<ImageBackend>> backends) {
@@ -116,6 +146,7 @@ void SketchWindow::open(SketchDocument document, std::string title) {
     job_.cancel();
     forget_results();
     doc_ = std::move(document);
+    canvas_stale_ = true;
     title_ = std::move(title);
     error_.clear();
     notice_.clear();
@@ -245,6 +276,7 @@ void SketchWindow::close() {
     job_.cancel();
     drawing_ = false;
     open_ = false;
+    release_canvas_texture();
     ImGui::CloseCurrentPopup();
 }
 
@@ -436,12 +468,17 @@ void SketchWindow::draw_canvas(float x, float y, float w, float h) {
     }
     if (drawing_ && ImGui::IsItemDeactivated()) {
         drawing_ = false;
-        doc_.add_stroke(std::move(current_));
+        commit_stroke(std::move(current_));
         current_ = AnnotationShape{};
     }
 
     dl->PushClipRect(origin, end, true);
-    for (const AnnotationShape& s : doc_.strokes()) draw_stroke(dl, s, origin, scale);
+    update_canvas_texture();
+    if (canvas_texture_ != 0) {
+        dl->AddImage(ImTextureRef(static_cast<ImTextureID>(canvas_texture_)), origin, end);
+    } else if (!images_.create) {
+        for (const AnnotationShape& s : doc_.strokes()) draw_stroke(dl, s, origin, scale);
+    }
     if (drawing_) draw_stroke(dl, current_, origin, scale);
     // The brush under the mouse: its size and colour.
     if (hovered || drawing_) {

@@ -130,6 +130,7 @@ std::string sketch_prompt(const std::string& prompt, SketchStyle style) {
 SketchDocument::SketchDocument() { sketch_size(settings.aspect, kSketchCanvasLongSide, width_, height_); }
 
 void SketchDocument::remember() {
+    ++revision_;
     undo_.push_back(strokes_);
     if (undo_.size() > kMaxHistory) undo_.erase(undo_.begin());
     redo_.clear();
@@ -150,6 +151,7 @@ void SketchDocument::clear() {
 
 void SketchDocument::undo() {
     if (undo_.empty()) return;
+    ++revision_;
     redo_.push_back(std::move(strokes_));
     strokes_ = std::move(undo_.back());
     undo_.pop_back();
@@ -157,6 +159,7 @@ void SketchDocument::undo() {
 
 void SketchDocument::redo() {
     if (redo_.empty()) return;
+    ++revision_;
     undo_.push_back(std::move(strokes_));
     strokes_ = std::move(redo_.back());
     redo_.pop_back();
@@ -182,6 +185,7 @@ void SketchDocument::set_aspect(SketchAspect aspect) {
     for (auto& v : redo_) shift(v);
     width_ = w;
     height_ = h;
+    ++revision_;
 }
 
 ImageRgba8 SketchDocument::render() const { return render(std::max(width_, height_)); }
@@ -312,6 +316,7 @@ bool SketchDocument::load(const fs::path& sidecar) {
             d.results.push_back(std::move(res));
         }
     }
+    d.revision_ = revision_ + 1;
     *this = std::move(d);
     return true;
 }

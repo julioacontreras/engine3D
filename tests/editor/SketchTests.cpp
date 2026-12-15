@@ -77,6 +77,30 @@ TEST_CASE("Sketch: undo, redo and clear", "[editor][sketch]") {
     CHECK(doc.strokes().size() == 2);
 }
 
+TEST_CASE("Sketch: the revision changes with every edit of the drawing", "[editor][sketch]") {
+    SketchDocument doc;
+    std::uint64_t r = doc.revision();
+    auto changed = [&] {
+        const bool c = doc.revision() != r;
+        r = doc.revision();
+        return c;
+    };
+    doc.add_stroke(stroke(10, 10, 100, 100));
+    CHECK(changed());
+    doc.add_stroke(AnnotationShape{});  // no points: ignored
+    CHECK_FALSE(changed());
+    doc.undo();
+    CHECK(changed());
+    doc.redo();
+    CHECK(changed());
+    doc.clear();
+    CHECK(changed());
+    doc.set_aspect(SketchAspect::Wide);
+    CHECK(changed());
+    doc.set_aspect(SketchAspect::Wide);  // same size: nothing changes
+    CHECK_FALSE(changed());
+}
+
 TEST_CASE("Sketch: changing the aspect keeps the drawing centred", "[editor][sketch]") {
     SketchDocument doc;
     doc.add_stroke(stroke(512, 512, 512, 512));

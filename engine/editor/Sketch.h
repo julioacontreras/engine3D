@@ -66,6 +66,9 @@ public:
     std::uint32_t height() const { return height_; }
     const std::vector<AnnotationShape>& strokes() const { return strokes_; }
     bool empty() const { return strokes_.empty(); }
+    // Changes whenever the strokes or the canvas size change (to know when a cached picture of
+    // the canvas is stale).
+    std::uint64_t revision() const { return revision_; }
 
     // Adds a finished stroke (canvas pixels); clears the redo history.
     void add_stroke(AnnotationShape stroke);
@@ -100,6 +103,7 @@ private:
     std::uint32_t width_ = 0, height_ = 0;
     std::vector<AnnotationShape> strokes_;
     std::vector<std::vector<AnnotationShape>> undo_, redo_;
+    std::uint64_t revision_ = 0;
 };
 
 // Copies a PNG (a sketch or a result) to `target` as PNG or, for a .jpg/.jpeg target, as JPEG

@@ -68,6 +68,13 @@ private:
     void start_export(std::filesystem::path source, const std::string& suggested_name);
     void poll_export();
     void close();
+    // The finished strokes as one image, made again when the document changes: drawing every
+    // stroke as shapes each frame runs out of UI vertices after a few strokes.
+    void update_canvas_texture();
+    void release_canvas_texture();
+    // Adds a finished stroke to the document and, when the canvas image is up to date, paints
+    // just that stroke into it (painting every stroke again takes too long on a full sketch).
+    void commit_stroke(AnnotationShape stroke);
 
     UiImages images_;
     std::filesystem::path work_dir_;
@@ -82,6 +89,10 @@ private:
     std::string error_;
     bool drawing_ = false;
     AnnotationShape current_;
+    ImageRgba8 canvas_image_;  // the document rendered, white with the strokes
+    std::uint64_t canvas_texture_ = 0;
+    std::uint64_t canvas_revision_ = 0;
+    bool canvas_stale_ = true;
     int color_ = 0;
     float brush_ = 6.0f;  // canvas pixels
     Result pending_ = Result::None;
