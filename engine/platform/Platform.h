@@ -90,6 +90,8 @@ public:
     // to the Apple menu). Choosing it calls `on_choose` on the main thread, during pump_events.
     // Adding a title that is already there replaces its action. Elsewhere, and without a menu
     // bar (Background, Headless), it does nothing.
+    // Opens a file in the program the system uses for it (an image in Preview on macOS).
+    static void open_file(const std::string& path);
     static void add_app_menu_item(const std::string& title, std::function<void()> on_choose);
     static void remove_app_menu_item(const std::string& title);
 

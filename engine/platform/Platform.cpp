@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -538,6 +539,21 @@ std::string Platform::clipboard_text() {
 }
 
 void Platform::set_clipboard_text(const std::string& text) { SDL_SetClipboardText(text.c_str()); }
+
+void Platform::open_file(const std::string& path) {
+    std::string url = "file://";
+    for (const char c : path) {  // percent-encode what a URL path cannot hold as is
+        const auto u = static_cast<unsigned char>(c);
+        if (std::isalnum(u) || std::strchr("/-._~", c) != nullptr) {
+            url += c;
+        } else {
+            char buf[4];
+            std::snprintf(buf, sizeof(buf), "%%%02X", u);
+            url += buf;
+        }
+    }
+    if (!SDL_OpenURL(url.c_str())) ENGINE_LOG_WARN("Could not open {}: {}", path, SDL_GetError());
+}
 
 #if defined(__APPLE__)
 // ClipboardApple.mm: NSPasteboard gives file URLs, and converts TIFF-only images to PNG.

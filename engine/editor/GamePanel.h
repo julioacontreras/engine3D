@@ -40,6 +40,7 @@ public:
     enum class Tab { Game, Scene, Design, Code, Reference, Particles };
 
     GamePanel(ChatController& controller, ChatPanel&) : controller_(controller) {}
+    ~GamePanel();
 
     struct Result {
         bool game_visible = false;  // the Game tab is shown: the game is drawn in the rectangle below
@@ -82,6 +83,10 @@ private:
     void refresh_tree(double now);
     void refresh_file(double now);
     void draw_references(ImVec2 pos, ImVec2 size, double now);
+    // A reference image shown whole over the editor (clicking its name in the Elements tab).
+    void open_image_viewer(const std::string& rel);
+    void draw_image_viewer();
+    void close_image_viewer();
     void refresh_references(double now);
     void draw_preview_header(ImVec2 pos, float width, double now);
     // The preview area of the current tab when it has one open (its header and the "Loading" note);
@@ -163,6 +168,12 @@ private:
     std::size_t sketch_row_ = 0;
     std::string sketch_row_name_;
     std::string sketch_file_;  // game-relative PNG: the row's sketch, or where a new one goes
+    // The image viewer: the game-relative file, its texture and size, or why it cannot be shown.
+    std::string viewer_file_;
+    std::uint64_t viewer_texture_ = 0;
+    std::uint32_t viewer_width_ = 0, viewer_height_ = 0;
+    std::string viewer_error_;
+    bool viewer_opening_ = false;
     // Particles tab: the editor, the game's effect files (refreshed from disk), "New effect".
     ParticleEditorWindow particles_;
     std::vector<std::string> effect_files_;

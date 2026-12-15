@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <iterator>
+#include <span>
 #include <sstream>
 
 #include "assets/EffectFile.h"
@@ -172,6 +174,7 @@ GamePanel::Result GamePanel::draw(ImVec2 pos, ImVec2 size, double now, ToolPanel
     if (tab_ == Tab::Particles) draw_particles(pos, size, now, result);
     ImGui::End();
     if (sketch_.draw() == SketchWindow::Result::Saved) finish_sketch(now);
+    draw_image_viewer();
     // The particle editor saves (and follows its file on disk) whichever tab is shown.
     if (!particles_.update(now).saved_as.empty()) effects_checked_ = -10.0;
     if (!pending_view_.empty()) {
@@ -801,8 +804,17 @@ void GamePanel::draw_references(ImVec2 pos, ImVec2 size, double now) {
             for (std::size_t k = 0; k < row.images.size(); ++k) {
                 ImGui::PushID(static_cast<int>(k));
                 const std::string name = fs::path(row.images[k]).filename().string();
+                // The name is a link: a click shows the image.
+                ImGui::PushStyleColor(ImGuiCol_Text, t.accent);
                 ImGui::TextUnformatted(name.c_str());
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", row.images[k].c_str());
+                ImGui::PopStyleColor();
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                    const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+                    ImGui::GetWindowDrawList()->AddLine(ImVec2(a.x, b.y), b, t.accent, 1.0f);
+                    ImGui::SetTooltip("%s\nClick to view", row.images[k].c_str());
+                }
+                if (ImGui::IsItemClicked()) open_image_viewer(row.images[k]);
                 ImGui::SameLine();
                 if (ui::icon_button("##rm_img", ui::Icon::Close, 20.0f, 10.0f, t.muted, 10.0f)) remove_image = k;
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Remove this image");
@@ -1134,6 +1146,112 @@ void GamePanel::finish_sketch(double now) {
     refs_error_ = failed;
     refs_dirty_ = true;
     refs_edited_ = now - 1.0;  // saved on the next frame
+}
+
+// ---- Image viewer -------------------------------------------------------------------------------
+
+GamePanel::~GamePanel() { close_image_viewer(); }
+
+void GamePanel::close_image_viewer() {
+    if (viewer_texture_ != 0 && images_.destroy) images_.destroy(viewer_texture_);
+    viewer_texture_ = 0;
+    viewer_width_ = viewer_height_ = 0;
+    viewer_file_.clear();
+    viewer_error_.clear();
+}
+
+void GamePanel::open_image_viewer(const std::string& rel) {
+    close_image_viewer();
+    viewer_file_ = rel;
+    viewer_opening_ = true;
+    const fs::path file = controller_.game_folder() / rel;
+    std::ifstream f(file, std::ios::binary);
+    const std::vector<char> bytes((std::istreambuf_iterator<char>(f)), {});
+    ImageRgba8 image;
+    std::string error;
+    if (bytes.empty()) {
+        viewer_error_ = "The file is missing: " + rel;
+    } else if (!decode_image_rgba8(std::as_bytes(std::span(bytes.data(), bytes.size())), image, error) || image.width > 16384 ||
+               image.height > 16384) {
+        viewer_error_ = "The image could not be read" + (error.empty() ? std::string(".") : ": " + error);
+    } else if (!images_.create) {
+        viewer_error_ = "Images cannot be shown here.";
+    } else {
+        viewer_texture_ = images_.create(image.width, image.height, image.mips[0].data());
+        viewer_width_ = image.width;
+        viewer_height_ = image.height;
+    }
+}
+
+void GamePanel::draw_image_viewer() {
+    static constexpr const char* kPopup = "##image_viewer";
+    if (viewer_opening_) {
+        ImGui::OpenPopup(kPopup);
+        viewer_opening_ = false;
+    }
+    if (viewer_file_.empty()) return;
+    const ui::Theme& t = ui::theme();
+    const ImGuiIO& io = ImGui::GetIO();
+    const float margin = 40.0f;
+    ImGui::SetNextWindowPos(ImVec2(margin, margin));
+    ImGui::SetNextWindowSize(ImVec2(io.DisplaySize.x - 2.0f * margin, io.DisplaySize.y - 2.0f * margin));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 12.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 16.0f);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, t.panel);
+    const bool visible = ImGui::BeginPopupModal(kPopup, nullptr,
+                                                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(2);
+    if (!visible) {
+        close_image_viewer();
+        return;
+    }
+    bool close = false;
+    // Title row: the file, its size, "Open" (the system's viewer) and "Close".
+    ui::push_font(ui::semibold(), 15.0f);
+    ImGui::TextUnformatted(fs::path(viewer_file_).filename().string().c_str());
+    ui::pop_font();
+    if (viewer_texture_ != 0) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%u x %u", viewer_width_, viewer_height_);
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", viewer_file_.c_str());
+    const float buttons_w = 150.0f;
+    ImGui::SameLine(ImGui::GetContentRegionMax().x - buttons_w);
+    if (ui::pill("Open", false, viewer_texture_ != 0)) {
+        Platform::open_file((controller_.game_folder() / viewer_file_).string());
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open it in the system's image viewer");
+    ImGui::SameLine(0.0f, 4.0f);
+    if (ui::pill("Close", false, true)) close = true;
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Close (Escape)");
+
+    // The image, fitted inside the rest of the window (never enlarged past 2x), centred.
+    const ImVec2 area_pos = ImGui::GetCursorScreenPos();
+    const ImVec2 area = ImGui::GetContentRegionAvail();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(area_pos, ImVec2(area_pos.x + area.x, area_pos.y + area.y), t.bubble, 12.0f);
+    if (viewer_texture_ != 0 && area.x > 32.0f && area.y > 32.0f) {
+        const float scale = std::min({(area.x - 32.0f) / static_cast<float>(viewer_width_), (area.y - 32.0f) / static_cast<float>(viewer_height_), 2.0f});
+        const float w = std::floor(viewer_width_ * scale), h = std::floor(viewer_height_ * scale);
+        const ImVec2 mn(std::floor(area_pos.x + (area.x - w) * 0.5f), std::floor(area_pos.y + (area.y - h) * 0.5f));
+        dl->AddImage(ImTextureRef(static_cast<ImTextureID>(viewer_texture_)), mn, ImVec2(mn.x + w, mn.y + h));
+    } else if (!viewer_error_.empty()) {
+        const ImVec2 ts = ImGui::CalcTextSize(viewer_error_.c_str());
+        dl->AddText(ImVec2(area_pos.x + (area.x - ts.x) * 0.5f, area_pos.y + (area.y - ts.y) * 0.5f), t.error_text, viewer_error_.c_str());
+    }
+    // A click on the image area, or Escape, closes it too.
+    ImGui::InvisibleButton("##viewer_area", ImVec2(std::max(area.x, 1.0f), std::max(area.y, 1.0f)));
+    if (ImGui::IsItemClicked()) close = true;
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) close = true;
+    if (close) {
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        close_image_viewer();
+        return;
+    }
+    ImGui::EndPopup();
 }
 
 }  // namespace engine::editor
