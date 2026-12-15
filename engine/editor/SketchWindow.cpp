@@ -130,6 +130,31 @@ void SketchWindow::commit_stroke(AnnotationShape stroke) {
     canvas_revision_ = doc_.revision();
 }
 
+bool SketchWindow::paste_image() {
+    const Platform::ClipboardAttachment clip = Platform::clipboard_attachment();
+    ImageRgba8 image;
+    std::string error;
+    bool ok = false;
+    if (!clip.image.empty()) {
+        ok = decode_image_rgba8(std::as_bytes(std::span(clip.image.data(), clip.image.size())), image, error);
+    } else {
+        for (const std::string& f : clip.files) {
+            if (load_png(f, image)) {  // any image format the engine decodes
+                ok = true;
+                break;
+            }
+        }
+    }
+    if (!ok) {
+        error_ = clip.empty() ? "There is no image on the clipboard. Copy an image (or a screenshot) and paste again."
+                              : "The clipboard's image could not be read.";
+        return false;
+    }
+    error_.clear();
+    doc_.set_background(std::move(image));
+    return true;
+}
+
 void SketchWindow::set_services(UiImages images, std::filesystem::path work_dir, std::vector<std::shared_ptr<ImageBackend>> backends) {
     images_ = std::move(images);
     work_dir_ = std::move(work_dir);
@@ -335,6 +360,7 @@ SketchWindow::Result SketchWindow::draw() {
             }
         }
         if (mod && ImGui::IsKeyPressed(ImGuiKey_Y, false)) doc_.redo();
+        if (mod && ImGui::IsKeyPressed(ImGuiKey_V, false)) paste_image();
         if (mod && ImGui::IsKeyPressed(ImGuiKey_S, false)) pending_ = Result::Saved;
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) pending_ = Result::Cancelled;
     }
@@ -394,7 +420,15 @@ void SketchWindow::draw_toolbar() {
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Redo (Cmd/Ctrl+Shift+Z)");
     ImGui::SameLine(0.0f, 4.0f);
     if (ui::pill("Clear", false, !doc_.empty())) doc_.clear();
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Erase the whole drawing (can be undone)");
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Erase the whole drawing and the pasted image (can be undone)");
+    separator();
+    if (doc_.background() == nullptr) {
+        if (ui::pill("Paste image", false, true)) paste_image();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Put the clipboard's image under the drawing (Cmd/Ctrl+V)");
+    } else {
+        if (ui::pill("Remove image", false, true)) doc_.remove_background();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Take the pasted image away (can be undone). Cmd/Ctrl+V replaces it");
+    }
     separator();
     if (ui::pill("Export...", false, !doc_.empty() && !export_ && !work_dir_.empty())) {
         // The sketch at the output resolution, written to the work folder, then exported from there.
@@ -491,7 +525,7 @@ void SketchWindow::draw_canvas(float x, float y, float w, float h) {
     if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_None);
 
     if (doc_.empty() && !drawing_) {
-        const char* hint = "Draw a rough concept: shapes and silhouette are enough";
+        const char* hint = "Draw a rough concept, or paste an image (Cmd/Ctrl+V) to draw over";
         ui::push_font(ui::regular(), 13.0f);
         const ImVec2 ts = ImGui::CalcTextSize(hint);
         const ImVec2 p(origin.x + (iw - ts.x) * 0.5f, end.y - ts.y - 16.0f);

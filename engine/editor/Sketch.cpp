@@ -129,9 +129,16 @@ std::string sketch_prompt(const std::string& prompt, SketchStyle style) {
 
 SketchDocument::SketchDocument() { sketch_size(settings.aspect, kSketchCanvasLongSide, width_, height_); }
 
+SketchDocument::State SketchDocument::take_state() { return {std::move(strokes_), std::move(background_)}; }
+
+void SketchDocument::restore(State state) {
+    strokes_ = std::move(state.strokes);
+    background_ = std::move(state.background);
+}
+
 void SketchDocument::remember() {
     ++revision_;
-    undo_.push_back(strokes_);
+    undo_.push_back({strokes_, background_});
     if (undo_.size() > kMaxHistory) undo_.erase(undo_.begin());
     redo_.clear();
 }
@@ -144,24 +151,119 @@ void SketchDocument::add_stroke(AnnotationShape stroke) {
 }
 
 void SketchDocument::clear() {
-    if (strokes_.empty()) return;
+    if (empty()) return;
     remember();
     strokes_.clear();
+    background_.reset();
+}
+
+namespace {
+constexpr std::uint32_t kMaxBackgroundSide = 2048;
+
+// Bilinear sample of `img` at (u, v) in [0, 1] (texel centres at (i + 0.5) / size): RGBA 0-255.
+void sample_bilinear(const ImageRgba8& img, float u, float v, float out[4]) {
+    const float x = std::clamp(u * static_cast<float>(img.width) - 0.5f, 0.0f, static_cast<float>(img.width - 1));
+    const float y = std::clamp(v * static_cast<float>(img.height) - 0.5f, 0.0f, static_cast<float>(img.height - 1));
+    const auto x0 = static_cast<std::uint32_t>(x), y0 = static_cast<std::uint32_t>(y);
+    const std::uint32_t x1 = std::min(x0 + 1, img.width - 1), y1 = std::min(y0 + 1, img.height - 1);
+    const float fx = x - static_cast<float>(x0), fy = y - static_cast<float>(y0);
+    const std::uint8_t* d = img.mips[0].data();
+    const auto at = [&](std::uint32_t xx, std::uint32_t yy) { return d + (static_cast<std::size_t>(yy) * img.width + xx) * 4; };
+    const std::uint8_t *a = at(x0, y0), *b = at(x1, y0), *c = at(x0, y1), *e = at(x1, y1);
+    for (int i = 0; i < 4; ++i) {
+        const float top = a[i] + (b[i] - a[i]) * fx, bottom = c[i] + (e[i] - c[i]) * fx;
+        out[i] = top + (bottom - top) * fy;
+    }
+}
+
+// `src` scaled to `w` x `h` (box-averaged when shrinking a lot: bilinear from a halved copy).
+ImageRgba8 resized(const ImageRgba8& src, std::uint32_t w, std::uint32_t h) {
+    const ImageRgba8* from = &src;
+    ImageRgba8 half;
+    while (from->width >= 2 * w && from->height >= 2 * h) {  // halve while twice or more too big
+        ImageRgba8 next;
+        next.width = from->width / 2;
+        next.height = from->height / 2;
+        next.mips.emplace_back(static_cast<std::size_t>(next.width) * next.height * 4);
+        const std::uint8_t* d = from->mips[0].data();
+        for (std::uint32_t y = 0; y < next.height; ++y) {
+            for (std::uint32_t x = 0; x < next.width; ++x) {
+                for (int i = 0; i < 4; ++i) {
+                    const std::size_t r0 = (static_cast<std::size_t>(2 * y) * from->width + 2 * x) * 4 + i;
+                    const std::size_t r1 = r0 + static_cast<std::size_t>(from->width) * 4;
+                    next.mips[0][(static_cast<std::size_t>(y) * next.width + x) * 4 + i] =
+                        static_cast<std::uint8_t>((d[r0] + d[r0 + 4] + d[r1] + d[r1 + 4] + 2) / 4);
+                }
+            }
+        }
+        half = std::move(next);
+        from = &half;
+    }
+    ImageRgba8 out;
+    out.width = w;
+    out.height = h;
+    out.mips.emplace_back(static_cast<std::size_t>(w) * h * 4);
+    float px[4];
+    for (std::uint32_t y = 0; y < h; ++y) {
+        for (std::uint32_t x = 0; x < w; ++x) {
+            sample_bilinear(*from, (static_cast<float>(x) + 0.5f) / static_cast<float>(w), (static_cast<float>(y) + 0.5f) / static_cast<float>(h), px);
+            for (int i = 0; i < 4; ++i) out.mips[0][(static_cast<std::size_t>(y) * w + x) * 4 + i] = static_cast<std::uint8_t>(px[i] + 0.5f);
+        }
+    }
+    return out;
+}
+
+// Paints `bg` into `image` (white), fitted inside it and centred, blended by its alpha.
+void paint_background(ImageRgba8& image, const ImageRgba8& bg) {
+    const float scale = std::min(static_cast<float>(image.width) / static_cast<float>(bg.width),
+                                 static_cast<float>(image.height) / static_cast<float>(bg.height));
+    const auto w = std::max<std::uint32_t>(1, static_cast<std::uint32_t>(std::lround(bg.width * scale)));
+    const auto h = std::max<std::uint32_t>(1, static_cast<std::uint32_t>(std::lround(bg.height * scale)));
+    const ImageRgba8 fitted = resized(bg, std::min(w, image.width), std::min(h, image.height));
+    const std::uint32_t ox = (image.width - fitted.width) / 2, oy = (image.height - fitted.height) / 2;
+    for (std::uint32_t y = 0; y < fitted.height; ++y) {
+        for (std::uint32_t x = 0; x < fitted.width; ++x) {
+            const std::uint8_t* s = &fitted.mips[0][(static_cast<std::size_t>(y) * fitted.width + x) * 4];
+            std::uint8_t* d = &image.mips[0][(static_cast<std::size_t>(y + oy) * image.width + x + ox) * 4];
+            const int a = s[3];
+            for (int i = 0; i < 3; ++i) d[i] = static_cast<std::uint8_t>((s[i] * a + d[i] * (255 - a) + 127) / 255);
+            d[3] = 255;
+        }
+    }
+}
+}  // namespace
+
+void SketchDocument::set_background(ImageRgba8 image) {
+    if (image.width == 0 || image.height == 0 || image.mips.empty()) return;
+    image.mips.resize(1);
+    if (std::max(image.width, image.height) > kMaxBackgroundSide) {
+        const float s = static_cast<float>(kMaxBackgroundSide) / static_cast<float>(std::max(image.width, image.height));
+        image = resized(image, std::max<std::uint32_t>(1, static_cast<std::uint32_t>(std::lround(image.width * s))),
+                        std::max<std::uint32_t>(1, static_cast<std::uint32_t>(std::lround(image.height * s))));
+    }
+    remember();
+    background_ = std::make_shared<const ImageRgba8>(std::move(image));
+}
+
+void SketchDocument::remove_background() {
+    if (!background_) return;
+    remember();
+    background_.reset();
 }
 
 void SketchDocument::undo() {
     if (undo_.empty()) return;
     ++revision_;
-    redo_.push_back(std::move(strokes_));
-    strokes_ = std::move(undo_.back());
+    redo_.push_back(take_state());
+    restore(std::move(undo_.back()));
     undo_.pop_back();
 }
 
 void SketchDocument::redo() {
     if (redo_.empty()) return;
     ++revision_;
-    undo_.push_back(std::move(strokes_));
-    strokes_ = std::move(redo_.back());
+    undo_.push_back(take_state());
+    restore(std::move(redo_.back()));
     redo_.pop_back();
 }
 
@@ -181,8 +283,8 @@ void SketchDocument::set_aspect(SketchAspect aspect) {
         }
     };
     shift(strokes_);
-    for (auto& v : undo_) shift(v);
-    for (auto& v : redo_) shift(v);
+    for (auto& v : undo_) shift(v.strokes);
+    for (auto& v : redo_) shift(v.strokes);
     width_ = w;
     height_ = h;
     ++revision_;
@@ -199,6 +301,7 @@ ImageRgba8 SketchDocument::render(std::uint32_t long_side) const {
     image.width = w;
     image.height = h;
     image.mips.emplace_back(static_cast<std::size_t>(w) * h * 4, std::uint8_t{255});
+    if (background_) paint_background(image, *background_);
     if (scale == 1.0f) {
         burn_annotations(image, strokes_);
     } else {
@@ -223,6 +326,15 @@ std::string SketchDocument::save(const fs::path& png) const {
     if (!write_png_rgba8(png, image.width, image.height, image.mips[0].data(), std::size_t{image.width} * 4, error)) {
         return error.empty() ? "Could not write the PNG." : error;
     }
+    const fs::path background_file = sketch_background_file(png);
+    if (background_) {
+        if (!write_png_rgba8(background_file, background_->width, background_->height, background_->mips[0].data(),
+                             std::size_t{background_->width} * 4, error)) {
+            return "Could not write " + background_file.filename().string() + (error.empty() ? "." : ": " + error);
+        }
+    } else {
+        fs::remove(background_file, ec);  // removed from the sketch
+    }
     const std::string now = sketch_utc_now();
     Json strokes = Json::array();
     for (const AnnotationShape& s : strokes_) {
@@ -246,6 +358,7 @@ std::string SketchDocument::save(const fs::path& png) const {
                     {"height", height_},
                     {"strokes", std::move(strokes)},
                     {"results", Json::array()}};
+    if (background_) j["background"] = background_file.filename().string();
     for (const SketchResult& r : results) {
         j["results"].push_back({{"file", r.file},
                                 {"prompt", r.prompt},
@@ -316,6 +429,17 @@ bool SketchDocument::load(const fs::path& sidecar) {
             d.results.push_back(std::move(res));
         }
     }
+    if (j.contains("background") && j["background"].is_string()) {
+        const fs::path file = sidecar.parent_path() / fs::path(j["background"].get<std::string>()).filename();
+        std::ifstream f(file, std::ios::binary);
+        const std::vector<char> bytes((std::istreambuf_iterator<char>(f)), {});
+        ImageRgba8 image;
+        std::string error;
+        if (!bytes.empty() && decode_image_rgba8(std::as_bytes(std::span(bytes.data(), bytes.size())), image, error)) {
+            image.mips.resize(1);
+            d.background_ = std::make_shared<const ImageRgba8>(std::move(image));
+        }
+    }
     d.revision_ = revision_ + 1;
     *this = std::move(d);
     return true;
@@ -362,6 +486,8 @@ std::string export_sketch_image(const fs::path& source_png, fs::path target, fs:
     if (written != nullptr) *written = target;
     return {};
 }
+
+fs::path sketch_background_file(const fs::path& png) { return png.parent_path() / (png.stem().string() + ".background.png"); }
 
 fs::path sketch_sidecar(const fs::path& png) {
     fs::path p = png;

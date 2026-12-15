@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -65,14 +66,21 @@ public:
     std::uint32_t width() const { return width_; }
     std::uint32_t height() const { return height_; }
     const std::vector<AnnotationShape>& strokes() const { return strokes_; }
-    bool empty() const { return strokes_.empty(); }
+    // Nothing drawn and no pasted image.
+    bool empty() const { return strokes_.empty() && !background_; }
     // Changes whenever the strokes or the canvas size change (to know when a cached picture of
     // the canvas is stale).
     std::uint64_t revision() const { return revision_; }
 
     // Adds a finished stroke (canvas pixels); clears the redo history.
     void add_stroke(AnnotationShape stroke);
-    void clear();  // undoable
+    void clear();  // strokes and pasted image; undoable
+
+    // A pasted image under the strokes, fitted inside the canvas (not stretched), centred.
+    // Replaces the previous one; undoable. Images larger than 2048 pixels are scaled down.
+    void set_background(ImageRgba8 image);
+    void remove_background();  // undoable
+    const ImageRgba8* background() const { return background_.get(); }
     bool can_undo() const { return !undo_.empty(); }
     bool can_redo() const { return !redo_.empty(); }
     void undo();
@@ -82,12 +90,13 @@ public:
     void set_aspect(SketchAspect aspect);
     SketchAspect aspect() const { return settings.aspect; }
 
-    // The canvas as an image: white, with the strokes painted in.
+    // The canvas as an image: white, the pasted image, then the strokes painted in.
     ImageRgba8 render() const;
     // The same scaled so that its longer side is `long_side` (the generation's input).
     ImageRgba8 render(std::uint32_t long_side) const;
 
-    // Writes <png> and <png>.sketch.json (see sketch_sidecar). Empty on success, else why not.
+    // Writes <png> and <png>.sketch.json (see sketch_sidecar), and the pasted image as
+    // <stem>.background.png beside them. Empty on success, else why not.
     std::string save(const std::filesystem::path& png) const;
     // Reads a .sketch.json written by save(). False if it is missing or broken.
     bool load(const std::filesystem::path& sidecar);
@@ -98,13 +107,24 @@ public:
     std::vector<SketchResult> results;  // generated images kept with the sketch, oldest first
 
 private:
-    void remember();  // pushes the strokes onto the undo history
+    // What undo and redo restore. The image is shared between the states that have it.
+    struct State {
+        std::vector<AnnotationShape> strokes;
+        std::shared_ptr<const ImageRgba8> background;
+    };
+    void remember();  // pushes the current state onto the undo history
+    State take_state();
+    void restore(State state);
 
     std::uint32_t width_ = 0, height_ = 0;
     std::vector<AnnotationShape> strokes_;
-    std::vector<std::vector<AnnotationShape>> undo_, redo_;
+    std::shared_ptr<const ImageRgba8> background_;
+    std::vector<State> undo_, redo_;
     std::uint64_t revision_ = 0;
 };
+
+// The file a sketch's pasted image is kept in: <stem>.background.png next to the sketch PNG.
+std::filesystem::path sketch_background_file(const std::filesystem::path& png);
 
 // Copies a PNG (a sketch or a result) to `target` as PNG or, for a .jpg/.jpeg target, as JPEG
 // (quality 92, on white where it was transparent). A target without an extension gets ".png".

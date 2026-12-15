@@ -253,3 +253,78 @@ TEST_CASE("Sketch: export copies as PNG or converts to JPEG", "[editor][sketch]"
     CHECK_FALSE(export_sketch_image(png, folder.path() / "x.gif").empty());
     CHECK_FALSE(export_sketch_image(folder.path() / "missing.png", folder.path() / "y.png").empty());
 }
+
+namespace {
+ImageRgba8 solid(std::uint32_t w, std::uint32_t h, std::uint8_t r, std::uint8_t g, std::uint8_t b) {
+    ImageRgba8 img;
+    img.width = w;
+    img.height = h;
+    img.mips.emplace_back(static_cast<std::size_t>(w) * h * 4);
+    for (std::size_t i = 0; i < img.mips[0].size(); i += 4) {
+        img.mips[0][i] = r;
+        img.mips[0][i + 1] = g;
+        img.mips[0][i + 2] = b;
+        img.mips[0][i + 3] = 255;
+    }
+    return img;
+}
+}  // namespace
+
+TEST_CASE("Sketch: a pasted image is fitted under the strokes, centred", "[editor][sketch]") {
+    SketchDocument doc;
+    doc.set_aspect(SketchAspect::Square);
+    doc.set_background(solid(200, 100, 255, 0, 0));  // twice as wide as tall: a band across the middle
+    CHECK_FALSE(doc.empty());
+    doc.add_stroke(stroke(400, 512, 600, 512, 20.0f));
+    const ImageRgba8 img = doc.render();
+    const std::uint32_t w = img.width, h = img.height;
+    CHECK(px(img, w / 2, h / 2)[0] < 40);                // the stroke (black) on top
+    CHECK(px(img, w / 4, h / 2)[0] > 240);               // the image: red
+    CHECK(px(img, w / 4, h / 2)[1] < 15);
+    CHECK(px(img, w / 4, h / 10)[1] > 240);              // above the band: white canvas
+    CHECK(px(img, w / 4, h - h / 10)[1] > 240);          // below it too
+}
+
+TEST_CASE("Sketch: pasting, removing and clearing the image are undoable", "[editor][sketch]") {
+    SketchDocument doc;
+    doc.set_background(solid(64, 64, 0, 255, 0));
+    REQUIRE(doc.background() != nullptr);
+    doc.add_stroke(stroke(10, 10, 50, 50));
+    doc.clear();
+    CHECK(doc.empty());
+    CHECK(doc.background() == nullptr);
+    doc.undo();
+    CHECK(doc.background() != nullptr);
+    CHECK(doc.strokes().size() == 1);
+    doc.remove_background();
+    CHECK(doc.background() == nullptr);
+    doc.undo();
+    CHECK(doc.background() != nullptr);
+    doc.undo();  // the stroke
+    doc.undo();  // the paste
+    CHECK(doc.background() == nullptr);
+    CHECK(doc.empty());
+    doc.redo();
+    CHECK(doc.background() != nullptr);
+    doc.set_background(solid(5000, 100, 0, 0, 255));  // large: scaled down
+    CHECK(doc.background()->width == 2048);
+}
+
+TEST_CASE("Sketch: the pasted image is saved beside the sketch and loaded back", "[editor][sketch]") {
+    engine::test::TempGameFolder folder;
+    const auto png = folder.path() / "assets" / "references" / "thing-sketch.png";
+    SketchDocument doc;
+    doc.set_background(solid(80, 40, 0, 0, 255));
+    REQUIRE(doc.save(png).empty());
+    const auto bg = sketch_background_file(png);
+    CHECK(bg.filename() == "thing-sketch.background.png");
+    REQUIRE(std::filesystem::is_regular_file(bg));
+    SketchDocument back;
+    REQUIRE(back.load(sketch_sidecar(png)));
+    REQUIRE(back.background() != nullptr);
+    CHECK(back.background()->width == 80);
+    CHECK(back.background()->height == 40);
+    back.remove_background();
+    REQUIRE(back.save(png).empty());
+    CHECK_FALSE(std::filesystem::exists(bg));  // removed with the image
+}

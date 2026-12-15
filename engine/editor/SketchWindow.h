@@ -75,6 +75,9 @@ private:
     // Adds a finished stroke to the document and, when the canvas image is up to date, paints
     // just that stroke into it (painting every stroke again takes too long on a full sketch).
     void commit_stroke(AnnotationShape stroke);
+    // Cmd/Ctrl+V or "Paste image": the clipboard's image (or a copied image file) goes under the
+    // strokes. False, with error_ set, when there is none or it cannot be read.
+    bool paste_image();
 
     UiImages images_;
     std::filesystem::path work_dir_;
