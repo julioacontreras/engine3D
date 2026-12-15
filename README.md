@@ -8,7 +8,9 @@ Status: Phases 1 to 12 are done (core, Metal renderer, ECS and scenes, Lua scrip
 effects, animation, terrain, ocean, vegetation, fluid, light probes, baked lightmaps,
 destruction, audio and the editor: `engine my-simulation --editor` opens a chat with Claude Code next
 to the live simulation, see [docs/editor.md](docs/editor.md)), and the Vulkan backend (`--backend vulkan`; Windows and
-Linux, and macOS through MoltenVK; ray tracing and FSR not yet). The per-phase status is in
+Linux, and macOS through MoltenVK; ray tracing and FSR not yet), and virtual geometry (dense static
+models drawn by cluster with a GPU-chosen level of detail, see
+[engine/rendering/README.md](engine/rendering/README.md); Phase A: hardware rasterization). The per-phase status is in
 [docs/plan.md](docs/plan.md).
 
 ## Build on macOS
