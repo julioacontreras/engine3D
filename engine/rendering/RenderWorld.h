@@ -347,6 +347,9 @@ struct RenderMeshInstance {
     glm::mat4 previous_world{1.0f};  // last frame's world matrix (motion vectors)
     std::uint32_t entity = 0;        // opaque id for debugging and picking
     bool casts_shadows = true;
+    // README "Virtual geometry": its dense static parts may be drawn as GPU-selected clusters
+    // (mesh_renderer.virtual_geometry); false = always from their LOD levels.
+    bool virtual_geometry = true;
     // Static geometry (Phase 10a): no moving body, character or animator. Light probes and
     // reflection probes trace rays against these instances only.
     bool static_geometry = false;

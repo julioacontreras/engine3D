@@ -66,6 +66,11 @@ struct OverlayInfo {
     std::uint32_t shadow_instances = 0;
     std::uint32_t cull_objects = 0;  // objects tested (instances x draw items)
     const char* culling = "";        // "GPU, occlusion", "GPU", "CPU"; GPU counts are 3 frames old
+    // Virtual geometry (README "Virtual geometry"), GPU counters of a completed frame.
+    bool vgeo = false;
+    std::uint32_t vgeo_objects = 0, vgeo_clusters = 0, vgeo_tested = 0, vgeo_retried = 0;
+    std::uint32_t vgeo_triangles = 0, vgeo_shadow_triangles = 0, vgeo_dropped = 0;
+    float vgeo_mb = 0.0f;
     const char* model = "";
     const char* environment = "";
     const char* texture_format = "";  // GPU format KTX2/Basis textures are transcoded to
@@ -148,6 +153,10 @@ struct RenderSettings {
     bool gpu_culling = true;        // compute culling + indirect draws; off = CPU culling (fallback)
     bool occlusion_culling = true;  // GPU only: two-phase Hi-Z occlusion culling
     bool lod = true;                // levels of detail (generated at load)
+    // Virtual geometry (README "Virtual geometry"; GPU culling only): dense static meshes drawn as
+    // clusters picked per frame on the GPU, at most `vgeo_pixel_error` pixels of error.
+    bool virtual_geometry = true;
+    float vgeo_pixel_error = 1.0f;
     float lod_bias = 0.0f;          // log2 of the error threshold in pixels (main.json render.lod_bias)
     float lod_hysteresis = 0.25f;   // fraction of the threshold an object must undercut to coarsen
     bool lod_crossfade = false;     // dithered cross-fade between levels (LodCrossFade.h)

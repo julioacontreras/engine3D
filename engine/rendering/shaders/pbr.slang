@@ -37,6 +37,8 @@
 #include "include/instancing.slang"
 #include "include/lod_dither.slang"
 #include "include/pbr_lighting.slang"
+#define VGEO_DRAW
+#include "include/vgeo_common.slang"
 
 struct MaterialData
 {
@@ -90,16 +92,40 @@ struct ForwardOutput
     float2 motion : SV_Target1;
 };
 
-[shader("vertex")]
-VSOutput vertexMain(VSInput input)
+// The vertex work shared by the batched draws and the cluster draws: model space in, world, clip
+// and motion out. `vertexIndex` is the model vertex (lightmap UVs).
+VSOutput transformVertex(InstanceData instance, float3 position, float3 previousPosition, float3 normal, float4 tangent,
+                         float2 uv, uint vertexIndex)
 {
     // Node transforms of the glTF file are baked into the vertices at load time; the
     // instance's model matrix places it in the world.
     VSOutput output;
+    float4 local = float4(position, 1.0);
+    float4 world = mul(instance.model, local);
+    output.position = mul(frame.viewProj, world);
+    output.worldPosition = world.xyz;
+    output.normal = normalize(mul(instance.normalModel, float4(normal, 0.0)).xyz);
+    output.tangent = float4(normalize(mul(instance.model, float4(tangent.xyz, 0.0)).xyz), tangent.w);
+    output.uv = uv;
+    output.lightmapInfo = instance.lightmapInfo;
+    output.lightmapUv = 0.0;
+    if (instance.lightmapInfo.x != 0u)
+        output.lightmapUv = lightmapUvs[vertexIndex] * instance.lightmap.xy + instance.lightmap.zw;
+    output.viewDepth = -mul(frame.view, world).z;
+    // Motion vectors: this frame's position against the previous frame's transform (and
+    // pose) seen by the previous camera.
+    output.currentClip = mul(frame.unjitteredViewProj, world);
+    output.previousClip = mul(frame.prevUnjitteredViewProj, mul(instance.prevModel, float4(previousPosition, 1.0)));
+    output.lod = 0u;
+    output.entry = 0u;
+    return output;
+}
+
+[shader("vertex")]
+VSOutput vertexMain(VSInput input)
+{
     uint entry = drawEntry(input.instanceId, input.baseInstance);
     InstanceData instance = entryInstance(entry);
-    output.lod = entryLod(entry);
-    output.entry = entry;
     float3 position = input.position;
     float3 previousPosition = input.position;
     float3 normal = input.normal;
@@ -113,22 +139,32 @@ VSOutput vertexMain(VSInput input)
         normal = v.normal;
         tangent = v.tangent;
     }
-    float4 local = float4(position, 1.0);
-    float4 world = mul(instance.model, local);
-    output.position = mul(frame.viewProj, world);
-    output.worldPosition = world.xyz;
-    output.normal = normalize(mul(instance.normalModel, float4(normal, 0.0)).xyz);
-    output.tangent = float4(normalize(mul(instance.model, float4(tangent, 0.0)).xyz), input.tangent.w);
-    output.uv = input.uv;
-    output.lightmapInfo = instance.lightmapInfo;
-    output.lightmapUv = 0.0;
-    if (instance.lightmapInfo.x != 0u)
-        output.lightmapUv = lightmapUvs[input.vertexId] * instance.lightmap.xy + instance.lightmap.zw;
-    output.viewDepth = -mul(frame.view, world).z;
-    // Motion vectors: this frame's position against the previous frame's transform (and
-    // pose) seen by the previous camera.
-    output.currentClip = mul(frame.unjitteredViewProj, world);
-    output.previousClip = mul(frame.prevUnjitteredViewProj, mul(instance.prevModel, float4(previousPosition, 1.0)));
+    VSOutput output = transformVertex(instance, position, previousPosition, normal, float4(tangent, input.tangent.w),
+                                      input.uv, input.vertexId);
+    output.lod = entryLod(entry);
+    output.entry = entry;
+    return output;
+}
+
+struct ClusterVSInput
+{
+    uint vertexId     : SV_VertexID;
+    uint instanceId   : SV_InstanceID;
+    uint baseInstance : SV_StartInstanceLocation;
+};
+
+// Cluster draws of the virtual geometry (include/vgeo_common.slang; README "Virtual geometry"):
+// prepass and forward pass use this same function, so their depths match. `lod` carries the DAG
+// depth (bit 8 set: a cluster) and `entry` the scene cluster index, for the debug views.
+[shader("vertex")]
+VSOutput vertexCluster(ClusterVSInput input)
+{
+    VgVertex v = vgFetch(input.vertexId, input.instanceId, input.baseInstance);
+    InstanceData instance = instanceData[v.instance];
+    VSOutput output = transformVertex(instance, v.position, v.position, v.normal, v.tangent, v.uv, v.index);
+    if (!v.valid) output.position = float4(0.0, 0.0, 0.0, 1.0);
+    output.lod = 0x100u | v.depth;
+    output.entry = v.cluster;
     return output;
 }
 
@@ -240,7 +276,23 @@ float4 shade(VSOutput input, bool frontFacing, out ReflectionInputs refl)
     case 6: color = ssao.xxx; break;
     case 7: color = ao.xxx; break;
     case 9: color = 0.0; break;  // SSR view: ssr_composite.slang adds the raw reflections
-    case 10: color = kLodColors[min(input.lod, 3u)] * (0.25 + 0.75 * saturate(dot(N, L) * 0.5 + 0.5)); break;
+    case 10:  // LOD level; virtual geometry: the DAG depth from green (full detail) to red
+        color = (input.lod & 0x100u) != 0u ? lerp(float3(0.1, 0.9, 0.2), float3(1.0, 0.15, 0.1), saturate(float(input.lod & 0xFFu) / 8.0))
+                                            : kLodColors[min(input.lod, 3u)];
+        color *= 0.25 + 0.75 * saturate(dot(N, L) * 0.5 + 0.5);
+        break;
+    case 19:  // virtual geometry clusters (other geometry grey)
+    {
+        float3 c = float3(0.35, 0.35, 0.35);
+        if ((input.lod & 0x100u) != 0u)
+        {
+            uint h = input.entry * 2654435761u;
+            h ^= h >> 15;
+            c = float3(float(h & 255u), float((h >> 8) & 255u), float((h >> 16) & 255u)) / 255.0 * 0.8 + 0.2;
+        }
+        color = c * (0.25 + 0.75 * saturate(dot(N, L) * 0.5 + 0.5));
+        break;
+    }
     case 11: color = contact.xxx; break;
     case 12: color = env.irradiance; break;  // indirect diffuse irradiance (probes where they cover)
     case 13: color = lerp(float3(0.05, 0.05, 0.2), env.visibility.xxx, env.probeWeight); break;  // probe visibility

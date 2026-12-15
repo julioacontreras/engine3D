@@ -404,6 +404,12 @@ void DebugOverlay::build_stats_window(const FrameHistory& history, const Overlay
                     info.camera);
         ImGui::Text("Culling %s: %u objects, %u instances drawn, %u in shadows", info.culling, info.cull_objects,
                     info.instances, info.shadow_instances);
+        if (info.vgeo) {
+            ImGui::Text("Clusters: %u objects, %u of %u drawn (%.2f M tri), %.2f M tri in shadows, %u retried | %.0f MB%s",
+                        info.vgeo_objects, info.vgeo_clusters, info.vgeo_tested,
+                        static_cast<double>(info.vgeo_triangles) * 1e-6, static_cast<double>(info.vgeo_shadow_triangles) * 1e-6,
+                        info.vgeo_retried, static_cast<double>(info.vgeo_mb), info.vgeo_dropped > 0 ? " | lists full" : "");
+        }
         if (info.particle_effects > 0) {
             ImGui::Text("Particles %u / %u | %u effects, %u emitters | %u dropped", info.particles_alive,
                         info.particle_pool, info.particle_instances, info.particle_emitters, info.particle_dropped);
@@ -618,6 +624,9 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::Checkbox("LOD", &s.lod);
         ImGui::SameLine();
         ImGui::Checkbox("LOD cross-fade", &s.lod_crossfade);
+        ImGui::Checkbox("Virtual geometry", &s.virtual_geometry);
+        ImGui::SameLine();
+        ImGui::SliderFloat("Cluster error", &s.vgeo_pixel_error, 0.25f, 8.0f, "%.2f px");
         ImGui::SliderFloat("LOD bias", &s.lod_bias, -3.0f, 4.0f, "%.1f");
         ImGui::SliderFloat("LOD hysteresis", &s.lod_hysteresis, 0.0f, 0.75f, "%.2f");
         ImGui::SeparatorText("Debug");
@@ -626,7 +635,7 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
                                        "Motion vectors", "Screen-space reflections", "Level of detail",
                                        "Contact shadows", "Probe irradiance", "Probe visibility",
                                        "Specular environment", "Probe coverage", "Lightmap only",
-                                       "Lightmap UV checker", "Lightmap texel density"};
+                                       "Lightmap UV checker", "Lightmap texel density", "Virtual geometry clusters"};
         ImGui::Combo("View", &s.debug_view, kViews, IM_ARRAYSIZE(kViews));
         ImGui::Checkbox("Frustum culling", &s.frustum_culling);
         ImGui::SameLine();

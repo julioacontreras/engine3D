@@ -104,6 +104,7 @@ void Renderer::reserve_scene_capacity(const SceneRenderAssets& assets, std::span
     occlusion_first_.reserve(batches);
     for (DrawStatsSlot& st : draw_stats_) st.active.reserve(batches);
     objects_.reserve(objects);
+    vgeo_.objects().reserve(objects);
     lod_key_.reserve(objects);
     lod_state_.reserve(objects);
     instances_.reserve(instances);
@@ -154,6 +155,7 @@ void Renderer::rebuild_batches(bool keep_shadow_cache) {
     });
     batches_.begin(next);
     cpu_counts_.assign(std::size_t{kDrawSets} * std::max(next, 1u), 0u);
+    rebuild_virtual_batches();
     lod_state_.clear();
     lod_key_.clear();
     if (!keep_shadow_cache) {
@@ -169,6 +171,41 @@ void Renderer::rebuild_batches(bool keep_shadow_cache) {
     frame_loop_growths_ += grow_ring(*device_, args_ring_, std::size_t{kDrawSets} * std::max(next, 1u) * kArgsBytes + 256, "draw argument");
     args_ring_.begin_frame(device_->frame_index());
     ENGINE_LOG_INFO("Renderer: {} batches (model x draw item x LOD) for {} models", next, models_.size());
+}
+
+// Virtual geometry (README "Virtual geometry"): one batch per model and virtual draw item, and the
+// scene's cluster and node buffers.
+void Renderer::rebuild_virtual_batches() {
+    vg_batches_.clear();
+    std::vector<const VirtualGeometryData*> data(models_.size(), nullptr);
+    std::uint32_t depth = 0;
+    for (std::uint32_t m = 0; m < models_.size(); ++m) {
+        GpuModel& model = models_[m];
+        if (!model.virtual_geometry || !model.cluster_index_buffer.valid()) continue;
+        data[m] = model.virtual_geometry.get();
+        depth = std::max(depth, model.virtual_geometry->tree_depth);
+        for (std::uint32_t k = 0; k < model.items.size(); ++k) {
+            DrawItem& d = model.items[k];
+            if (d.virtual_primitive < 0) continue;
+            d.virtual_batch = static_cast<std::uint32_t>(vg_batches_.size());
+            vg_batches_.push_back({m, k, d.material, d.kind});
+        }
+    }
+    vg_batch_order_.resize(vg_batches_.size());
+    std::iota(vg_batch_order_.begin(), vg_batch_order_.end(), 0u);
+    std::sort(vg_batch_order_.begin(), vg_batch_order_.end(), [this](std::uint32_t a, std::uint32_t b) {
+        const VirtualBatch& x = vg_batches_[a];
+        const VirtualBatch& y = vg_batches_[b];
+        if (x.kind != y.kind) return x.kind < y.kind;
+        if (x.model != y.model) return x.model < y.model;
+        if (x.material != y.material) return x.material < y.material;
+        return a < b;
+    });
+    std::vector<VirtualGeometry::ModelBase> bases(models_.size());
+    if (!vgeo_.rebuild_scene(data, bases, static_cast<std::uint32_t>(vg_batches_.size()), depth)) {
+        ENGINE_LOG_ERROR("Renderer: virtual geometry unavailable; dense meshes are drawn from their LOD levels");
+    }
+    for (std::uint32_t m = 0; m < models_.size(); ++m) models_[m].virtual_base = bases[m];
 }
 
 // Object count of this frame's instances (before LOD selection), for capacity checks.
@@ -265,6 +302,11 @@ void Renderer::build_draw_lists() {
     ENGINE_PROFILE_SCOPE("Culling and draw lists");
     gpu_draws_ = graph_built_.gpu_cull;
     main_set_ = gpu_draws_ && graph_built_.occlusion ? kSetMain : kSetPrepass1;
+    // Virtual geometry (README "Virtual geometry"): with its passes in the graph, dense static
+    // items are drawn as clusters picked on the GPU; otherwise from their LOD levels.
+    vgeo_frame_ = gpu_draws_ && graph_built_.vgeo && vgeo_.scene_ready();
+    std::vector<gpu::VgObject>& vg_objects = vgeo_.objects();
+    vg_objects.clear();
     if (gpu_draws_) read_gpu_draw_stats();
     cull_enabled_ = settings_.frustum_culling && !warming_up_;
     const bool shadows = frame_.shadow_params.w != 0.0f;
@@ -310,6 +352,21 @@ void Renderer::build_draw_lists() {
         for (std::uint32_t k = 0; k < count; ++k) {
             const std::uint32_t item = whole ? k : model.mesh_items[mesh->first_item + k];
             const DrawItem& d = model.items[item];
+            if (vgeo_frame_ && d.virtual_primitive >= 0 && !fi.skinned && fi.virtual_geometry) {
+                // Culled and LOD-selected per cluster on the GPU (VirtualGeometry).
+                const VirtualPrimitive& vp = model.virtual_geometry->primitives[static_cast<std::size_t>(d.virtual_primitive)];
+                gpu::VgObject vo;
+                vo.instance = i;
+                vo.cluster_base = model.virtual_base.cluster;
+                vo.node_base = model.virtual_base.node;
+                vo.root_first = vp.first_node;
+                vo.root_count = vp.level_count;
+                vo.batch = d.virtual_batch;
+                vo.flags = fi.casts_shadows ? 1u : 0u;
+                vo.scale = fi.scale;
+                push_logged(vg_objects, vo, "virtual geometry objects");
+                continue;
+            }
             Aabb box{fi.bounds_min, fi.bounds_max};
             if (per_item) {
                 // A skinned item's bind-pose bounds do not hold once it moves: its posed box.
@@ -398,6 +455,37 @@ void Renderer::build_draw_lists() {
         }
     }
     for (const CpuObject& f : fading_objects_) push_logged(objects_, f, "cull objects");
+    overlay_info_.vgeo = vgeo_frame_;
+    if (vgeo_frame_) {
+        const VirtualGeometry::Stats& vs = vgeo_.stats();
+        overlay_info_.vgeo_objects = static_cast<std::uint32_t>(vg_objects.size());
+        overlay_info_.vgeo_clusters = vs.main_clusters;
+        overlay_info_.vgeo_tested = vs.tested;
+        overlay_info_.vgeo_retried = vs.retried;
+        overlay_info_.vgeo_triangles = vs.main_triangles;
+        overlay_info_.vgeo_shadow_triangles = vs.shadow_triangles;
+        overlay_info_.vgeo_dropped = vs.dropped;
+        overlay_info_.vgeo_mb = static_cast<float>(static_cast<double>(vgeo_.byte_size()) / 1048576.0);
+        VirtualGeometry::FrameInputs vi;
+        vi.view_proj = frame_.unjittered_view_proj;
+        for (std::size_t p = 0; p < 6; ++p) vi.planes[p] = frustum_planes_[p];
+        for (std::uint32_t c = 0; c < kShadowCascades; ++c) {
+            vi.cascade_view_proj[c] = cascades_.view_proj[c];
+            vi.cascade_texel[c] = cascades_.texel_world[c];
+        }
+        vi.shadow_texel_fraction = kShadowLodTexelFraction;
+        vi.camera = view_.position;
+        vi.lod_scale = proj_scale / std::max(settings_.vgeo_pixel_error, 0.05f);
+        vi.render_width = render_width_;
+        vi.render_height = render_height_;
+        vi.current_hiz_levels = graph_built_.occlusion ? cull_hiz_level_count_ : 0u;
+        vi.frustum = cull_enabled_;
+        vi.occlusion = cull_enabled_ && graph_built_.occlusion && settings_.occlusion_culling;
+        vi.shadows = shadows;
+        vi.cascade_mask = cascade_mask_;
+        vi.local_views = local_view_count_;
+        vgeo_.prepare(uniforms_, vi);
+    }
     batches_.finish(batch_order_);
     const auto n = static_cast<std::uint32_t>(objects_.size());
     const std::uint32_t slots = batches_.total();  // entries per set (objects x levels used)
@@ -508,14 +596,55 @@ void Renderer::build_draw_lists() {
 
 // ---- Recording ----------------------------------------------------------------------------------
 
+void Renderer::bind_batch_pass(rhi::CommandList& cmd, BatchPass pass, std::uint32_t cascade,
+                               const UniformRing::Allocation* local_view) {
+    const Environment& env = lighting_environment();
+    const bool ssao = graph_built_.ssao && ssao_params_;
+    cmd.set_sampler(0, material_sampler_);
+    if (pass == BatchPass::Shadow) {
+        // A point or spot light's view (README "Local light shadows") or a sun cascade.
+        const UniformRing::Allocation& sp = local_view != nullptr ? *local_view : shadow_allocs_[cascade];
+        if (local_view != nullptr) {
+            cmd.set_depth_bias(settings_.local_depth_bias, settings_.local_slope_bias, 0.0f);
+        } else {
+            cmd.set_depth_bias(settings_.depth_bias, settings_.slope_bias, 0.0f);
+        }
+        cmd.set_uniform_buffer(0, sp.buffer, sp.offset);
+    } else {
+        cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
+    }
+    if (pass == BatchPass::Forward) {
+        cmd.set_texture(5, env.irradiance_cube());
+        cmd.set_texture(6, env.prefiltered_cube());
+        cmd.set_texture(7, env.brdf_lut());
+        cmd.set_texture(8, shadow_map_);
+        cmd.set_texture(9, ssao ? ssao_blurred_ : white_linear_);
+        cmd.set_texture(10, ssao_depth_.valid() ? ssao_depth_ : white_linear_);
+        cmd.set_texture(11, fog_volume_texture());
+        cmd.set_texture(12, graph_built_.contact && contact_shadows_.valid() ? contact_shadows_ : white_linear_);
+        cmd.set_texture(14, cloud_shadow_texture());
+        // Light probes (README "Light probes"): b5, t13 reflection cubes, t15 atlas.
+        cmd.set_texture(13, probes_.reflection_cubes());
+        cmd.set_texture(15, probe_irradiance_texture());
+        // Baked lightmaps (Phase 10b): t16 irradiance, t17 direction.
+        cmd.set_texture(16, lightmap_pages_.valid() ? lightmap_pages_.irradiance : dummy_lightmap_);
+        cmd.set_texture(17, lightmap_pages_.valid() ? lightmap_pages_.direction : dummy_lightmap_);
+        if (const UniformRing::Allocation& pl = probe_lighting(); pl) cmd.set_uniform_buffer(5, pl.buffer, pl.offset);
+        // Point and spot light shadows (README "Local light shadows"): b6, t18.
+        cmd.set_texture(18, local_shadow_map_);
+        if (local_shadow_alloc_) cmd.set_uniform_buffer(6, local_shadow_alloc_.buffer, local_shadow_alloc_.offset);
+        cmd.set_sampler(1, linear_clamp_);
+        cmd.set_sampler(2, shadow_sampler_);
+        cmd.set_sampler(3, data_sampler_);
+    }
+}
+
 void Renderer::record_batches(rhi::CommandList& cmd, std::uint32_t set, BatchPass pass, std::uint32_t cascade,
                               const UniformRing::Allocation* local_view) {
     if (!instances_alloc_ || !entries_alloc_ || (gpu_draws_ && !args_alloc_)) return;
     const auto batch_count = static_cast<std::uint32_t>(batch_info_.size());
     const std::uint32_t slots = batches_.total();
-    const Environment& env = lighting_environment();
     const bool ssr_targets = graph_built_.ssr;
-    const bool ssao = graph_built_.ssao && ssao_params_;
     rhi::GraphicsPipelineHandle bound{};
     bool bound_valid = false;
     std::uint32_t bound_model = ~0u, last_material = ~0u;
@@ -547,43 +676,7 @@ void Renderer::record_batches(rhi::CommandList& cmd, std::uint32_t set, BatchPas
             cmd.set_storage_buffer(8, instances_alloc_.buffer, instances_alloc_.offset);
             cmd.set_storage_buffer(9, entries_alloc_.buffer, entries_alloc_.offset);
             bind_skinned_vertices(cmd);
-            cmd.set_sampler(0, material_sampler_);
-            if (pass == BatchPass::Shadow) {
-                // A point or spot light's view (README "Local light shadows") or a sun cascade.
-                const UniformRing::Allocation& sp = local_view != nullptr ? *local_view : shadow_allocs_[cascade];
-                if (local_view != nullptr) {
-                    cmd.set_depth_bias(settings_.local_depth_bias, settings_.local_slope_bias, 0.0f);
-                } else {
-                    cmd.set_depth_bias(settings_.depth_bias, settings_.slope_bias, 0.0f);
-                }
-                cmd.set_uniform_buffer(0, sp.buffer, sp.offset);
-            } else {
-                cmd.set_uniform_buffer(0, frame_alloc_.buffer, frame_alloc_.offset);
-            }
-            if (pass == BatchPass::Forward) {
-                cmd.set_texture(5, env.irradiance_cube());
-                cmd.set_texture(6, env.prefiltered_cube());
-                cmd.set_texture(7, env.brdf_lut());
-                cmd.set_texture(8, shadow_map_);
-                cmd.set_texture(9, ssao ? ssao_blurred_ : white_linear_);
-                cmd.set_texture(10, ssao_depth_.valid() ? ssao_depth_ : white_linear_);
-                cmd.set_texture(11, fog_volume_texture());
-                cmd.set_texture(12, graph_built_.contact && contact_shadows_.valid() ? contact_shadows_ : white_linear_);
-                cmd.set_texture(14, cloud_shadow_texture());
-                // Light probes (README "Light probes"): b5, t13 reflection cubes, t15 atlas.
-                cmd.set_texture(13, probes_.reflection_cubes());
-                cmd.set_texture(15, probe_irradiance_texture());
-                // Baked lightmaps (Phase 10b): t16 irradiance, t17 direction.
-                cmd.set_texture(16, lightmap_pages_.valid() ? lightmap_pages_.irradiance : dummy_lightmap_);
-                cmd.set_texture(17, lightmap_pages_.valid() ? lightmap_pages_.direction : dummy_lightmap_);
-                if (const UniformRing::Allocation& pl = probe_lighting(); pl) cmd.set_uniform_buffer(5, pl.buffer, pl.offset);
-                // Point and spot light shadows (README "Local light shadows"): b6, t18.
-                cmd.set_texture(18, local_shadow_map_);
-                if (local_shadow_alloc_) cmd.set_uniform_buffer(6, local_shadow_alloc_.buffer, local_shadow_alloc_.offset);
-                cmd.set_sampler(1, linear_clamp_);
-                cmd.set_sampler(2, shadow_sampler_);
-                cmd.set_sampler(3, data_sampler_);
-            }
+            bind_batch_pass(cmd, pass, cascade, local_view);
         }
         if (bi.model != bound_model) {
             cmd.set_vertex_buffer(0, model.vertex_buffer);
@@ -603,6 +696,50 @@ void Renderer::record_batches(rhi::CommandList& cmd, std::uint32_t set, BatchPas
         } else {
             cmd.draw_indexed(bi.index_count, count, bi.first_index, 0, set * slots + batches_.first(b));
         }
+    }
+}
+
+void Renderer::record_virtual(rhi::CommandList& cmd, std::uint32_t set, BatchPass pass, std::uint32_t cascade,
+                              const UniformRing::Allocation* local_view) {
+    if (!vgeo_frame_ || !vgeo_.active() || !instances_alloc_) return;
+    const bool ssr_targets = graph_built_.ssr;
+    rhi::GraphicsPipelineHandle bound{};
+    bool bound_valid = false;
+    std::uint32_t bound_model = ~0u, last_material = ~0u;
+    for (const std::uint32_t b : vg_batch_order_) {
+        const VirtualBatch& vb = vg_batches_[b];
+        const GpuModel& model = models_[vb.model];
+        const auto kind = static_cast<std::uint32_t>(vb.kind);
+        const bool masked = masked_kind(kind);
+        rhi::GraphicsPipelineHandle pipeline;
+        switch (pass) {
+            case BatchPass::Depth: pipeline = vg_prepass_pipelines_[kind]; break;
+            case BatchPass::Forward: pipeline = ssr_targets ? vg_pbr_ssr_pipelines_[kind] : vg_pbr_pipelines_[kind]; break;
+            case BatchPass::Shadow: pipeline = masked ? vg_shadow_masked_pipeline_ : vg_shadow_pipeline_; break;
+        }
+        if (!bound_valid || pipeline != bound) {
+            bound = pipeline;
+            bound_valid = true;
+            bound_model = last_material = ~0u;
+            cmd.set_pipeline(pipeline);
+            cmd.set_storage_buffer(8, instances_alloc_.buffer, instances_alloc_.offset);
+            cmd.set_storage_buffer(9, vgeo_.entries(), 0);  // (instance, cluster) pairs
+            bind_skinned_vertices(cmd);
+            cmd.set_storage_buffer(13, vgeo_.clusters(), 0);
+            bind_batch_pass(cmd, pass, cascade, local_view);
+        }
+        if (vb.model != bound_model) {
+            cmd.set_storage_buffer(12, model.vertex_buffer, 0);
+            cmd.set_storage_buffer(14, model.cluster_index_buffer, 0);
+            if (pass == BatchPass::Forward) cmd.set_storage_buffer(11, model.uv2_buffer.valid() ? model.uv2_buffer : dummy_uv2_, 0);
+            bound_model = vb.model;
+            last_material = ~0u;
+        }
+        if ((pass == BatchPass::Forward || masked) && vb.material != last_material) {
+            bind_material(cmd, model, model.materials[vb.material], pass == BatchPass::Forward);
+            last_material = vb.material;
+        }
+        cmd.draw_indirect(vgeo_.args(), vgeo_.args_offset(set, b));
     }
 }
 
@@ -680,6 +817,7 @@ void Renderer::record_depth_prepass2(rhi::CommandList& cmd) {
     pass.depth = {depth_, rhi::LoadOp::Load, rhi::StoreOp::Store, 0.0f};
     cmd.begin_render_pass(pass);
     record_batches(cmd, kSetPrepass2, BatchPass::Depth, 0);
+    record_virtual(cmd, VirtualGeometry::kSetMain2, BatchPass::Depth, 0);
     if (graph_built_.vegetation) vegetation_.record_depth_late(cmd, frame_alloc_);  // README "Vegetation", "Hi-Z occlusion"
     cmd.end_render_pass();
 }

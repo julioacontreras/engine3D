@@ -17,7 +17,7 @@ constexpr const char* kFullScene = R"({
     { "id": "child", "parent": "table", "transform": { "position": [0, 1, 0] } },
     { "id": "table", "name": "Table", "tags": ["furniture", "solid", "solid"],
       "transform": { "position": [1, 2, 3], "rotation": [10, 20, 30], "scale": 2 },
-      "mesh_renderer": { "model": "assets/Table/Table.glb", "mesh": 1, "casts_shadows": false } },
+      "mesh_renderer": { "model": "assets/Table/Table.glb", "mesh": 1, "casts_shadows": false, "virtual_geometry": false } },
     { "id": "cam", "transform": { "position": [0, 1, 5] }, "camera": { "fov": 60, "near": 0.1, "far": 500, "active": true } },
     { "id": "sun", "transform": { "rotation": [-45, 30, 0] },
       "light": { "type": "directional", "color": [1, 0.9, 0.8], "intensity": 5 } },
@@ -60,6 +60,7 @@ void require_same(const Scene& a, const Scene& b) {
             REQUIRE(ma->model == mb->model);
             REQUIRE(ma->mesh_index == mb->mesh_index);
             REQUIRE(ma->casts_shadows == mb->casts_shadows);
+            REQUIRE(ma->virtual_geometry == mb->virtual_geometry);
         }
         const auto* ga = a.registry().try_get<Tags>(e);
         const auto* gb = b.registry().try_get<Tags>(f);
@@ -111,6 +112,7 @@ TEST_CASE("A full scene loads every component", "[scene][json]") {
     REQUIRE(m.model == "assets/Table/Table.glb");
     REQUIRE(m.mesh_index == 1);
     REQUIRE_FALSE(m.casts_shadows);
+    REQUIRE_FALSE(m.virtual_geometry);
     REQUIRE(s.registry().get<Name>(table).value == "Table");
     REQUIRE(s.registry().get<Camera>(s.find("cam")).fov_y_degrees == 60.0f);
     const auto& tags = s.registry().get<Tags>(table).values;

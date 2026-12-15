@@ -1179,6 +1179,7 @@ Vulkan, which does not report it). Used for the destruction hitch measurements (
 "Hitch around the detonation").
 2026-12-10: `ENGINE_LOCAL_SHADOWS=0`, `ENGINE_FLUID_SHADOWS=0`, `ENGINE_TERRAIN_FAR_SHADOWS=0`
 (see "Local light shadows" and "Other shadow casters").
+2026-12-15: `ENGINE_VIRTUAL_GEOMETRY=0|1`, `ENGINE_VGEO_PIXEL_ERROR=x` (see "Virtual geometry").
 
 ## Reference measurements (Phase 3a)
 
@@ -3698,6 +3699,97 @@ spark fountain bouncing off crates) particles 0.270 ms, particle sim 0.068 ms, i
 Mesh and model colliders are not exported (boxes, spheres, capsules only); a particle collides
 with one shape per frame; mesh emitters use LOD 0 only; reactive mask for MetalFX; warm-up does
 not draw a particle (pipelines are created at init, but their first GPU use is in the loop).
+
+## Virtual geometry (2026-12-15, Phase A)
+
+Dense static models drawn by cluster: the GPU picks, per frame and per view, the level of detail
+of every 128-triangle cluster so that its error projects below `vgeo_pixel_error` pixels (1 by
+default), culls clusters by frustum and occlusion, and draws them with vertex pulling. The models'
+vertex buffers and level-0 ranges are untouched (clusters are an extra index buffer over the same
+vertices), so ray tracing, lightmaps (`uv2` by vertex id), physics, mesh particles and the classic
+LODs keep working; the classic path remains the fallback for passes the clusters do not draw.
+
+Files: `engine/assets/ClusterLod.h/.cpp` (the build and the cache),
+`third_party/meshoptimizer_clusterlod/clusterlod.h` (meshoptimizer 1.3, MIT),
+`VirtualGeometry.h/.cpp` (scene buffers, per-frame lists, the cull dispatches, statistics),
+`shaders/vgeo_cull.slang`, `include/vgeo_common.slang`, `include/instance_data.slang`, and the
+`vertexCluster` entry points of `pbr.slang` and `shadow.slang`. Tests:
+`tests/assets/ClusterLodTests.cpp` (`[assets][clusters]`) and
+`tests/rendering/VirtualGeometryGpuTests.cpp` (`[rendering][vgeo][gpu]`).
+
+**Build (load time, CPU).** A primitive is eligible when it has no skin and no morph targets, is
+OPAQUE or MASK and has at least 8192 triangles. `clodBuild` makes the cluster DAG (128 triangles,
+64 vertices per cluster; normals and UVs weighted as in `MeshLod.cpp`); every cluster keeps its
+bounds, its own error and its group's error (terminal clusters: 1e30). A hierarchy of nodes (one
+tree per DAG level) bounds the groups. The result is cached in
+`<game>/baked/clusters/<model>.vgeo` (magic, builder version, geometry hash, options): a mismatch
+rebuilds it on the asset workers. On a 1.3 M-triangle rock the cache cuts the load from about
+11 s to about 6 s (Debug).
+
+**Cut and culling (GPU, `vgeo_cull.slang`).** A cluster is drawn when its projected error is
+at most the threshold and its group's is above it, so neighbouring levels always meet without
+cracks. The traversal is breadth first: a seed dispatch turns visible objects into root nodes,
+then node and cluster dispatches run on persistent groups (256 x 64 threads) with a shared queue
+in a work buffer; allocations are aggregated per wave and every dispatch is followed by a buffer
+barrier. Outputs are (instance, cluster) pairs binned per (model, item) = one material, with the
+`draw_indirect` arguments (384 vertices per cluster) written by atomics. Several traversals
+share one frame, each starting with a clear of its counters:
+
+- Traversal 0, the camera: phase 1 tests clusters against the Hi-Z of the previous frame
+  ("Hi-Z (history)", built after the depth prepass phase 2 with the culling Hi-Z pipeline);
+  rejected clusters go to a retry list that phase 2 ("Virtual geometry culling (phase 2)") tests
+  against the current frame's culling Hi-Z, drawn in the prepass phase 2 and in the forward pass.
+  Local light views are cut from the camera's error, frustum only.
+- Traversal 1 + c, shadow cascade c: frustum only, and the error is
+  `min(camera projected, world error / (0.5 * cascade texel))`: no more detail than the cascade's
+  texels can show (with the camera's cut, the cascades drew about 4 M triangles more and the
+  virtual path was slower than the classic one). Objects that cast no shadows are skipped.
+
+Draw sets: 0 main phase 1, 1 main phase 2, 2 + c cascades, 6 + v local views. Storage slots of
+the cluster pipelines: 8 instances, 9 the (instance, cluster) pairs, 11 `uv2`, 12 the model's
+vertex buffer, 13 the scene's clusters, 14 the model's cluster indices. The prepass and the
+forward pass use the same vertex function, so the forward `Equal` depth test holds.
+
+**Per frame.** The work, argument, entry and readback buffers exist once per frame in flight; the
+counters (64 uints) are read back in `begin_frame` and a list grows when entries were dropped. The
+capacities start at 128 K queue entries and leaves, 512 K visible and 128 K retried clusters.
+
+**Switches.** `render.virtual_geometry` (overlay checkbox "Virtual geometry", default on),
+`vgeo_pixel_error` (slider, 0.25..8 px), `ENGINE_VIRTUAL_GEOMETRY=0|1` and
+`ENGINE_VGEO_PIXEL_ERROR=x`. Per entity, `mesh_renderer.virtual_geometry: "auto" | true | false`
+picks the drawing path (false keeps an eligible model on the classic LODs); it does not force a
+build of a model below the triangle threshold. Skinned and morphed models always draw classically.
+Debug view 19 ("Virtual geometry clusters") colours every cluster. The overlay line "Clusters"
+shows clusters drawn / total, triangles drawn (camera and shadows) and retried clusters; the pass
+group "vgeo cull" times the dispatches (`ENGINE_FRAME_LOG` column `vgeo_cull`).
+
+**Vulkan.** Same shaders through SPIR-V; the only RHI addition is `CommandList::draw_indirect`
+(non-indexed; `drawPrimitives:indirectBuffer:` on Metal, `vkCmdDrawIndirect` on Vulkan).
+MoltenVK with `ENGINE_GPU_VALIDATION=1`: no validation messages, same image.
+
+### Measurements (2026-12-15, M4 Pro, Release, headless 2560x1440, `examples/virtual_geometry/scenes/flythrough.json`)
+
+The scene: 665 dense instances (rocks of 0.33 M and 1.3 M triangles, columns of 1 M), about
+235 M triangles instanced.
+
+| | virtual | classic LODs |
+|---|---|---|
+| GPU busy, 3 frames in flight | 7.88 ms | 7.91 ms |
+| GPU busy, 1 frame in flight | 8.40 ms | 11.38 ms |
+| Depth prepass | 0.40 ms | 1.21 ms |
+| Triangles drawn, camera | 0.94 M | about 11 M |
+| Clusters drawn / total | 7,998 / 96,095 (1,262 retried) | |
+
+Both ran at 127 fps with 3 frames in flight. With 3 frames in flight the frame overlap hides
+the classic path's extra geometry; with one frame in flight the virtual path is 26 % faster. The
+cull dispatches take about 0.25 ms in total. Debug, 1280x720, same frame: 0.49 M against
+11.35 M triangles, 6.5 against 12.9 ms. Image difference against the classic path: 0.70 levels
+mean, 0.7 % of the pixels above 16 levels (the LOD choice differs at silhouettes); the GPU test's
+icosphere: 0.15.
+
+### Not done (Phase B)
+
+Visibility buffer, software rasterizer for small clusters and the material resolve.
 
 ## Shaders
 

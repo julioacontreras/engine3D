@@ -67,6 +67,7 @@
 #include "rendering/UniformRing.h"
 #include "rendering/UploadQueue.h"
 #include "rendering/VegetationRenderer.h"
+#include "rendering/VirtualGeometry.h"
 #include "rendering/VolumetricFog.h"
 #include "rendering/rhi/Device.h"
 
@@ -313,6 +314,10 @@ private:
         glm::vec3 bounds_min{0.0f};  // model space (node transforms baked in); bind pose when skinned
         glm::vec3 bounds_max{0.0f};
         bool skinned = false;        // a skinned primitive of a model with skinning data
+        // Virtual geometry (README "Virtual geometry"): its ModelData::virtual_geometry record
+        // (-1 = drawn only from its LOD levels) and its virtual batch (rebuild_batches).
+        std::int32_t virtual_primitive = -1;
+        std::uint32_t virtual_batch = 0;
     };
 
     // Model-space bounds of the unskinned items of a selection (whole model or one mesh): with
@@ -414,6 +419,12 @@ private:
         // index in models_. Models swapped in by a models-only request are not (until the next
         // full commit) and stay out of the traced instances.
         bool rt_committed = false;
+        // Virtual geometry (README "Virtual geometry"): the cluster DAG of its dense primitives,
+        // their cluster index list (Storage; indices into the vertex buffer) and where its clusters
+        // and nodes start in the scene buffers (rebuild_batches).
+        std::shared_ptr<const VirtualGeometryData> virtual_geometry;
+        rhi::BufferHandle cluster_index_buffer;
+        VirtualGeometry::ModelBase virtual_base;
     };
 
     // One drawn instance this frame (a RenderMeshInstance that resolved to a model).
@@ -424,6 +435,7 @@ private:
         glm::mat4 previous_world{1.0f};
         glm::vec3 bounds_min{0.0f}, bounds_max{0.0f};  // world space
         bool casts_shadows = true;
+        bool virtual_geometry = true;  // RenderMeshInstance::virtual_geometry
         bool static_geometry = false;  // RenderMeshInstance::static_geometry (ray tracing scene)
         std::uint32_t entity = 0;
         float scale = 1.0f;  // largest axis scale of `world` (LOD error scale)
@@ -508,6 +520,7 @@ private:
     // GPU-driven draws (RendererDraws.cpp).
     // `keep_shadow_cache`: a models-only commit (the cascades' content did not change).
     void rebuild_batches(bool keep_shadow_cache = false);
+    void rebuild_virtual_batches();  // part of rebuild_batches (README "Virtual geometry")
     // Sizes the per-batch and per-object buffers for a scene request (README "Destruction"):
     // its batches and objects plus the request's reserve and a default headroom. Upload time.
     void reserve_scene_capacity(const SceneRenderAssets& assets, std::span<const StagedModel> staged);
@@ -522,6 +535,12 @@ private:
     // `local_view`: a point/spot light's shadow view (BatchPass::Shadow; else the cascade's).
     void record_batches(rhi::CommandList& cmd, std::uint32_t set, BatchPass pass, std::uint32_t cascade,
                         const UniformRing::Allocation* local_view = nullptr);
+    // Virtual geometry draws of one set (VirtualGeometry kSet*), like record_batches.
+    void record_virtual(rhi::CommandList& cmd, std::uint32_t set, BatchPass pass, std::uint32_t cascade,
+                        const UniformRing::Allocation* local_view = nullptr);
+    // The pipeline state shared by the scene's batch draws of a pass (record_batches, record_virtual).
+    void bind_batch_pass(rhi::CommandList& cmd, BatchPass pass, std::uint32_t cascade,
+                         const UniformRing::Allocation* local_view);
     void record_cull_phase1(rhi::CommandList& cmd);
     void record_cull_hiz(rhi::CommandList& cmd, std::uint32_t level);
     void record_cull_phase2(rhi::CommandList& cmd);
@@ -583,6 +602,7 @@ private:
         bool ssr = false;
         bool lines_depth = false;  // the output pass samples scene depth (depth-tested physics lines)
         bool gpu_cull = false;     // GPU culling passes (phase 1 before the shadows)
+        bool vgeo = false;         // virtual geometry culling passes (README "Virtual geometry")
         bool occlusion = false;    // two-phase occlusion culling (Hi-Z, phase 2, second prepass)
         bool contact = false;      // contact shadow pass
         bool particles = false;           // particle simulation and draw passes
@@ -704,6 +724,23 @@ private:
     // LOD cross-fade (LodCrossFade.h): the dithering variants, used by batches with a fade.
     std::array<rhi::GraphicsPipelineHandle, static_cast<std::size_t>(PassKind::Count)> prepass_dither_pipelines_{};
     rhi::GraphicsPipelineHandle shadow_dither_pipeline_, shadow_masked_dither_pipeline_;
+    // Virtual geometry draws (README "Virtual geometry"): the same passes with the cluster vertex
+    // functions (no vertex layout: they fetch their vertices).
+    std::array<rhi::GraphicsPipelineHandle, static_cast<std::size_t>(PassKind::Count)> vg_prepass_pipelines_{};
+    std::array<rhi::GraphicsPipelineHandle, static_cast<std::size_t>(PassKind::Count)> vg_pbr_pipelines_{};
+    std::array<rhi::GraphicsPipelineHandle, static_cast<std::size_t>(PassKind::Count)> vg_pbr_ssr_pipelines_{};
+    rhi::GraphicsPipelineHandle vg_shadow_pipeline_, vg_shadow_masked_pipeline_;
+    // Virtual batches (model x virtual draw item), and their recording order.
+    struct VirtualBatch {
+        std::uint32_t model = 0;
+        std::uint32_t item = 0;
+        std::uint32_t material = 0;
+        PassKind kind = PassKind::Opaque;
+    };
+    std::vector<VirtualBatch> vg_batches_;
+    std::vector<std::uint32_t> vg_batch_order_;
+    VirtualGeometry vgeo_;
+    bool vgeo_frame_ = false;  // this frame's virtual items go through vgeo_ (else their LOD levels)
     rhi::GraphicsPipelineHandle sky_pipeline_, tonemap_pipeline_, exposure_pipeline_, triangle_pipeline_;
     rhi::GraphicsPipelineHandle taa_pipeline_, taa_upsample_pipeline_, bloom_down_pipeline_, bloom_up_pipeline_;
     rhi::ComputePipelineHandle ssao_depth_pipeline_, ssao_gtao_pipeline_, ssao_blur_pipeline_;
@@ -1134,11 +1171,14 @@ private:
     // Not reported: the fluid's first pass ends this slot, so the untimed work before the fluid
     // simulation (about 2 ms in the 126k dam break) is not counted as "fluid sim".
     static constexpr std::uint32_t kTimingFluidSimStart = kShadowCascades + 33;
+    static constexpr std::uint32_t kTimingVgeoCull1 = kShadowCascades + 34;  // virtual geometry phase 1
+    static constexpr std::uint32_t kTimingVgeoCull2 = kShadowCascades + 35;  // phase 2 (+ history Hi-Z)
     // shadows, depth, SSAO, forward, resolve, bloom, output, volumetrics (sky-view LUT + fog), SSR,
     // culling (GPU culling + Hi-Z), contact shadows, particle simulation, particle draws, skinning,
     // terrain culling, ocean simulation, ocean, vegetation culling, clouds, fluid sim, fluid, probe
-    // rays, probe blend, reflection capture, probe gather, exposure, local light shadows
-    static constexpr std::size_t kPassGroups = 27;
+    // rays, probe blend, reflection capture, probe gather, exposure, local light shadows, virtual
+    // geometry culling
+    static constexpr std::size_t kPassGroups = 28;
     std::array<double, kPassGroups> pass_sum_ms_{};
     std::uint32_t pass_frames_ = 0;
     std::array<float, kPassGroups> pass_smoothed_ms_{};  // overlay: moving average (~0.5 s)

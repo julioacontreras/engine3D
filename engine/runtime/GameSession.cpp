@@ -1615,6 +1615,7 @@ void GameSession::build_render_world(RenderWorld& out) const {
         r.previous_world = t.previous_world();
         r.entity = static_cast<std::uint32_t>(entt::to_integral(e));
         r.casts_shadows = m.casts_shadows;
+        r.virtual_geometry = m.virtual_geometry;
         r.static_geometry = static_geometry(*scene_, e);
         r.lightmap = r.static_geometry ? lightmaps_.record_of(e, r.world) : -1;
     }

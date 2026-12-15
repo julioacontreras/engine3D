@@ -52,6 +52,7 @@ Renderer::GraphKey Renderer::graph_key() const {
     k.ssr = settings_.ssr && aa_mode_ != AaMode::Off && (!models_.empty() || k.terrain || k.ocean || k.fluid);
     k.gpu_cull = settings_.gpu_culling && !models_.empty();
     k.occlusion = k.gpu_cull && settings_.occlusion_culling;
+    k.vgeo = k.gpu_cull && settings_.virtual_geometry && vgeo_.scene_ready();
     k.contact = settings_.contact_shadows && settings_.shadows && (!models_.empty() || k.terrain || k.vegetation);
     k.probes = probes_.usable() && probes_.scene_has_probes();
     k.probe_spheres = k.probes && settings_.show_probes;
@@ -261,6 +262,13 @@ bool Renderer::build_frame_graph() {
         // Writes this frame's indirect arguments and visible lists (buffers: side effect).
         g.add_pass("GPU culling (phase 1)", [this](rhi::CommandList& cmd) { record_cull_phase1(cmd); }, true);
     }
+    if (key.vgeo) {
+        // Virtual geometry (README "Virtual geometry"): the cut through every visible object's
+        // cluster DAG and the cluster lists of every view (its own buffers and history Hi-Z: side effect).
+        g.add_pass("Virtual geometry culling (phase 1)", [this](rhi::CommandList& cmd) {
+            vgeo_.record_phase1(cmd, instances_alloc_, local_cull_alloc_, white_linear_, kTimingVgeoCull1);
+        }, true);
+    }
     // GPU skinning (README "Skinning"): poses every skinned instance before any pass draws it.
     // With GPU culling its dispatches run in culling phase 1's encoder (record_cull_phase1);
     // otherwise a pass of its own (writes a buffer: side effect; nothing when nothing is skinned).
@@ -343,8 +351,21 @@ bool Renderer::build_frame_graph() {
             }, true);
             for (std::uint32_t m = 0; m < cull_hiz_level_count_; ++m) g.read(p, cull_hiz_levels[m], S::ShaderRead);
         }
+        if (key.vgeo) {
+            p = g.add_pass("Virtual geometry culling (phase 2)", [this](rhi::CommandList& cmd) {
+                vgeo_.record_phase2(cmd, instances_alloc_, cull_hiz_, white_linear_, kTimingVgeoCull2);
+            }, true);
+            for (std::uint32_t m = 0; m < cull_hiz_level_count_; ++m) g.read(p, cull_hiz_levels[m], S::ShaderRead);
+        }
         p = g.add_pass("Depth prepass (phase 2)", [this](rhi::CommandList& cmd) { record_depth_prepass2(cmd); });
         g.write(p, depth, S::DepthWrite);
+        if (key.vgeo) {
+            // The final depth's Hi-Z, for the next frame's phase 1 (persistent: side effect).
+            p = g.add_pass("Hi-Z (history)", [this](rhi::CommandList& cmd) {
+                vgeo_.record_history(cmd, depth_, cull_hiz_pipeline_);
+            }, true);
+            g.read(p, depth, S::DepthRead);
+        }
     }
     if (key.contact) {
         const P p = g.add_pass("Contact shadows", [this](rhi::CommandList& cmd) { record_contact_shadows(cmd); });
@@ -774,7 +795,7 @@ void Renderer::record_scene(rhi::CommandList& cmd) {
     }
     if (graph_built_.clouds) clouds_.swap();
     prev_view_ = view_.view;
-    overlay_info_.triangles = triangles_drawn_;
+    overlay_info_.triangles = triangles_drawn_ + (overlay_info_.vgeo ? overlay_info_.vgeo_triangles : 0u);
 }
 
 void Renderer::record_output(rhi::CommandList& cmd, rhi::TextureHandle backbuffer) {
@@ -795,6 +816,7 @@ void Renderer::record_shadow_cascade(rhi::CommandList& cmd, std::uint32_t c) {
     cmd.begin_render_pass(pass);
     if (frame_.shadow_params.w != 0.0f && shadow_allocs_[c]) {
         record_batches(cmd, kSetShadow0 + c, BatchPass::Shadow, c);
+        record_virtual(cmd, VirtualGeometry::kSetCascade0 + c, BatchPass::Shadow, c);
         terrain_.record_shadow(cmd, c, shadow_allocs_[c], settings_.depth_bias, settings_.slope_bias);
         for (TerrainRenderer& t : more_terrains_) {
             t.record_shadow(cmd, c, shadow_allocs_[c], settings_.depth_bias, settings_.slope_bias);
@@ -816,6 +838,7 @@ void Renderer::record_depth_prepass(rhi::CommandList& cmd) {
     pass.depth = {depth_, rhi::LoadOp::Clear, rhi::StoreOp::Store, 0.0f};
     cmd.begin_render_pass(pass);
     record_batches(cmd, kSetPrepass1, BatchPass::Depth, 0);
+    record_virtual(cmd, VirtualGeometry::kSetMain1, BatchPass::Depth, 0);
     terrain_.record_depth(cmd, frame_alloc_);
     for (TerrainRenderer& t : more_terrains_) t.record_depth(cmd, frame_alloc_);
     if (graph_built_.vegetation) vegetation_.record_depth(cmd, frame_alloc_, terrain_);
@@ -892,6 +915,8 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
 
     cmd.push_debug_group("Scene");
     record_batches(cmd, main_set_, BatchPass::Forward, 0);
+    record_virtual(cmd, VirtualGeometry::kSetMain1, BatchPass::Forward, 0);
+    if (graph_built_.occlusion) record_virtual(cmd, VirtualGeometry::kSetMain2, BatchPass::Forward, 0);
     cmd.pop_debug_group();
     if (graph_built_.terrain) {
         const Environment& env = lighting_environment();

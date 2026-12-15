@@ -152,6 +152,7 @@ void Renderer::record_local_shadows(rhi::CommandList& cmd) {
         pass.depth = {local_shadow_layers_[local_views_[v].layer], rhi::LoadOp::Clear, rhi::StoreOp::Store, 0.0f};
         cmd.begin_render_pass(pass);
         record_batches(cmd, kSetLocal0 + v, BatchPass::Shadow, 0, &local_pass_allocs_[v]);
+        record_virtual(cmd, VirtualGeometry::kSetLocal0 + v, BatchPass::Shadow, 0, &local_pass_allocs_[v]);
         cmd.end_render_pass();
     }
 }

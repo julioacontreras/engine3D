@@ -83,6 +83,7 @@ add_library(engine STATIC
     rendering/TerrainRenderer.cpp
     rendering/UniformRing.cpp
     rendering/VegetationRenderer.cpp
+    rendering/VirtualGeometry.cpp
     rendering/CloudRenderer.cpp
     rendering/GrassTrail.cpp
     rendering/VolumetricFog.cpp
@@ -429,6 +430,7 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/tonemap.slang
     rendering/shaders/triangle.slang
     rendering/shaders/vegetation.slang
+    rendering/shaders/vgeo_cull.slang
     rendering/shaders/vegetation_cull.slang
     rendering/shaders/vegetation_shadow.slang)
 engine_add_shaders(TARGET engine_runtime SOURCES ${ENGINE_SHADER_SOURCES})
@@ -443,6 +445,7 @@ set(ENGINE_SHADER_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/fog_apply.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/impostor_common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/impostor_draw.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/instance_data.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/instancing.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/fluid_common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/fluid_draw.slang
@@ -459,6 +462,7 @@ set(ENGINE_SHADER_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/terrain_noise.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/terrain_weights.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/vegetation_common.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/vgeo_common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/wind.slang)
 foreach(_shader IN LISTS ENGINE_SHADER_SOURCES)
     cmake_path(GET _shader STEM _stem)

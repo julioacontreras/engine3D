@@ -212,6 +212,12 @@ void apply_environment_overrides(RenderSettings& rs, StartupSettings& s) {
     flag("ENGINE_GRASS", rs.grass);
     flag("ENGINE_IMPOSTORS", rs.impostors);
     flag("ENGINE_LOD_CROSSFADE", rs.lod_crossfade);
+    // Virtual geometry (README "Virtual geometry"): the cluster path for dense meshes, its error.
+    flag("ENGINE_VIRTUAL_GEOMETRY", rs.virtual_geometry);
+    if (const char* e = std::getenv("ENGINE_VGEO_PIXEL_ERROR"); e != nullptr) {
+        rs.vgeo_pixel_error = std::clamp(std::strtof(e, nullptr), 0.1f, 32.0f);
+        ENGINE_LOG_INFO("ENGINE_VGEO_PIXEL_ERROR={:.2f} (development override)", rs.vgeo_pixel_error);
+    }
     if (const char* b = std::getenv("ENGINE_LOD_BIAS"); b != nullptr) {
         rs.lod_bias = std::clamp(std::strtof(b, nullptr), -4.0f, 6.0f);
         ENGINE_LOG_INFO("ENGINE_LOD_BIAS={:.2f} (development override)", rs.lod_bias);
@@ -399,6 +405,7 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
             if (!t.init_secondary(*device_, terrain_)) return false;
         }
         if (!vegetation_.init(*device_, pipelines_, tf)) return false;
+        if (!vgeo_.init(*device_, pipelines_)) return false;
         OceanRenderer::Formats of;
         of.hdr = hdr_format_;
         of.motion = motion_format_;
@@ -497,7 +504,7 @@ void Renderer::write_frame_log() {
         "shadows",   "depth",     "ssao",          "forward",       "resolve",      "bloom",     "output",
         "volumetrics", "ssr",     "culling",       "contact",       "particle_sim", "particles", "skinning",
         "terrain_cull", "ocean_sim", "ocean",       "vegetation_cull", "clouds",     "fluid_sim", "fluid",
-        "probe_rays", "probe_blend", "probe_capture", "probe_gather", "exposure", "local_shadows"};
+        "probe_rays", "probe_blend", "probe_capture", "probe_gather", "exposure", "local_shadows", "vgeo_cull"};
     std::fprintf(f, "frame,interval_ms,outside_ms,render_ms,record_ms,gpu_ms");
     for (const char* n : kNames) std::fprintf(f, ",%s", n);
     std::fprintf(f, ",instances,batches,models,upload,commit,present_hz,onscreen_ms\n");
@@ -566,6 +573,7 @@ void Renderer::shutdown() {
     for (TerrainRenderer& t : more_terrains_) t.shutdown(*device_);
     terrain_.shutdown(*device_);
     vegetation_.shutdown(*device_);
+    vgeo_.shutdown();
     ocean_.shutdown(*device_);
     fluid_.shutdown(*device_);
     shutdown_lightmap_denoiser();
@@ -923,6 +931,61 @@ bool Renderer::create_pipelines() {
     smdp.fragment = {shadow, "fragmentMaskedDither"};
     ok = r.add(*device_, smdp, shadow_masked_dither_pipeline_) && ok;
 
+    // Virtual geometry (README "Virtual geometry"): the same states with the cluster vertex
+    // functions, which fetch their vertices (no vertex layout). Prepass and forward share
+    // vertexCluster, so the forward pass's Equal depth test matches.
+    static constexpr std::array<std::string_view, 4> kVgPrepassNames = {
+        "Depth prepass opaque (clusters)", "Depth prepass opaque double-sided (clusters)",
+        "Depth prepass masked (clusters)", "Depth prepass masked double-sided (clusters)"};
+    static constexpr std::array<std::string_view, 4> kVgPbrNames = {
+        "PBR opaque (clusters)", "PBR opaque double-sided (clusters)", "PBR masked (clusters)",
+        "PBR masked double-sided (clusters)"};
+    static constexpr std::array<std::string_view, 4> kVgSsrNames = {
+        "PBR opaque (clusters, SSR)", "PBR opaque double-sided (clusters, SSR)", "PBR masked (clusters, SSR)",
+        "PBR masked double-sided (clusters, SSR)"};
+    for (std::uint32_t k = 0; k < vg_pbr_pipelines_.size(); ++k) {
+        const rhi::CullMode cull = (k % 2 == 1) ? rhi::CullMode::None : rhi::CullMode::Back;
+        rhi::GraphicsPipelineDesc d;
+        d.debug_name = kVgPrepassNames[k];
+        d.vertex = {pbr, "vertexCluster"};
+        if (is_masked(k)) d.fragment = {pbr, "fragmentDepthMasked"};
+        d.cull_mode = cull;
+        d.depth = {true, true, rhi::CompareOp::GreaterEqual};
+        d.depth_format = depth_format_;
+        ok = r.add(*device_, d, vg_prepass_pipelines_[k]) && ok;
+        rhi::GraphicsPipelineDesc p;
+        p.debug_name = kVgPbrNames[k];
+        p.vertex = {pbr, "vertexCluster"};
+        p.fragment = {pbr, "fragmentForward"};
+        p.cull_mode = cull;
+        p.depth = {true, false, rhi::CompareOp::Equal};
+        p.color_count = 2;
+        p.color_formats[0] = hdr_format_;
+        p.color_formats[1] = motion_format_;
+        p.depth_format = depth_format_;
+        ok = r.add(*device_, p, vg_pbr_pipelines_[k]) && ok;
+        rhi::GraphicsPipelineDesc ps = p;
+        ps.debug_name = kVgSsrNames[k];
+        ps.fragment = {pbr, "fragmentForwardSsr"};
+        ps.color_count = 4;
+        ps.color_formats[2] = ScreenSpaceReflections::kNormalFormat;
+        ps.color_formats[3] = ScreenSpaceReflections::kReflectionFormat;
+        ok = r.add(*device_, ps, vg_pbr_ssr_pipelines_[k]) && ok;
+    }
+    rhi::GraphicsPipelineDesc vsp;
+    vsp.debug_name = "Shadow depth (clusters)";
+    vsp.vertex = {shadow, "vertexClusterDepth"};
+    vsp.cull_mode = rhi::CullMode::None;
+    vsp.depth = {true, true, rhi::CompareOp::GreaterEqual};
+    vsp.depth_bias = true;
+    vsp.depth_format = shadow_format_;
+    ok = r.add(*device_, vsp, vg_shadow_pipeline_) && ok;
+    rhi::GraphicsPipelineDesc vsmp = vsp;
+    vsmp.debug_name = "Shadow depth masked (clusters)";
+    vsmp.vertex = {shadow, "vertexClusterMasked"};
+    vsmp.fragment = {shadow, "fragmentMasked"};
+    ok = r.add(*device_, vsmp, vg_shadow_masked_pipeline_) && ok;
+
     rhi::GraphicsPipelineDesc skyp;
     skyp.debug_name = "Sky";
     skyp.vertex = {sky, "vertexMain"};
@@ -1156,7 +1219,10 @@ bool Renderer::prepare_model_tables(const RenderModelAsset& asset, StagedModel& 
                         out.label);
     }
     out.items.reserve(model.primitives.size());
-    for (const ModelPrimitive& p : model.primitives) {
+    // Virtual geometry (README "Virtual geometry"): the cluster DAG of its dense primitives.
+    out.virtual_geometry = model.virtual_geometry;
+    for (std::uint32_t pi = 0; pi < model.primitives.size(); ++pi) {
+        const ModelPrimitive& p = model.primitives[pi];
         const ModelMaterial& m = model.materials[p.material];
         DrawItem d;
         d.first_index = p.first_index;
@@ -1175,6 +1241,11 @@ bool Renderer::prepare_model_tables(const RenderModelAsset& asset, StagedModel& 
         d.bounds_min = p.bounds_min;
         d.bounds_max = p.bounds_max;
         d.skinned = p.skinned() && out.skin_range.valid();
+        if (out.virtual_geometry && !d.skinned) {
+            if (const VirtualPrimitive* vp = out.virtual_geometry->find(pi); vp != nullptr && vp->cluster_count > 0) {
+                d.virtual_primitive = static_cast<std::int32_t>(vp - out.virtual_geometry->primitives.data());
+            }
+        }
         out.items.push_back(d);
     }
     std::sort(out.items.begin(), out.items.end(), [](const DrawItem& a, const DrawItem& b) {
@@ -1356,6 +1427,24 @@ bool Renderer::create_next_model_resource(StagedModel& staged) {
         uploads_.enqueue_buffer(staged.owner, out.vertex_buffer, model.vertices.data(), vb.size);
         uploads_.enqueue_buffer(staged.owner, out.index_buffer, model.indices.data(), ib.size);
         uploads_.enqueue_buffer(staged.owner, out.material_buffer, staged.material_data.data(), mb.size);
+        // Virtual geometry (README "Virtual geometry"): the clusters' triangles, read by the cluster
+        // vertex functions (with the vertex buffer as a storage buffer).
+        if (out.virtual_geometry && !out.virtual_geometry->indices.empty()) {
+            rhi::BufferDesc cb;
+            cb.size = out.virtual_geometry->indices.size() * sizeof(std::uint32_t);
+            cb.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::CopyDst;
+            cb.debug_name = "Model cluster indices";
+            out.cluster_index_buffer = device_->create_buffer(cb);
+            if (out.cluster_index_buffer.valid()) {
+                uploads_.enqueue_buffer(staged.owner, out.cluster_index_buffer, out.virtual_geometry->indices.data(), cb.size);
+            } else {
+                ENGINE_LOG_WARN("Model {}: cluster index buffer failed; drawn from its LOD levels", out.label);
+            }
+        }
+        if (!out.cluster_index_buffer.valid()) {
+            out.virtual_geometry.reset();
+            for (DrawItem& d : out.items) d.virtual_primitive = -1;
+        }
         create_particle_emission_table(staged.owner, model, out);  // RendererParticles.cpp
     } else {
         const std::uint32_t i = staged.next_resource - 1;
@@ -1464,6 +1553,7 @@ void Renderer::unload_model(GpuModel& model) {
     destroy(model.index_buffer);
     destroy(model.material_buffer);
     destroy(model.emission_buffer);
+    destroy(model.cluster_index_buffer);
     model = GpuModel{};
 }
 
@@ -2138,6 +2228,7 @@ template void Renderer::push_logged<Renderer::CpuObject>(std::vector<Renderer::C
                                                         const char*);
 template void Renderer::push_logged<Renderer::SkinWork>(std::vector<Renderer::SkinWork>&, const Renderer::SkinWork&,
                                                        const char*);
+template void Renderer::push_logged<gpu::VgObject>(std::vector<gpu::VgObject>&, const gpu::VgObject&, const char*);
 
 void Renderer::resolve_instances(const RenderWorld& world) {
     instances_.clear();
@@ -2165,6 +2256,7 @@ void Renderer::resolve_instances(const RenderWorld& world) {
         FrameInstance fi;
         fi.model = slot;
         fi.casts_shadows = m.casts_shadows;
+        fi.virtual_geometry = m.virtual_geometry;
         fi.entity = m.entity;
         fi.lightmap = m.lightmap;
         std::int32_t mesh = m.mesh_index;
@@ -2497,7 +2589,8 @@ void Renderer::update_pass_timings() {
         sum(ms[kTimingOceanSim], ms[kTimingOceanLocal]), ms[kTimingOcean], ms[kTimingVegetationCull],
         sum(sum(ms[kTimingClouds], ms[kTimingCloudShadow]), ms[kTimingCloudTemporal]), ms[kTimingFluidSim],
         ms[kTimingFluid],               ms[kTimingProbeTrace], ms[kTimingProbes], ms[kTimingProbeCapture],
-        ms[kTimingProbeGather],         ms[kTimingExposure], ms[kTimingLocalShadows]};
+        ms[kTimingProbeGather],         ms[kTimingExposure], ms[kTimingLocalShadows],
+        sum(ms[kTimingVgeoCull1], ms[kTimingVgeoCull2])};
     for (std::size_t i = 0; i < kPassGroups; ++i) pass_last_ms_[i] = static_cast<float>(groups[i]);
     particles_.add_profile_sample(ms[kTimingParticleProbe], ms[kTimingParticleSim]);  // per-effect GPU time
     const char* resolve = aa_mode_ == AaMode::Taa ? "TAA" : aa_mode_ == AaMode::Upscaler ? "upscale" : "resolve";
@@ -2508,7 +2601,7 @@ void Renderer::update_pass_timings() {
                                                         "ocean sim", "ocean", "vegetation cull", "clouds",
                                                         "fluid sim", "fluid", "probe rays", "probe blend",
                                                         "probe capture", "probe gather", "exposure",
-                                                        "local shadows"};
+                                                        "local shadows", "vgeo cull"};
     // The overlay shows a moving average (single frames vary with the GPU's clock). A
     // negative value means the pass was not measured: Metal samples stage boundaries, so a
     // render pass without draws (an empty scene's depth prepass, empty shadow cascades)
@@ -2929,6 +3022,7 @@ void Renderer::warm_up() {
         uniforms_.begin_frame(0);  // the GPU is idle: frame 0's region is free
         instance_ring_.begin_frame(0);
         object_ring_.begin_frame(0);
+        vgeo_.begin_frame();
         entry_ring_.begin_frame(0);
         args_ring_.begin_frame(0);
         skin_palette_ring_.begin_frame(0);
@@ -3079,6 +3173,7 @@ void Renderer::render(const RenderWorld& world, const Input& input, float dt, fl
     uniforms_.begin_frame(device_->frame_index());
     instance_ring_.begin_frame(device_->frame_index());
     object_ring_.begin_frame(device_->frame_index());
+    vgeo_.begin_frame();
     entry_ring_.begin_frame(device_->frame_index());
     args_ring_.begin_frame(device_->frame_index());
     skin_palette_ring_.begin_frame(device_->frame_index());

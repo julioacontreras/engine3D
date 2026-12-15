@@ -11,6 +11,8 @@
 
 #include "include/instancing.slang"
 #include "include/lod_dither.slang"
+#define VGEO_DRAW
+#include "include/vgeo_common.slang"
 
 struct ShadowPassData
 {
@@ -131,4 +133,31 @@ void fragmentMaskedDither(MaskedDitherOutput input)
     if (!lodDitherKeep(input.entry, uint2(input.position.xy), 0u)) discard;
     float alpha = baseColorTexture.Sample(materialSampler, input.uv).a * material.baseColorFactor.a;
     if (alpha < material.emissiveFactor.w) discard;
+}
+
+// Cluster draws of the virtual geometry (include/vgeo_common.slang; README "Virtual geometry").
+struct ClusterInput
+{
+    uint vertexId     : SV_VertexID;
+    uint instanceId   : SV_InstanceID;
+    uint baseInstance : SV_StartInstanceLocation;
+};
+
+[shader("vertex")]
+float4 vertexClusterDepth(ClusterInput input) : SV_Position
+{
+    VgVertex v = vgFetch(input.vertexId, input.instanceId, input.baseInstance);
+    if (!v.valid) return float4(0.0, 0.0, 0.0, 1.0);
+    return mul(pass.lightViewProj, mul(instanceData[v.instance].model, float4(v.position, 1.0)));
+}
+
+[shader("vertex")]
+MaskedOutput vertexClusterMasked(ClusterInput input)
+{
+    VgVertex v = vgFetch(input.vertexId, input.instanceId, input.baseInstance);
+    MaskedOutput output;
+    output.position = v.valid ? mul(pass.lightViewProj, mul(instanceData[v.instance].model, float4(v.position, 1.0)))
+                              : float4(0.0, 0.0, 0.0, 1.0);
+    output.uv = v.uv;
+    return output;
 }

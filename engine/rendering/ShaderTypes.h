@@ -208,6 +208,35 @@ struct CullObject {
     std::uint32_t batch;
 };
 
+// Virtual geometry culling (vgeo_cull.slang, README "Virtual geometry"; VirtualGeometry.h).
+struct VgCullData {
+    glm::mat4 view_proj;          // main view, unjittered
+    glm::mat4 history_view_proj;  // last frame's (the history Hi-Z's)
+    glm::vec4 planes[6];          // main view frustum, normalized
+    glm::mat4 cascade_view_proj[kCascadeCount];
+    glm::vec4 camera;   // xyz world, w lodScale (pixels per unit error at distance 1 / threshold)
+    glm::vec4 hiz;      // xy depth size (pixels), z this frame's Hi-Z levels, w history levels
+    glm::uvec4 counts;  // x objects, y batches, z flags (1 frustum, 2 occlusion, 4 history, 8 shadows), w cascade mask
+    glm::uvec4 layout0;  // x bin counts, y cursors, z queue (uint offsets), w queue capacity per half
+    glm::uvec4 layout1;  // x leaves, y leaf capacity, z visible list, w visible capacity
+    glm::uvec4 layout2;  // x retry list, y retry capacity, z first local set, w local views
+    glm::vec4 cascade_lod;  // per cascade: 1 / (texel fraction * texel world size)
+};
+struct VgStep {
+    glm::uvec4 step;  // x node level, y phase (1, 2), z first bin, w bin count
+};
+// One (instance, virtual draw item) this frame (vgeo_common.slang VgObject).
+struct VgObject {
+    std::uint32_t instance = 0;
+    std::uint32_t cluster_base = 0;
+    std::uint32_t node_base = 0;
+    std::uint32_t root_first = 0;
+    std::uint32_t root_count = 0;
+    std::uint32_t batch = 0;
+    std::uint32_t flags = 0;  // bit 0 casts shadows
+    float scale = 1.0f;
+};
+
 struct ContactShadowParams {
     glm::vec4 params;  // x ray length (m), y thickness (m), z steps, w frame index
     glm::vec4 size;    // xy internal resolution, zw reciprocal
@@ -275,6 +304,8 @@ static_assert(sizeof(ParticleEmitter) == 208);
 static_assert(sizeof(ParticleSimParams) % 16 == 0);
 
 static_assert(sizeof(CullObject) == 32);
+static_assert(sizeof(VgObject) == 32);
+static_assert(sizeof(VgCullData) % 16 == 0);
 static_assert(sizeof(CullData) % 16 == 0);
 static_assert(sizeof(FrameData) % 16 == 0);
 static_assert(sizeof(AtmosphereData) % 16 == 0);

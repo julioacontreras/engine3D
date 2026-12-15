@@ -140,6 +140,9 @@ struct MeshRenderer {
     std::string mesh_name;                  // alternative to mesh_index; empty = unused
     bool casts_shadows = true;
     bool visible = true;
+    // README "Virtual geometry": its dense static parts may be drawn as GPU-selected clusters
+    // ("virtual_geometry": "auto" or true, the default); false = always from their LOD levels.
+    bool virtual_geometry = true;
     // "impostor": drawn as an instance of a static vegetation layer with an octahedral impostor
     // beyond its distance instead of as a regular mesh (README "Impostors", "mesh_renderer
     // entities"); the entity's pose at load is used. Off by default.

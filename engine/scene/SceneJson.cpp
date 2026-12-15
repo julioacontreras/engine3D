@@ -149,7 +149,7 @@ void read_mesh_renderer(const Value& v, std::string_view path, Diagnostics& diag
     if (!expect_object(v, path, diag)) return;
     MeshRenderer m;
     bool have_model = false;
-    each_field(v, path, {"model", "mesh", "casts_shadows", "visible", "impostor"}, diag,
+    each_field(v, path, {"model", "mesh", "casts_shadows", "visible", "impostor", "virtual_geometry"}, diag,
                [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "model") {
                        have_model = read_game_path(f, p, diag, m.model, "assets/Model/Model.gltf");
@@ -167,6 +167,14 @@ void read_mesh_renderer(const Value& v, std::string_view path, Diagnostics& diag
                        read_bool(f, p, diag, m.casts_shadows);
                    } else if (key == "visible") {
                        read_bool(f, p, diag, m.visible);
+                   } else if (key == "virtual_geometry") {
+                       // README "Virtual geometry": "auto" (the default) or true draws its dense
+                       // static parts as GPU-selected clusters, false from their LOD levels.
+                       if (f.is_string() && f.get_ref<const std::string&>() == "auto") {
+                           m.virtual_geometry = true;
+                       } else {
+                           read_bool(f, p, diag, m.virtual_geometry);
+                       }
                    } else if (key == "impostor") {
                        // Drawn as a static vegetation instance with an octahedral impostor far away
                        // (README "Impostors", "mesh_renderer entities"). An object turns it on.
@@ -2238,6 +2246,7 @@ Value write_entity(const Scene& scene, entt::entity e) {
         if (!m->mesh_name.empty()) mj["mesh"] = m->mesh_name;
         if (!m->casts_shadows) mj["casts_shadows"] = false;
         if (!m->visible) mj["visible"] = false;
+        if (!m->virtual_geometry) mj["virtual_geometry"] = false;
         if (m->impostor.enabled) {
             const vegetation::ImpostorDesc& im = m->impostor;
             const vegetation::ImpostorDesc imd;
