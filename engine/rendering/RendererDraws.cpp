@@ -201,6 +201,15 @@ void Renderer::rebuild_virtual_batches() {
         if (x.material != y.material) return x.material < y.material;
         return a < b;
     });
+    // The software rasterizer reads each batch's model buffers.
+    std::vector<VirtualGeometry::RasterBatch> raster(vg_batches_.size());
+    for (std::size_t b = 0; b < vg_batches_.size(); ++b) {
+        const GpuModel& model = models_[vg_batches_[b].model];
+        const PassKind kind = vg_batches_[b].kind;
+        raster[b] = {model.vertex_buffer, model.cluster_index_buffer,
+                     kind == PassKind::OpaqueDoubleSided || kind == PassKind::MaskedDoubleSided};
+    }
+    vgeo_.set_raster_batches(std::move(raster));
     std::vector<VirtualGeometry::ModelBase> bases(models_.size());
     if (!vgeo_.rebuild_scene(data, bases, static_cast<std::uint32_t>(vg_batches_.size()), depth)) {
         ENGINE_LOG_ERROR("Renderer: virtual geometry unavailable; dense meshes are drawn from their LOD levels");
@@ -362,7 +371,9 @@ void Renderer::build_draw_lists() {
                 vo.root_first = vp.first_node;
                 vo.root_count = vp.level_count;
                 vo.batch = d.virtual_batch;
-                vo.flags = fi.casts_shadows ? 1u : 0u;
+                const auto kind = static_cast<std::uint32_t>(d.kind);
+                vo.flags = (fi.casts_shadows ? 1u : 0u) | (masked_kind(kind) ? 2u : 0u) |
+                           (d.kind == PassKind::OpaqueDoubleSided || d.kind == PassKind::MaskedDoubleSided ? 4u : 0u);
                 vo.scale = fi.scale;
                 push_logged(vg_objects, vo, "virtual geometry objects");
                 continue;
@@ -466,6 +477,9 @@ void Renderer::build_draw_lists() {
         overlay_info_.vgeo_shadow_triangles = vs.shadow_triangles;
         overlay_info_.vgeo_dropped = vs.dropped;
         overlay_info_.vgeo_mb = static_cast<float>(static_cast<double>(vgeo_.byte_size()) / 1048576.0);
+        overlay_info_.vgeo_visibility = graph_built_.vgeo_visibility;
+        overlay_info_.vgeo_soft_clusters = vs.soft_clusters;
+        overlay_info_.vgeo_soft_triangles = vs.soft_triangles;
         VirtualGeometry::FrameInputs vi;
         vi.view_proj = frame_.unjittered_view_proj;
         for (std::size_t p = 0; p < 6; ++p) vi.planes[p] = frustum_planes_[p];
@@ -484,6 +498,11 @@ void Renderer::build_draw_lists() {
         vi.shadows = shadows;
         vi.cascade_mask = cascade_mask_;
         vi.local_views = local_view_count_;
+        vi.visibility = graph_built_.vgeo_visibility;
+        vi.software = graph_built_.vgeo_software;
+        vi.raster_view_proj = frame_.view_proj;
+        vi.pixels_per_unit = lod_projection_scale(view_.fov_y, static_cast<float>(std::max(render_height_, 1u)));
+        vi.software_pixels = settings_.vgeo_software_pixels;
         vgeo_.prepare(uniforms_, vi);
     }
     batches_.finish(batch_order_);
@@ -743,6 +762,83 @@ void Renderer::record_virtual(rhi::CommandList& cmd, std::uint32_t set, BatchPas
     }
 }
 
+// Visibility buffer (README "Virtual geometry", "Visibility buffer"): the large clusters of `set`
+// into depth and the visibility buffer, one draw per batch (alpha-tested ones test their alpha).
+void Renderer::record_visibility_raster(rhi::CommandList& cmd, std::uint32_t set, bool clear, std::uint32_t timing_slot) {
+    ENGINE_PROFILE_SCOPE("Record visibility buffer raster");
+    rhi::RenderPassDesc pass;
+    pass.label = set == VirtualGeometry::kSetMain1 ? "Virtual geometry raster" : "Virtual geometry raster (phase 2)";
+    pass.timing_slot = timing_slot;
+    pass.color_count = 1;
+    pass.colors[0] = {vg_visibility_, clear ? rhi::LoadOp::Clear : rhi::LoadOp::Load, rhi::StoreOp::Store, {0.0f, 0.0f, 0.0f, 0.0f}};
+    pass.depth = {depth_, rhi::LoadOp::Load, rhi::StoreOp::Store, 0.0f};
+    cmd.begin_render_pass(pass);
+    if (vgeo_frame_ && vgeo_.visibility() && instances_alloc_) {
+        rhi::GraphicsPipelineHandle bound{};
+        bool bound_valid = false;
+        std::uint32_t bound_model = ~0u, last_material = ~0u;
+        for (const std::uint32_t b : vg_batch_order_) {
+            const VirtualBatch& vb = vg_batches_[b];
+            const GpuModel& model = models_[vb.model];
+            const auto kind = static_cast<std::uint32_t>(vb.kind);
+            const rhi::GraphicsPipelineHandle pipeline = vg_visibility_pipelines_[kind];
+            if (!bound_valid || pipeline != bound) {
+                bound = pipeline;
+                bound_valid = true;
+                bound_model = last_material = ~0u;
+                cmd.set_pipeline(pipeline);
+                cmd.set_storage_buffer(8, instances_alloc_.buffer, instances_alloc_.offset);
+                cmd.set_storage_buffer(9, vgeo_.entries(), 0);
+                bind_skinned_vertices(cmd);
+                cmd.set_storage_buffer(13, vgeo_.clusters(), 0);
+                bind_batch_pass(cmd, BatchPass::Depth, 0, nullptr);
+            }
+            if (vb.model != bound_model) {
+                cmd.set_storage_buffer(12, model.vertex_buffer, 0);
+                cmd.set_storage_buffer(14, model.cluster_index_buffer, 0);
+                bound_model = vb.model;
+                last_material = ~0u;
+            }
+            if (masked_kind(kind) && vb.material != last_material) {
+                bind_material(cmd, model, model.materials[vb.material], false);
+                last_material = vb.material;
+            }
+            cmd.draw_indirect(vgeo_.args(), vgeo_.args_offset(set, b));
+        }
+    }
+    cmd.end_render_pass();
+}
+
+// The forward pass's share of the visibility buffer: per batch, its tiles' quads shade its pixels.
+void Renderer::record_resolve(rhi::CommandList& cmd) {
+    if (!vgeo_frame_ || !vgeo_.visibility() || !instances_alloc_ || !vg_visibility_.valid()) return;
+    cmd.set_pipeline(graph_built_.ssr ? vg_resolve_ssr_pipeline_ : vg_resolve_pipeline_);
+    cmd.set_storage_buffer(8, instances_alloc_.buffer, instances_alloc_.offset);
+    cmd.set_storage_buffer(9, vgeo_.entries(), 0);
+    bind_skinned_vertices(cmd);
+    cmd.set_storage_buffer(13, vgeo_.clusters(), 0);
+    cmd.set_storage_buffer(15, vgeo_.tile_list(), vgeo_.tile_list_offset());
+    bind_batch_pass(cmd, BatchPass::Forward, 0, nullptr);
+    cmd.set_texture(19, vg_visibility_);
+    std::uint32_t bound_model = ~0u, last_material = ~0u;
+    for (const std::uint32_t b : vg_batch_order_) {
+        const VirtualBatch& vb = vg_batches_[b];
+        const GpuModel& model = models_[vb.model];
+        if (vb.model != bound_model) {
+            cmd.set_storage_buffer(12, model.vertex_buffer, 0);
+            cmd.set_storage_buffer(14, model.cluster_index_buffer, 0);
+            cmd.set_storage_buffer(11, model.uv2_buffer.valid() ? model.uv2_buffer : dummy_uv2_, 0);
+            bound_model = vb.model;
+            last_material = ~0u;
+        }
+        if (vb.material != last_material) {
+            bind_material(cmd, model, model.materials[vb.material], true);
+            last_material = vb.material;
+        }
+        cmd.draw_indirect(vgeo_.tile_args(), vgeo_.tile_args_offset(b));
+    }
+}
+
 void Renderer::record_cull_phase1(rhi::CommandList& cmd) {
     if (!gpu_draws_ || !args_alloc_ || !cull_alloc_) return;
     ENGINE_PROFILE_SCOPE("Record GPU culling");
@@ -817,7 +913,7 @@ void Renderer::record_depth_prepass2(rhi::CommandList& cmd) {
     pass.depth = {depth_, rhi::LoadOp::Load, rhi::StoreOp::Store, 0.0f};
     cmd.begin_render_pass(pass);
     record_batches(cmd, kSetPrepass2, BatchPass::Depth, 0);
-    record_virtual(cmd, VirtualGeometry::kSetMain2, BatchPass::Depth, 0);
+    if (!graph_built_.vgeo_visibility) record_virtual(cmd, VirtualGeometry::kSetMain2, BatchPass::Depth, 0);
     if (graph_built_.vegetation) vegetation_.record_depth_late(cmd, frame_alloc_);  // README "Vegetation", "Hi-Z occlusion"
     cmd.end_render_pass();
 }

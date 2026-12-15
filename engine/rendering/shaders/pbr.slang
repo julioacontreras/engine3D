@@ -168,9 +168,51 @@ VSOutput vertexCluster(ClusterVSInput input)
     return output;
 }
 
+// The material's textures at a point: sampled with the hardware's derivatives (the draws), or with
+// explicit ones (the visibility buffer's resolve, which shades pixels of several triangles at once).
+struct MaterialSample
+{
+    float4 baseColor;
+    float3 normal;     // tangent-space normal map texel (0..1)
+    float4 metallicRoughness;
+    float occlusion;
+    float3 emissive;
+};
+
+MaterialSample sampleMaterial(float2 uv)
+{
+    MaterialSample m;
+    m.baseColor = baseColorTexture.SampleBias(materialSampler, uv, frame.ssrParams.z);
+    m.normal = normalTexture.SampleBias(materialSampler, uv, frame.ssrParams.z).xyz;
+    m.metallicRoughness = metallicRoughnessTexture.SampleBias(dataSampler, uv, frame.ssrParams.z);
+    m.occlusion = occlusionTexture.SampleBias(dataSampler, uv, frame.ssrParams.z).r;
+    m.emissive = emissiveTexture.SampleBias(dataSampler, uv, frame.ssrParams.z).rgb;
+    return m;
+}
+
+// The mip bias (TAA upsampling: frame.ssrParams.z) scales the explicit gradients instead.
+MaterialSample sampleMaterialGrad(float2 uv, float2 dx, float2 dy)
+{
+    float bias = exp2(frame.ssrParams.z);
+    dx *= bias;
+    dy *= bias;
+    MaterialSample m;
+    m.baseColor = baseColorTexture.SampleGrad(materialSampler, uv, dx, dy);
+    m.normal = normalTexture.SampleGrad(materialSampler, uv, dx, dy).xyz;
+    m.metallicRoughness = metallicRoughnessTexture.SampleGrad(dataSampler, uv, dx, dy);
+    m.occlusion = occlusionTexture.SampleGrad(dataSampler, uv, dx, dy).r;
+    m.emissive = emissiveTexture.SampleGrad(dataSampler, uv, dx, dy).rgb;
+    return m;
+}
+
 float4 shade(VSOutput input, bool frontFacing, out ReflectionInputs refl)
 {
-    float4 baseColor = baseColorTexture.SampleBias(materialSampler, input.uv, frame.ssrParams.z) * material.baseColorFactor;
+    return shadeSample(input, frontFacing, sampleMaterial(input.uv), refl);
+}
+
+float4 shadeSample(VSOutput input, bool frontFacing, MaterialSample texel, out ReflectionInputs refl)
+{
+    float4 baseColor = texel.baseColor * material.baseColorFactor;
 
     // Tangent frame. Interpolated vectors are used without per-pixel orthogonalization
     // to match MikkTSpace bakers; back faces of double-sided materials flip the frame.
@@ -179,16 +221,16 @@ float4 shade(VSOutput input, bool frontFacing, out ReflectionInputs refl)
     if (!frontFacing) { n = -n; t = -t; }
     float3 geometricNormal = normalize(n);
     float3 b = cross(n, t) * input.tangent.w;
-    float3 tn = normalTexture.SampleBias(materialSampler, input.uv, frame.ssrParams.z).xyz * 2.0 - 1.0;
+    float3 tn = texel.normal * 2.0 - 1.0;
     tn.xy *= material.params.z;
     float3 N = normalize(t * tn.x + b * tn.y + n * tn.z);
     if (any(isnan(N))) N = geometricNormal;  // degenerate tangents
 
-    float4 mr = metallicRoughnessTexture.SampleBias(dataSampler, input.uv, frame.ssrParams.z);
+    float4 mr = texel.metallicRoughness;
     float metallic = saturate(mr.b * material.params.x);
     float roughness = clamp(mr.g * material.params.y, kMinRoughness, 1.0);
-    float ao = lerp(1.0, occlusionTexture.SampleBias(dataSampler, input.uv, frame.ssrParams.z).r, material.params.w);
-    float3 emissive = emissiveTexture.SampleBias(dataSampler, input.uv, frame.ssrParams.z).rgb * material.emissiveFactor.rgb;
+    float ao = lerp(1.0, texel.occlusion, material.params.w);
+    float3 emissive = texel.emissive * material.emissiveFactor.rgb;
     // Rain and snow (README "Weather"): wet, darker, glossier upward faces and puddles.
     applySurfaceWeather(baseColor.rgb, roughness, metallic, N, geometricNormal, input.worldPosition, 1.0);
     roughness = max(roughness, kMinRoughness);
@@ -385,4 +427,193 @@ void fragmentDepthMaskedDither(VSOutput input)
     if (!lodDitherKeep(input.entry, uint2(input.position.xy), frame.debug.w & 15u)) discard;
     float alpha = baseColorTexture.SampleBias(materialSampler, input.uv, frame.ssrParams.z).a * material.baseColorFactor.a;
     if (alpha < material.emissiveFactor.w) discard;
+}
+
+// ---- Visibility buffer (README "Virtual geometry", "Visibility buffer") ----------------------------
+// The virtual geometry's main view is rasterized once into the scene depth and a 32-bit visibility
+// buffer (vgeo_common.slang vgVisibilityId: draw entry and triangle), by these draws for the large
+// clusters and by vgeo_raster.slang for the small ones; the forward pass then shades each batch's
+// pixels with tile quads (vgeo_tiles.slang), rebuilding the triangle, its perspective-correct
+// barycentrics and their screen derivatives (for texture filtering) at every pixel.
+
+[[vk::binding(83)]] Texture2D<uint> visibilityBuffer : register(t19);
+[[vk::binding(79)]] StructuredBuffer<uint> resolveTiles : register(t15, space1);
+
+struct VisibilityOutput
+{
+    float4 position : SV_Position;
+    float2 uv       : TEXCOORD0;
+    nointerpolation uint id : TEXCOORD1;
+};
+
+// Same position as vertexCluster (transformVertex): the depth matches the forward-drawn clusters'.
+[shader("vertex")]
+VisibilityOutput vertexClusterVisibility(ClusterVSInput input)
+{
+    VgVertex v = vgFetch(input.vertexId, input.instanceId, input.baseInstance);
+    InstanceData instance = instanceData[v.instance];
+    VisibilityOutput o;
+    o.position = v.valid ? mul(frame.viewProj, mul(instance.model, float4(v.position, 1.0))) : float4(0.0, 0.0, 0.0, 1.0);
+    o.uv = v.uv;
+    o.id = vgVisibilityId(input.instanceId + input.baseInstance, input.vertexId / 3u);
+    return o;
+}
+
+[shader("fragment")]
+uint fragmentVisibility(VisibilityOutput input) : SV_Target0
+{
+    return input.id;
+}
+
+[shader("fragment")]
+uint fragmentVisibilityMasked(VisibilityOutput input) : SV_Target0
+{
+    float alpha = baseColorTexture.SampleBias(materialSampler, input.uv, frame.ssrParams.z).a * material.baseColorFactor.a;
+    if (alpha < material.emissiveFactor.w) discard;
+    return input.id;
+}
+
+struct ResolveVSOutput
+{
+    float4 position : SV_Position;
+    nointerpolation uint batch : TEXCOORD0;
+};
+
+// One quad per tile of this batch (vgeo_tiles.slang): six vertices, the tile from the instance.
+[shader("vertex")]
+ResolveVSOutput vertexResolveTile(ClusterVSInput input)
+{
+    uint packed = resolveTiles[input.instanceId + input.baseInstance];
+    uint2 tile = uint2(packed & 1023u, (packed >> 10u) & 1023u);
+    uint corner = input.vertexId % 6u;
+    uint2 c = uint2(corner == 1u || corner == 3u || corner == 4u ? 1u : 0u, corner == 2u || corner == 4u || corner == 5u ? 1u : 0u);
+    float2 pixel = float2((tile + c) * kVgTileSize);
+    float2 ndc = float2(pixel.x / frame.renderSize.x * 2.0 - 1.0, 1.0 - pixel.y / frame.renderSize.y * 2.0);
+    ResolveVSOutput o;
+    o.position = float4(ndc, 0.0, 1.0);
+    o.batch = packed >> 20u;
+    return o;
+}
+
+// Perspective-correct barycentrics of the pixel at `ndc` on the triangle with clip positions a, b, c
+// (columns of x, y, w): the ray through the pixel meets the triangle where (x, y, w) is proportional
+// to (ndc, 1), so the weights are proportional to the inverse matrix times (ndc, 1). Holds for
+// triangles that cross the camera plane (clipped by the hardware) too.
+float3 clipBarycentrics(float3 a, float3 b, float3 c, float2 ndc)
+{
+    float3 q = float3(ndc, 1.0);
+    float3 u = float3(dot(cross(b, c), q), dot(cross(c, a), q), dot(cross(a, b), q));
+    return u / (u.x + u.y + u.z);
+}
+
+struct ResolvedPixel
+{
+    VSOutput v;
+    bool frontFacing;
+    float2 uvDx;
+    float2 uvDy;
+};
+
+ResolvedPixel resolvePixel(uint id, float2 pixel)
+{
+    uint entry = vgVisibilityEntry(id);
+    uint triangle = vgVisibilityTriangle(id);
+    uint instanceIndex = drawEntries[entry * kVgEntryUints];
+    uint clusterIndex = drawEntries[entry * kVgEntryUints + 1u];
+    VgCluster cl = vgClusters[clusterIndex];
+    InstanceData instance = instanceData[instanceIndex];
+    uint at = cl.firstIndex + triangle * 3u;
+    uint index[3];
+    float3 position[3], normal[3];
+    float4 tangent[3];
+    float2 uv[3];
+    float4 clip[3];
+    [unroll]
+    for (uint k = 0u; k < 3u; ++k)
+    {
+        index[k] = vgIndices[at + k];
+        float4 a = vgVertices[index[k] * 3u];
+        float4 b = vgVertices[index[k] * 3u + 1u];
+        float4 d = vgVertices[index[k] * 3u + 2u];
+        position[k] = a.xyz;
+        normal[k] = normalize(mul(instance.normalModel, float4(a.w, b.x, b.y, 0.0)).xyz);
+        tangent[k] = float4(normalize(mul(instance.model, float4(b.z, b.w, d.x, 0.0)).xyz), d.y);
+        uv[k] = d.zw;
+        clip[k] = mul(frame.viewProj, mul(instance.model, float4(a.xyz, 1.0)));
+    }
+    float3 ca = clip[0].xyw, cb = clip[1].xyw, cc = clip[2].xyw;
+    float2 size = frame.renderSize.xy;
+    float2 ndc = float2(pixel.x / size.x * 2.0 - 1.0, 1.0 - pixel.y / size.y * 2.0);
+    float3 l = clipBarycentrics(ca, cb, cc, ndc);
+    float3 lx = clipBarycentrics(ca, cb, cc, ndc + float2(2.0 / size.x, 0.0)) - l;
+    float3 ly = clipBarycentrics(ca, cb, cc, ndc - float2(0.0, 2.0 / size.y)) - l;
+
+    ResolvedPixel r;
+    float3 local = position[0] * l.x + position[1] * l.y + position[2] * l.z;
+    float4 world = mul(instance.model, float4(local, 1.0));
+    float4 clipNow = mul(frame.viewProj, world);
+    r.v.position = float4(pixel, clipNow.z / clipNow.w, clipNow.w);
+    r.v.worldPosition = world.xyz;
+    r.v.normal = normal[0] * l.x + normal[1] * l.y + normal[2] * l.z;
+    r.v.tangent = tangent[0] * l.x + tangent[1] * l.y + tangent[2] * l.z;
+    r.v.uv = uv[0] * l.x + uv[1] * l.y + uv[2] * l.z;
+    r.uvDx = uv[0] * lx.x + uv[1] * lx.y + uv[2] * lx.z;
+    r.uvDy = uv[0] * ly.x + uv[1] * ly.y + uv[2] * ly.z;
+    r.v.viewDepth = -mul(frame.view, world).z;
+    r.v.currentClip = mul(frame.unjitteredViewProj, world);
+    r.v.previousClip = mul(frame.prevUnjitteredViewProj, mul(instance.prevModel, float4(local, 1.0)));
+    r.v.lod = 0x100u | vgDepth(cl);
+    r.v.entry = clusterIndex;
+    r.v.lightmapInfo = instance.lightmapInfo;
+    r.v.lightmapUv = 0.0;
+    if (instance.lightmapInfo.x != 0u)
+    {
+        float2 lm = lightmapUvs[index[0]] * l.x + lightmapUvs[index[1]] * l.y + lightmapUvs[index[2]] * l.z;
+        r.v.lightmapUv = lm * instance.lightmap.xy + instance.lightmap.zw;
+    }
+    // Counter-clockwise front faces (glTF): the sign of the clip-space determinant (the screen-space
+    // area's sign times the three w, all positive where the triangle is visible).
+    r.frontFacing = dot(ca, cross(cb, cc)) > 0.0;
+    return r;
+}
+
+// This batch's pixel of the tile, or discarded.
+ResolvedPixel resolveOrDiscard(ResolveVSOutput input)
+{
+    uint id = visibilityBuffer.Load(int3(int2(input.position.xy), 0));
+    if (id == 0u) discard;
+    if (drawEntries[vgVisibilityEntry(id) * kVgEntryUints + 2u] != input.batch) discard;
+    return resolvePixel(id, input.position.xy);
+}
+
+[shader("fragment")]
+ForwardOutput fragmentResolve(ResolveVSOutput input)
+{
+    ResolvedPixel r = resolveOrDiscard(input);
+    ForwardOutput output;
+    ReflectionInputs refl;
+    output.color = shadeSample(r.v, r.frontFacing, sampleMaterialGrad(r.v.uv, r.uvDx, r.uvDy), refl);
+    if (frame.debug.x == 0)
+        output.color.rgb = applyFog(frame, fogVolume, linearClamp, r.v.position.xy, r.v.viewDepth, output.color.rgb);
+    output.motion = motionVector(r.v.currentClip, r.v.previousClip);
+    if (frame.debug.x == 8)
+        output.color = float4(abs(output.motion) * frame.renderSize.xy * 0.05, 0.0, 1.0);
+    return output;
+}
+
+[shader("fragment")]
+ForwardSsrOutput fragmentResolveSsr(ResolveVSOutput input)
+{
+    ResolvedPixel r = resolveOrDiscard(input);
+    ForwardSsrOutput output;
+    ReflectionInputs refl;
+    output.color = shadeSample(r.v, r.frontFacing, sampleMaterialGrad(r.v.uv, r.uvDx, r.uvDy), refl);
+    if (frame.debug.x == 0)
+        output.color.rgb = applyFog(frame, fogVolume, linearClamp, r.v.position.xy, r.v.viewDepth, output.color.rgb);
+    output.motion = motionVector(r.v.currentClip, r.v.previousClip);
+    if (frame.debug.x == 8)
+        output.color = float4(abs(output.motion) * frame.renderSize.xy * 0.05, 0.0, 1.0);
+    output.normal = octEncode(refl.normal);
+    output.reflection = float4(saturate(refl.specularWeight), refl.roughness);
+    return output;
 }

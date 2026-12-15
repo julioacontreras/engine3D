@@ -20,7 +20,8 @@
 // once. Error is in units of the pixel threshold: vgProjectedError > 1 means too coarse.
 //
 // Draw sets (the batch's lists): 0 main view phase 1, 1 main view phase 2, 2 + c cascade c,
-// first local set + v: point/spot light view v.
+// first local set + v: point/spot light view v, 18 and 19 the main view's small clusters of phase
+// 1 and 2 for the software rasterizer (visibility buffer only).
 //
 // Work buffer (one RWStructuredBuffer<uint>, offsets in VgCullData.layout*): the state counters,
 // per-bin counts and cursors, the node queue (two halves of uint2), the leaf list (uint2), the
@@ -33,20 +34,7 @@
 #include "include/instance_data.slang"
 #include "include/vgeo_common.slang"
 
-struct VgCullData
-{
-    float4x4 viewProj;         // main view, unjittered, this frame
-    float4x4 historyViewProj;  // last frame's (the history Hi-Z was drawn with it)
-    float4 planes[6];          // main view frustum, normalized (inside: dot >= -radius)
-    float4x4 cascadeViewProj[4];
-    float4 camera;             // xyz world position, w lodScale (pixels per unit error at distance 1 / threshold)
-    float4 hiz;                // xy depth size (pixels), z this frame's Hi-Z levels, w history levels
-    uint4 counts;              // x objects, y batches, z flags, w cascades rendered this frame (mask)
-    uint4 layout0;             // x bin counts, y cursors, z queue (offsets in uints), w queue capacity (entries per half)
-    uint4 layout1;             // x leaves, y leaf capacity, z visible list, w visible capacity
-    uint4 layout2;             // x retry list, y retry capacity, z first local set, w local views
-    float4 cascadeLod;         // per cascade: 1 / (texel fraction * texel world size)
-};
+// VgCullData: include/vgeo_common.slang.
 
 struct VgStep
 {
@@ -83,10 +71,18 @@ static const uint kStNodes = 40u;      // nodes visited
 static const uint kStMainTriangles = 41u;
 static const uint kStShadowTriangles = 42u;
 static const uint kStMainClusters = 43u;
+static const uint kStSoftClusters = 44u;   // main view clusters for the software rasterizer
+static const uint kStSoftTriangles = 45u;
 
 static const uint kSetMainPhase1 = 0u;
 static const uint kSetMainPhase2 = 1u;
 static const uint kSetCascade0 = 2u;
+// Visibility buffer with the software rasterizer (vgeo_raster.slang): the main view's small
+// clusters, per phase. Their bins hold dispatch arguments (clusters, 1, 1, first entry).
+static const uint kSetSoft1 = 18u;
+static const uint kSetSoft2 = 19u;
+static const uint kSets = 20u;  // VirtualGeometry.h kSets
+static const uint kSoftGroups = 4096u;  // vgeo_raster.slang loops past this many clusters
 
 static const uint kLoopThreads = 256u * 64u;  // VirtualGeometry.h kLoopGroups * 64
 
@@ -103,7 +99,20 @@ static const uint kLoopThreads = 256u * 64u;  // VirtualGeometry.h kLoopGroups *
 [[vk::binding(77)]] RWStructuredBuffer<uint> args : register(u13, space1);
 [[vk::binding(78)]] RWStructuredBuffer<uint> entries : register(u14, space1);
 
-uint binCount() { return (cull.layout2.z + cull.layout2.w) * cull.counts.y; }
+uint binCount() { return kSets * cull.counts.y; }
+
+// The main view's set for a cluster: the software rasterizer's when it is on, the material is not
+// alpha-tested and the cluster projects small (and lies wholly in front of the camera), else the
+// hardware draw's.
+uint mainSet(uint hardwareSet, VgObject o, float3 c, float r)
+{
+    if (cull.raster.z == 0.0 || (o.flags & kVgObjectMasked) != 0u) return hardwareSet;
+    float d = length(c - cull.camera.xyz) - r;
+    if (d <= r) return hardwareSet;
+    float diameter = 2.0 * r / d * cull.raster.x;
+    if (diameter > cull.raster.y) return hardwareSet;
+    return hardwareSet == kSetMainPhase1 ? kSetSoft1 : kSetSoft2;
+}
 
 // ---- Views -------------------------------------------------------------------------------------
 
@@ -242,6 +251,8 @@ struct Tally
     uint shadowTriangles;
     uint mainClusters;
     uint dropped;
+    uint softClusters;
+    uint softTriangles;
 };
 
 Tally tallyZero()
@@ -251,6 +262,8 @@ Tally tallyZero()
     t.shadowTriangles = 0u;
     t.mainClusters = 0u;
     t.dropped = 0u;
+    t.softClusters = 0u;
+    t.softTriangles = 0u;
     return t;
 }
 
@@ -260,6 +273,8 @@ void tallyFlush(Tally t)
     waveAdd(kStShadowTriangles, t.shadowTriangles);
     waveAdd(kStMainClusters, t.mainClusters);
     waveAdd(kStDropped, t.dropped);
+    waveAdd(kStSoftClusters, t.softClusters);
+    waveAdd(kStSoftTriangles, t.softTriangles);
 }
 
 // `slot`: from waveAllocate(kStVisible, ...).
@@ -276,10 +291,15 @@ void writeVisible(uint slot, uint object, uint cluster, uint set, uint triangles
     work[at + 1u] = cluster;
     work[at + 2u] = bin;
     InterlockedAdd(work[cull.layout0.x + bin], 1u);  // spread over the bins
-    if (set <= kSetMainPhase2)
+    if (set <= kSetMainPhase2 || set >= kSetSoft1)
     {
         t.mainTriangles += triangles;
         t.mainClusters += 1u;
+        if (set >= kSetSoft1)
+        {
+            t.softClusters += 1u;
+            t.softTriangles += triangles;
+        }
     }
     else
     {
@@ -481,7 +501,7 @@ void vgClusters(uint3 id : SV_DispatchThreadID)
             }
             uint drawViews = views & ~2u;
             uint slot = waveAllocate(kStVisible, countbits(drawViews));
-            if ((drawViews & 1u) != 0u) writeVisible(slot++, object, ci, kSetMainPhase1, triangles, t);
+            if ((drawViews & 1u) != 0u) writeVisible(slot++, object, ci, mainSet(kSetMainPhase1, o, c, r), triangles, t);
             for (uint b = 2u; b < 6u + cull.layout2.w; ++b)
             {
                 if ((drawViews & (1u << b)) == 0u) continue;
@@ -504,7 +524,7 @@ void vgRetry(uint3 id : SV_DispatchThreadID)
     for (uint round = 0u; round < rounds; ++round)
     {
         uint i = id.x + round * kLoopThreads;
-        uint object = 0u, ci = 0u, triangles = 0u;
+        uint object = 0u, ci = 0u, triangles = 0u, set = kSetMainPhase2;
         bool visible = false;
         if (i < count)
         {
@@ -518,9 +538,10 @@ void vgRetry(uint3 id : SV_DispatchThreadID)
             float r = cl.cullSphere.w * o.scale;
             visible = !occluded(c, r, cull.viewProj, hizCurrent, cull.hiz.xy, uint(cull.hiz.z));
             triangles = vgTriangles(cl);
+            set = mainSet(kSetMainPhase2, o, c, r);
         }
         uint slot = waveAllocate(kStVisible, visible ? 1u : 0u);
-        if (visible) writeVisible(slot, object, ci, kSetMainPhase2, triangles, t);
+        if (visible) writeVisible(slot, object, ci, set, triangles, t);
     }
     tallyFlush(t);
 }
@@ -528,7 +549,9 @@ void vgRetry(uint3 id : SV_DispatchThreadID)
 groupshared uint gsSums[256];
 
 // One group of 256 threads: bins [first, first + count) get consecutive ranges of the draw entries,
-// starting after phase 1's (phase 2) or at 0.
+// starting at 0 (phase 1: every set) or after the entries so far (phase 2: one call per set it
+// adds to). Draw bins get DrawIndirectArgs (384 vertices per cluster); the software rasterizer's
+// bins get dispatch arguments (one group per cluster), their first entry in the fourth uint.
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void vgScan(uint3 tid : SV_GroupThreadID)
@@ -536,7 +559,7 @@ void vgScan(uint3 tid : SV_GroupThreadID)
     uint first = stepData.step.z;
     uint n = stepData.step.w;
     bool phase2 = stepData.step.y == 2u;
-    uint base = phase2 ? work[kStTotalP1] : 0u;
+    uint base = phase2 ? work[kStTotal] : 0u;
     uint per = (n + 255u) / 256u;
     uint begin = min(tid.x * per, n);
     uint end = min(begin + per, n);
@@ -557,9 +580,11 @@ void vgScan(uint3 tid : SV_GroupThreadID)
     {
         uint bin = first + b;
         uint c = work[cull.layout0.x + bin];
-        args[bin * 4u] = kVgClusterVertices;
-        args[bin * 4u + 1u] = c;
-        args[bin * 4u + 2u] = 0u;
+        bool soft = bin / cull.counts.y >= kSetSoft1;
+        // Software bins: at most kSoftGroups groups, which loop up to the bin's scatter cursor (its end).
+        args[bin * 4u] = soft ? min(c, kSoftGroups) : kVgClusterVertices;
+        args[bin * 4u + 1u] = soft ? 1u : c;
+        args[bin * 4u + 2u] = soft ? 1u : 0u;
         args[bin * 4u + 3u] = running;
         work[cull.layout0.y + bin] = running;
         running += c;
@@ -594,7 +619,8 @@ void vgScatter(uint3 id : SV_DispatchThreadID)
         uint bin = work[at + 2u];
         uint slot;
         InterlockedAdd(work[cull.layout0.y + bin], 1u, slot);
-        entries[slot * 2u] = objects[object].instance;
-        entries[slot * 2u + 1u] = cluster;
+        entries[slot * kVgEntryUints] = objects[object].instance;
+        entries[slot * kVgEntryUints + 1u] = cluster;
+        entries[slot * kVgEntryUints + 2u] = objects[object].batch;
     }
 }

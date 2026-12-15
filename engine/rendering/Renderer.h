@@ -538,6 +538,11 @@ private:
     // Virtual geometry draws of one set (VirtualGeometry kSet*), like record_batches.
     void record_virtual(rhi::CommandList& cmd, std::uint32_t set, BatchPass pass, std::uint32_t cascade,
                         const UniformRing::Allocation* local_view = nullptr);
+    // Visibility buffer: a pass of the large clusters of `set` (main view phase 1 or 2) into depth
+    // and visibility (`clear`: the first, which clears the visibility buffer); the forward pass's
+    // resolve draws (one per batch with tiles).
+    void record_visibility_raster(rhi::CommandList& cmd, std::uint32_t set, bool clear, std::uint32_t timing_slot);
+    void record_resolve(rhi::CommandList& cmd);
     // The pipeline state shared by the scene's batch draws of a pass (record_batches, record_virtual).
     void bind_batch_pass(rhi::CommandList& cmd, BatchPass pass, std::uint32_t cascade,
                          const UniformRing::Allocation* local_view);
@@ -603,6 +608,8 @@ private:
         bool lines_depth = false;  // the output pass samples scene depth (depth-tested physics lines)
         bool gpu_cull = false;     // GPU culling passes (phase 1 before the shadows)
         bool vgeo = false;         // virtual geometry culling passes (README "Virtual geometry")
+        bool vgeo_visibility = false;  // its main view through the visibility buffer ("Visibility buffer")
+        bool vgeo_software = false;    // with the software rasterizer for small clusters
         bool occlusion = false;    // two-phase occlusion culling (Hi-Z, phase 2, second prepass)
         bool contact = false;      // contact shadow pass
         bool particles = false;           // particle simulation and draw passes
@@ -730,6 +737,11 @@ private:
     std::array<rhi::GraphicsPipelineHandle, static_cast<std::size_t>(PassKind::Count)> vg_pbr_pipelines_{};
     std::array<rhi::GraphicsPipelineHandle, static_cast<std::size_t>(PassKind::Count)> vg_pbr_ssr_pipelines_{};
     rhi::GraphicsPipelineHandle vg_shadow_pipeline_, vg_shadow_masked_pipeline_;
+    // Visibility buffer (README "Virtual geometry", "Visibility buffer"): the hardware raster of the
+    // large clusters (depth + visibility id) and the resolve's tile draws in the forward pass.
+    std::array<rhi::GraphicsPipelineHandle, static_cast<std::size_t>(PassKind::Count)> vg_visibility_pipelines_{};
+    rhi::GraphicsPipelineHandle vg_resolve_pipeline_, vg_resolve_ssr_pipeline_;
+    rhi::TextureHandle vg_visibility_;  // this frame's visibility buffer (R32Uint, render graph)
     // Virtual batches (model x virtual draw item), and their recording order.
     struct VirtualBatch {
         std::uint32_t model = 0;
@@ -1173,12 +1185,19 @@ private:
     static constexpr std::uint32_t kTimingFluidSimStart = kShadowCascades + 33;
     static constexpr std::uint32_t kTimingVgeoCull1 = kShadowCascades + 34;  // virtual geometry phase 1
     static constexpr std::uint32_t kTimingVgeoCull2 = kShadowCascades + 35;  // phase 2 (+ history Hi-Z)
+    // Visibility buffer (README "Virtual geometry", "Visibility buffer"): the hardware raster of each
+    // phase, the software raster (its compute passes are untimed: the merge's exclusive time holds
+    // them) and the resolve tiles. The resolve draws are part of the forward pass.
+    static constexpr std::uint32_t kTimingVgeoRaster1 = kShadowCascades + 36;
+    static constexpr std::uint32_t kTimingVgeoRaster2 = kShadowCascades + 37;
+    static constexpr std::uint32_t kTimingVgeoSoftware = kShadowCascades + 38;
+    static constexpr std::uint32_t kTimingVgeoTiles = kShadowCascades + 39;
     // shadows, depth, SSAO, forward, resolve, bloom, output, volumetrics (sky-view LUT + fog), SSR,
     // culling (GPU culling + Hi-Z), contact shadows, particle simulation, particle draws, skinning,
     // terrain culling, ocean simulation, ocean, vegetation culling, clouds, fluid sim, fluid, probe
     // rays, probe blend, reflection capture, probe gather, exposure, local light shadows, virtual
     // geometry culling
-    static constexpr std::size_t kPassGroups = 28;
+    static constexpr std::size_t kPassGroups = 31;
     std::array<double, kPassGroups> pass_sum_ms_{};
     std::uint32_t pass_frames_ = 0;
     std::array<float, kPassGroups> pass_smoothed_ms_{};  // overlay: moving average (~0.5 s)

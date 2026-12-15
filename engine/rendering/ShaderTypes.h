@@ -221,9 +221,23 @@ struct VgCullData {
     glm::uvec4 layout1;  // x leaves, y leaf capacity, z visible list, w visible capacity
     glm::uvec4 layout2;  // x retry list, y retry capacity, z first local set, w local views
     glm::vec4 cascade_lod;  // per cascade: 1 / (texel fraction * texel world size)
+    // Visibility buffer (Phase B): the jittered view-projection the rasterizers use, and x pixels
+    // per world unit at distance 1 (render height / (2 tan(fov / 2))), y largest projected cluster
+    // diameter (pixels) the software rasterizer takes, z 1 = software rasterizer on, w unused.
+    glm::mat4 raster_view_proj;
+    glm::vec4 raster;
 };
 struct VgStep {
     glm::uvec4 step;  // x node level, y phase (1, 2), z first bin, w bin count
+};
+// Visibility buffer resolve tiles (vgeo_tiles.slang VgTileData).
+struct VgTileData {
+    glm::uvec4 size;    // x width, y height, z tiles across, w batches
+    glm::uvec4 layout;  // x pairs (uint offset), y tile list, z capacity, w 0
+};
+// Software raster merge (vgeo_merge.slang VgMergeData).
+struct VgMergeData {
+    glm::uvec4 size;  // x width, y height, z width x height
 };
 // One (instance, virtual draw item) this frame (vgeo_common.slang VgObject).
 struct VgObject {
@@ -233,7 +247,7 @@ struct VgObject {
     std::uint32_t root_first = 0;
     std::uint32_t root_count = 0;
     std::uint32_t batch = 0;
-    std::uint32_t flags = 0;  // bit 0 casts shadows
+    std::uint32_t flags = 0;  // bit 0 casts shadows, 1 alpha-tested, 2 double-sided
     float scale = 1.0f;
 };
 

@@ -24,6 +24,15 @@
 // Buffers written by the GPU (work, arguments, entries) exist once per frame in flight, so that a
 // frame's culling never waits for the previous frame's draws. The counters of each frame are
 // copied to a readback buffer (statistics, and growth when a list overflowed: logged).
+//
+// Visibility buffer (Phase B, README "Virtual geometry", "Visibility buffer"): the main view is
+// rasterized once into the scene depth and a 32-bit visibility buffer instead of being drawn in the
+// prepasses and again in the forward pass. Large clusters: the Renderer's hardware draws (sets 0
+// and 1, pbr.slang vertexClusterVisibility). Small clusters (projected diameter under
+// `software_pixels`, not alpha-tested): sets 18 and 19, rasterized in compute (record_software,
+// vgeo_raster.slang) and merged into depth and visibility (record_merge, vgeo_merge.slang). The
+// forward pass shades the visibility buffer per batch (one material) with the tile quads that
+// record_tiles lists (vgeo_tiles.slang; pbr.slang fragmentResolve).
 
 #include <array>
 #include <cstdint>
@@ -49,8 +58,20 @@ public:
     static constexpr std::uint32_t kSetCascade0 = 2;  // + shadow cascade
     static constexpr std::uint32_t kSetLocal0 = 6;    // + point/spot light shadow view
     static constexpr std::uint32_t kMaxLocalViews = 12;
-    static constexpr std::uint32_t kSets = kSetLocal0 + kMaxLocalViews;
+    static constexpr std::uint32_t kSetSoft1 = kSetLocal0 + kMaxLocalViews;  // software rasterizer, phase 1
+    static constexpr std::uint32_t kSetSoft2 = kSetSoft1 + 1;                // phase 2
+    static constexpr std::uint32_t kSets = kSetSoft2 + 1;
     static constexpr std::uint32_t kArgsBytes = 16;  // rhi::DrawIndirectArgs
+    static constexpr std::uint32_t kEntryUints = 3;  // draw entry: instance, cluster, batch
+    static constexpr std::uint32_t kTileSize = 8;    // resolve tiles (vgeo_tiles.slang)
+    static constexpr std::uint32_t kMaxResolveBatches = 4096;  // batch bits of a packed tile
+
+    // A batch's buffers for the software rasterizer (its model's).
+    struct RasterBatch {
+        rhi::BufferHandle vertices;
+        rhi::BufferHandle cluster_indices;
+        bool double_sided = false;
+    };
 
     // Where a model's clusters and nodes start in the scene buffers.
     struct ModelBase {
@@ -70,6 +91,8 @@ public:
         std::uint32_t retried = 0;          // hidden in phase 1, tested again in phase 2
         std::uint32_t entries = 0;          // draw entries in all sets
         std::uint32_t dropped = 0;          // list overflows (the lists grow)
+        std::uint32_t soft_clusters = 0;    // main view clusters of the software rasterizer
+        std::uint32_t soft_triangles = 0;
     };
 
     struct FrameInputs {
@@ -87,9 +110,17 @@ public:
         bool shadows = true;
         std::uint32_t cascade_mask = 0xF;
         std::uint32_t local_views = 0;
+        // Visibility buffer: the jittered view-projection (the rasterizers'), pixels per world unit
+        // at distance 1 in render pixels, and the software rasterizer's largest cluster diameter.
+        bool visibility = false;
+        bool software = false;
+        glm::mat4 raster_view_proj{1.0f};
+        float pixels_per_unit = 1.0f;
+        float software_pixels = 32.0f;
     };
 
-    bool init(rhi::Device& device, PipelineRegistry& pipelines);
+    // `depth_format`: the scene depth (the merge pass writes it).
+    bool init(rhi::Device& device, PipelineRegistry& pipelines, rhi::Format depth_format);
     void shutdown();
 
     // Scene commit: the scene's cluster and node buffers from each virtual model's data (null =
@@ -130,6 +161,25 @@ public:
     rhi::BufferHandle entries() const { return entries_[frame_]; }
     rhi::BufferHandle clusters() const { return clusters_; }
 
+    // ---- Visibility buffer ----------------------------------------------------------------------
+    // Per batch (rebuild_scene's batch order), the buffers the software rasterizer reads.
+    void set_raster_batches(std::vector<RasterBatch> batches) { raster_batches_ = std::move(batches); }
+    bool visibility() const { return active_ && visibility_; }
+    bool software() const { return visibility() && software_; }
+    // After the last hardware raster of the visibility buffer (phase 2 when occlusion is on): the
+    // small clusters of both phases into the software buffer (compute; its own buffers).
+    void record_software(rhi::CommandList& cmd, const UniformRing::Allocation& instances);
+    // Then the software buffer into `depth` and `visibility` (a render pass of its own).
+    void record_merge(rhi::CommandList& cmd, rhi::TextureHandle depth, rhi::TextureHandle visibility,
+                      std::uint32_t timing_slot);
+    // After the merge: each batch's tiles of the visibility buffer (sampled) and their draw arguments.
+    void record_tiles(rhi::CommandList& cmd, rhi::TextureHandle visibility, std::uint32_t timing_slot);
+    // The resolve draws: DrawIndirectArgs per batch, and the packed tiles (storage, at the offset).
+    rhi::BufferHandle tile_args() const { return tile_args_[frame_]; }
+    std::size_t tile_args_offset(std::uint32_t batch) const { return std::size_t{batch} * kArgsBytes; }
+    rhi::BufferHandle tile_list() const { return tile_work_[frame_]; }
+    std::size_t tile_list_offset() const { return std::size_t{tile_list_uint_} * sizeof(std::uint32_t); }
+
     const Stats& stats() const { return stats_; }
     // GPU memory of the scene buffers and the per-frame lists.
     std::size_t byte_size() const;
@@ -151,6 +201,8 @@ private:
 
     rhi::Device* device_ = nullptr;
     rhi::ComputePipelineHandle clear_, seed_, nodes_pipeline_, clusters_pipeline_, retry_, scan_, scatter_;
+    rhi::ComputePipelineHandle sw_clear_, sw_depth_, sw_ids_, tile_clear_, tile_classify_, tile_scan_, tile_scatter_;
+    rhi::GraphicsPipelineHandle merge_pipeline_;
     rhi::BufferHandle clusters_, nodes_;  // scene buffers (GpuOnly)
     std::uint32_t batch_count_ = 0;
     std::uint32_t tree_depth_ = 0;
@@ -185,6 +237,20 @@ private:
 
     Stats stats_;
     std::uint32_t growths_ = 0;
+
+    // Visibility buffer.
+    bool ensure_screen(std::uint32_t width, std::uint32_t height);
+    void destroy_screen();
+    std::vector<RasterBatch> raster_batches_;
+    bool visibility_ = false;  // this frame's
+    bool software_ = false;
+    rhi::BufferHandle software_buffer_;  // depth then ids, width x height each (one: Metal orders frames)
+    std::array<rhi::BufferHandle, rhi::kMaxFramesInFlight> tile_work_{}, tile_args_{};
+    std::uint32_t screen_width_ = 0, screen_height_ = 0;
+    std::uint32_t tile_capacity_ = 0;   // (tile, batch) pairs
+    std::uint32_t tile_pairs_uint_ = 0, tile_list_uint_ = 0;
+    std::uint32_t tile_batches_ = 0;    // batch count the tile buffers were made for
+    std::size_t screen_bytes_ = 0;
 };
 
 }  // namespace engine

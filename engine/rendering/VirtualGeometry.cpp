@@ -30,6 +30,8 @@ constexpr std::uint32_t kStNodes = 40;
 constexpr std::uint32_t kStMainTriangles = 41;
 constexpr std::uint32_t kStShadowTriangles = 42;
 constexpr std::uint32_t kStMainClusters = 43;
+constexpr std::uint32_t kStSoftClusters = 44;
+constexpr std::uint32_t kStSoftTriangles = 45;
 constexpr std::uint32_t kMaxTreeDepth = 32;  // queue counters 0..31
 
 constexpr std::uint32_t kFlagFrustum = 1;
@@ -41,7 +43,7 @@ std::uint32_t groups_for(std::uint32_t n, std::uint32_t group) { return (n + gro
 
 }  // namespace
 
-bool VirtualGeometry::init(rhi::Device& device, PipelineRegistry& r) {
+bool VirtualGeometry::init(rhi::Device& device, PipelineRegistry& r, rhi::Format depth_format) {
     ENGINE_PROFILE_FUNCTION();
     device_ = &device;
     frames_ = std::min(device.frames_in_flight(), rhi::kMaxFramesInFlight);
@@ -62,6 +64,35 @@ bool VirtualGeometry::init(rhi::Device& device, PipelineRegistry& r) {
     add("vgRetry", 64, retry_);
     add("vgScan", 256, scan_);
     add("vgScatter", 64, scatter_);
+    // Visibility buffer (README "Virtual geometry", "Visibility buffer").
+    const rhi::ShaderLibraryHandle raster = r.load(device, "vgeo_raster");
+    const rhi::ShaderLibraryHandle tiles = r.load(device, "vgeo_tiles");
+    const rhi::ShaderLibraryHandle merge = r.load(device, "vgeo_merge");
+    if (!raster.valid() || !tiles.valid() || !merge.valid()) return false;
+    auto add_in = [&](rhi::ShaderLibraryHandle l, const char* entry, std::uint32_t size, rhi::ComputePipelineHandle& out) {
+        rhi::ComputePipelineDesc c;
+        c.compute = {l, entry};
+        c.thread_group_size = {size, 1, 1};
+        c.debug_name = entry;
+        ok = r.add(device, c, out) && ok;
+    };
+    add_in(raster, "vgSwClear", 64, sw_clear_);
+    add_in(raster, "vgSwDepth", 128, sw_depth_);
+    add_in(raster, "vgSwIds", 128, sw_ids_);
+    add_in(tiles, "vgTileClear", 64, tile_clear_);
+    add_in(tiles, "vgTileClassify", 32, tile_classify_);
+    add_in(tiles, "vgTileScan", 256, tile_scan_);
+    add_in(tiles, "vgTileScatter", 64, tile_scatter_);
+    rhi::GraphicsPipelineDesc m;
+    m.debug_name = "Virtual geometry merge";
+    m.vertex = {merge, "vertexFullscreen"};
+    m.fragment = {merge, "fragmentMerge"};
+    m.cull_mode = rhi::CullMode::None;
+    m.depth = {true, true, rhi::CompareOp::GreaterEqual};
+    m.color_count = 1;
+    m.color_formats[0] = rhi::Format::R32Uint;
+    m.depth_format = depth_format;
+    ok = r.add(device, m, merge_pipeline_) && ok;
     ok = object_ring_.init(device, 4096 * sizeof(gpu::VgObject) + 256, "Virtual geometry objects",
                            rhi::BufferUsage::Storage) &&
          ok;
@@ -72,6 +103,7 @@ void VirtualGeometry::shutdown() {
     if (device_ == nullptr) return;
     destroy_frame_buffers();
     destroy_history();
+    destroy_screen();
     if (clusters_.valid()) device_->destroy(clusters_);
     if (nodes_.valid()) device_->destroy(nodes_);
     clusters_ = {};
@@ -154,7 +186,7 @@ bool VirtualGeometry::create_frame_buffers() {
     destroy_frame_buffers();
     const std::size_t work_bytes = std::size_t{work_uints()} * sizeof(std::uint32_t);
     const std::size_t args_bytes = std::size_t{std::max(bin_count(), 1u)} * kArgsBytes;
-    const std::size_t entry_bytes = std::size_t{capacity_.visible} * 2 * sizeof(std::uint32_t);
+    const std::size_t entry_bytes = std::size_t{capacity_.visible} * kEntryUints * sizeof(std::uint32_t);
     bool ok = true;
     for (std::uint32_t f = 0; f < frames_; ++f) {
         rhi::BufferDesc w;
@@ -249,7 +281,7 @@ std::size_t VirtualGeometry::byte_size() const {
     for (std::uint32_t m = 0; m < history_levels_count_; ++m) {
         history += std::size_t{hiz_level_size(history_width_, m)} * hiz_level_size(history_height_, m) * 4;
     }
-    return scene_bytes_ + frame_bytes_ * frames_ + history;
+    return scene_bytes_ + frame_bytes_ * frames_ + history + screen_bytes_;
 }
 
 // ---- Per frame -----------------------------------------------------------------------------------
@@ -275,6 +307,8 @@ void VirtualGeometry::begin_frame() {
     s.retried = c[kStRetry];
     s.entries = c[kStTotal];
     s.dropped = c[kStDropped];
+    s.soft_clusters = c[kStSoftClusters];
+    s.soft_triangles = c[kStSoftTriangles];
     stats_ = s;
     if (s.dropped == 0) return;
     // A list overflowed (its entries were dropped, or drawn without the occlusion test): the
@@ -370,6 +404,10 @@ bool VirtualGeometry::prepare(UniformRing& uniforms, const FrameInputs& in) {
         cd.cascade_lod[static_cast<int>(c)] = 1.0f / texel;
         if (in.shadows && (in.cascade_mask >> c & 1u) != 0) traversal_ids_[traversals_++] = 1 + c;
     }
+    visibility_ = in.visibility && batch_count_ <= kMaxResolveBatches && ensure_screen(in.render_width, in.render_height);
+    software_ = visibility_ && in.software && raster_batches_.size() == batch_count_;
+    cd.raster_view_proj = in.raster_view_proj;
+    cd.raster = glm::vec4(in.pixels_per_unit, in.software_pixels, software_ ? 1.0f : 0.0f, 0.0f);
     cull_alloc_ = uniforms.push(cd);
     if (!cull_alloc_) return false;
     frame_view_proj_ = in.view_proj;
@@ -468,6 +506,11 @@ void VirtualGeometry::record_phase2(rhi::CommandList& cmd, const UniformRing::Al
     pass(retry_, kLoopGroups, glm::uvec4(0u, 2u, 0u, 0u), "Virtual geometry: retry", rhi::kNoTiming);
     pass(scan_, 1, glm::uvec4(0u, 2u, kSetMain2 * batch_count_, batch_count_), "Virtual geometry: arguments (phase 2)",
          rhi::kNoTiming);
+    if (software_) {
+        // The software rasterizer's phase 2 clusters, after everything so far.
+        pass(scan_, 1, glm::uvec4(0u, 2u, kSetSoft2 * batch_count_, batch_count_),
+             "Virtual geometry: software arguments (phase 2)", rhi::kNoTiming);
+    }
     cmd.buffer_barrier(args_[frame_], S::ShaderWrite, S::IndirectArgument);
     pass(scatter_, kLoopGroups, glm::uvec4(0u, 2u, 0u, 0u), "Virtual geometry: lists (phase 2)", timing_slot);
     cmd.buffer_barrier(entries_[frame_], S::ShaderWrite, S::ShaderRead);
@@ -497,6 +540,167 @@ void VirtualGeometry::record_history(rhi::CommandList& cmd, rhi::TextureHandle d
     }
     history_valid_ = true;
     history_view_proj_ = frame_view_proj_;
+}
+
+// ---- Visibility buffer ---------------------------------------------------------------------------
+
+bool VirtualGeometry::ensure_screen(std::uint32_t width, std::uint32_t height) {
+    if (software_buffer_.valid() && width == screen_width_ && height == screen_height_ && tile_batches_ == batch_count_) return true;
+    destroy_screen();
+    const std::uint64_t pixels = std::uint64_t{width} * height;
+    rhi::BufferDesc sb;
+    sb.size = static_cast<std::size_t>(pixels * 2 * sizeof(std::uint32_t));
+    sb.usage = rhi::BufferUsage::Storage;
+    sb.debug_name = "Virtual geometry software raster";
+    software_buffer_ = device_->create_buffer(sb);
+    // Resolve tiles: (tile, batch) pairs, at most every tile once per batch up to 8 batches (more
+    // distinct materials in most tiles drop pairs: counted, those tiles stay unshaded).
+    const std::uint32_t tiles_x = (width + kTileSize - 1) / kTileSize, tiles_y = (height + kTileSize - 1) / kTileSize;
+    tile_capacity_ = std::max(tiles_x * tiles_y * std::min(batch_count_, 8u), 1024u);
+    auto align64 = [](std::uint32_t n) { return (n + 63u) & ~63u; };
+    tile_pairs_uint_ = align64(2 * batch_count_ + 2);
+    tile_list_uint_ = align64(tile_pairs_uint_ + 2 * tile_capacity_);
+    const std::size_t tile_bytes = std::size_t{tile_list_uint_ + tile_capacity_} * sizeof(std::uint32_t);
+    bool ok = software_buffer_.valid();
+    for (std::uint32_t f = 0; ok && f < frames_; ++f) {
+        rhi::BufferDesc w;
+        w.size = tile_bytes;
+        w.usage = rhi::BufferUsage::Storage;
+        w.debug_name = "Virtual geometry resolve tiles";
+        tile_work_[f] = device_->create_buffer(w);
+        rhi::BufferDesc a;
+        a.size = std::size_t{std::max(batch_count_, 1u)} * kArgsBytes;
+        a.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect;
+        a.debug_name = "Virtual geometry resolve arguments";
+        tile_args_[f] = device_->create_buffer(a);
+        ok = tile_work_[f].valid() && tile_args_[f].valid();
+    }
+    if (!ok) {
+        ENGINE_LOG_ERROR("Virtual geometry: visibility buffer resources ({}x{}) failed; drawing without it", width, height);
+        destroy_screen();
+        return false;
+    }
+    screen_width_ = width;
+    screen_height_ = height;
+    tile_batches_ = batch_count_;
+    screen_bytes_ = sb.size + (tile_bytes + std::size_t{std::max(batch_count_, 1u)} * kArgsBytes) * frames_;
+    return true;
+}
+
+void VirtualGeometry::destroy_screen() {
+    if (device_ == nullptr) return;
+    if (software_buffer_.valid()) device_->destroy(software_buffer_);
+    software_buffer_ = {};
+    for (std::uint32_t f = 0; f < rhi::kMaxFramesInFlight; ++f) {
+        if (tile_work_[f].valid()) device_->destroy(tile_work_[f]);
+        if (tile_args_[f].valid()) device_->destroy(tile_args_[f]);
+        tile_work_[f] = tile_args_[f] = {};
+    }
+    screen_width_ = screen_height_ = 0;
+    tile_batches_ = 0;
+    screen_bytes_ = 0;
+}
+
+void VirtualGeometry::record_software(rhi::CommandList& cmd, const UniformRing::Allocation& instances) {
+    if (!software()) return;
+    ENGINE_PROFILE_SCOPE("Record virtual geometry software raster");
+    // Vulkan: the previous frame's merge read the buffer; the culling wrote the lists and arguments.
+    cmd.buffer_barrier(software_buffer_, S::ShaderRead, S::ShaderWrite);
+    cmd.buffer_barrier(args_[frame_], S::ShaderWrite, S::ShaderRead);
+    cmd.buffer_barrier(work_[frame_], S::ShaderWrite, S::ShaderRead);
+    cmd.begin_compute_pass("Virtual geometry: software clear");
+    cmd.set_compute_pipeline(sw_clear_);
+    cmd.set_uniform_buffer(0, cull_alloc_.buffer, cull_alloc_.offset);
+    cmd.set_storage_buffer(15, software_buffer_, 0);
+    cmd.dispatch(1024);
+    cmd.end_compute_pass();
+    cmd.buffer_barrier(software_buffer_, S::ShaderWrite, S::ShaderWrite);
+    // Depth, then ids: one dispatch per batch and phase (the batch's model buffers), each of at most
+    // 4096 groups (vgeo_cull.slang kSoftGroups; indirect: the culling's counts).
+    for (const rhi::ComputePipelineHandle pipeline : {sw_depth_, sw_ids_}) {
+        cmd.begin_compute_pass(pipeline == sw_depth_ ? "Virtual geometry: software depth" : "Virtual geometry: software ids");
+        cmd.set_compute_pipeline(pipeline);
+        cmd.set_uniform_buffer(0, cull_alloc_.buffer, cull_alloc_.offset);
+        cmd.set_storage_buffer(8, instances.buffer, instances.offset);
+        cmd.set_storage_buffer(9, entries_[frame_], 0);
+        cmd.set_storage_buffer(10, args_[frame_], 0);
+        cmd.set_storage_buffer(11, work_[frame_], 0);
+        cmd.set_storage_buffer(13, clusters_, 0);
+        cmd.set_storage_buffer(15, software_buffer_, 0);
+        for (std::uint32_t b = 0; b < batch_count_; ++b) {
+            const RasterBatch& rb = raster_batches_[b];
+            if (!rb.vertices.valid() || !rb.cluster_indices.valid()) continue;
+            cmd.set_storage_buffer(12, rb.vertices, 0);
+            cmd.set_storage_buffer(14, rb.cluster_indices, 0);
+            for (const std::uint32_t set : {kSetSoft1, kSetSoft2}) {
+                if (set == kSetSoft2 && !occlusion_) continue;
+                gpu::VgStep sd;
+                sd.step = glm::uvec4(set * batch_count_ + b, rb.double_sided ? 1u : 0u, 0u, 0u);
+                const UniformRing::Allocation a = uniforms_->push(sd);
+                if (!a) continue;
+                cmd.set_uniform_buffer(1, a.buffer, a.offset);
+                cmd.dispatch_indirect(args_[frame_], args_offset(set, b));
+            }
+        }
+        cmd.end_compute_pass();
+        cmd.buffer_barrier(software_buffer_, S::ShaderWrite, pipeline == sw_depth_ ? S::ShaderWrite : S::ShaderRead);
+    }
+}
+
+void VirtualGeometry::record_merge(rhi::CommandList& cmd, rhi::TextureHandle depth, rhi::TextureHandle visibility,
+                                   std::uint32_t timing_slot) {
+    if (!software()) return;
+    gpu::VgMergeData md;
+    md.size = glm::uvec4(screen_width_, screen_height_, screen_width_ * screen_height_, 0u);
+    const UniformRing::Allocation a = uniforms_->push(md);
+    if (!a) return;
+    rhi::RenderPassDesc pass;
+    pass.label = "Virtual geometry merge";
+    pass.timing_slot = timing_slot;
+    pass.color_count = 1;
+    pass.colors[0] = {visibility, rhi::LoadOp::Load, rhi::StoreOp::Store, {}};
+    pass.depth = {depth, rhi::LoadOp::Load, rhi::StoreOp::Store, 0.0f};
+    cmd.begin_render_pass(pass);
+    cmd.set_pipeline(merge_pipeline_);
+    cmd.set_uniform_buffer(0, a.buffer, a.offset);
+    cmd.set_storage_buffer(8, software_buffer_, 0);
+    cmd.draw(3);
+    cmd.end_render_pass();
+}
+
+void VirtualGeometry::record_tiles(rhi::CommandList& cmd, rhi::TextureHandle visibility, std::uint32_t timing_slot) {
+    if (!visibility_ || !active_) return;
+    ENGINE_PROFILE_SCOPE("Record virtual geometry resolve tiles");
+    const std::uint32_t tiles_x = (screen_width_ + kTileSize - 1) / kTileSize;
+    const std::uint32_t tiles_y = (screen_height_ + kTileSize - 1) / kTileSize;
+    gpu::VgTileData td;
+    td.size = glm::uvec4(screen_width_, screen_height_, tiles_x, batch_count_);
+    td.layout = glm::uvec4(tile_pairs_uint_, tile_list_uint_, tile_capacity_, 0u);
+    const UniformRing::Allocation a = uniforms_->push(td);
+    if (!a) return;
+    const rhi::BufferHandle work = tile_work_[frame_];
+    // Vulkan: an earlier frame drew from this slot's tiles and arguments.
+    cmd.buffer_barrier(work, S::ShaderRead, S::ShaderWrite);
+    cmd.buffer_barrier(tile_args_[frame_], S::IndirectArgument, S::ShaderWrite);
+    auto pass = [&](rhi::ComputePipelineHandle p, std::uint32_t gx, std::uint32_t gy, std::string_view label,
+                    std::uint32_t timing = rhi::kNoTiming) {
+        cmd.begin_compute_pass(label, timing);
+        cmd.set_compute_pipeline(p);
+        cmd.set_uniform_buffer(0, a.buffer, a.offset);
+        cmd.set_texture(0, visibility);
+        cmd.set_storage_buffer(8, work, 0);
+        cmd.set_storage_buffer(9, entries_[frame_], 0);
+        cmd.set_storage_buffer(10, tile_args_[frame_], 0);
+        cmd.dispatch(gx, gy);
+        cmd.end_compute_pass();
+        cmd.buffer_barrier(work, S::ShaderWrite, S::ShaderWrite);
+    };
+    pass(tile_clear_, groups_for(2 * batch_count_ + 2, 64), 1, "Virtual geometry: tile clear");
+    pass(tile_classify_, tiles_x, tiles_y, "Virtual geometry: tile classify");
+    pass(tile_scan_, 1, 1, "Virtual geometry: tile arguments");
+    pass(tile_scatter_, kLoopGroups, 1, "Virtual geometry: tile lists", timing_slot);
+    cmd.buffer_barrier(work, S::ShaderWrite, S::ShaderRead);
+    cmd.buffer_barrier(tile_args_[frame_], S::ShaderWrite, S::IndirectArgument);
 }
 
 }  // namespace engine

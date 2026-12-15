@@ -409,6 +409,10 @@ void DebugOverlay::build_stats_window(const FrameHistory& history, const Overlay
                         info.vgeo_objects, info.vgeo_clusters, info.vgeo_tested,
                         static_cast<double>(info.vgeo_triangles) * 1e-6, static_cast<double>(info.vgeo_shadow_triangles) * 1e-6,
                         info.vgeo_retried, static_cast<double>(info.vgeo_mb), info.vgeo_dropped > 0 ? " | lists full" : "");
+            if (info.vgeo_visibility) {
+                ImGui::Text("Visibility buffer: %u clusters (%.2f M tri) in software", info.vgeo_soft_clusters,
+                            static_cast<double>(info.vgeo_soft_triangles) * 1e-6);
+            }
         }
         if (info.particle_effects > 0) {
             ImGui::Text("Particles %u / %u | %u effects, %u emitters | %u dropped", info.particles_alive,
@@ -627,6 +631,11 @@ void DebugOverlay::build_settings_window(RenderSettings& s) {
         ImGui::Checkbox("Virtual geometry", &s.virtual_geometry);
         ImGui::SameLine();
         ImGui::SliderFloat("Cluster error", &s.vgeo_pixel_error, 0.25f, 8.0f, "%.2f px");
+        ImGui::Checkbox("Visibility buffer", &s.vgeo_visibility_buffer);
+        ImGui::SameLine();
+        ImGui::Checkbox("Software raster", &s.vgeo_software_raster);
+        ImGui::SameLine();
+        ImGui::SliderFloat("Software below", &s.vgeo_software_pixels, 4.0f, 96.0f, "%.0f px");
         ImGui::SliderFloat("LOD bias", &s.lod_bias, -3.0f, 4.0f, "%.1f");
         ImGui::SliderFloat("LOD hysteresis", &s.lod_hysteresis, 0.0f, 0.75f, "%.2f");
         ImGui::SeparatorText("Debug");

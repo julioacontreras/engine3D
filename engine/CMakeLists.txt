@@ -431,6 +431,9 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/triangle.slang
     rendering/shaders/vegetation.slang
     rendering/shaders/vgeo_cull.slang
+    rendering/shaders/vgeo_raster.slang
+    rendering/shaders/vgeo_merge.slang
+    rendering/shaders/vgeo_tiles.slang
     rendering/shaders/vegetation_cull.slang
     rendering/shaders/vegetation_shadow.slang)
 engine_add_shaders(TARGET engine_runtime SOURCES ${ENGINE_SHADER_SOURCES})

@@ -244,6 +244,50 @@ TEST_CASE("Virtual geometry draws dense meshes as GPU-selected clusters", "[rend
         CHECK(large < pixels / 500);
     }
 
+    SECTION("visibility buffer: the same image with and without the software rasterizer") {
+        // Four spheres. At 480x270 the 1 px cut keeps clusters of some 50 px on screen, so the
+        // threshold goes up to 128 px so most clusters take the software path, the harshest case.
+        h.place(4, false);
+        h.look(glm::vec3(4.5f, 1.8f, 4.0f), glm::vec3(4.5f, 1.0f, 0.0f));
+        s.virtual_geometry = true;
+        s.vgeo_visibility_buffer = true;
+        s.vgeo_software_raster = true;
+        s.vgeo_software_pixels = 128.0f;
+        h.frames(8);
+        const ImageRgba8 software = h.shot(dir / "software.png");
+        const OverlayInfo with = h.renderer.overlay_info();
+        INFO("clusters " << with.vgeo_clusters << ", software " << with.vgeo_soft_clusters);
+        CHECK(with.vgeo_visibility);
+        CHECK(with.vgeo_soft_clusters > 0);
+        s.vgeo_software_raster = false;
+        h.frames(8);
+        const ImageRgba8 hardware = h.shot(dir / "hardware.png");
+        CHECK(h.renderer.overlay_info().vgeo_soft_clusters == 0);
+        s.vgeo_visibility_buffer = false;  // the forward-drawn clusters (Phase A)
+        h.frames(8);
+        const ImageRgba8 forward = h.shot(dir / "forward.png");
+        CHECK_FALSE(h.renderer.overlay_info().vgeo_visibility);
+        s.vgeo_visibility_buffer = true;
+        s.vgeo_software_raster = true;
+        auto compare = [](const ImageRgba8& a, const ImageRgba8& b, const char* what) {
+            REQUIRE(a.mips[0].size() == b.mips[0].size());
+            double sum = 0.0;
+            std::size_t large = 0;
+            const std::size_t pixels = a.mips[0].size() / 4;
+            for (std::size_t i = 0; i < pixels; ++i) {
+                int d = 0;
+                for (int c = 0; c < 3; ++c) d = std::max(d, std::abs(int{a.mips[0][i * 4 + c]} - int{b.mips[0][i * 4 + c]}));
+                sum += d;
+                if (d > 48) ++large;
+            }
+            INFO(what << ": mean difference " << sum / static_cast<double>(pixels) << ", large " << large << " of " << pixels);
+            CHECK(sum / static_cast<double>(pixels) < 1.0);
+            CHECK(large < pixels / 1000);
+        };
+        compare(software, hardware, "software vs hardware raster");
+        compare(hardware, forward, "visibility buffer vs forward draws");
+    }
+
     SECTION("far spheres draw coarser clusters") {
         s.virtual_geometry = true;
         h.place(1, false);

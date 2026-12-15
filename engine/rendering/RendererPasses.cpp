@@ -53,6 +53,9 @@ Renderer::GraphKey Renderer::graph_key() const {
     k.gpu_cull = settings_.gpu_culling && !models_.empty();
     k.occlusion = k.gpu_cull && settings_.occlusion_culling;
     k.vgeo = k.gpu_cull && settings_.virtual_geometry && vgeo_.scene_ready();
+    k.vgeo_visibility = k.vgeo && settings_.vgeo_visibility_buffer &&
+                        vgeo_.batch_count() <= VirtualGeometry::kMaxResolveBatches;
+    k.vgeo_software = k.vgeo_visibility && settings_.vgeo_software_raster;
     k.contact = settings_.contact_shadows && settings_.shadows && (!models_.empty() || k.terrain || k.vegetation);
     k.probes = probes_.usable() && probes_.scene_has_probes();
     k.probe_spheres = k.probes && settings_.show_probes;
@@ -105,6 +108,12 @@ bool Renderer::build_frame_graph() {
             v.base_mip = m;
             cull_hiz_levels[m] = g.create_view(kNames[m], cull_hiz, v);
         }
+    }
+    Id visibility = RenderGraph::kInvalid;
+    if (key.vgeo_visibility) {
+        // Virtual geometry (README "Virtual geometry", "Visibility buffer"): draw entry and triangle per pixel.
+        visibility = g.create_texture("Visibility buffer", texture_2d(render_width_, render_height_, rhi::Format::R32Uint,
+                                                                      U::RenderTarget | U::Sampled));
     }
     Id contact = RenderGraph::kInvalid;
     if (key.contact) {
@@ -332,6 +341,33 @@ bool Renderer::build_frame_graph() {
         const P p = g.add_pass("Depth prepass", [this](rhi::CommandList& cmd) { record_depth_prepass(cmd); });
         g.write(p, depth, S::DepthWrite);
     }
+    if (key.vgeo_visibility) {
+        // The large clusters visible in phase 1 into depth and the visibility buffer (cleared here).
+        const P p = g.add_pass("Virtual geometry raster", [this](rhi::CommandList& cmd) {
+            record_visibility_raster(cmd, VirtualGeometry::kSetMain1, true, kTimingVgeoRaster1);
+        });
+        g.write(p, depth, S::DepthWrite);
+        g.write(p, visibility, S::RenderTarget);
+    }
+    // After the last hardware raster: the small clusters in compute, merged into depth and the
+    // visibility buffer (its own buffers: side effect), then the resolve's tiles.
+    auto add_software_raster = [&] {
+        if (!key.vgeo_visibility) return;
+        if (key.vgeo_software) {
+            g.add_pass("Virtual geometry software raster", [this](rhi::CommandList& cmd) {
+                vgeo_.record_software(cmd, instances_alloc_);
+            }, true);
+            const P p = g.add_pass("Virtual geometry merge", [this](rhi::CommandList& cmd) {
+                vgeo_.record_merge(cmd, depth_, vg_visibility_, kTimingVgeoSoftware);
+            });
+            g.write(p, depth, S::DepthWrite);
+            g.write(p, visibility, S::RenderTarget);
+        }
+        const P p = g.add_pass("Virtual geometry resolve tiles", [this](rhi::CommandList& cmd) {
+            vgeo_.record_tiles(cmd, vg_visibility_, kTimingVgeoTiles);
+        }, true);
+        g.read(p, visibility, S::ShaderRead);
+    };
     if (key.occlusion) {
         for (std::uint32_t m = 0; m < cull_hiz_level_count_; ++m) {
             const P p = g.add_pass("Hi-Z (culling)", [this, m](rhi::CommandList& cmd) { record_cull_hiz(cmd, m); });
@@ -359,6 +395,14 @@ bool Renderer::build_frame_graph() {
         }
         p = g.add_pass("Depth prepass (phase 2)", [this](rhi::CommandList& cmd) { record_depth_prepass2(cmd); });
         g.write(p, depth, S::DepthWrite);
+        if (key.vgeo_visibility) {
+            p = g.add_pass("Virtual geometry raster (phase 2)", [this](rhi::CommandList& cmd) {
+                record_visibility_raster(cmd, VirtualGeometry::kSetMain2, false, kTimingVgeoRaster2);
+            });
+            g.write(p, depth, S::DepthWrite);
+            g.write(p, visibility, S::RenderTarget);
+        }
+        add_software_raster();
         if (key.vgeo) {
             // The final depth's Hi-Z, for the next frame's phase 1 (persistent: side effect).
             p = g.add_pass("Hi-Z (history)", [this](rhi::CommandList& cmd) {
@@ -367,6 +411,7 @@ bool Renderer::build_frame_graph() {
             g.read(p, depth, S::DepthRead);
         }
     }
+    if (!key.occlusion) add_software_raster();
     if (key.contact) {
         const P p = g.add_pass("Contact shadows", [this](rhi::CommandList& cmd) { record_contact_shadows(cmd); });
         g.read(p, depth, S::DepthRead);
@@ -448,6 +493,7 @@ bool Renderer::build_frame_graph() {
     }
     {
         const P p = g.add_pass("Forward (HDR)", [this](rhi::CommandList& cmd) { record_forward(cmd); });
+        if (key.vgeo_visibility) g.read(p, visibility, S::ShaderRead);  // the resolve
         g.read(p, local_shadow, S::ShaderRead);
         g.write(p, hdr, S::RenderTarget);
         g.write(p, motion, S::RenderTarget);
@@ -697,6 +743,7 @@ bool Renderer::build_frame_graph() {
     // Handles the pass bodies use. Persistent imports are bound once; the TAA histories and
     // the swapchain image per frame (bind_frame_graph).
     depth_ = g.texture(depth);
+    vg_visibility_ = key.vgeo_visibility ? g.texture(visibility) : rhi::TextureHandle{};
     hdr_color_ = g.texture(hdr);
     motion_ = g.texture(motion);
     sky_view_lut_ = key.atmosphere ? g.texture(sky_view) : rhi::TextureHandle{};
@@ -838,7 +885,7 @@ void Renderer::record_depth_prepass(rhi::CommandList& cmd) {
     pass.depth = {depth_, rhi::LoadOp::Clear, rhi::StoreOp::Store, 0.0f};
     cmd.begin_render_pass(pass);
     record_batches(cmd, kSetPrepass1, BatchPass::Depth, 0);
-    record_virtual(cmd, VirtualGeometry::kSetMain1, BatchPass::Depth, 0);
+    if (!graph_built_.vgeo_visibility) record_virtual(cmd, VirtualGeometry::kSetMain1, BatchPass::Depth, 0);
     terrain_.record_depth(cmd, frame_alloc_);
     for (TerrainRenderer& t : more_terrains_) t.record_depth(cmd, frame_alloc_);
     if (graph_built_.vegetation) vegetation_.record_depth(cmd, frame_alloc_, terrain_);
@@ -915,8 +962,12 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
 
     cmd.push_debug_group("Scene");
     record_batches(cmd, main_set_, BatchPass::Forward, 0);
-    record_virtual(cmd, VirtualGeometry::kSetMain1, BatchPass::Forward, 0);
-    if (graph_built_.occlusion) record_virtual(cmd, VirtualGeometry::kSetMain2, BatchPass::Forward, 0);
+    if (graph_built_.vgeo_visibility) {
+        record_resolve(cmd);
+    } else {
+        record_virtual(cmd, VirtualGeometry::kSetMain1, BatchPass::Forward, 0);
+        if (graph_built_.occlusion) record_virtual(cmd, VirtualGeometry::kSetMain2, BatchPass::Forward, 0);
+    }
     cmd.pop_debug_group();
     if (graph_built_.terrain) {
         const Environment& env = lighting_environment();

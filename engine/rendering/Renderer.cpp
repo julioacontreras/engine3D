@@ -218,6 +218,14 @@ void apply_environment_overrides(RenderSettings& rs, StartupSettings& s) {
         rs.vgeo_pixel_error = std::clamp(std::strtof(e, nullptr), 0.1f, 32.0f);
         ENGINE_LOG_INFO("ENGINE_VGEO_PIXEL_ERROR={:.2f} (development override)", rs.vgeo_pixel_error);
     }
+    // Phase B: the visibility buffer and its software rasterizer (README "Virtual geometry",
+    // "Visibility buffer"), and the software rasterizer's largest cluster (projected diameter, pixels).
+    flag("ENGINE_VGEO_VISIBILITY", rs.vgeo_visibility_buffer);
+    flag("ENGINE_VGEO_SOFTWARE", rs.vgeo_software_raster);
+    if (const char* e = std::getenv("ENGINE_VGEO_SOFTWARE_PIXELS"); e != nullptr) {
+        rs.vgeo_software_pixels = std::clamp(std::strtof(e, nullptr), 1.0f, 128.0f);
+        ENGINE_LOG_INFO("ENGINE_VGEO_SOFTWARE_PIXELS={:.1f} (development override)", rs.vgeo_software_pixels);
+    }
     if (const char* b = std::getenv("ENGINE_LOD_BIAS"); b != nullptr) {
         rs.lod_bias = std::clamp(std::strtof(b, nullptr), -4.0f, 6.0f);
         ENGINE_LOG_INFO("ENGINE_LOD_BIAS={:.2f} (development override)", rs.lod_bias);
@@ -405,7 +413,7 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
             if (!t.init_secondary(*device_, terrain_)) return false;
         }
         if (!vegetation_.init(*device_, pipelines_, tf)) return false;
-        if (!vgeo_.init(*device_, pipelines_)) return false;
+        if (!vgeo_.init(*device_, pipelines_, depth_format_)) return false;
         OceanRenderer::Formats of;
         of.hdr = hdr_format_;
         of.motion = motion_format_;
@@ -504,7 +512,8 @@ void Renderer::write_frame_log() {
         "shadows",   "depth",     "ssao",          "forward",       "resolve",      "bloom",     "output",
         "volumetrics", "ssr",     "culling",       "contact",       "particle_sim", "particles", "skinning",
         "terrain_cull", "ocean_sim", "ocean",       "vegetation_cull", "clouds",     "fluid_sim", "fluid",
-        "probe_rays", "probe_blend", "probe_capture", "probe_gather", "exposure", "local_shadows", "vgeo_cull"};
+        "probe_rays", "probe_blend", "probe_capture", "probe_gather", "exposure", "local_shadows", "vgeo_cull",
+        "vgeo_raster", "vgeo_software", "vgeo_tiles"};
     std::fprintf(f, "frame,interval_ms,outside_ms,render_ms,record_ms,gpu_ms");
     for (const char* n : kNames) std::fprintf(f, ",%s", n);
     std::fprintf(f, ",instances,batches,models,upload,commit,present_hz,onscreen_ms\n");
@@ -985,6 +994,42 @@ bool Renderer::create_pipelines() {
     vsmp.vertex = {shadow, "vertexClusterMasked"};
     vsmp.fragment = {shadow, "fragmentMasked"};
     ok = r.add(*device_, vsmp, vg_shadow_masked_pipeline_) && ok;
+    // Visibility buffer (README "Virtual geometry", "Visibility buffer"): the large clusters into
+    // depth and the 32-bit visibility buffer, and the forward pass's per-batch resolve of its tiles
+    // (no depth test: the visibility buffer already holds the nearest surface).
+    static constexpr std::array<std::string_view, 4> kVgVisibilityNames = {
+        "Visibility buffer opaque (clusters)", "Visibility buffer opaque double-sided (clusters)",
+        "Visibility buffer masked (clusters)", "Visibility buffer masked double-sided (clusters)"};
+    for (std::uint32_t k = 0; k < vg_visibility_pipelines_.size(); ++k) {
+        rhi::GraphicsPipelineDesc d;
+        d.debug_name = kVgVisibilityNames[k];
+        d.vertex = {pbr, "vertexClusterVisibility"};
+        d.fragment = {pbr, is_masked(k) ? "fragmentVisibilityMasked" : "fragmentVisibility"};
+        d.cull_mode = (k % 2 == 1) ? rhi::CullMode::None : rhi::CullMode::Back;
+        d.depth = {true, true, rhi::CompareOp::GreaterEqual};
+        d.color_count = 1;
+        d.color_formats[0] = rhi::Format::R32Uint;
+        d.depth_format = depth_format_;
+        ok = r.add(*device_, d, vg_visibility_pipelines_[k]) && ok;
+    }
+    rhi::GraphicsPipelineDesc rp;
+    rp.debug_name = "PBR resolve (visibility buffer)";
+    rp.vertex = {pbr, "vertexResolveTile"};
+    rp.fragment = {pbr, "fragmentResolve"};
+    rp.cull_mode = rhi::CullMode::None;
+    rp.depth = {false, false, rhi::CompareOp::Always};
+    rp.color_count = 2;
+    rp.color_formats[0] = hdr_format_;
+    rp.color_formats[1] = motion_format_;
+    rp.depth_format = depth_format_;
+    ok = r.add(*device_, rp, vg_resolve_pipeline_) && ok;
+    rhi::GraphicsPipelineDesc rps = rp;
+    rps.debug_name = "PBR resolve (visibility buffer, SSR)";
+    rps.fragment = {pbr, "fragmentResolveSsr"};
+    rps.color_count = 4;
+    rps.color_formats[2] = ScreenSpaceReflections::kNormalFormat;
+    rps.color_formats[3] = ScreenSpaceReflections::kReflectionFormat;
+    ok = r.add(*device_, rps, vg_resolve_ssr_pipeline_) && ok;
 
     rhi::GraphicsPipelineDesc skyp;
     skyp.debug_name = "Sky";
@@ -2590,7 +2635,8 @@ void Renderer::update_pass_timings() {
         sum(sum(ms[kTimingClouds], ms[kTimingCloudShadow]), ms[kTimingCloudTemporal]), ms[kTimingFluidSim],
         ms[kTimingFluid],               ms[kTimingProbeTrace], ms[kTimingProbes], ms[kTimingProbeCapture],
         ms[kTimingProbeGather],         ms[kTimingExposure], ms[kTimingLocalShadows],
-        sum(ms[kTimingVgeoCull1], ms[kTimingVgeoCull2])};
+        sum(ms[kTimingVgeoCull1], ms[kTimingVgeoCull2]), sum(ms[kTimingVgeoRaster1], ms[kTimingVgeoRaster2]),
+        ms[kTimingVgeoSoftware], ms[kTimingVgeoTiles]};
     for (std::size_t i = 0; i < kPassGroups; ++i) pass_last_ms_[i] = static_cast<float>(groups[i]);
     particles_.add_profile_sample(ms[kTimingParticleProbe], ms[kTimingParticleSim]);  // per-effect GPU time
     const char* resolve = aa_mode_ == AaMode::Taa ? "TAA" : aa_mode_ == AaMode::Upscaler ? "upscale" : "resolve";
@@ -2601,7 +2647,8 @@ void Renderer::update_pass_timings() {
                                                         "ocean sim", "ocean", "vegetation cull", "clouds",
                                                         "fluid sim", "fluid", "probe rays", "probe blend",
                                                         "probe capture", "probe gather", "exposure",
-                                                        "local shadows", "vgeo cull"};
+                                                        "local shadows", "vgeo cull", "vgeo raster",
+                                                        "vgeo software", "vgeo tiles"};
     // The overlay shows a moving average (single frames vary with the GPU's clock). A
     // negative value means the pass was not measured: Metal samples stage boundaries, so a
     // render pass without draws (an empty scene's depth prepass, empty shadow cascades)

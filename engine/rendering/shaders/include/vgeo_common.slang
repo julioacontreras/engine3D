@@ -43,7 +43,41 @@ struct VgObject
 };
 
 static const uint kVgObjectCastsShadows = 1u;
+static const uint kVgObjectMasked = 2u;       // alpha-tested: never software rasterized
+static const uint kVgObjectDoubleSided = 4u;
+// A draw entry: instance (into instanceData), scene cluster index, batch.
+static const uint kVgEntryUints = 3u;
+// The culling constants (ShaderTypes.h gpu::VgCullData), shared by vgeo_cull.slang and the visibility
+// buffer passes (vgeo_raster.slang).
+struct VgCullData
+{
+    float4x4 viewProj;         // main view, unjittered, this frame
+    float4x4 historyViewProj;  // last frame's (the history Hi-Z was drawn with it)
+    float4 planes[6];          // main view frustum, normalized (inside: dot >= -radius)
+    float4x4 cascadeViewProj[4];
+    float4 camera;             // xyz world position, w lodScale (pixels per unit error at distance 1 / threshold)
+    float4 hiz;                // xy depth size (pixels), z this frame's Hi-Z levels, w history levels
+    uint4 counts;              // x objects, y batches, z flags, w cascades rendered this frame (mask)
+    uint4 layout0;             // x bin counts, y cursors, z queue (offsets in uints), w queue capacity (entries per half)
+    uint4 layout1;             // x leaves, y leaf capacity, z visible list, w visible capacity
+    uint4 layout2;             // x retry list, y retry capacity, z first local set, w local views
+    float4 cascadeLod;         // per cascade: 1 / (texel fraction * texel world size)
+    float4x4 rasterViewProj;   // jittered (the rasterizers': vgeo_raster.slang)
+    float4 raster;             // x pixels per unit at distance 1, y software raster diameter (px), z 1 = on
+};
+
 static const uint kVgClusterVertices = 384u;  // 128 triangles: every cluster draw is this many vertices
+
+// Visibility buffer (README "Virtual geometry", "Visibility buffer"): a pixel holds
+// ((draw entry << 7) | triangle in its cluster) + 1, or 0 where no virtual geometry is visible.
+uint vgVisibilityId(uint entry, uint triangle) { return ((entry << 7u) | triangle) + 1u; }
+uint vgVisibilityEntry(uint id) { return (id - 1u) >> 7u; }
+uint vgVisibilityTriangle(uint id) { return (id - 1u) & 127u; }
+
+// A resolve tile (vgeo_tiles.slang): 8 x 8 pixels of one batch, x | y << 10 | batch << 20.
+static const uint kVgTileSize = 8u;
+static const uint kVgMaxResolveBatches = 4096u;
+uint vgPackTile(uint2 tile, uint batch) { return tile.x | (tile.y << 10u) | (batch << 20u); }
 
 // Projected error of a model-space sphere and error, in units of the threshold: the error in
 // pixels divided by the pixel threshold (`lodScale` = pixels per unit of error at distance 1,
@@ -81,7 +115,7 @@ struct VgVertex
 VgVertex vgFetch(uint vertexId, uint instanceId, uint baseInstance)
 {
     VgVertex v;
-    uint e = (instanceId + baseInstance) * 2u;
+    uint e = (instanceId + baseInstance) * kVgEntryUints;
     v.instance = drawEntries[e];
     v.cluster = drawEntries[e + 1u];
     VgCluster c = vgClusters[v.cluster];

@@ -70,6 +70,8 @@ struct OverlayInfo {
     bool vgeo = false;
     std::uint32_t vgeo_objects = 0, vgeo_clusters = 0, vgeo_tested = 0, vgeo_retried = 0;
     std::uint32_t vgeo_triangles = 0, vgeo_shadow_triangles = 0, vgeo_dropped = 0;
+    bool vgeo_visibility = false;  // through the visibility buffer
+    std::uint32_t vgeo_soft_clusters = 0, vgeo_soft_triangles = 0;
     float vgeo_mb = 0.0f;
     const char* model = "";
     const char* environment = "";
@@ -157,6 +159,13 @@ struct RenderSettings {
     // clusters picked per frame on the GPU, at most `vgeo_pixel_error` pixels of error.
     bool virtual_geometry = true;
     float vgeo_pixel_error = 1.0f;
+    // Phase B: the main view rasterized once into a visibility buffer and shaded per material in
+    // the forward pass; clusters under `vgeo_software_pixels` across rasterized in compute. The
+    // software rasterizer is off by default: measured slower than the hardware one on both
+    // examples (README "Visibility buffer").
+    bool vgeo_visibility_buffer = true;
+    bool vgeo_software_raster = false;
+    float vgeo_software_pixels = 32.0f;
     float lod_bias = 0.0f;          // log2 of the error threshold in pixels (main.json render.lod_bias)
     float lod_hysteresis = 0.25f;   // fraction of the threshold an object must undercut to coarsen
     bool lod_crossfade = false;     // dithered cross-fade between levels (LodCrossFade.h)
