@@ -83,6 +83,16 @@ and common errors.
   `python3 -I tools/fetch_test_assets.py` first** for the arena pieces, sounds and HDR (copied
   into the gitignored `drone/assets/arena/`, `assets/sounds/` and `assets/environment/`).
 
+- `virtual_geometry/`: the virtual geometry showcase (2026-12-15): a valley of 640 dense rocks
+  (0.33 M triangles each), 24 relief columns (1 M) and a 1.3 M-triangle hero rock, about 235 M
+  triangles instanced, drawn by cluster with a per-pixel level of detail (see "Virtual geometry"
+  in `engine/rendering/README.md`). A free camera (`scripts/fly.lua`: WASD and the mouse);
+  `scenes/flythrough.json` flies a loop on its own (for measurements). Compare with the overlay's
+  "Virtual geometry" checkbox (or `ENGINE_VIRTUAL_GEOMETRY=0`) and look at the clusters with
+  debug view 19 (`ENGINE_DEBUG_VIEW=19`). **Needs `python3 -I tools/fetch_test_assets.py`
+  first** (generates the models, no downloads, into the gitignored `virtual_geometry/assets/`);
+  the first run builds the cluster cache in `baked/` (seconds per model).
+
 ## Test assets (not in the repository)
 
 Test assets are for local testing only. They are not stored in the repository and not

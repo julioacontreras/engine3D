@@ -1215,6 +1215,196 @@ def place_drone_assets():
     print("placed examples/drone/assets/ (arena pieces, sounds and studio HDR copied)")
 
 
+# ---- examples/virtual_geometry (README "Virtual geometry") ----------------------------------------
+
+def write_dense_gltf(path, name, positions, normals, uvs, indices, material):
+    """Writes path (.gltf) and its .bin: one primitive with 32-bit indices. `positions`, `normals`
+    are flat float lists (3 per vertex), `uvs` 2 per vertex, `indices` a flat list."""
+    import array
+    pos = array.array("f", positions)
+    nrm = array.array("f", normals)
+    uv = array.array("f", uvs)
+    idx = array.array("I", indices)
+    if sys.byteorder != "little":
+        for a in (pos, nrm, uv, idx):
+            a.byteswap()
+    blobs = [pos.tobytes(), nrm.tobytes(), uv.tobytes(), idx.tobytes()]
+    offsets, at = [], 0
+    for b in blobs:
+        offsets.append(at)
+        at += len(b)
+    n = len(positions) // 3
+    lo = [min(positions[i::3]) for i in range(3)]
+    hi = [max(positions[i::3]) for i in range(3)]
+    views = [{"buffer": 0, "byteOffset": offsets[k], "byteLength": len(blobs[k]),
+              "target": 34963 if k == 3 else 34962} for k in range(4)]
+    accessors = [
+        {"bufferView": 0, "componentType": 5126, "count": n, "type": "VEC3", "min": lo, "max": hi},
+        {"bufferView": 1, "componentType": 5126, "count": n, "type": "VEC3"},
+        {"bufferView": 2, "componentType": 5126, "count": n, "type": "VEC2"},
+        {"bufferView": 3, "componentType": 5125, "count": len(indices), "type": "SCALAR"},
+    ]
+    gltf = {"asset": {"version": "2.0", "generator": "tools/fetch_test_assets.py"},
+            "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"name": name, "mesh": 0}],
+            "meshes": [{"name": name, "primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
+                                                      "indices": 3, "material": 0}]}],
+            "materials": [material], "accessors": accessors, "bufferViews": views,
+            "buffers": [{"byteLength": at, "uri": path.stem + ".bin"}]}
+    path.with_suffix(".bin").write_bytes(b"".join(blobs))
+    path.write_text(json.dumps(gltf))
+
+
+def smooth_normals(positions, indices):
+    """Area-weighted vertex normals (flat lists)."""
+    acc = [0.0] * len(positions)
+    p = positions
+    for t in range(0, len(indices), 3):
+        a, b, c = indices[t] * 3, indices[t + 1] * 3, indices[t + 2] * 3
+        ux, uy, uz = p[b] - p[a], p[b + 1] - p[a + 1], p[b + 2] - p[a + 2]
+        vx, vy, vz = p[c] - p[a], p[c + 1] - p[a + 1], p[c + 2] - p[a + 2]
+        nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+        for v in (a, b, c):
+            acc[v] += nx
+            acc[v + 1] += ny
+            acc[v + 2] += nz
+    for v in range(0, len(acc), 3):
+        x, y, z = acc[v], acc[v + 1], acc[v + 2]
+        ln = math.sqrt(x * x + y * y + z * z) or 1.0
+        acc[v], acc[v + 1], acc[v + 2] = x / ln, y / ln, z / ln
+    return acc
+
+
+def icosphere(levels):
+    """Unit icosphere: (flat positions, flat indices), counter-clockwise from outside, welded."""
+    t = (1.0 + math.sqrt(5.0)) / 2.0
+    verts = [(-1, t, 0), (1, t, 0), (-1, -t, 0), (1, -t, 0), (0, -1, t), (0, 1, t), (0, -1, -t), (0, 1, -t),
+             (t, 0, -1), (t, 0, 1), (-t, 0, -1), (-t, 0, 1)]
+    pos = []
+    for v in verts:
+        ln = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+        pos += [v[0] / ln, v[1] / ln, v[2] / ln]
+    tris = [0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11, 1, 5, 9, 5, 11, 4, 11, 10, 2, 10, 7, 6, 7, 1, 8,
+            3, 9, 4, 3, 4, 2, 3, 2, 6, 3, 6, 8, 3, 8, 9, 4, 9, 5, 2, 4, 11, 6, 2, 10, 8, 6, 7, 9, 8, 1]
+    for _ in range(levels):
+        mid = {}
+        stride = 1 << 32
+
+        def midpoint(a, b):
+            key = a * stride + b if a < b else b * stride + a
+            m = mid.get(key)
+            if m is None:
+                x, y, z = pos[a * 3] + pos[b * 3], pos[a * 3 + 1] + pos[b * 3 + 1], pos[a * 3 + 2] + pos[b * 3 + 2]
+                ln = math.sqrt(x * x + y * y + z * z)
+                m = len(pos) // 3
+                pos.extend((x / ln, y / ln, z / ln))
+                mid[key] = m
+            return m
+
+        out = []
+        for i in range(0, len(tris), 3):
+            a, b, c = tris[i], tris[i + 1], tris[i + 2]
+            ab, bc, ca = midpoint(a, b), midpoint(b, c), midpoint(c, a)
+            out += [a, ab, ca, b, bc, ab, c, ca, bc, ab, bc, ca]
+        tris = out
+    return pos, tris
+
+
+def dense_rock(levels, seed, stretch):
+    """A boulder: an icosphere displaced by ridged sine waves (deterministic for `seed`)."""
+    rng = random.Random(seed)
+    pos, idx = icosphere(levels)
+    waves = []
+    for k in range(28):
+        d = [rng.gauss(0, 1) for _ in range(3)]
+        ln = math.sqrt(sum(c * c for c in d))
+        freq = 1.6 * (1.55 ** (k % 9)) * rng.uniform(0.8, 1.25)
+        waves.append((d[0] / ln * freq, d[1] / ln * freq, d[2] / ln * freq, rng.uniform(0, 6.283), 0.22 / freq ** 0.9))
+    sx, sy, sz = stretch
+    for v in range(0, len(pos), 3):
+        x, y, z = pos[v], pos[v + 1], pos[v + 2]
+        h = 0.0
+        for kx, ky, kz, ph, amp in waves:
+            h += amp * (0.5 - abs(math.sin(kx * x + ky * y + kz * z + ph)))
+        r = 1.0 + h
+        # Flatter bottom, so it sits on the ground.
+        fy = y * r * sy
+        if fy < -0.55 * sy:
+            fy = -0.55 * sy + (fy + 0.55 * sy) * 0.25
+        pos[v], pos[v + 1], pos[v + 2] = x * r * sx, fy, z * r * sz
+    nrm = smooth_normals(pos, idx)
+    uvs = []
+    for v in range(0, len(pos), 3):
+        uvs += [pos[v] * 0.5 + 0.5, pos[v + 2] * 0.5 + 0.5]
+    return pos, nrm, uvs, idx
+
+
+def dense_column(segments, rings, height, radius, flutes):
+    """A fluted column with carved rings: a closed tube (welded around, capped), segments x rings."""
+    pos, idx = [], []
+    for r in range(rings + 1):
+        t = r / rings
+        y = height * t
+        band = 0.04 * max(0.0, math.cos(t * math.pi * 14.0)) ** 8  # carved rings
+        taper = 1.0 - 0.12 * t
+        for s in range(segments):
+            a = 2.0 * math.pi * s / segments
+            flute = 0.05 * abs(math.sin(a * flutes * 0.5)) ** 0.6
+            erosion = 0.008 * math.sin(a * 37.0 + y * 23.0) * math.sin(y * 11.0 + a * 5.0)
+            rad = radius * (taper + band - flute + erosion)
+            pos += [rad * math.cos(a), y, rad * math.sin(a)]
+    for r in range(rings):
+        for s in range(segments):
+            a = r * segments + s
+            b = r * segments + (s + 1) % segments
+            c, d = a + segments, b + segments
+            idx += [a, c, b, b, c, d]
+    for y, ring, up in ((0.0, 0, False), (height, rings, True)):
+        centre = len(pos) // 3
+        pos += [0.0, y, 0.0]
+        for s in range(segments):
+            a = ring * segments + s
+            b = ring * segments + (s + 1) % segments
+            idx += [centre, b, a] if up else [centre, a, b]
+    nrm = smooth_normals(pos, idx)
+    uvs = []
+    for v in range(0, len(pos), 3):
+        uvs += [math.atan2(pos[v + 2], pos[v]) / 6.2832 + 0.5, pos[v + 1] / height]
+    return pos, nrm, uvs, idx
+
+
+def place_virtual_geometry_assets():
+    """examples/virtual_geometry/assets/ gets dense generated meshes (gitignored there): three boulders of
+    about 330k triangles, a 1.3M-triangle hero rock, a fluted column of about 1M and a flat ground tile."""
+    game = ROOT / "examples/virtual_geometry"
+    if not (game / "main.json").is_file():
+        return
+    dest = game / "assets"
+    dest.mkdir(parents=True, exist_ok=True)
+    rock = pbr([0.42, 0.39, 0.35], 0.85)
+    for name, levels, seed, stretch, color in (
+            ("rock_a", 7, 11, (1.0, 0.8, 1.1), [0.42, 0.39, 0.35]),
+            ("rock_b", 7, 23, (1.3, 0.6, 0.9), [0.36, 0.35, 0.33]),
+            ("rock_c", 7, 37, (0.9, 1.1, 0.9), [0.47, 0.42, 0.36]),
+            ("rock_hero", 8, 5, (1.2, 0.85, 1.0), [0.40, 0.37, 0.33])):
+        path = dest / (name + ".gltf")
+        if path.is_file():
+            continue
+        p, n, t, i = dense_rock(levels, seed, stretch)
+        rock = pbr(color, 0.85)
+        rock["name"] = name
+        write_dense_gltf(path, name, p, n, t, i, rock)
+        print(f"  generated {path.relative_to(ROOT)} ({len(i) // 3} triangles)")
+    path = dest / "column.gltf"
+    if not path.is_file():
+        p, n, t, i = dense_column(1024, 480, 6.0, 0.45, 20)
+        material = pbr([0.78, 0.74, 0.66], 0.6)
+        material["name"] = "marble"
+        write_dense_gltf(path, "column", p, n, t, i, material)
+        print(f"  generated {path.relative_to(ROOT)} ({len(i) // 3} triangles)")
+    write_prop_gltf(dest / "ground.gltf", [box_part("ground", [200, 0.1, 200], [0, -0.1, 0], pbr([0.30, 0.28, 0.24], 0.95))])
+    print("placed examples/virtual_geometry/assets/ (generated dense rocks and column, ground)")
+
+
 def print_bake_reminder():
     """Examples whose scenes have a `lightmaps` component need a bake after fetching (baked/ is not stored)."""
     names = sorted(g.parent.parent.name for g in (ROOT / "examples").glob("*/scenes/*.json")
@@ -1248,6 +1438,7 @@ def main():
     # Sound effects and music for the examples (synthesized, nothing downloaded).
     subprocess.run([sys.executable, "-I", str(ROOT / "tools/generate_sounds.py")], check=True)
     place_drone_assets()
+    place_virtual_geometry_assets()
     print_bake_reminder()
     return 0
 

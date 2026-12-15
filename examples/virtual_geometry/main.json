@@ -1,0 +1,6 @@
+{
+  "name": "Virtual geometry",
+  "start_scene": "scenes/main.json",
+  "window": { "title": "Virtual geometry (dense rocks and columns as GPU-selected clusters)", "width": 1280, "height": 720 },
+  "render": { "anti_aliasing": "taa", "vsync": true, "show_debug_overlay": true }
+}
