@@ -245,6 +245,16 @@ TEST_CASE("ProjectContext: CLAUDE.md names the engine documents", "[editor][cont
     CHECK(docs_allowed_tools(none).empty());
 }
 
+TEST_CASE("ProjectContext: the fidelity choice is in the system prompt", "[editor][context]") {
+    const EngineDocs none;
+    const std::string faithful = system_prompt_addition(none);  // faithful by default
+    CHECK(faithful.find("Fidelity: faithful") != std::string::npos);
+    CHECK(faithful.find("only what the reference shows") != std::string::npos);
+    const std::string free = system_prompt_addition(none, Fidelity::Free);
+    CHECK(free.find("Fidelity: free") != std::string::npos);
+    CHECK(free.find("Fidelity: faithful") == std::string::npos);
+}
+
 TEST_CASE("ProjectContext: the editor turns a folder that is not a game into an empty project", "[editor][context]") {
     namespace fs = std::filesystem;
     engine::test::TempGameFolder root;

@@ -617,6 +617,32 @@ void ChatPanel::draw_input(ImVec2 pos, ImVec2 size, double now) {
         ImGui::EndPopup();
     }
 
+    // Fidelity picker: how closely a reference is followed.
+    const Fidelity fidelity = controller_.fidelity();
+    const std::string fidelity_label = fidelity == Fidelity::Faithful ? "Faithful" : "Free";
+    const float fid_x = pos.x + 54.0f + picker_w + 4.0f;
+    const float fid_w = text_width(fidelity_label, 14.0f) + 56.0f;
+    ImGui::SetCursorScreenPos(ImVec2(fid_x, row_y));
+    ImGui::BeginDisabled(!available);
+    ImGui::InvisibleButton("##fidelity", ImVec2(fid_w, 34.0f));
+    const bool fid_hover = ImGui::IsItemHovered();
+    if (fid_hover) ImGui::SetTooltip("How closely Claude follows a reference (image, sketch, element)");
+    if (ImGui::IsItemClicked()) ImGui::OpenPopup("##fidelity_popup");
+    ImGui::EndDisabled();
+    if (fid_hover) dl->AddRectFilled(ImVec2(fid_x, row_y), ImVec2(fid_x + fid_w, row_y + 34.0f), t.hover, 17.0f);
+    draw_text(dl, ImVec2(fid_x + 12.0f, row_y + 8.0f), t.muted, fidelity_label, 14.0f);
+    ui::draw_icon(dl, ui::Icon::ChevronDown, ImVec2(fid_x + fid_w - 16.0f, row_y + 17.0f), 11.0f, t.muted, 1.4f);
+    ImGui::SetNextWindowPos(ImVec2(fid_x, row_y - 6.0f), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+    if (ImGui::BeginPopup("##fidelity_popup")) {
+        if (ImGui::Selectable("Faithful: only what the reference shows", fidelity == Fidelity::Faithful, 0, ImVec2(300.0f, 0.0f))) {
+            controller_.set_fidelity(Fidelity::Faithful);
+        }
+        if (ImGui::Selectable("Free: may add details", fidelity == Fidelity::Free, 0, ImVec2(300.0f, 0.0f))) {
+            controller_.set_fidelity(Fidelity::Free);
+        }
+        ImGui::EndPopup();
+    }
+
     // Send / stop.
     const float send = 36.0f;
     const ImVec2 sp(pos.x + size.x - 12.0f - send, row_y - 1.0f);

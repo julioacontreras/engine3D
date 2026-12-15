@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -36,8 +37,12 @@ bool ensure_claude_md(const EngineDocs& docs, const std::filesystem::path& game_
 bool ensure_empty_project(const std::filesystem::path& game_folder, std::string* error = nullptr,
                           const std::string& name = {});
 
+// How closely Claude Code follows a reference (an image, a sketch, an element's picture, a
+// description) when it makes something from it: the chat's Faithful / Free picker.
+enum class Fidelity : std::uint8_t { Faithful, Free };
+
 // The text added to Claude Code's system prompt for every conversation.
-std::string system_prompt_addition(const EngineDocs& docs);
+std::string system_prompt_addition(const EngineDocs& docs, Fidelity fidelity = Fidelity::Faithful);
 // --allowedTools entries that let Claude Code read the engine docs outside the game folder.
 std::vector<std::string> docs_allowed_tools(const EngineDocs& docs);
 

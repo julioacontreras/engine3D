@@ -65,6 +65,9 @@ public:
     // "" = Claude Code's default, else a --model value ("opus", "sonnet", "haiku" or a full id).
     void set_model_choice(const std::string& choice);
     const std::string& model_choice() const { return model_choice_; }
+    // How closely references are followed (in the system prompt; a change applies from the next request).
+    void set_fidelity(Fidelity fidelity);
+    Fidelity fidelity() const { return fidelity_; }
 
     bool claude_available() const { return !claude_path_.empty(); }
     const std::filesystem::path& claude_path() const { return claude_path_; }
@@ -94,9 +97,10 @@ private:
     SessionStore store_;
     ClaudeProcess process_;
     std::string model_choice_;
+    Fidelity fidelity_ = Fidelity::Faithful;
     std::string diagnostics_;  // the process's last non-JSON lines
     bool wrote_claude_md_ = false;
-    bool restart_needed_ = false;  // the model changed: the next send starts a new process (resumed)
+    bool restart_needed_ = false;  // the model or the fidelity changed: the next send starts a new process (resumed)
     double stop_requested_at_ = -1.0;
     std::string game_folder_text_;
     std::string selection_context_;

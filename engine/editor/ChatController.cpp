@@ -51,7 +51,7 @@ bool ChatController::ensure_process(std::string& error) {
     o.working_dir = config_.game_folder;
     o.model = model_choice_;
     o.resume_session = chat_.session_id();
-    o.system_prompt = system_prompt_addition(config_.docs);
+    o.system_prompt = system_prompt_addition(config_.docs, fidelity_);
     o.permission_mode = config_.permission_mode;
     o.allowed_tools = docs_allowed_tools(config_.docs);
     diagnostics_.clear();
@@ -118,6 +118,12 @@ void ChatController::set_model_choice(const std::string& choice) {
     if (choice == model_choice_) return;
     model_choice_ = choice;
     if (process_.started()) restart_needed_ = true;  // resumed with the new model at the next request
+}
+
+void ChatController::set_fidelity(Fidelity fidelity) {
+    if (fidelity == fidelity_) return;
+    fidelity_ = fidelity;
+    if (process_.started()) restart_needed_ = true;  // resumed with the new instructions at the next request
 }
 
 void ChatController::on_log(log::Level level, std::string_view text) {

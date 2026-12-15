@@ -149,7 +149,7 @@ bool ensure_empty_project(const fs::path& game_folder, std::string* error, const
            write_new_file(game_folder / "main.json", game_json, error);
 }
 
-std::string system_prompt_addition(const EngineDocs& docs) {
+std::string system_prompt_addition(const EngineDocs& docs, Fidelity fidelity) {
     std::string t =
         "You are the simulation maker inside the engine's editor. The current folder is a simulation; the person "
         "chatting with you is not a programmer. Your edits reload in the running simulation next to this "
@@ -158,6 +158,18 @@ std::string system_prompt_addition(const EngineDocs& docs) {
         "terminal. Decide by yourself whenever a sensible default exists and ask as little as possible. When only the person can "
         "decide (taste, direction, a choice that changes the result a lot), call AskUserQuestion with 2-4 short options "
         "and then end your turn: the chat shows the options as buttons and the answer arrives as the next message.";
+    if (fidelity == Fidelity::Faithful) {
+        t += " Fidelity: faithful. When the person gives a reference (an attached image, a sketch, an element's reference "
+             "picture or a description) and asks you to make a model, object or scene from it, reproduce only what the "
+             "reference shows: its parts, shapes, proportions, colours and number of elements. Do not add parts, details, "
+             "decorations, accessories or extra objects the reference does not show, and do not embellish or 'improve' it. "
+             "Before building, look at the reference again and list to yourself what it really contains. Where it does not "
+             "show something you need (the back or the underside of an object, for example), choose the plainest option "
+             "and say so in one line in your reply; if that choice changes the result a lot, ask with AskUserQuestion.";
+    } else {
+        t += " Fidelity: free. Treat references as inspiration: you may add details, parts and decoration that fit "
+             "what the person wants.";
+    }
     if (docs.found()) t += " Engine documents: " + docs.making_a_game.string() + ".";
     return t;
 }
