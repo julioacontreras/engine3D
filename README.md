@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/media/logo/logo-dark.svg">
+    <img src=".github/media/logo/logo-light.svg" alt="Lightning Simulator 3D Engine" width="520">
+  </picture>
+</p>
+
 # Engine
 
 An open-source 3D simulation engine in C++20. Metal is the first rendering backend (macOS), Vulkan follows

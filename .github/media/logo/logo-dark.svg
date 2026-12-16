@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 200" width="720" height="200" role="img" aria-label="Lightning Simulator 3D Engine">
+  <g transform="translate(10,10) scale(0.9)">
+    <polygon points="123,12 41,122 67,114" fill="#A78BFA"/>
+    <polygon points="123,12 67,114 93,106" fill="#7C3AED"/>
+    <polygon points="77,188 159,78 133,86" fill="#5B21B6"/>
+    <polygon points="77,188 133,86 107,94" fill="#7C3AED"/>
+  </g>
+  <g font-family="Inter, 'Helvetica Neue', Helvetica, Arial, sans-serif">
+    <text x="196" y="96" font-size="46" font-weight="800" letter-spacing="1" fill="#F5F3FF">LIGHTNING</text>
+    <text x="196" y="140" font-size="30" font-weight="300" letter-spacing="3" fill="#F5F3FF">SIMULATOR</text>
+    <text x="410" y="140" font-size="30" font-weight="700" letter-spacing="3" fill="#C4B5FD">3D ENGINE</text>
+  </g>
+</svg>

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" width="200" height="200" role="img" aria-label="Lightning Simulator 3D Engine">
+  <!-- Upper shard: two facets give the bolt a 3D, faceted read -->
+  <polygon points="123,12 41,122 67,114" fill="#A78BFA"/>
+  <polygon points="123,12 67,114 93,106" fill="#7C3AED"/>
+  <!-- Lower shard: point reflection of the upper one through the centre -->
+  <polygon points="77,188 159,78 133,86" fill="#5B21B6"/>
+  <polygon points="77,188 133,86 107,94" fill="#7C3AED"/>
+</svg>
