@@ -11,17 +11,27 @@
 ![Metal](https://img.shields.io/badge/Metal-macOS-lightgrey.svg)
 ![Vulkan](https://img.shields.io/badge/Vulkan-Windows%20%7C%20Linux-AC162C.svg)
 
-Engine: a real-time 3D simulation engine
-=========================================
+Engine: an AI-native 3D world simulation engine
+===============================================
 
-**Engine is an open-source C++20 engine for real-time 3D simulation of physical worlds**:
-landscapes, oceans, weather, fluids, rigid bodies and destruction, rendered with a modern
-GPU-driven pipeline. A simulation is a folder of JSON scenes and Lua scripts with no C++ and
-no build step, and it reloads while it runs. The runs can be headless and repeatable, so scripts,
-CI and agents can check a simulation frame by frame.
+**A high-performance, AI-native engine for simulating 3D worlds, written in C++20 and open source.**
 
-The editor (`engine my-simulation --editor`) puts a chat with Claude Code next to the running
-simulation: describe a change in plain words, and the simulation updates as Claude edits its files.
+The engine rests on three pillars:
+
+1. **Real-time simulation of physical worlds.** Oceans, fluids, terrain, weather, vegetation and
+   destruction run together in one scene, on top of Jolt Physics.
+2. **A GPU-driven renderer.** Virtual geometry, DDGI global illumination, GPU culling, level of
+   detail and a render graph keep large, dense worlds fast.
+3. **Development driven by agents.** A simulation is declared in JSON scenes and Lua scripts, with
+   no C++ and no build step, and it reloads while it runs. Runs can be headless and repeatable,
+   so scripts, CI and AI agents can drive a simulation and check it frame by frame.
+
+The third pillar is what sets the engine apart. Because a world is plain files and a run can be
+repeated without a window, an agent can do more than write code: it can build a world, run it,
+look at the result, change parameters and check the simulation again, in a loop. The editor
+(`engine my-simulation --editor`) is the first step: it puts a chat with Claude Code next to the
+running simulation, so you describe a change in plain words and the simulation updates as Claude
+edits its files.
 
 [![The editor with the scan_cove example at medium render quality](.github/media/editor-scan-cove.jpg)](.github/media/editor-scan-cove.jpg)
 
