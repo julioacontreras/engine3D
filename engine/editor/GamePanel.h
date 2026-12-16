@@ -67,6 +67,12 @@ public:
     void open_code_file(const std::string& rel);
     Tab tab() const { return tab_; }
     void set_tab(Tab t) { tab_ = t; }
+    // Development (ENGINE_EDITOR_SKETCH, docs/editor.md): opens the Sketch window on this row of the
+    // Elements tab once its rows are read, and with `generate` starts a generation right away.
+    void request_sketch(std::size_t row, bool generate) {
+        requested_sketch_ = row;
+        requested_generate_ = generate;
+    }
     // The scene has nothing in it yet: the Game tab shows a blank canvas instead of the game.
     void set_empty_scene(bool empty) { empty_scene_ = empty; }
     // The running game's scene and whether another one is loading (the preview shows "Loading").
@@ -166,6 +172,8 @@ private:
     UiImages images_;
     std::vector<std::shared_ptr<ImageBackend>> image_backends_ = make_image_backends();
     std::size_t sketch_row_ = 0;
+    std::size_t requested_sketch_ = static_cast<std::size_t>(-1);  // request_sketch()
+    bool requested_generate_ = false;
     std::string sketch_row_name_;
     std::string sketch_file_;  // game-relative PNG: the row's sketch, or where a new one goes
     // The image viewer: the game-relative file, its texture and size, or why it cannot be shown.

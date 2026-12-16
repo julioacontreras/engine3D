@@ -695,6 +695,11 @@ void GamePanel::draw_references(ImVec2 pos, ImVec2 size, double now) {
     refresh_references(now);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     auto& rows = refs_.rows();
+    if (requested_sketch_ < rows.size()) {
+        open_sketch(requested_sketch_);
+        if (requested_generate_) sketch_.start_generation();
+        requested_sketch_ = static_cast<std::size_t>(-1);
+    }
     auto edited = [&] {
         refs_dirty_ = true;
         refs_edited_ = now;

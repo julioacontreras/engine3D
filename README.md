@@ -31,7 +31,8 @@ repeated without a window, an agent can do more than write code: it can build a 
 look at the result, change parameters and check the simulation again, in a loop. The editor
 (`engine my-simulation --editor`) is the first step: it puts a chat with Claude Code next to the
 running simulation, so you describe a change in plain words and the simulation updates as Claude
-edits its files.
+edits its files. The editor also makes the assets of a world, from a sketch to a finished element
+(see below).
 
 [![The editor with the scan_cove example at medium render quality](.github/media/editor-scan-cove.jpg)](.github/media/editor-scan-cove.jpg)
 
@@ -39,6 +40,23 @@ edits its files.
 photogrammetry scans (cliffs and rocks of about 49 M instanced triangles, drawn as virtual geometry),
 an FFT ocean with foam around the rocks, and volumetric clouds. Rendered headless at 2560x1440 with
 `ENGINE_RENDER_QUALITY=medium engine examples/scan_cove --scene scenes/flythrough.json --editor --headless --frames 600 --screenshot shot.png`.</sub>
+
+**From a sketch to an asset.** In the editor's **Elements** tab, each row is something the world
+needs: a 3D model, a scene, a piece of UI or a particle effect, described in a prompt. **Draw...**
+opens the Sketch window: you draw the shape by hand, and an image model turns the sketch and the
+prompt into a reference image. By default the model (FLUX.2 Klein 4B, through stable-diffusion.cpp)
+runs on your computer: no account, no cost, and nothing leaves the machine. **Create** then asks
+Claude Code to build the element from the prompt, the sketch and the reference image, together with
+a small scene that shows it alone. You check it with **View** and ask for changes in the chat. A
+rough idea becomes a part of the simulation without leaving the editor.
+
+[![The Sketch window: a hand-drawn house next to the reference image generated from it](.github/media/editor-sketch-house.jpg)](.github/media/editor-sketch-house.jpg)
+
+<sub>The Sketch window with **Compare** on: a hand-drawn house (left) and the reference image that
+the built-in generator made from it and the prompt (right), in the Stylized 3D style, in about
+four minutes on an M3 Pro (most of it loading the models). The simulation is a copy of
+`examples/hello` with one Elements row. Rendered headless at 2560x1440 with
+`ENGINE_EDITOR_SKETCH=1 ENGINE_EDITOR_SKETCH_GENERATE=1 ENGINE_HEADLESS_HZ=60 engine house --editor --headless --frames 36000 --screenshot shot.png`.</sub>
 
 This README is for people who build the engine from source or work on it. To make a simulation,
 start with [docs/making-a-simulation.md](docs/making-a-simulation.md). The full specification is in
@@ -93,6 +111,7 @@ Every row below is implemented and runs in the examples. The details of each sys
 | **Hot reload** | Scenes, scripts, effects, animation state machines and assets reload while the simulation runs. |
 | **Asynchronous loading** | Assets are decoded on worker threads and uploaded to the GPU over several frames. |
 | **Editor** | A chat with Claude Code, and the tabs Simulation, Scene, Design, Code, Elements and Particles. See [docs/editor.md](docs/editor.md). |
+| **Sketch to asset** | In the Elements tab: draw a sketch, turn it into a reference image with a local image model (or ComfyUI, or Stability AI), and let Claude Code build the 3D model, scene, UI or particle effect from it, with a preview scene. |
 | **Headless runs** | `--headless --frames N` renders without a window. With `--fixed-dt`, each frame advances the simulation by a fixed time, so runs are repeatable. `--screenshot` saves the last frame. |
 
 ## 🚀 Quick start (macOS)
@@ -223,6 +242,9 @@ rendering variables are listed in [engine/rendering/README.md](engine/rendering/
   `--fixed-dt` per frame).
 - `ENGINE_DEBUG_OVERLAY=0|1`: overrides `render.show_debug_overlay` of `main.json`.
 - `ENGINE_PHYSICS_VIEW=1`: starts with the physics debug view on.
+- `ENGINE_EDITOR_SKETCH=N`: with `--editor`, opens the Sketch window on row N of the Elements tab.
+  With `ENGINE_EDITOR_SKETCH_GENERATE=1`, it also starts a generation and shows the result next to
+  the sketch.
 - `ENGINE_RENDER_QUALITY`, `ENGINE_AA`, `ENGINE_RENDER_SCALE`, `ENGINE_VSYNC`, `ENGINE_DEBUG_VIEW`, ...:
   override the render settings (see the rendering README).
 

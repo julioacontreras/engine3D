@@ -49,6 +49,11 @@ public:
     // Opens again on the same document and results, with an error under the buttons (a failed save).
     void reopen_with_error(std::string error);
     bool is_open() const { return open_ || opening_; }
+    // Presses "Generate", with "Compare" on (development: ENGINE_EDITOR_SKETCH_GENERATE).
+    void start_generation() {
+        generate();
+        compare_ = true;
+    }
     // Once per frame, inside the ImGui frame (outside any other window). Saved: document() and
     // generated() (the kept ones) hold what to save.
     Result draw();

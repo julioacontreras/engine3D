@@ -92,6 +92,11 @@ public:
         if (initial_tab_ == "code") game_->set_tab(GamePanel::Tab::Code);
         if (initial_tab_ == "reference") game_->set_tab(GamePanel::Tab::Reference);
         if (initial_tab_ == "scene") game_->set_tab(GamePanel::Tab::Scene);
+        if (const char* k = std::getenv("ENGINE_EDITOR_SKETCH"); k != nullptr && *k != '\0') {
+            const char* g = std::getenv("ENGINE_EDITOR_SKETCH_GENERATE");
+            game_->set_tab(GamePanel::Tab::Reference);  // its rows are read when the tab is drawn
+            game_->request_sketch(static_cast<std::size_t>(std::max(std::atoi(k), 1) - 1), g != nullptr && *g == '1');
+        }
         tools_ = std::make_unique<ToolPanels>(app, *controller_);
         scene_ = std::make_unique<SceneEditorWindow>(app, *controller_);
         ChatController* c = controller_.get();
