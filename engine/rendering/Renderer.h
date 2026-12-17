@@ -53,6 +53,7 @@
 #include "rendering/Environment.h"
 #include "rendering/FluidRenderer.h"
 #include "rendering/OceanRenderer.h"
+#include "rendering/WaterRenderer.h"
 #include "rendering/ParticleSystem.h"
 #include "rendering/PresentPacer.h"
 #include "rendering/ProbeLighting.h"
@@ -245,6 +246,8 @@ public:
     void instance_boxes(std::vector<InstanceBox>& out) const;
     RenderSettings& settings() { return settings_; }
     const OverlayInfo& overlay_info() const { return overlay_info_; }
+    // Terrain water (README "Terrain water"): this frame's LOD and upload statistics.
+    const WaterRenderer::Stats& water_stats() const { return water_.stats(); }
     const FrameHistory& frame_history() const { return history_; }
     void set_debug_overlay_visible(bool on) { show_debug_overlay_ = on; }
     // The editor's images in its ImGui UI (DebugOverlay::create_image).
@@ -622,6 +625,7 @@ private:
         bool particle_occlusion = false;   // top-down occlusion map pass
         bool terrain = false;              // terrain culling pass and draws (README "Terrain")
         bool ocean = false;                // ocean simulation, refraction source and surface (README "Ocean")
+        bool water = false;                // terrain water simulation passes and surface (README "Terrain water")
         bool vegetation = false;           // vegetation culling pass and draws (README "Vegetation")
         bool clouds = false;               // cloud shadow map, march and temporal passes (README "Volumetric clouds")
         bool fluid = false;                // fluid simulation, splats, smoothing, copy and surface (README "Fluid")
@@ -1074,6 +1078,11 @@ private:
     rhi::TextureHandle ocean_refraction_color_, ocean_refraction_depth_;  // graph transients (half res)
     void record_ocean(rhi::CommandList& cmd);
 
+    // ---- Terrain water (README "Terrain water", WaterRenderer.h) -----------------------------------
+    // Shares the ocean's refraction source (whichever is drawn makes it).
+    WaterRenderer water_;
+    void record_water(rhi::CommandList& cmd);
+
     // ---- Fluid (Phase 9d; README "Fluid", FluidRenderer.h) -------------------------------------------
     FluidRenderer fluid_;
     // Graph transients: particle depth and motion, the splat pass's depth buffer, thickness (half
@@ -1199,12 +1208,15 @@ private:
     static constexpr std::uint32_t kTimingVgeoRaster2 = kShadowCascades + 37;
     static constexpr std::uint32_t kTimingVgeoSoftware = kShadowCascades + 38;
     static constexpr std::uint32_t kTimingVgeoTiles = kShadowCascades + 39;
+    // Terrain water (README "Terrain water"): upload, surface, foam, waves, wakes, caustics; the surface.
+    static constexpr std::uint32_t kTimingWaterSim = kShadowCascades + 40;
+    static constexpr std::uint32_t kTimingWater = kShadowCascades + 41;
     // shadows, depth, SSAO, forward, resolve, bloom, output, volumetrics (sky-view LUT + fog), SSR,
     // culling (GPU culling + Hi-Z), contact shadows, particle simulation, particle draws, skinning,
     // terrain culling, ocean simulation, ocean, vegetation culling, clouds, fluid sim, fluid, probe
     // rays, probe blend, reflection capture, probe gather, exposure, local light shadows, virtual
-    // geometry culling
-    static constexpr std::size_t kPassGroups = 31;
+    // geometry culling, raster, software raster and tiles, terrain water simulation, terrain water
+    static constexpr std::size_t kPassGroups = 33;
     std::array<double, kPassGroups> pass_sum_ms_{};
     std::uint32_t pass_frames_ = 0;
     std::array<float, kPassGroups> pass_smoothed_ms_{};  // overlay: moving average (~0.5 s)

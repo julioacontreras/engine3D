@@ -1,0 +1,8 @@
+{
+  "name": "Embalse",
+  "start_scene": "scenes/main.json",
+  "window": { "title": "Embalse (a reservoir, a whirlpool and a drowned village)", "width": 1280, "height": 720 },
+  "render": { "anti_aliasing": "taa", "vsync": true, "show_debug_overlay": false },
+  "audio": { "music": 0.7, "ambient": 1, "sfx": 1 },
+  "quit_on_escape": true
+}

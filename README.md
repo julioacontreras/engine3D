@@ -145,6 +145,7 @@ Most examples need test assets that are not in the repository. Download them fir
 | [`destruction`](examples/destruction) | Brick walls and pillars that break into Voronoi pieces under cannon fire. |
 | [`virtual_geometry`](examples/virtual_geometry) | A valley of about 235 M instanced triangles, drawn as clusters. |
 | [`scan_cove`](examples/scan_cove) | A coast built from real photogrammetry scans, with the ocean, clouds and fog. |
+| [`lake`](examples/lake) | A mountain reservoir that drains through a whirlpool and reveals a drowned village, then refills in a storm. |
 | [`sponza`](examples/sponza) | The rendering reference scene, with light probes and baked lightmaps. |
 | [`animation`](examples/animation) | A fox with a state machine in Sponza, and a night version with shadowed lanterns. |
 | [`effects`](examples/effects) | GPU particles: fire, smoke, sparks, a magic bolt, rain and snow. |

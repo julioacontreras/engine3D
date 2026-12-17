@@ -49,6 +49,7 @@ add_executable(engine_tests
     rendering/CameraTests.cpp
     rendering/ChunkRenderGpuTests.cpp
     rendering/VirtualGeometryGpuTests.cpp
+    rendering/WaterGpuTests.cpp
     rendering/DrawBatchingTests.cpp
     rendering/LodCrossFadeTests.cpp
     rendering/ImpostorTests.cpp
@@ -80,6 +81,7 @@ add_executable(engine_tests
     runtime/ProbeSessionTests.cpp
     runtime/TerrainSessionTests.cpp
     runtime/VegetationSessionTests.cpp
+    runtime/WaterSessionTests.cpp
     runtime/WeatherSessionTests.cpp
     scene/AudioComponentTests.cpp
     scene/ExposureComponentTests.cpp
@@ -87,6 +89,7 @@ add_executable(engine_tests
     scene/DestructibleComponentTests.cpp
     scene/LightmapComponentTests.cpp
     scene/OceanComponentTests.cpp
+    scene/WaterComponentTests.cpp
     scene/ParticlesComponentTests.cpp
     scene/PhysicsComponentTests.cpp
     scene/ProbeComponentTests.cpp
@@ -111,6 +114,7 @@ add_executable(engine_tests
     simulation/FractureTests.cpp
     simulation/OceanGpuTests.cpp
     simulation/OceanTests.cpp
+    simulation/ShallowWaterTests.cpp
     simulation/TerrainErosionTests.cpp
     simulation/TerrainGpuTests.cpp
     simulation/TerrainTests.cpp

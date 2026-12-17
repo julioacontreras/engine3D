@@ -26,6 +26,8 @@ struct TerrainUniformsGpu {
     glm::vec4 origin, size, camera, prev_camera, grid, material0, material1, grass, dirt, rock, snow, sun_shadow;
     glm::vec4 lightmap;
     glm::uvec4 lightmap_info;
+    glm::vec4 water;          // terrain water wetness: xy grid corner (world xz), z 1 / texel, w strength (0 = none)
+    glm::uvec4 water_size;    // x, y texels
 };
 // TerrainSunShadowParams in terrain_normals.slang.
 struct SunShadowParamsGpu {
@@ -677,6 +679,10 @@ void TerrainRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
     u.sun_shadow.y = active_.holes.valid() ? 1.0f : 0.0f;  // terrainHoles is bound (terrain_common.slang)
     u.lightmap = lightmap_;
     u.lightmap_info = lightmap_info_;
+    if (water_wetness_.valid()) {
+        u.water = water_rect_;
+        u.water_size = water_size_;
+    }
     uniforms_alloc_ = uniforms.push(u);
     previous_camera_ = camera;
     have_previous_ = true;
@@ -792,6 +798,12 @@ void TerrainRenderer::record_forward(rhi::CommandList& cmd, const UniformRing::A
     if (l.local_shadows) cmd.set_uniform_buffer(6, l.local_shadows.buffer, l.local_shadows.offset);
     if (l.lightmap_irradiance.valid()) cmd.set_texture(16, l.lightmap_irradiance);
     if (l.lightmap_direction.valid()) cmd.set_texture(17, l.lightmap_direction);
+    // Terrain water wetness (README "Terrain water"); without water any buffer (not read).
+    if (water_wetness_.valid()) {
+        cmd.set_storage_buffer(10, water_wetness_, 0);
+    } else {
+        cmd.set_storage_buffer(10, nodes_alloc_.buffer, nodes_alloc_.offset);
+    }
     cmd.set_sampler(0, base().material_sampler_);
     cmd.set_sampler(1, l.linear_clamp);
     cmd.set_sampler(2, l.shadow);

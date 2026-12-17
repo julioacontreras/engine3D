@@ -1,0 +1,298 @@
+{
+ "format_version": 1,
+ "name": "Spillway",
+ "entities": [
+  {
+   "id": "sky",
+   "environment": {
+    "sky": "atmosphere",
+    "exposure": 0.7,
+    "fog": {
+     "density": 0.00022,
+     "anisotropy": 0.75,
+     "height": 150,
+     "height_falloff": 0.008,
+     "range": 4000
+    }
+   },
+   "clouds": {
+    "coverage": 0.38,
+    "type": 0.55,
+    "bottom": 1500,
+    "top": 3800
+   },
+   "weather": {
+    "state": "clear",
+    "thunder": "assets/sounds/thunder.wav"
+   }
+  },
+  {
+   "id": "sun",
+   "name": "Sun",
+   "transform": {
+    "rotation": [
+     -30,
+     100,
+     0
+    ]
+   },
+   "light": {
+    "type": "directional",
+    "color": [
+     1,
+     0.96,
+     0.9
+    ],
+    "intensity": 100000,
+    "casts_shadows": true
+   }
+  },
+  {
+   "id": "wind",
+   "wind": {
+    "direction": 250,
+    "speed": 5,
+    "gusts": 0.5,
+    "gust_size": 40,
+    "turbulence": 0.3
+   }
+  },
+  {
+   "id": "land",
+   "name": "Valley",
+   "terrain": {
+    "size": 2048.0,
+    "resolution": 2048,
+    "height": 300.0,
+    "heightmap": "assets/terrain/height.png",
+    "material": {
+     "snow_height": 0.88,
+     "snow_blend": 0.05,
+     "beach_height": 121.0,
+     "rock_slope": 36,
+     "rock_blend": 9,
+     "dirt_amount": 0.3,
+     "grass_tint": [
+      0.8,
+      1.0,
+      0.7
+     ],
+     "dirt_tint": [
+      0.7,
+      0.58,
+      0.45
+     ],
+     "rock_tint": [
+      0.95,
+      0.95,
+      1.0
+     ]
+    }
+   }
+  },
+  {
+   "id": "lake",
+   "transform": {
+    "position": [
+     0,
+     0,
+     0
+    ]
+   },
+   "water": {
+    "size": [
+     2000,
+     560
+    ],
+    "cell_size": 2,
+    "level": 119.4,
+    "fill_from": [
+     -390.0,
+     10.0
+    ],
+    "borders": {
+     "-x": "closed",
+     "+x": "open",
+     "-z": "closed",
+     "+z": "closed"
+    },
+    "damping": 0.04,
+    "bed_drag": 0.1,
+    "max_speed": 25,
+    "wet_decay": 240,
+    "sources": [
+     {
+      "id": "feed",
+      "position": [
+       -140,
+       0
+      ],
+      "radius": 30,
+      "rate": 2600,
+      "enabled": true
+     },
+     {
+      "id": "tailrace",
+      "position": [
+       32.0,
+       2.1
+      ],
+      "radius": 5,
+      "rate": 200,
+      "enabled": true
+     }
+    ],
+    "drains": [
+     {
+      "id": "spillway",
+      "position": [
+       -70.0,
+       0.0
+      ],
+      "radius": 6,
+      "rate": 2600,
+      "reach": 90,
+      "enabled": true,
+      "swirl": 90,
+      "core_radius": 3.5,
+      "max_funnel": 6
+     }
+    ],
+    "rain_from_weather": true,
+    "weather_rain": 60,
+    "wind_speed": 5,
+    "wind_direction": 250,
+    "fetch": 2500,
+    "wave_scale": 1.0,
+    "choppiness": 0.8,
+    "quality": "medium",
+    "deep_color": [
+     0.008,
+     0.04,
+     0.05
+    ],
+    "shallow_color": [
+     0.25,
+     0.55,
+     0.5
+    ],
+    "clarity": 6,
+    "foam_amount": 0.25,
+    "shore_foam": 0.4,
+    "flow_foam": 0.15,
+    "subsurface": 1,
+    "refraction": 1,
+    "wakes": 1,
+    "caustics": 1,
+    "wetness": 1
+   }
+  },
+  {
+   "id": "dam",
+   "transform": {
+    "position": [
+     -14.0,
+     80.0,
+     0.0
+    ],
+    "rotation": [
+     0,
+     90,
+     0
+    ]
+   },
+   "mesh_renderer": {
+    "model": "assets/props/dam.glb"
+   },
+   "name": "Dam",
+   "rigid_body": {
+    "type": "static"
+   },
+   "collider": {
+    "shape": "convex_hull",
+    "mesh": true
+   }
+  },
+  {
+   "id": "spillway_ring",
+   "transform": {
+    "position": [
+     -70.0,
+     90.0,
+     0.0
+    ],
+    "rotation": [
+     0,
+     0,
+     0
+    ]
+   },
+   "mesh_renderer": {
+    "model": "assets/props/spillway.glb"
+   },
+   "name": "Spillway"
+  },
+  {
+   "id": "snd_spillway",
+   "transform": {
+    "position": [
+     -70.0,
+     120.0,
+     0.0
+    ]
+   },
+   "audio_source": {
+    "clip": "assets/sounds/drain_roar.wav",
+    "volume": 0.8,
+    "loop": true,
+    "autoplay": true,
+    "spatial": true,
+    "min_distance": 30,
+    "max_distance": 600,
+    "bus": "ambient"
+   }
+  },
+  {
+   "id": "camera",
+   "name": "Camera",
+   "transform": {
+    "position": [
+     -30,
+     128,
+     -40
+    ],
+    "rotation": [
+     -25,
+     150,
+     0
+    ]
+   },
+   "camera": {
+    "fov": 55,
+    "near": 0.3,
+    "far": 6000
+   },
+   "script": {
+    "path": "scripts/camera.lua",
+    "properties": {
+     "mode": "orbit",
+     "orbit": {
+      "x": -70.0,
+      "y": 118,
+      "z": 0.0,
+      "radius": 42,
+      "height": 16,
+      "speed": 8,
+      "look_height": 0
+     }
+    }
+   }
+  },
+  {
+   "id": "back",
+   "script": {
+    "path": "scripts/back.lua"
+   }
+  }
+ ]
+}

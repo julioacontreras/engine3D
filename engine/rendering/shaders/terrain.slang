@@ -42,6 +42,25 @@
 // Baked lightmaps (slots 16+ use Vulkan bindings 80+, as in pbr.slang).
 [[vk::binding(80)]] Texture2DArray<float4> lightmapIrradiance : register(t16);
 [[vk::binding(81)]] Texture2DArray<float4> lightmapDirection : register(t17);
+// Terrain water (README "Terrain water"): how wet the ground is (0..1; 1 under water, fading over
+// minutes after it leaves), a float per texel of the water grid, row-major.
+[[vk::binding(74)]] StructuredBuffer<float> waterWetness : register(t10, space1);
+
+float waterWetnessAt(float2 xz)
+{
+    if (terrain.water.w <= 0.0) return 0.0;
+    float2 p = (xz - terrain.water.xy) * terrain.water.z - 0.5;
+    float2 size = float2(terrain.waterSize.xy);
+    if (any(p < -0.5) || any(p > size - 0.5)) return 0.0;
+    int2 last = int2(terrain.waterSize.xy) - 1;
+    int2 i0 = clamp(int2(floor(p)), int2(0, 0), last);
+    int2 i1 = min(i0 + 1, last);
+    float2 f = saturate(p - floor(p));
+    uint w = terrain.waterSize.x;
+    float a = waterWetness[uint(i0.y) * w + uint(i0.x)], b = waterWetness[uint(i0.y) * w + uint(i1.x)];
+    float c = waterWetness[uint(i1.y) * w + uint(i0.x)], d = waterWetness[uint(i1.y) * w + uint(i1.x)];
+    return saturate(lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y)) * terrain.water.w;
+}
 
 struct TerrainVSInput
 {
@@ -264,6 +283,15 @@ float4 shadeTerrain(TerrainVSOutput input, out ReflectionInputs refl)
     // Rain and snow (README "Weather"): soaked soil and grass, puddles in the flats.
     float metallic = 0.0;
     applySurfaceWeather(m.albedo, m.roughness, metallic, N, m.macroN, input.worldPosition, 1.0);
+    // Ground the terrain water covers or has just left: soaked (darker) and glossier, most on
+    // gentle slopes, where a film of water stays. Roughness stops at 0.58 (a damp sheen, not a
+    // mirror: wet mud under a full sun otherwise shows blown-out highlights metres across).
+    float soaked = waterWetnessAt(input.worldPosition.xz);
+    if (soaked > 0.0)
+    {
+        m.albedo *= lerp(1.0, 0.45, soaked);
+        m.roughness = lerp(m.roughness, min(m.roughness, 0.58), soaked * smoothstep(0.3, 0.8, m.macroN.y));
+    }
     float3 V = normalize(frame.cameraPosition.xyz - input.worldPosition);
     float NoV = max(dot(N, V), 1e-4);
     float roughness = clamp(m.roughness, kMinRoughness, 1.0);

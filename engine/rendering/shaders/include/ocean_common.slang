@@ -114,7 +114,7 @@ float oceanWakeHeight(float2 xz, out float foam)
     float4 w = oceanWake.SampleLevel(linearClamp, uv, 0.0);
     float2 e = min(uv, 1.0 - uv);
     float fade = saturate(min(e.x, e.y) * 12.0);
-    foam = w.b * fade;
+    foam = saturate(w.b + w.a) * fade;  // the hull's foam and the propeller's churn
     return w.r * fade;
 }
 

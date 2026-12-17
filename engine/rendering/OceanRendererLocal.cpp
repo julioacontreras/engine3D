@@ -17,22 +17,14 @@
 namespace engine {
 namespace {
 
-// OceanLocalParams in ocean_local.slang.
-struct LocalParamsGpu {
-    glm::vec4 wake_origin;
-    glm::ivec4 wake_shift;
-    glm::vec4 wake_params;
-    glm::vec4 shore_origin;
-    glm::vec4 terrain;
-    glm::vec4 terrain_size;
-    glm::vec4 caustics;
-    glm::vec4 sources[OceanRenderer::kMaxWakeSources * 2];
-};
+using LocalParamsGpu = OceanRenderer::LocalParamsGpu;
 static_assert(sizeof(LocalParamsGpu) % 16 == 0);
 
 constexpr float kWakeSpeed = 2.2f;          // m/s: how fast wake waves spread
+constexpr float kWakeStep = 1.0f / 60.0f;    // s: the wave equation's fixed step
 constexpr float kWakeDamping = 5.0f;        // s: their energy lasts about this long
-constexpr float kWakeFoamLife = 1.2f;       // s
+constexpr float kWakeFoamLife = 4.0f;       // s: long enough for a trail behind a boat
+constexpr float kWakeChurnLife = 1.5f;      // s: the propeller's churn
 constexpr float kCausticsDepthA = 1.5f;     // m: the two depths the caustics are focused for
 constexpr float kCausticsDepthB = 4.0f;
 constexpr float kShoreWavePeriod = 6.0f;    // s
@@ -40,6 +32,55 @@ constexpr float kShoreWaveStart = 7.0f;     // m: depth where the shore waves ap
 constexpr std::uint32_t kGroups = OceanRenderer::kLocalSize / 8;
 
 }  // namespace
+
+glm::vec4 OceanRenderer::wake_params(float dt, float strength) {
+    // The wave equation steps with a fixed time step, whatever the frame time: its leapfrog
+    // scheme assumes equal steps, and a frame time that alternates (24 / 33 ms when the GPU is
+    // shared) pumps the checkerboard mode by parametric resonance until it fills the grid with
+    // spikes and crest foam. At low frame rates the wake waves simply run a little slower.
+    // Foam decay, emission and the current's advection use the real dt.
+    const float courant = std::min(std::pow(kWakeSpeed * kWakeStep / kWakeTexel, 2.0f), 0.45f);
+    return glm::vec4(courant, std::exp(-kWakeStep / kWakeDamping), std::exp(-dt / kWakeFoamLife),
+                     0.08f * std::clamp(strength, 0.0f, 2.0f));
+}
+
+float OceanRenderer::wake_churn_decay(float dt) { return std::exp(-dt / kWakeChurnLife); }
+
+std::uint32_t OceanRenderer::pick_wake_sources(std::span<const RenderOceanWake> wakes, glm::vec3 camera, glm::vec2 corner,
+                                               float extent, float min_radius, LocalParamsGpu& p) {
+    // The nearest kMaxWakeSources of those inside the grid: a bounded max-heap of distances
+    // (fixed arrays, no allocation), so a thousand floating bodies cost a few microseconds.
+    struct Pick {
+        float d2;
+        std::uint32_t index;
+    };
+    std::array<Pick, kMaxWakeSources> heap{};
+    std::uint32_t n = 0;
+    auto less = [](const Pick& a, const Pick& b) { return a.d2 < b.d2; };
+    for (std::size_t i = 0; i < wakes.size(); ++i) {
+        const RenderOceanWake& w = wakes[i];
+        const glm::vec2 local = glm::vec2(w.position.x, w.position.z) - corner;
+        if (local.x < -w.radius || local.y < -w.radius || local.x > extent + w.radius || local.y > extent + w.radius) continue;
+        const glm::vec2 d(w.position.x - camera.x, w.position.z - camera.z);
+        const Pick pick{glm::dot(d, d), static_cast<std::uint32_t>(i)};
+        if (n < kMaxWakeSources) {
+            heap[n++] = pick;
+            std::push_heap(heap.begin(), heap.begin() + n, less);
+        } else if (pick.d2 < heap[0].d2) {
+            std::pop_heap(heap.begin(), heap.begin() + n, less);
+            heap[n - 1] = pick;
+            std::push_heap(heap.begin(), heap.begin() + n, less);
+        }
+    }
+    // In the order of the list (stable from frame to frame).
+    std::sort(heap.begin(), heap.begin() + n, [](const Pick& a, const Pick& b) { return a.index < b.index; });
+    for (std::uint32_t k = 0; k < n; ++k) {
+        const RenderOceanWake& w = wakes[heap[k].index];
+        p.sources[k * 2] = glm::vec4(w.position, std::max(w.radius, min_radius));
+        p.sources[k * 2 + 1] = glm::vec4(w.velocity, std::clamp(w.strength, 0.0f, 4.0f));
+    }
+    return n;
+}
 
 bool OceanRenderer::init_local(rhi::Device& device, PipelineRegistry& r) {
     const rhi::ShaderLibraryHandle lib = r.load(device, "ocean_local");
@@ -170,22 +211,14 @@ OceanRenderer::LocalUniforms OceanRenderer::prepare_local(UniformRing& uniforms,
     const glm::vec2 wake_corner(static_cast<float>(wx) * kWakeTexel, static_cast<float>(wz) * kWakeTexel);
     const float dt = std::clamp(in.dt, 0.0f, 0.05f);
     p.wake_origin = glm::vec4(wake_corner, kWakeTexel, dt);
-    const float courant = std::min(std::pow(kWakeSpeed * dt / kWakeTexel, 2.0f), 0.45f);
-    p.wake_params = glm::vec4(courant, std::exp(-dt / kWakeDamping), std::exp(-dt / kWakeFoamLife),
-                              0.08f * std::clamp(look.wakes, 0.0f, 2.0f));
-    std::uint32_t count = 0;
-    if (look.wakes > 0.0f) {
-        for (const RenderOceanWake& w : ocean_.wakes) {
-            if (count == kMaxWakeSources) break;
-            const glm::vec2 local = glm::vec2(w.position.x, w.position.z) - wake_corner;
-            if (local.x < -w.radius || local.y < -w.radius || local.x > extent + w.radius || local.y > extent + w.radius) continue;
-            p.sources[count * 2] = glm::vec4(w.position, std::max(w.radius, kWakeTexel));
-            p.sources[count * 2 + 1] = glm::vec4(w.velocity, std::clamp(w.strength, 0.0f, 4.0f));
-            ++count;
-        }
-    }
+    p.wake_params = wake_params(dt, look.wakes);
+    const std::uint32_t count =
+        look.wakes > 0.0f ? pick_wake_sources(ocean_.wakes, in.camera, wake_corner, extent, kWakeTexel, p) : 0u;
     wake_source_count_ = count;
     p.wake_shift = glm::ivec4(static_cast<int>(sx), static_cast<int>(sz), static_cast<int>(count), wake_reset ? 1 : 0);
+    // No current on the ocean (flow_field.w = 0): the wakes stay where they were made.
+    p.flow_size = glm::vec4(0.0f);
+    p.vortex_time = glm::vec4(static_cast<float>(std::fmod(ocean_.time, 1024.0)), wake_churn_decay(dt), 0.0f, 0.0f);
 
     // Water depth: recomputed when its grid moved, the terrain or the sea level changed.
     const rhi::TextureHandle heights = in.terrain_heights.valid() && in.terrain_samples > 1 ? in.terrain_heights : rhi::TextureHandle{};
@@ -240,6 +273,7 @@ void OceanRenderer::record_local(rhi::CommandList& cmd, std::uint32_t timing_slo
         cmd.set_texture(0, wake_in);
         cmd.set_texture(1, terrain_heights_);
         cmd.set_texture(2, derivatives_[dcur]);
+        cmd.set_texture(4, wake_in);  // the terrain water's flow slot: not read (no current on the ocean)
         cmd.set_sampler(0, local_clamp_);
         cmd.set_storage_texture(3, out);
     };

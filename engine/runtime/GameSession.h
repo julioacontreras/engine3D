@@ -76,6 +76,8 @@
 #include "scene/Scene.h"
 #include "scripting/ScriptHost.h"
 #include "simulation/OceanWaves.h"
+#include "simulation/ShallowWater.h"
+#include "simulation/WaterControl.h"
 #include "simulation/WeatherThunder.h"
 #include "simulation/Wind.h"
 #include "ui/UiContext.h"
@@ -197,6 +199,15 @@ public:
     const SceneTerrain::Build* terrain() const { return terrain_.active(); }
     // The running scene's ocean waves on the CPU (buoyancy, Lua); null when it has no ocean.
     ocean::OceanWaves* ocean() { return has_ocean_ ? &ocean_ : nullptr; }
+    // The running scene's terrain water (lakes, rivers: the `water` component); null when it has
+    // none. Stepped at the fixed steps (before physics); Lua (water.*) changes it through
+    // water_control().
+    water::ShallowWater* water() { return has_water_ ? &water_ : nullptr; }
+    const water::ShallowWater* water() const { return has_water_ ? &water_ : nullptr; }
+    const water::WaterControl& water_control() const { return water_control_; }
+    // The bodies, characters and script ripples at the terrain water's surface near `eye`
+    // (RenderWater::wakes): the nearest first-come up to the array's size.
+    std::span<const RenderOceanWake> water_wake_sources(const glm::vec3& eye) const;
     // The running scene's wind (Phase 9c): its `wind` component (or environment.wind), as
     // scripts changed it, and where its gusts are now.
     const wind::WindDesc& wind() const { return wind_; }
@@ -313,10 +324,16 @@ private:
     bool prepare_vegetation();
     // The ocean follows the scene's wind when its file gave none (Ocean::wind_from_scene).
     void apply_wind_to_ocean();
+    // The terrain water's detail waves follow the scene's wind (WaterControl::wind_from_scene).
+    void apply_wind_to_water();
     EnvironmentHandle acquire_environment(const Scene& scene, std::string_view file);
     void start_scripts();
     void start_physics();
     void start_ocean();
+    void start_water();
+    // The terrain water's bed at world (x, z): the highest terrain there (holes excluded), or
+    // kDryBed outside every terrain, so no water ever stands there.
+    float water_bed(float x, float z) const;
     void dispatch_physics_events();
     void update_physics_debug_lines();
     void handle_file_changes();
@@ -427,6 +444,24 @@ private:
     ocean::OceanDesc ocean_desc_;
     std::uint64_t ocean_generation_ = 0;
     double physics_time_ = 0.0;  // seconds of fixed steps since the scene started
+    // The terrain water (lakes, reservoirs, rivers): the CPU simulation, configured from the
+    // scene's `water` component when the scene starts and stepped at every fixed step before
+    // physics (bodies float on it, so it is deterministic with --fixed-dt). Lua changes it
+    // (water.*) directly and through water_control_ (rain, look, wind, ripples).
+    water::ShallowWater water_;
+    water::WaterControl water_control_;
+    bool has_water_ = false;
+    water::WaterDesc water_desc_;  // the component's (sources and drains relative, as in the file)
+    std::uint64_t water_generation_ = 0;
+    bool scene_wind_found_ = false;  // the scene has a `wind` component (the water may follow it)
+    // The terrains the water's bed is sampled from (slot order, as SceneTerrain::active_all), kept
+    // here so a run-time erosion can update one and refresh the bed under it.
+    struct WaterBedTerrain {
+        std::shared_ptr<const terrain::TerrainHeightfield> heights;
+        glm::vec3 origin{0.0f};
+    };
+    std::array<WaterBedTerrain, terrain::kMaxTerrains> water_beds_{};
+    mutable std::array<RenderOceanWake, 64> water_wakes_{};  // filled by build_render_world (no allocation)
     SceneAnimation animation_;
     mutable anim::SkinningFrame skinning_;  // filled by build_render_world()
     DebugLineList physics_debug_lines_;

@@ -136,6 +136,15 @@ public:
         lightmap_ = scale_offset;
         lightmap_info_ = info;
     }
+    // Terrain water (README "Terrain water"): the wetness the water left (a float per texel,
+    // row-major; WaterRenderer::wetness()) darkens and glosses the ground under `rect` (xy grid
+    // corner in world xz, z 1 / texel size, w strength). An invalid buffer: none. For the next
+    // prepare(); the buffer must stay valid while this frame's draws run.
+    void set_water_wetness(rhi::BufferHandle buffer, const glm::vec4& rect, const glm::uvec4& size) {
+        water_wetness_ = buffer;
+        water_rect_ = rect;
+        water_size_ = size;
+    }
     // Node selection and this frame's uniforms. Call after the frame's UniformRing begin_frame.
     void prepare(UniformRing& uniforms, const FrameInputs& in);
     void record_cull(rhi::CommandList& cmd, std::uint32_t timing_slot);
@@ -212,6 +221,9 @@ private:
     bool have_previous_ = false;
     glm::vec4 lightmap_{0.0f};
     glm::uvec4 lightmap_info_{0u};
+    rhi::BufferHandle water_wetness_;
+    glm::vec4 water_rect_{0.0f};
+    glm::uvec4 water_size_{0u};
 };
 
 }  // namespace engine

@@ -438,6 +438,7 @@ bool Renderer::init_impl(Window* window, const RendererDesc& desc) {
         of.ssr_normal = ScreenSpaceReflections::kNormalFormat;
         of.ssr_reflection = ScreenSpaceReflections::kReflectionFormat;
         if (!ocean_.init(*device_, pipelines_, of)) return false;
+        if (!water_.init(*device_, pipelines_, of, ocean_.foam_texture())) return false;
         FluidRenderer::Formats ff;
         ff.hdr = hdr_format_;
         ff.motion = motion_format_;
@@ -530,7 +531,7 @@ void Renderer::write_frame_log() {
         "volumetrics", "ssr",     "culling",       "contact",       "particle_sim", "particles", "skinning",
         "terrain_cull", "ocean_sim", "ocean",       "vegetation_cull", "clouds",     "fluid_sim", "fluid",
         "probe_rays", "probe_blend", "probe_capture", "probe_gather", "exposure", "local_shadows", "vgeo_cull",
-        "vgeo_raster", "vgeo_software", "vgeo_tiles"};
+        "vgeo_raster", "vgeo_software", "vgeo_tiles", "water_sim", "water"};
     std::fprintf(f, "frame,interval_ms,outside_ms,render_ms,record_ms,gpu_ms");
     for (const char* n : kNames) std::fprintf(f, ",%s", n);
     std::fprintf(f, ",instances,batches,models,upload,commit,present_hz,onscreen_ms\n");
@@ -600,6 +601,7 @@ void Renderer::shutdown() {
     terrain_.shutdown(*device_);
     vegetation_.shutdown(*device_);
     vgeo_.shutdown();
+    water_.shutdown(*device_);
     ocean_.shutdown(*device_);
     fluid_.shutdown(*device_);
     shutdown_lightmap_denoiser();
@@ -2566,6 +2568,7 @@ void Renderer::apply_world(const RenderWorld& world, const Input& input, float d
     lightmap_control_ = world.lightmaps;
     settings_.lightmap_instances = lightmapped_instances_;  // last frame's (overlay)
     ocean_.set(world.ocean);
+    water_.set(world.water);
     fluid_.set(world.fluid);
     frame_dt_ = std::max(dt, 0.0f);
     world_clouds_ = world.clouds;
@@ -2672,7 +2675,7 @@ void Renderer::update_pass_timings() {
         ms[kTimingFluid],               ms[kTimingProbeTrace], ms[kTimingProbes], ms[kTimingProbeCapture],
         ms[kTimingProbeGather],         ms[kTimingExposure], ms[kTimingLocalShadows],
         sum(ms[kTimingVgeoCull1], ms[kTimingVgeoCull2]), sum(ms[kTimingVgeoRaster1], ms[kTimingVgeoRaster2]),
-        ms[kTimingVgeoSoftware], ms[kTimingVgeoTiles]};
+        ms[kTimingVgeoSoftware], ms[kTimingVgeoTiles], ms[kTimingWaterSim], ms[kTimingWater]};
     for (std::size_t i = 0; i < kPassGroups; ++i) pass_last_ms_[i] = static_cast<float>(groups[i]);
     particles_.add_profile_sample(ms[kTimingParticleProbe], ms[kTimingParticleSim]);  // per-effect GPU time
     const char* resolve = aa_mode_ == AaMode::Taa ? "TAA" : aa_mode_ == AaMode::Upscaler ? "upscale" : "resolve";
@@ -2684,7 +2687,7 @@ void Renderer::update_pass_timings() {
                                                         "fluid sim", "fluid", "probe rays", "probe blend",
                                                         "probe capture", "probe gather", "exposure",
                                                         "local shadows", "vgeo cull", "vgeo raster",
-                                                        "vgeo software", "vgeo tiles"};
+                                                        "vgeo software", "vgeo tiles", "water sim", "water"};
     // The overlay shows a moving average (single frames vary with the GPU's clock). A
     // negative value means the pass was not measured: Metal samples stage boundaries, so a
     // render pass without draws (an empty scene's depth prepass, empty shadow cascades)
@@ -2767,6 +2770,16 @@ GpuTimeSummary Renderer::take_gpu_summary() {
                          "{:.1f} MB",
                          st.count, st.spray, st.dropped, fluid_.capacity(), st.shapes, st.passes,
                          static_cast<double>(fluid_.gpu_bytes()) / (1024.0 * 1024.0));
+    }
+    if (water_.active()) {
+        const WaterRenderer::Stats& ws = water_.stats();
+        ENGINE_LOG_DEBUG("Terrain water: GPU water sim {:.3f}, water {:.3f} ms (avg); {} LOD nodes selected, {} drawn ({} "
+                         "triangles); {} x {} texels (1/{}), {} uploaded last frame in {:.3f} ms; {} wake sources; {:.1f} MB",
+                         pass_frames_ > 0 ? pass_sum_ms_[31] / pass_frames_ : -1.0,
+                         pass_frames_ > 0 ? pass_sum_ms_[32] / pass_frames_ : -1.0, ws.selected_nodes, ws.visible_nodes,
+                         static_cast<std::uint64_t>(ws.visible_nodes) * 32u * 32u * 2u, ws.texture_width, ws.texture_height,
+                         ws.downsample, ws.uploaded_texels, ws.pack_ms, ws.wake_sources,
+                         static_cast<double>(water_.gpu_bytes()) / (1024.0 * 1024.0));
     }
     if (ocean_.active()) {
         ENGINE_LOG_DEBUG("Ocean: {} LOD nodes selected, {} drawn ({} triangles); {:.1f} MB of ocean GPU memory",
@@ -2957,6 +2970,10 @@ void Renderer::update_frame_data(float aspect) {
         } else {
             terrain_.set_lightmap(glm::vec4(0.0f), lm_info);
         }
+        // Terrain water (README "Terrain water"): the ground the water wets.
+        const WaterRenderer::Wetness wet = water_.wetness();
+        terrain_.set_water_wetness(wet.buffer, wet.rect, wet.size);
+        for (TerrainRenderer& t : more_terrains_) t.set_water_wetness(wet.buffer, wet.rect, wet.size);
         terrain_.prepare(uniforms_, ti);
         for (TerrainRenderer& t : more_terrains_) t.prepare(uniforms_, ti);
     }
@@ -3021,6 +3038,18 @@ void Renderer::update_frame_data(float aspect) {
             oi.terrain_samples = h->samples;
         }
         ocean_.prepare(uniforms_, oi);
+        // Terrain water (README "Terrain water"): upload of what the simulation changed, LOD
+        // selection, this frame's waves, wakes and uniforms.
+        WaterRenderer::FrameInputs wi;
+        wi.frame_index = oi.frame_index;
+        wi.camera = view_.position;
+        wi.planes = frustum_planes_;
+        wi.frustum_culling = oi.frustum_culling;
+        wi.reset_history = oi.reset_history;
+        wi.refraction_width = oi.refraction_width;
+        wi.refraction_height = oi.refraction_height;
+        wi.render_quality = settings_.quality;
+        water_.prepare(uniforms_, wi);
     }
     {
         // Fluid (README "Fluid"): statistics readback, this frame's input, screen rectangle.

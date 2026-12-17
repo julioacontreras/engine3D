@@ -92,7 +92,7 @@ struct OverlayInfo {
     std::uint32_t chunk_instances = 0, generated_models = 0;
     double generated_mb = 0.0;
     // GPU time per pass group, moving average over ~0.5 s (ms, < 0 = not measured).
-    static constexpr std::size_t kMaxPassGroups = 32;
+    static constexpr std::size_t kMaxPassGroups = 34;
     std::array<const char*, kMaxPassGroups> pass_names{};
     std::array<float, kMaxPassGroups> pass_ms{};
     std::size_t pass_count = 0;

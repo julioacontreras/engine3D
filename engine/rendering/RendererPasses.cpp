@@ -45,12 +45,13 @@ Renderer::GraphKey Renderer::graph_key() const {
     k.terrain = terrain_.active() ||
                 std::any_of(more_terrains_.begin(), more_terrains_.end(), [](const TerrainRenderer& t) { return t.active(); });
     k.ocean = ocean_.active();
+    k.water = water_.active();
     k.fluid = fluid_.active();
     // Overlay / ENGINE_FLUID_HALF_RES: 0 the scene's choice, 1 full, 2 half resolution.
     k.fluid_half = k.fluid && (settings_.fluid_resolution == 2 ||
                                (settings_.fluid_resolution == 0 && fluid_.half_resolution_requested()));
     k.vegetation = vegetation_.active() && (settings_.vegetation || settings_.grass);
-    k.ssr = settings_.ssr && aa_mode_ != AaMode::Off && (!models_.empty() || k.terrain || k.ocean || k.fluid);
+    k.ssr = settings_.ssr && aa_mode_ != AaMode::Off && (!models_.empty() || k.terrain || k.ocean || k.water || k.fluid);
     k.gpu_cull = settings_.gpu_culling && !models_.empty();
     k.occlusion = k.gpu_cull && settings_.occlusion_culling;
     k.vgeo = k.gpu_cull && settings_.virtual_geometry && vgeo_.scene_ready();
@@ -209,9 +210,11 @@ bool Renderer::build_frame_graph() {
         particle_copy = g.create_texture("Scene color copy (distortion)",
                                          texture_2d(render_width_, render_height_, hdr_format_, U::RenderTarget | U::Sampled));
     }
-    // Ocean: half-resolution copy of the opaque scene's color and view depth (refraction).
+    // Ocean and terrain water: half-resolution copy of the opaque scene's color and view depth
+    // (refraction), one for both.
     Id ocean_color = RenderGraph::kInvalid, ocean_depth = RenderGraph::kInvalid;
-    if (key.ocean) {
+    const bool refraction = key.ocean || key.water;
+    if (refraction) {
         const std::uint32_t w = std::max(render_width_ / 2, 1u), h = std::max(render_height_ / 2, 1u);
         ocean_color = g.create_texture("Ocean refraction color", texture_2d(w, h, OceanRenderer::kRefractionColorFormat,
                                                                             U::RenderTarget | U::Sampled));
@@ -303,6 +306,13 @@ bool Renderer::build_frame_graph() {
         // Waves of this frame: FFT (or Gerstner), foam, mips (writes the ocean's own textures,
         // which it transitions itself: side effect).
         g.add_pass("Ocean simulation", [this](rhi::CommandList& cmd) { ocean_.record_simulation(cmd, kTimingOceanSim, kTimingOceanLocal); },
+                   true);
+    }
+    if (key.water) {
+        // Terrain water (README "Terrain water"): the grid upload, surface and foam, its waves,
+        // wakes and caustics (its own textures and buffers, which it transitions itself; the
+        // terrain's forward pass reads its wetness buffer: side effect).
+        g.add_pass("Terrain water simulation", [this](rhi::CommandList& cmd) { water_.record_simulation(cmd, kTimingWaterSim); },
                    true);
     }
     if (key.fluid) {
@@ -520,30 +530,41 @@ bool Renderer::build_frame_graph() {
             g.write(p, ssr_reflection, S::RenderTarget);
         }
     }
-    if (key.ocean) {
+    if (refraction) {
         // After the opaque scene (its color and depth are what the water refracts), before SSR
         // (the water writes depth and SSR inputs, so reflections and their Hi-Z include it).
+        // The ocean and the terrain water refract the same copy (the one drawn makes it).
         P p = g.add_pass("Ocean refraction source", [this](rhi::CommandList& cmd) {
-            ocean_.record_refraction(cmd, frame_alloc_, hdr_color_, depth_, ocean_refraction_color_,
-                                     ocean_refraction_depth_, linear_clamp_);
+            if (ocean_.needs_refraction()) {
+                ocean_.record_refraction(cmd, frame_alloc_, hdr_color_, depth_, ocean_refraction_color_,
+                                         ocean_refraction_depth_, linear_clamp_);
+            } else {
+                water_.record_refraction(cmd, frame_alloc_, hdr_color_, depth_, ocean_refraction_color_,
+                                         ocean_refraction_depth_, linear_clamp_);
+            }
         });
         g.read(p, hdr, S::ShaderRead);
         g.read(p, depth, S::ShaderRead);
         g.write(p, ocean_color, S::RenderTarget);
         g.write(p, ocean_depth, S::RenderTarget);
-        p = g.add_pass("Ocean", [this](rhi::CommandList& cmd) { record_ocean(cmd); });
-        g.write(p, hdr, S::RenderTarget);  // blends onto (loads) the scene
-        g.write(p, motion, S::RenderTarget);
-        g.write(p, depth, S::DepthWrite);
-        g.read(p, ocean_color, S::ShaderRead);
-        g.read(p, ocean_depth, S::ShaderRead);
-        g.read(p, shadow, S::ShaderRead);
-        if (key.fog) g.read(p, fog_integrated, S::ShaderRead);
-        if (key.clouds) g.read(p, cloud_shadow, S::ShaderRead);
-        if (key.ssr) {
-            g.write(p, ssr_normals, S::RenderTarget);
-            g.write(p, ssr_reflection, S::RenderTarget);
-        }
+        auto surface = [&](P q) {
+            g.write(q, hdr, S::RenderTarget);  // blends onto (loads) the scene
+            g.write(q, motion, S::RenderTarget);
+            g.write(q, depth, S::DepthWrite);
+            g.read(q, ocean_color, S::ShaderRead);
+            g.read(q, ocean_depth, S::ShaderRead);
+            g.read(q, shadow, S::ShaderRead);
+            if (key.fog) g.read(q, fog_integrated, S::ShaderRead);
+            if (key.clouds) g.read(q, cloud_shadow, S::ShaderRead);
+            if (key.ssr) {
+                g.write(q, ssr_normals, S::RenderTarget);
+                g.write(q, ssr_reflection, S::RenderTarget);
+            }
+        };
+        if (key.ocean) surface(g.add_pass("Ocean", [this](rhi::CommandList& cmd) { record_ocean(cmd); }));
+        // The terrain water after the ocean (a lake above the sea is seen over it; the sea behind
+        // a lake is in neither's refraction copy: they rarely overlap on screen).
+        if (key.water) surface(g.add_pass("Terrain water", [this](rhi::CommandList& cmd) { record_water(cmd); }));
     }
     if (key.fluid) {
         // After the opaque scene and the ocean, before SSR: the surface writes depth, motion and the
@@ -768,8 +789,8 @@ bool Renderer::build_frame_graph() {
     cloud_distance_ = key.clouds ? g.texture(cloud_distance) : rhi::TextureHandle{};
     particle_copy_ = key.particle_distortion ? g.texture(particle_copy) : rhi::TextureHandle{};
     particle_reactive_ = key.particles ? g.texture(particle_reactive) : rhi::TextureHandle{};
-    ocean_refraction_color_ = key.ocean ? g.texture(ocean_color) : rhi::TextureHandle{};
-    ocean_refraction_depth_ = key.ocean ? g.texture(ocean_depth) : rhi::TextureHandle{};
+    ocean_refraction_color_ = refraction ? g.texture(ocean_color) : rhi::TextureHandle{};
+    ocean_refraction_depth_ = refraction ? g.texture(ocean_depth) : rhi::TextureHandle{};
     fluid_depth_ = key.fluid ? g.texture(fl_depth) : rhi::TextureHandle{};
     fluid_motion_ = key.fluid ? g.texture(fl_motion) : rhi::TextureHandle{};
     fluid_zbuffer_ = key.fluid ? g.texture(fl_z) : rhi::TextureHandle{};
@@ -1043,7 +1064,7 @@ void Renderer::record_forward(rhi::CommandList& cmd) {
     cmd.draw(3);
     cmd.pop_debug_group();
 
-    if (test_triangle_ && models_.empty() && !graph_built_.terrain && !graph_built_.ocean && triangle_buffer_.valid() && !ssr_targets) {
+    if (test_triangle_ && models_.empty() && !graph_built_.terrain && !graph_built_.ocean && !graph_built_.water && triangle_buffer_.valid() && !ssr_targets) {
         cmd.set_pipeline(triangle_pipeline_);
         cmd.set_vertex_buffer(0, triangle_buffer_);
         cmd.draw(3);
@@ -1106,6 +1127,44 @@ void Renderer::record_ocean(rhi::CommandList& cmd) {
     lb.probes = probe_lighting();
     lb.probe_atlas = probes_.atlas();
     ocean_.record_draw(cmd, frame_alloc_, lb, ocean_refraction_color_, ocean_refraction_depth_, ssr_targets);
+    cmd.end_render_pass();
+}
+
+void Renderer::record_water(rhi::CommandList& cmd) {
+    if (!water_.needs_refraction()) return;  // nothing visible and the camera above the water
+    ENGINE_PROFILE_SCOPE("Record terrain water");
+    rhi::RenderPassDesc pass;
+    pass.label = "Terrain water";
+    pass.timing_slot = kTimingWater;
+    pass.color_count = 2;
+    pass.colors[0] = {hdr_color_, rhi::LoadOp::Load, rhi::StoreOp::Store, {}};
+    pass.colors[1] = {motion_, rhi::LoadOp::Load, rhi::StoreOp::Store, {}};
+    const bool ssr_targets = graph_built_.ssr;
+    if (ssr_targets) {
+        pass.color_count = 4;
+        pass.colors[2] = {ssr_normals_, rhi::LoadOp::Load, rhi::StoreOp::Store, {}};
+        pass.colors[3] = {ssr_reflection_, rhi::LoadOp::Load, rhi::StoreOp::Store, {}};
+    }
+    pass.depth = {depth_, rhi::LoadOp::Load, rhi::StoreOp::Store, 0.0f};
+    cmd.begin_render_pass(pass);
+    const Environment& env = lighting_environment();
+    const bool ssao = graph_built_.ssao && ssao_params_;
+    WaterRenderer::LightingBindings lb;
+    lb.irradiance = env.irradiance_cube();
+    lb.prefiltered = env.prefiltered_cube();
+    lb.brdf_lut = env.brdf_lut();
+    lb.shadow_map = shadow_map_;
+    lb.ssao = ssao ? ssao_blurred_ : white_linear_;
+    lb.ssao_depth = ssao_depth_.valid() ? ssao_depth_ : white_linear_;
+    lb.fog = fog_volume_texture();
+    lb.contact = graph_built_.contact && contact_shadows_.valid() ? contact_shadows_ : white_linear_;
+    lb.cloud_shadow = cloud_shadow_texture();
+    lb.linear_clamp = linear_clamp_;
+    lb.shadow = shadow_sampler_;
+    lb.data = data_sampler_;
+    lb.probes = probe_lighting();
+    lb.probe_atlas = probes_.atlas();
+    water_.record_draw(cmd, frame_alloc_, lb, ocean_refraction_color_, ocean_refraction_depth_, ssr_targets);
     cmd.end_render_pass();
 }
 

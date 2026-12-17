@@ -58,6 +58,10 @@ struct TerrainHeightfield;
 }
 namespace ocean {
 class OceanWaves;
+struct OceanLook;
+}
+namespace water {
+struct WaterControl;
 }
 namespace fracture {
 class DestructionControl;
@@ -136,6 +140,11 @@ struct ScriptContext {
     // ocean.* (Phase 9b): the scene's ocean waves on the CPU (ocean.height, ocean.set_wind).
     // Null = the scene has no ocean (ocean.height returns nil).
     ocean::OceanWaves* ocean = nullptr;
+    // ocean.set_look: the ocean's look the session hands the renderer (RenderOcean::desc.look).
+    ocean::OceanLook* ocean_look = nullptr;
+    // water.* (terrain water; simulation/WaterControl.h): owned by the session. Null, or a null
+    // `sim` inside = the scene has no water (the queries return nil, the setters false).
+    water::WaterControl* water = nullptr;
     // Called for entities created by scene.spawn (for example to resolve their assets).
     std::function<void(entt::entity)> on_spawned;
     // effects.* and scene.set_wind. `effect_available(reference, error)`: whether the scene

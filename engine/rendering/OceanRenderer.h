@@ -23,6 +23,7 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 
 #include <glm/glm.hpp>
 
@@ -72,13 +73,52 @@ public:
     static constexpr std::uint32_t kLocalSize = 256;
     static constexpr float kWakeTexel = 0.25f;   // 64 m of wakes
     static constexpr float kShoreTexel = 4.0f;   // 1 km of water depth
-    static constexpr std::uint32_t kMaxWakeSources = 32;
+    // Sources pushing the wakes: the nearest ones to the camera inside the wake grid (the rest
+    // are too far for their ripples to show).
+    static constexpr std::uint32_t kMaxWakeSources = 64;
 
     static constexpr std::uint32_t kMaxNodes = 2048;
     static constexpr std::uint32_t kDisplacementRing = 3;
     static constexpr std::uint32_t kFoamTextureSize = 512;
     static constexpr rhi::Format kRefractionColorFormat = rhi::Format::RG11B10Float;
     static constexpr rhi::Format kRefractionDepthFormat = rhi::Format::R32Float;
+
+    // OceanSimParams (include/ocean_spectrum.slang) and OceanLocalParams (ocean_local.slang):
+    // the terrain water (WaterRenderer) runs the same kernels with its own waves and wakes.
+    struct SimParamsGpu {
+        glm::vec4 spectrum, wind, sizes, band_min, band_max, time, foam, foam_threshold, foam_gain;
+        glm::uvec4 counts;
+        glm::vec4 gerstner[ocean::kCascades * ocean::kGerstnerWaves * 2];
+    };
+    struct LocalParamsGpu {
+        glm::vec4 wake_origin;
+        glm::ivec4 wake_shift;
+        glm::vec4 wake_params;
+        glm::vec4 shore_origin;
+        glm::vec4 terrain;
+        glm::vec4 terrain_size;
+        glm::vec4 caustics;
+        glm::vec4 sources[kMaxWakeSources * 2];  // xyz velocity: relative to the water
+        glm::vec4 flow_field;   // terrain water: xy flow texture corner (world xz), z 1 / texel, w 1 = current
+        glm::vec4 flow_size;    // x max speed (m/s), y vortex count, zw 1 / texture size
+        glm::vec4 vortex_time;  // x time (s), y the churn's decay per frame
+        glm::vec4 vortex[16];   // x z centre, circulation, core radius
+    };
+    using GerstnerTable = std::array<std::array<ocean::GerstnerWave, ocean::kGerstnerWaves>, ocean::kCascades>;
+    // This frame's simulation parameters: the waves at `wrapped_time` (s, within
+    // ocean::kRepeatSeconds), foam decaying over `dt` (reset: cleared), written to texture `current`.
+    static SimParamsGpu sim_params(const ocean::SpectrumParams& spectrum, const ocean::FoamThresholds& foam,
+                                   const GerstnerTable& gerstner, double wrapped_time, double dt, bool reset,
+                                   std::uint32_t current);
+    // The wake sources of `wakes` inside the square [corner, corner + extent] (x, z), the
+    // nearest to `camera` first, into p.sources; returns how many (at most kMaxWakeSources).
+    // No allocation (a partial selection over a fixed array).
+    static std::uint32_t pick_wake_sources(std::span<const RenderOceanWake> wakes, glm::vec3 camera, glm::vec2 corner,
+                                           float extent, float min_radius, LocalParamsGpu& p);
+    // Wave equation constants of the wake grid (shared with the terrain water).
+    static glm::vec4 wake_params(float dt, float strength);
+    // The propeller churn's decay per frame (it fades faster than the hull's foam).
+    static float wake_churn_decay(float dt);
 
     OceanRenderer() = default;
     OceanRenderer(const OceanRenderer&) = delete;
@@ -92,6 +132,11 @@ public:
     void set(const RenderOcean& ocean);
     bool active() const { return enabled_; }
     bool camera_underwater() const { return enabled_ && ocean_.camera_underwater; }
+    // The surface or the underwater view will be drawn this frame (after prepare()): it needs
+    // the refraction source.
+    bool needs_refraction() const { return enabled_ && (visible_ > 0 || ocean_.camera_underwater); }
+    // The procedural foam texture (RGBA8 with mips, made at init): the terrain water uses it too.
+    rhi::TextureHandle foam_texture() const { return foam_texture_; }
 
     // Node selection, culling and this frame's uniforms. Call after the frame's UniformRing
     // begin_frame (and after set()).
@@ -160,7 +205,7 @@ private:
     ocean::SlopeVarianceTable variance_;
     ocean::FoamThresholds foam_;
     float foam_amount_ = 0.5f;
-    std::array<std::array<ocean::GerstnerWave, ocean::kGerstnerWaves>, ocean::kCascades> gerstner_{};
+    GerstnerTable gerstner_{};
     float wave_height_ = 0.0f;
     std::uint64_t generation_ = ~0ull;
 

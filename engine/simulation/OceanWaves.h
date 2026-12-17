@@ -46,6 +46,8 @@ public:
     bool configured() const { return configured_; }
     const WaveDesc& waves() const { return waves_; }
     float sea_level() const { return sea_level_; }
+    // A new calm level (a tide, a flood): only an offset, the waves are kept (no FFT rebuild).
+    void set_sea_level(float sea_level) { sea_level_ = sea_level; }
     const SpectrumParams& spectrum() const { return params_; }
 
     // The wave clock in seconds (any value; it wraps at kRepeatSeconds).

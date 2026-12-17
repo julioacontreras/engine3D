@@ -84,6 +84,7 @@ add_library(engine STATIC
     rendering/TerrainRenderer.cpp
     rendering/UniformRing.cpp
     rendering/VegetationRenderer.cpp
+    rendering/WaterRenderer.cpp
     rendering/VirtualGeometry.cpp
     rendering/CloudRenderer.cpp
     rendering/GrassTrail.cpp
@@ -112,6 +113,7 @@ add_library(engine STATIC
     simulation/Fracture.cpp
     simulation/OceanSpectrum.cpp
     simulation/OceanWaves.cpp
+    simulation/ShallowWater.cpp
     simulation/TerrainErosion.cpp
     simulation/TerrainHeightfield.cpp
     simulation/TerrainNoise.cpp
@@ -133,6 +135,7 @@ add_library(engine STATIC
     scripting/bindings/Math.cpp
     scripting/bindings/Messages.cpp
     scripting/bindings/Ocean.cpp
+    scripting/bindings/Water.cpp
     scripting/bindings/Physics.cpp
     scripting/bindings/Probes.cpp
     scripting/bindings/Exposure.cpp
@@ -436,7 +439,9 @@ set(ENGINE_SHADER_SOURCES
     rendering/shaders/vgeo_merge.slang
     rendering/shaders/vgeo_tiles.slang
     rendering/shaders/vegetation_cull.slang
-    rendering/shaders/vegetation_shadow.slang)
+    rendering/shaders/vegetation_shadow.slang
+    rendering/shaders/water.slang
+    rendering/shaders/water_simulate.slang)
 engine_add_shaders(TARGET engine_runtime SOURCES ${ENGINE_SHADER_SOURCES})
 
 # Shared shader code (#include'd, not compiled on its own). engine_add_shaders() only
@@ -466,6 +471,7 @@ set(ENGINE_SHADER_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/terrain_noise.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/terrain_weights.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/vegetation_common.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/water_lighting.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/vgeo_common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/rendering/shaders/include/wind.slang)
 foreach(_shader IN LISTS ENGINE_SHADER_SOURCES)

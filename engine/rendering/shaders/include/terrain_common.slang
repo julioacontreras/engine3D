@@ -35,6 +35,9 @@ struct TerrainUniforms
     // Baked lightmap (README "Baked lightmaps", terrain): page UV = local xz / size * xy + zw.
     float4 lightmap;
     uint4 lightmapInfo;  // x page + 1 (0 = none), y flags (1 full, 2 directional), z intensity bits, w page size
+    // Terrain water (README "Terrain water"): the wetness grid (terrain.slang, storage slot 10).
+    float4 water;        // xy grid corner (world xz), z 1 / texel size, w strength (0 = no water)
+    uint4 waterSize;     // x, y texels
 };
 
 struct TerrainNode

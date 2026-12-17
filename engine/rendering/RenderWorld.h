@@ -37,6 +37,7 @@
 #include "simulation/OceanDesc.h"       // plain data (ocean parameters)
 #include "simulation/TerrainDesc.h"     // plain data (terrain parameters)
 #include "simulation/VegetationDesc.h"  // plain data (vegetation layers)
+#include "simulation/WaterDesc.h"       // plain data (terrain water)
 #include "simulation/Wind.h"            // plain data (wind field)
 
 namespace engine {
@@ -149,7 +150,7 @@ struct RenderTerrainLive {
 struct RenderOceanWake {
     glm::vec3 position{0.0f};  // world, at the waterline
     float radius = 0.5f;       // m
-    glm::vec3 velocity{0.0f};  // m/s
+    glm::vec3 velocity{0.0f};  // m/s, relative to the water (terrain water: minus its current)
     float strength = 1.0f;
 };
 
@@ -168,6 +169,44 @@ struct RenderOcean {
     bool camera_underwater = false;
     // Bodies and characters moving through the surface near the camera: they push the local
     // wave simulation (wakes, ripples). Points into the session's fixed array.
+    std::span<const RenderOceanWake> wakes;
+};
+
+// A whirlpool over an open drain (water::ShallowWater::vortex_height): a Rankine vortex of
+// circulation `circulation` (m^2/s; positive = counter-clockwise seen from above).
+struct RenderWaterVortex {
+    glm::vec2 center{0.0f};   // world x, z
+    float circulation = 0.0f;
+    float core_radius = 3.0f;
+    float max_funnel = 4.0f;  // m
+};
+
+inline constexpr std::uint32_t kRenderWaterVortices = water::kMaxDrains;
+
+// The scene's terrain water (water::ShallowWater), every frame: at most one per scene. The
+// grids are the simulation's own (cell-centred, row-major i + j * cells_x, valid until the next
+// simulation step); the renderer uploads them when `revision` changes. The surface is
+// bed + depth (+ the vortices' funnels); a cell is dry when depth <= min_depth.
+struct RenderWater {
+    bool enabled = false;
+    water::WaterDesc desc;          // look, detail waves (the wind scripts set), quality
+    glm::vec2 origin{0.0f};         // world x, z of the grid's corner
+    float cell_size = 2.0f;
+    std::uint32_t cells_x = 0, cells_z = 0;
+    float min_depth = 0.002f;
+    std::span<const float> depth;           // m
+    std::span<const float> bed;             // world y
+    std::span<const glm::vec2> velocity;    // m/s (x, z)
+    std::span<const float> wetness;         // 0..1
+    std::uint64_t revision = 0;
+    double time = 0.0;                      // detail-wave and flow-map clock (game time)
+    // Changes when another water starts (scene switch): history restarts.
+    std::uint64_t generation = 0;
+    bool camera_underwater = false;
+    std::array<RenderWaterVortex, kRenderWaterVortices> vortices{};
+    std::uint32_t vortex_count = 0;
+    // Bodies, characters and script ripples (water.ripple) moving through the surface near
+    // the camera: they push the local wave simulation. Points into the session's fixed array.
     std::span<const RenderOceanWake> wakes;
 };
 
@@ -441,6 +480,7 @@ struct RenderWorld {
     const anim::SkinningFrame* skinning = nullptr;
     // The ocean (Phase 9b); disabled when the scene has none.
     RenderOcean ocean;
+    RenderWater water;
     // Clouds and weather (Phase 9c).
     RenderClouds clouds;
     RenderWeather weather;
@@ -475,6 +515,16 @@ struct RenderWorld {
         skinning = nullptr;
         ocean.enabled = false;
         ocean.camera_underwater = false;
+        // Spans point into the session's grids: drop them with the flag (keeps generation and
+        // revision so a scene that keeps its water does not re-upload).
+        water.enabled = false;
+        water.camera_underwater = false;
+        water.depth = {};
+        water.bed = {};
+        water.velocity = {};
+        water.wetness = {};
+        water.wakes = {};
+        water.vortex_count = 0;
         clouds.enabled = false;
         weather = {};
         fluid = {};

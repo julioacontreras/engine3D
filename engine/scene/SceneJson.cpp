@@ -638,6 +638,174 @@ void read_ocean(const Value& v, std::string_view path, Diagnostics& diag, Scene&
     scene.registry().emplace<Ocean>(e, o);
 }
 
+// ---- Terrain water (lakes, rivers; simulation/ShallowWater.h) ---------------------------------
+
+template <typename T, typename ReadFn>
+void read_fluid_list(const Value& f, std::string_view p, Diagnostics& diag, std::vector<T>& out, std::size_t max,
+                     std::string_view what, ReadFn&& read);
+
+bool read_water_quality(const Value& f, std::string_view p, Diagnostics& diag, ocean::Quality& out) {
+    const std::string t = f.is_string() ? f.get<std::string>() : std::string();
+    if (t == "low") {
+        out = ocean::Quality::Low;
+    } else if (t == "medium") {
+        out = ocean::Quality::Medium;
+    } else if (t == "high") {
+        out = ocean::Quality::High;
+    } else {
+        diag.error(p, std::format("expected \"low\", \"medium\" or \"high\", got {}; using \"medium\"", got(f)));
+        return false;
+    }
+    return true;
+}
+
+void read_water_borders(const Value& v, std::string_view path, Diagnostics& diag, water::Border (&out)[4]) {
+    if (!expect_object(v, path, diag)) return;
+    each_field(v, path, {"-x", "+x", "-z", "+z"}, diag, [&](const std::string& k, const Value& f, const std::string& p) {
+        const int side = k == "-x" ? 0 : k == "+x" ? 1 : k == "-z" ? 2 : 3;
+        const std::string t = f.is_string() ? f.get<std::string>() : std::string();
+        if (t == "closed") {
+            out[side] = water::Border::Closed;
+        } else if (t == "open") {
+            out[side] = water::Border::Open;
+        } else {
+            diag.error(p, std::format("expected \"closed\" or \"open\", got {}; using \"closed\"", got(f)));
+        }
+    });
+}
+
+void read_water(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
+    if (!expect_object(v, path, diag)) return;
+    Water wc;
+    water::WaterDesc& d = wc.desc;
+    ocean::WaveDesc& w = d.waves;
+    water::WaterLook& l = d.look;
+    each_field(
+        v, path,
+        {"size", "cell_size", "level", "fill_from", "borders", "damping", "bed_drag", "max_speed", "wet_decay", "sources",
+         "drains", "rain", "rain_from_weather", "weather_rain", "wind_speed", "wind_direction", "fetch", "wave_scale",
+         "choppiness", "spread", "seed", "quality", "deep_color", "shallow_color", "clarity", "foam_color", "foam_amount",
+         "shore_foam", "flow_foam", "subsurface", "refraction", "wakes", "caustics", "wetness"},
+        diag, [&](const std::string& key, const Value& f, const std::string& p) {
+            if (key == "size") {
+                glm::vec2 s = d.size;
+                if (read_vec2(f, p, diag, s)) {
+                    if (s.x >= 4.0f && s.y >= 4.0f && s.x <= 65536.0f && s.y <= 65536.0f) {
+                        d.size = s;
+                    } else {
+                        diag.error(p, std::format("sizes must be in [4, 65536] metres, got [{}, {}]; using [{}, {}]",
+                                                  json::tidy(s.x), json::tidy(s.y), json::tidy(d.size.x), json::tidy(d.size.y)));
+                    }
+                }
+            }
+            if (key == "cell_size") read_number(f, p, diag, d.cell_size, 0.25f, 64.0f, " of metres");
+            if (key == "level") d.has_level = read_number(f, p, diag, d.level, -100000.0f, 100000.0f, " of metres");
+            if (key == "fill_from") d.has_fill_from = read_vec2(f, p, diag, d.fill_from);
+            if (key == "borders") read_water_borders(f, p, diag, d.border);
+            if (key == "damping") read_number(f, p, diag, d.damping, 0.0f, 10.0f, " per second");
+            if (key == "bed_drag") read_number(f, p, diag, d.bed_drag, 0.0f, 10.0f, " of m/s");
+            if (key == "max_speed") read_number(f, p, diag, d.max_speed, 0.1f, 200.0f, " of m/s");
+            if (key == "wet_decay") read_number(f, p, diag, d.wet_decay, 0.0f, 86400.0f, " of seconds");
+            if (key == "sources") {
+                read_fluid_list(f, p, diag, d.sources, water::kMaxSources, "source",
+                                [&](const Value& o, const std::string& q, water::WaterSource& s) {
+                                    each_field(o, q, {"id", "position", "radius", "rate", "enabled"}, diag,
+                                               [&](const std::string& k, const Value& g, const std::string& r) {
+                                                   if (k == "id") read_string(g, r, diag, s.id, "river");
+                                                   if (k == "position") read_vec2(g, r, diag, s.center);
+                                                   if (k == "radius") read_number(g, r, diag, s.radius, 0.1f, 10000.0f, " of metres");
+                                                   if (k == "rate") read_number(g, r, diag, s.rate, 0.0f, 1.0e6f, " of m3/s");
+                                                   if (k == "enabled") read_bool(g, r, diag, s.enabled);
+                                               });
+                                    return true;
+                                });
+            }
+            if (key == "drains") {
+                read_fluid_list(f, p, diag, d.drains, water::kMaxDrains, "drain",
+                                [&](const Value& o, const std::string& q, water::WaterDrain& s) {
+                                    each_field(o, q,
+                                               {"id", "position", "radius", "rate", "reach", "enabled", "swirl", "core_radius",
+                                                "max_funnel"},
+                                               diag, [&](const std::string& k, const Value& g, const std::string& r) {
+                                                   if (k == "id") read_string(g, r, diag, s.id, "spillway");
+                                                   if (k == "position") read_vec2(g, r, diag, s.center);
+                                                   if (k == "radius") read_number(g, r, diag, s.radius, 0.1f, 10000.0f, " of metres");
+                                                   if (k == "rate") read_number(g, r, diag, s.rate, 0.0f, 1.0e7f, " of m3/s");
+                                                   if (k == "reach") read_number(g, r, diag, s.reach, 0.0f, 100000.0f, " of metres");
+                                                   if (k == "enabled") read_bool(g, r, diag, s.enabled);
+                                                   if (k == "swirl") read_number(g, r, diag, s.swirl, -100000.0f, 100000.0f, " of m2/s");
+                                                   if (k == "core_radius") read_number(g, r, diag, s.core_radius, 0.1f, 1000.0f, " of metres");
+                                                   if (k == "max_funnel") read_number(g, r, diag, s.max_funnel, 0.0f, 100.0f, " of metres");
+                                               });
+                                    return true;
+                                });
+            }
+            if (key == "rain") read_number(f, p, diag, d.rain_mm_h, 0.0f, 1000.0f, " of mm/h");
+            if (key == "rain_from_weather") read_bool(f, p, diag, d.rain_from_weather);
+            if (key == "weather_rain") read_number(f, p, diag, d.weather_rain_mm_h, 0.0f, 1000.0f, " of mm/h");
+            if (key == "wind_speed") read_number(f, p, diag, w.wind_speed, 0.0f, 40.0f, " of m/s");
+            if (key == "wind_direction") read_number(f, p, diag, w.wind_direction, -360.0f, 360.0f, " of degrees");
+            if (key == "fetch") read_number(f, p, diag, w.fetch, 10.0f, 1.0e7f, " of metres");
+            if (key == "wave_scale") read_number(f, p, diag, w.wave_scale, 0.0f, 4.0f, "");
+            if (key == "choppiness") read_number(f, p, diag, w.choppiness, 0.0f, 2.0f, "");
+            if (key == "spread") read_number(f, p, diag, w.spread, 0.0f, 1.0f, "");
+            if (key == "seed") read_uint(f, p, diag, w.seed, 0u, 0xFFFFFFFFu);
+            if (key == "quality") read_water_quality(f, p, diag, d.quality);
+            if (key == "deep_color") read_color(f, p, diag, l.deep_color);
+            if (key == "shallow_color") read_color(f, p, diag, l.shallow_color);
+            if (key == "foam_color") read_color(f, p, diag, l.foam_color);
+            if (key == "clarity") read_number(f, p, diag, l.clarity, 0.5f, 50.0f, " of metres");
+            if (key == "foam_amount") read_number(f, p, diag, l.foam_amount, 0.0f, 1.0f, "");
+            if (key == "shore_foam") read_number(f, p, diag, l.shore_foam, 0.0f, 1.0f, "");
+            if (key == "flow_foam") read_number(f, p, diag, l.flow_foam, 0.0f, 1.0f, "");
+            if (key == "subsurface") read_number(f, p, diag, l.subsurface, 0.0f, 2.0f, "");
+            if (key == "refraction") read_number(f, p, diag, l.refraction, 0.0f, 2.0f, "");
+            if (key == "wakes") read_number(f, p, diag, l.wakes, 0.0f, 2.0f, "");
+            if (key == "caustics") read_number(f, p, diag, l.caustics, 0.0f, 2.0f, "");
+            if (key == "wetness") read_number(f, p, diag, l.wetness, 0.0f, 1.0f, "");
+        });
+    // The grid: at least 2 cells and at most kMaxCellsPerSide per side (the simulation's limits).
+    const float per_side = std::max(d.size.x, d.size.y) / d.cell_size;
+    if (per_side > static_cast<float>(water::kMaxCellsPerSide)) {
+        const float cell = std::max(d.size.x, d.size.y) / static_cast<float>(water::kMaxCellsPerSide);
+        diag.error(json::join(path, "cell_size"),
+                   std::format("size / cell_size gives {} cells per side, more than {}; use a cell_size of at least {} "
+                               "or a smaller size; water skipped",
+                               static_cast<std::uint64_t>(std::ceil(per_side)), water::kMaxCellsPerSide, json::tidy(cell)));
+        return;
+    }
+    if (std::min(d.size.x, d.size.y) / d.cell_size < 2.0f) {
+        diag.error(json::join(path, "cell_size"), "size / cell_size must give at least 2 cells per side; water skipped");
+        return;
+    }
+    // Ids name the sources and drains for scripts (water.set_drain("spillway", ...)): unique.
+    const auto unique_ids = [&](auto& list, const char* what) {
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            for (std::size_t j = 0; j < i; ++j) {
+                if (!list[i].id.empty() && list[i].id == list[j].id) {
+                    diag.warn(std::format("{}.{}s[{}]", path, what, i),
+                              std::format("the id \"{}\" is already used by {} {}; scripts find the first", list[i].id, what, j));
+                    break;
+                }
+            }
+        }
+    };
+    unique_ids(d.sources, "source");
+    unique_ids(d.drains, "drain");
+    if (d.has_fill_from && !d.has_level) {
+        diag.warn(json::join(path, "fill_from"), "\"fill_from\" needs a \"level\" to fill up to; ignored");
+        d.has_fill_from = false;
+    }
+    for (auto [other, existing, id] : scene.registry().view<const Water, const EntityId>().each()) {
+        (void)other;
+        (void)existing;
+        diag.warn(path, std::format("a scene has one water and entity \"{}\" already has it; this one is ignored", id.value));
+        return;
+    }
+    d.wind_from_scene = !v.contains("wind_speed") && !v.contains("wind_direction");
+    scene.registry().emplace<Water>(e, std::move(wc));
+}
+
 // ---- Wind and vegetation (Phase 9c) -----------------------------------------------------------
 
 void read_wind(const Value& v, std::string_view path, Diagnostics& diag, Scene& scene, entt::entity e) {
@@ -1828,7 +1996,7 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
                {"id", "name", "parent", "parent_bone", "transform", "mesh_renderer", "camera", "light", "environment",
                 "script", "tags", "rigid_body", "collider", "character", "particles", "animator", "terrain", "ocean",
                 "buoyancy", "wind", "vegetation", "clouds", "weather", "fluid", "light_probes", "reflection_probe",
-                "lightmaps", "destructible", "audio_source", "audio_listener"},
+                "lightmaps", "destructible", "audio_source", "audio_listener", "water"},
                diag, [&](const std::string& key, const Value& f, const std::string& p) {
                    if (key == "tags") {
                        read_tags(f, p, diag, scene, e);
@@ -1862,6 +2030,8 @@ entt::entity read_entity(Scene& scene, const Value& v, std::string_view index_pa
                        read_terrain(f, p, diag, scene, e);
                    } else if (key == "ocean") {
                        read_ocean(f, p, diag, scene, e);
+                   } else if (key == "water") {
+                       read_water(f, p, diag, scene, e);
                    } else if (key == "buoyancy") {
                        read_buoyancy(f, p, diag, scene, e);
                    } else if (key == "wind") {
@@ -2489,6 +2659,88 @@ Value write_entity(const Scene& scene, entt::entity e) {
         if (l.caustics != d.desc.look.caustics) oj["caustics"] = json::tidy(l.caustics);
         if (l.light_shafts != d.desc.look.light_shafts) oj["light_shafts"] = json::tidy(l.light_shafts);
         out["ocean"] = std::move(oj);
+    }
+    if (const Water* wc = reg.try_get<Water>(e)) {
+        const water::WaterDesc& d = wc->desc;
+        const water::WaterDesc def;
+        const ocean::WaveDesc& w = d.waves;
+        const water::WaterLook& l = d.look;
+        Value wj = Value::object();
+        // The grid is always written: it is what the water is.
+        wj["size"] = Value::array({json::tidy(d.size.x), json::tidy(d.size.y)});
+        wj["cell_size"] = json::tidy(d.cell_size);
+        if (d.has_level) wj["level"] = json::tidy(d.level);
+        if (d.has_fill_from) wj["fill_from"] = Value::array({json::tidy(d.fill_from.x), json::tidy(d.fill_from.y)});
+        if (!std::equal(std::begin(d.border), std::end(d.border), std::begin(def.border))) {
+            Value bj = Value::object();
+            const char* names[4] = {"-x", "+x", "-z", "+z"};
+            for (int s = 0; s < 4; ++s) bj[names[s]] = d.border[s] == water::Border::Open ? "open" : "closed";
+            wj["borders"] = std::move(bj);
+        }
+        if (d.damping != def.damping) wj["damping"] = json::tidy(d.damping);
+        if (d.bed_drag != def.bed_drag) wj["bed_drag"] = json::tidy(d.bed_drag);
+        if (d.max_speed != def.max_speed) wj["max_speed"] = json::tidy(d.max_speed);
+        if (d.wet_decay != def.wet_decay) wj["wet_decay"] = json::tidy(d.wet_decay);
+        if (!d.sources.empty()) {
+            const water::WaterSource sd;
+            Value list = Value::array();
+            for (const water::WaterSource& s : d.sources) {
+                Value sj = Value::object();
+                if (!s.id.empty()) sj["id"] = s.id;
+                sj["position"] = Value::array({json::tidy(s.center.x), json::tidy(s.center.y)});
+                if (s.radius != sd.radius) sj["radius"] = json::tidy(s.radius);
+                sj["rate"] = json::tidy(s.rate);
+                if (s.enabled != sd.enabled) sj["enabled"] = s.enabled;
+                list.push_back(std::move(sj));
+            }
+            wj["sources"] = std::move(list);
+        }
+        if (!d.drains.empty()) {
+            const water::WaterDrain dd;
+            Value list = Value::array();
+            for (const water::WaterDrain& s : d.drains) {
+                Value sj = Value::object();
+                if (!s.id.empty()) sj["id"] = s.id;
+                sj["position"] = Value::array({json::tidy(s.center.x), json::tidy(s.center.y)});
+                if (s.radius != dd.radius) sj["radius"] = json::tidy(s.radius);
+                sj["rate"] = json::tidy(s.rate);
+                if (s.reach != dd.reach) sj["reach"] = json::tidy(s.reach);
+                sj["enabled"] = s.enabled;
+                if (s.swirl != dd.swirl) sj["swirl"] = json::tidy(s.swirl);
+                if (s.core_radius != dd.core_radius) sj["core_radius"] = json::tidy(s.core_radius);
+                if (s.max_funnel != dd.max_funnel) sj["max_funnel"] = json::tidy(s.max_funnel);
+                list.push_back(std::move(sj));
+            }
+            wj["drains"] = std::move(list);
+        }
+        if (d.rain_mm_h != def.rain_mm_h) wj["rain"] = json::tidy(d.rain_mm_h);
+        if (d.rain_from_weather != def.rain_from_weather) wj["rain_from_weather"] = d.rain_from_weather;
+        if (d.weather_rain_mm_h != def.weather_rain_mm_h) wj["weather_rain"] = json::tidy(d.weather_rain_mm_h);
+        if (!d.wind_from_scene) {
+            wj["wind_speed"] = json::tidy(w.wind_speed);
+            wj["wind_direction"] = json::tidy(w.wind_direction);
+        }
+        if (w.fetch != def.waves.fetch) wj["fetch"] = json::tidy(w.fetch);
+        if (w.wave_scale != def.waves.wave_scale) wj["wave_scale"] = json::tidy(w.wave_scale);
+        if (w.choppiness != def.waves.choppiness) wj["choppiness"] = json::tidy(w.choppiness);
+        if (w.spread != def.waves.spread) wj["spread"] = json::tidy(w.spread);
+        if (w.seed != def.waves.seed) wj["seed"] = w.seed;
+        if (d.quality != def.quality) {
+            wj["quality"] = d.quality == ocean::Quality::Low ? "low" : d.quality == ocean::Quality::High ? "high" : "medium";
+        }
+        if (l.deep_color != def.look.deep_color) wj["deep_color"] = vec3_json(l.deep_color);
+        if (l.shallow_color != def.look.shallow_color) wj["shallow_color"] = vec3_json(l.shallow_color);
+        if (l.clarity != def.look.clarity) wj["clarity"] = json::tidy(l.clarity);
+        if (l.foam_color != def.look.foam_color) wj["foam_color"] = vec3_json(l.foam_color);
+        if (l.foam_amount != def.look.foam_amount) wj["foam_amount"] = json::tidy(l.foam_amount);
+        if (l.shore_foam != def.look.shore_foam) wj["shore_foam"] = json::tidy(l.shore_foam);
+        if (l.flow_foam != def.look.flow_foam) wj["flow_foam"] = json::tidy(l.flow_foam);
+        if (l.subsurface != def.look.subsurface) wj["subsurface"] = json::tidy(l.subsurface);
+        if (l.refraction != def.look.refraction) wj["refraction"] = json::tidy(l.refraction);
+        if (l.wakes != def.look.wakes) wj["wakes"] = json::tidy(l.wakes);
+        if (l.caustics != def.look.caustics) wj["caustics"] = json::tidy(l.caustics);
+        if (l.wetness != def.look.wetness) wj["wetness"] = json::tidy(l.wetness);
+        out["water"] = std::move(wj);
     }
     if (const Wind* wc = reg.try_get<Wind>(e)) {
         const wind::WindDesc& w = wc->desc;

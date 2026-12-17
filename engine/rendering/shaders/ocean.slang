@@ -32,20 +32,7 @@
 #define NO_PROBE_LIGHTING  // t13 is the previous displacement here; the open sea keeps the sky's light
 #include "include/pbr_lighting.slang"
 #include "include/ocean_common.slang"
-#include "include/probe_common.slang"
-
-// Light probes (README "Light probes"): water inside a probe volume (a pool, a flooded hall) takes
-// the volume's irradiance instead of the open sky's; t13 and t15 are the ocean's own here, so the
-// volume binds at b5 and t19 and is sampled directly (8 probes, only where the volume covers).
-[[vk::binding(5)]] ConstantBuffer<ProbeLightingData> oceanProbes : register(b5);
-[[vk::binding(83)]] Texture2D<float4> oceanProbeAtlas : register(t19);
-
-float3 waterSkyIrradiance(float3 world, float3 V, float3 sky)
-{
-    float covered;
-    float4 e = sampleProbeVolumes(oceanProbes, oceanProbeAtlas, linearClamp, world, float3(0.0, 1.0, 0.0), V, covered);
-    return sky * (1.0 - e.a) + e.rgb * frame.iblParams.x;
-}
+#include "include/water_lighting.slang"  // shared with the terrain water (water.slang)
 
 [[vk::binding(17)]] Texture2DArray<float4> oceanDerivatives : register(t1);
 [[vk::binding(18)]] Texture2D<float4> foamTexture : register(t2);
@@ -95,54 +82,28 @@ float lostVariance(uint c, float lod)
     return lerp(a, b, m - float(m0));
 }
 
-// Sun shadow on the water: one bilinear comparison tap of the cascade that covers the pixel
-// (the surface moves and TAA blends frames, so a 9-tap PCF buys nothing visible), fading out
-// over the last 10% of the shadow distance.
-float waterShadow(float3 world, float viewDepth, out uint cascade)
-{
-    cascade = kCascadeCount;
-    if (frame.shadowParams.w == 0.0) return 1.0;
-    for (uint c = 0; c < kCascadeCount; ++c)
-    {
-        if (viewDepth < frame.cascadeSplits[c]) { cascade = c; break; }
-    }
-    if (cascade >= kCascadeCount) return 1.0;
-    float3 p = world + float3(0.0, frame.cascadeTexelSize[cascade] * 2.0, 0.0);
-    float4 clip = mul(frame.cascadeViewProj[cascade], float4(p, 1.0));
-    float2 uv = clip.xy * float2(0.5, -0.5) + 0.5;
-    if (any(uv < 0.0) || any(uv > 1.0) || clip.z < 0.0 || clip.z > 1.0) return 1.0;
-    float s = shadowMap.SampleCmpLevelZero(shadowSampler, float3(uv, float(cascade)), clip.z);
-    float last = frame.cascadeSplits[kCascadeCount - 1];
-    return lerp(s, 1.0, saturate((viewDepth - last * 0.9) / (last * 0.1)));
-}
-
 // The light the waves focus on a floor `depth` metres under the surface at world xz (the point
-// where the sun's refracted ray entered the water): 1 = no caustics. Deeper floors see a softer,
-// weaker pattern (blurrier mips, then it fades out).
+// where the sun's refracted ray entered the water): 1 = no caustics.
 float causticsAt(float2 entryXz, float depth, float lodBias = 0.0)
 {
-    if (ocean.caustics.y <= 0.0 || depth <= 0.0) return 1.0;
-    float2 uv = oceanUv(entryXz - ocean.anchor.xy, 2u);
-    float lod = log2(1.0 + depth * 0.2) + lodBias;
-    float4 c = oceanCaustics.SampleLevel(oceanSampler, uv, lod);
-    float focus = lerp(c.r, c.g, saturate((depth - ocean.caustics.z) / max(ocean.caustics.w - ocean.caustics.z, 0.1)));
-    float fade = saturate(depth / 0.3) * exp(-depth / 14.0);
-    return max(1.0 + ocean.caustics.y * (focus - 1.0) * fade, 0.0);
+    return waterCausticsFocus(oceanCaustics, oceanSampler, oceanUv(entryXz - ocean.anchor.xy, 2u), depth, ocean.caustics, lodBias);
 }
 
-// The sun's direction of travel under the surface (refracted at the calm surface).
-float3 sunUnderwater()
+struct OceanCaustics : IWaterCaustics
 {
-    float3 T = refract(normalize(frame.sunDirection.xyz), float3(0.0, 1.0, 0.0), 1.0 / 1.33);
-    if (dot(T, T) < 1e-4 || T.y > -0.05) T = normalize(float3(frame.sunDirection.x, -1.0, frame.sunDirection.z));
-    return T;
-}
+    float focus(float2 entry, float depth, float lodBias) { return causticsAt(entry, depth, lodBias); }
+};
 
-// Where the refracted sun ray that reaches `p` (under the surface) entered the water.
-float2 sunEntry(float3 p, float3 T)
+WaterOptics oceanOptics()
 {
-    float depth = max(ocean.grid.z - p.y, 0.0);
-    return p.xz - T.xz * (depth / max(-T.y, 0.05));
+    WaterOptics o;
+    o.deepColor = ocean.deepColor.rgb;
+    o.subsurface = ocean.deepColor.a;
+    o.absorption = ocean.absorption.rgb;
+    o.refraction = ocean.absorption.a;
+    o.shallowColor = ocean.shallowColor.rgb;
+    o.foamColor = ocean.foamColor.rgb;
+    return o;
 }
 
 // Height of the local detail (shore waves and wakes) at world xz (finite differences: normal).
@@ -162,9 +123,7 @@ struct WaterShading
 };
 
 // The surface seen from below (the camera under water, or a crest between the camera and the
-// rest of the water): the water's own scattered light, plus the sky through Snell's window
-// (inside the critical angle, about 49 degrees from the normal; total internal reflection
-// beyond it).
+// rest of the water): water_lighting.slang waterUnderside.
 WaterShading shadeUnderside(OceanVSOutput input)
 {
     float3 world = input.worldPosition;
@@ -175,17 +134,8 @@ WaterShading shadeUnderside(OceanVSOutput input)
         deriv += oceanDerivatives.Sample(oceanSampler, float3(oceanUv(input.local, c), float(c)));
     float2 slope = deriv.xy / max(1.0 + deriv.zw, 0.25);
     float3 N = -normalize(float3(-slope.x, 1.0, -slope.y));  // facing down, toward the camera
-    float3 L = -frame.sunDirection.xyz;
-    float3 sun = frame.sunColor.rgb * saturate(L.y * 4.0);
-    float3 skyIrradiance = irradianceMap.SampleLevel(linearClamp, float3(0.0, 1.0, 0.0), 0).rgb * frame.iblParams.x;
-    float3 scattered = ocean.deepColor.rgb * (sun * (0.35 + 0.65 * saturate(L.y)) + skyIrradiance) / PI;
-    float cosine = saturate(dot(N, V));
-    float window = smoothstep(0.62, 0.72, cosine);
-    float3 through = refract(-V, N, 1.33);
-    float3 sky = prefilteredMap.SampleLevel(linearClamp, normalize(through + float3(0.0, 1e-3, 0.0)), 1.0).rgb *
-                 frame.iblParams.x;
     WaterShading s;
-    s.color = float4(scattered * 1.5 + sky * window * 0.9, 1.0);
+    s.color = float4(waterUnderside(oceanOptics(), N, V), 1.0);
     s.normal = N;
     s.roughness = 1.0;
     s.reflectionWeight = 0.0;
@@ -262,88 +212,40 @@ WaterShading shadeWater(OceanVSOutput input)
     float3 skyIrradiance = irradianceMap.SampleLevel(linearClamp, float3(0.0, 1.0, 0.0), 0).rgb * frame.iblParams.x;
     skyIrradiance = waterSkyIrradiance(world, V, skyIrradiance);
 
-    // Fresnel of water (F0 = 0.02), Schlick.
-    float fresnel = 0.02 + 0.98 * pow(1.0 - NoV, 5.0);
-    // Rough water reflects less at grazing angles (shadowing of the wave facets).
-    fresnel *= lerp(1.0, 0.7, saturate(roughness * 1.5 - 0.3));
+    WaterReflection refl = waterReflection(N, V, L, NoV, NoL, alpha, roughness, sun);
+    float fresnel = refl.fresnel;
 
-    float3 R = reflect(-V, N);
-    R.y = abs(R.y);
-    float3 environment = prefilteredMap.SampleLevel(linearClamp, R, roughness * frame.iblParams.y).rgb * frame.iblParams.x;
-
-    // Sun highlight (GGX), clamped so a single pixel cannot hold the sun's full radiance.
-    float3 H = normalize(V + L);
-    float NoH = saturate(dot(N, H));
-    float VoH = saturate(dot(V, H));
-    float sunSpecular = D_GGX(NoH, alpha) * V_SmithGGXCorrelated(NoV, max(NoL, 1e-4), alpha) *
-                        (0.02 + 0.98 * pow(1.0 - VoH, 5.0)) * NoL;
-    float3 specular = sun * min(sunSpecular, 120.0);
-
-    // ---- Below the surface --------------------------------------------------------------------
-    float2 screenUv = input.position.xy * frame.renderSize.zw;
-    float2 refrPixel = screenUv * ocean.refraction.xy;
-    float sceneDepth = refractionDepth.Load(int3(clamp(int2(refrPixel), int2(0, 0), int2(ocean.refraction.xy) - 1), 0));
-    float waterColumn = max(sceneDepth - input.viewDepth, 0.0);
-    // Offset by the normal, scaled by the water in between (no offset at the shoreline).
-    float2 offset = N.xz * float2(1.0, -1.0) * ocean.absorption.a * 0.06 * saturate(waterColumn * 0.5) /
-                    max(input.viewDepth * 0.08, 1.0);
-    float2 refrUv = screenUv + offset;
-    float refrDepth = refractionDepth.Load(int3(clamp(int2(refrUv * ocean.refraction.xy), int2(0, 0),
-                                                       int2(ocean.refraction.xy) - 1), 0));
-    if (refrDepth < input.viewDepth)
-    {
-        refrUv = screenUv;  // what the offset found is in front of the water: no refraction there
-        refrDepth = sceneDepth;
-    }
-    float3 behind = refractionColor.SampleLevel(linearClamp, refrUv, 0).rgb;
-    // Path through the water along the (refracted, approximated by the view) ray.
-    float rayScale = viewDistance / max(input.viewDepth, 1e-3);
-    float path = refrDepth > 1e5 ? 1e4 : max(refrDepth - input.viewDepth, 0.0) * rayScale;
-    // Light travels down to the floor and back up: the view path plus the depth (shallow
-    // water is lit through its own column), absorption per channel.
-    float3 floorPoint = frame.cameraPosition.xyz - V * (refrDepth * rayScale);
-    float depthBelow = refrDepth > 1e5 ? 1e4 : max(world.y - floorPoint.y, 0.0);
-    float3 transmittance = exp(-ocean.absorption.rgb * (path + depthBelow));
-    // Caustics on the floor (where the sun reaches it).
-    if (refrDepth <= 1e5 && L.y > 0.0)
-        behind *= lerp(1.0, causticsAt(sunEntry(floorPoint, sunUnderwater()), depthBelow), shadow);
-    // Light scattered back by the water body (single scattering, isotropic): the deep color
-    // under the sun (refracted in, so not cut off at grazing sun) and the sky.
-    float3 scattered = ocean.deepColor.rgb * (sun * (0.35 + 0.65 * saturate(L.y)) + skyIrradiance) / PI;
-    float3 viewTransmittance = exp(-ocean.absorption.rgb * path);
-    float3 under = behind * transmittance + scattered * (1.0 - viewTransmittance);
-
-    // Subsurface light through the crests: the sun behind a wave, seen through its thin top
-    // (only above the mean level, strongest on faces turned away from the sun).
-    float3 Lh = normalize(float3(L.x, 0.0, L.z) + 1e-5);
-    float back = pow(saturate(dot(-V, Lh)), 3.0) * saturate(L.y * 4.0 + 0.2);
+    // ---- Below the surface (water_lighting.slang) -------------------------------------------------
+    WaterOptics optics = oceanOptics();
+    OceanCaustics caustics;
+    WaterBelow below = waterBelow(caustics, refractionColor, refractionDepth, ocean.refraction.xy, optics, world, V,
+                                  viewDistance, input.viewDepth, input.position.xy, N, L, sun, shadow, skyIrradiance,
+                                  ocean.grid.z);
     float crest = saturate(input.height / max(ocean.shore.z * 0.5, 0.05));
-    float thin = saturate(0.4 + dot(N, -Lh)) * (0.5 + 0.5 * saturate(1.0 - NoV));
-    float3 sssColor = ocean.shallowColor.rgb * 0.22;
-    float3 subsurface = sssColor * sun * ocean.deepColor.a * back * crest * crest * thin;
+    float3 subsurface = waterSubsurface(optics, N, V, L, NoV, crest, sun);
 
     // ---- Foam ---------------------------------------------------------------------------------
-    float verticalDepth = depthBelow;
+    float verticalDepth = below.depthBelow;
     float4 pattern = foamTexture.Sample(oceanSampler, input.local * 0.35 + float2(0.0, ocean.anchor.z * 0.01));
     float4 pattern2 = foamTexture.Sample(oceanSampler, input.local * 0.11 - float2(ocean.anchor.z * 0.006, 0.0));
     float foamDetail = saturate(pattern.r * 0.7 + pattern2.g * 0.5);
     float crestFoam = saturate((ocean.foam.x - jacobian) * ocean.foam.y) * 0.6 + whitecap + (shoreWave.foam + wakeFoam) * (0.4 + 0.6 * pattern2.g);
     float coverage = saturate(crestFoam);
-    // Little coverage shows only the brightest lines of the foam texture (old, thinning foam),
-    // full coverage the whole patch with holes.
-    float foam = smoothstep(1.0 - 1.4 * coverage, 1.2 - 1.4 * coverage, foamDetail);
+    // Little coverage shows only the brightest threads of the foam texture (old, thinning foam),
+    // full coverage a soft patch.
+    float foam = waterFoamCover(coverage, foamDetail);
     // Shore: bands that ride in with the time, broken up by the texture.
     float shoreBand = saturate(1.0 - verticalDepth / 1.2);
     float surf = 0.5 + 0.5 * sin(verticalDepth * 5.0 - ocean.anchor.z * 1.7 + pattern2.b * 6.0);
     float shoreFoam = ocean.shore.x * shoreBand * shoreBand * saturate(foamDetail * 1.6 - 0.35 + surf * 0.4);
     foam = saturate(max(foam, shoreFoam));
-    float3 foamLight = ocean.foamColor.rgb * (sun * saturate(dot(N, L) * 0.6 + 0.4) + skyIrradiance) / PI;
+    float3 foamLight = waterFoamLight(optics, N, L, sun, skyIrradiance);
 
     // ---- Combine --------------------------------------------------------------------------------
-    float3 water = (1.0 - fresnel) * (under + subsurface) + fresnel * environment + specular;
-    float3 color = lerp(water, foamLight, foam);
+    float3 water = (1.0 - fresnel) * (below.under + subsurface) + fresnel * refl.environment + refl.specular;
+    float3 color = lerp(water, waterFoamTint(foamLight, foam), foam);
     // Soft edge: fades in over the first 8 cm of depth (no hard line where water meets ground).
-    float edge = refrDepth > 1e5 ? 1.0 : saturate(verticalDepth / 0.08);
+    float edge = below.hasFloor ? saturate(verticalDepth / 0.08) : 1.0;
     if (frame.debug.x != 0)
     {
         switch (frame.debug.x)
@@ -422,11 +324,7 @@ OceanSsrOutput oceanForwardSsr(OceanVSOutput input, bool front : SV_IsFrontFace)
     return o;
 }
 
-// ---- Under water ------------------------------------------------------------------------------
-// With the camera below the surface, two full-screen draws after the surface: the first
-// multiplies the scene by the water's transmittance along each view ray (to the scene behind,
-// or to the calm surface for rays going up), the second adds the light the water scatters along
-// it (blend states set by the pipelines: Zero/SrcColor, then One/One).
+// ---- Under water (water_lighting.slang waterUnderwaterTerms) ------------------------------------
 
 struct UnderwaterVSOutput
 {
@@ -442,84 +340,13 @@ UnderwaterVSOutput oceanUnderwaterVertex(uint id : SV_VertexID)
     return o;
 }
 
-float underwaterNoise(float2 pixel)
-{
-    float2 p = pixel + frac(frame.jitter.xy * 517.0) * 64.0;
-    return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
-}
-
-// Sunlight scattered toward the camera along the view ray under the surface: light shafts. The
-// ray is marched in `shafts.y` steps; at each the sun reaches the point through the water above
-// it (absorbed), the waves' caustics (where it entered: the shafts flicker with the surface) and
-// the shadow map (rocks and hulls cut dark gaps). Forward-scattering phase (Henyey-Greenstein,
-// g 0.6): bright toward the sun.
-float3 lightShafts(float3 dir, float forward, float distance, float2 pixel)
-{
-    if (ocean.shafts.x <= 0.0) return 0.0;
-    float3 L = -frame.sunDirection.xyz;
-    if (L.y <= 0.0) return 0.0;
-    float3 T = sunUnderwater();
-    uint steps = clamp(uint(ocean.shafts.y), 4u, 48u);
-    float marched = min(distance, ocean.shafts.z);
-    float dt = marched / float(steps);
-    float jitter = underwaterNoise(pixel);
-    float3 sum = 0.0;
-    for (uint i = 0u; i < steps; ++i)
-    {
-        float t = (float(i) + jitter) * dt;
-        float3 p = frame.cameraPosition.xyz + dir * t;
-        float depth = ocean.grid.z - p.y;
-        if (depth <= 0.0) continue;
-        uint cascade;
-        float shadow = waterShadow(p, t * forward, cascade);
-        float focus = causticsAt(sunEntry(p, T), depth, 1.0);
-        float3 down = exp(-ocean.absorption.rgb * (depth / max(-T.y, 0.05) + t));
-        sum += down * (shadow * focus);
-    }
-    const float g = 0.6;
-    float cosTheta = dot(T, -dir);
-    float phase = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * cosTheta, 1e-3), 1.5));
-    float3 albedo = ocean.deepColor.rgb / max(max(ocean.deepColor.r, max(ocean.deepColor.g, ocean.deepColor.b)), 1e-3);
-    return frame.sunColor.rgb * saturate(L.y * 4.0) * sum * dt * phase * albedo * (ocean.shafts.x * 0.5);
-}
-
-void underwaterTerms(UnderwaterVSOutput input, out float3 transmittance, out float3 inscatter, bool scatterPass)
-{
-    float2 ndc = float2(input.uv.x * 2.0 - 1.0, 1.0 - input.uv.y * 2.0);
-    float4 far = mul(frame.invViewProj, float4(ndc, 1e-4, 1.0));
-    float3 dir = normalize(far.xyz / far.w - frame.cameraPosition.xyz);
-    float forward = max(-mul(frame.view, float4(dir, 0.0)).z, 1e-3);
-    int2 texel = clamp(int2(input.uv * ocean.refraction.xy), int2(0, 0), int2(ocean.refraction.xy) - 1);
-    float sceneDistance = refractionDepth.Load(int3(texel, 0)) / forward;
-    float rise = ocean.grid.z - frame.cameraPosition.y;
-    float surfaceDistance = dir.y > 1e-4 ? rise / dir.y : 1e6;
-    float d = min(min(sceneDistance, surfaceDistance), 400.0);
-    transmittance = exp(-ocean.absorption.rgb * d);
-    float3 L = -frame.sunDirection.xyz;
-    float depth = max(rise, 0.0);
-    // Sun and sky light reaching the camera's depth (absorbed on the way down).
-    float3 down = exp(-ocean.absorption.rgb * depth);
-    float3 sun = frame.sunColor.rgb * saturate(L.y * 4.0) * down;
-    float3 skyIrradiance = irradianceMap.SampleLevel(linearClamp, float3(0.0, 1.0, 0.0), 0).rgb * frame.iblParams.x * down;
-    float3 scattered = ocean.deepColor.rgb * (sun * (0.35 + 0.65 * saturate(L.y)) + skyIrradiance) / PI;
-    inscatter = scattered * 1.5 * (1.0 - transmittance);
-    if (scatterPass) inscatter += lightShafts(dir, forward, d, input.position.xy);
-    // Caustics on what is seen under the water (multiplied in with the transmittance).
-    if (!scatterPass && sceneDistance < surfaceDistance && sceneDistance < 400.0 && L.y > 0.0)
-    {
-        float3 p = frame.cameraPosition.xyz + dir * sceneDistance;
-        float below = ocean.grid.z - p.y;
-        uint cascade;
-        float shadow = waterShadow(p, sceneDistance * forward, cascade);
-        transmittance *= lerp(1.0, causticsAt(sunEntry(p, sunUnderwater()), below), shadow);
-    }
-}
-
 [shader("fragment")]
 float4 oceanUnderwaterTransmittance(UnderwaterVSOutput input) : SV_Target0
 {
     float3 t, s;
-    underwaterTerms(input, t, s, false);
+    OceanCaustics caustics;
+    waterUnderwaterTerms(caustics, oceanOptics(), ocean.shafts, ocean.grid.z, refractionDepth, ocean.refraction.xy,
+                         input.uv, input.position.xy, t, s, false);
     return float4(t, 1.0);
 }
 
@@ -527,6 +354,8 @@ float4 oceanUnderwaterTransmittance(UnderwaterVSOutput input) : SV_Target0
 float4 oceanUnderwaterScatter(UnderwaterVSOutput input) : SV_Target0
 {
     float3 t, s;
-    underwaterTerms(input, t, s, true);
+    OceanCaustics caustics;
+    waterUnderwaterTerms(caustics, oceanOptics(), ocean.shafts, ocean.grid.z, refractionDepth, ocean.refraction.xy,
+                         input.uv, input.position.xy, t, s, true);
     return float4(s, 0.0);
 }

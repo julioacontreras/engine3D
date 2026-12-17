@@ -79,6 +79,7 @@ void bind_components(ScriptHost::Impl& host) {
         if (name == "character") return has<CharacterController>(e, "has_component");
         if (name == "terrain") return has<Terrain>(e, "has_component");
         if (name == "ocean") return has<Ocean>(e, "has_component");
+        if (name == "water") return has<Water>(e, "has_component");
         if (name == "buoyancy") return has<Buoyancy>(e, "has_component");
         if (name == "fluid") return has<Fluid>(e, "has_component");
         if (name == "light_probes") return has<LightProbes>(e, "has_component");
@@ -89,7 +90,7 @@ void bind_components(ScriptHost::Impl& host) {
         if (name == "audio_listener") return has<AudioListener>(e, "has_component");
         throw sol::error(std::format("entity:has_component(name): unknown component \"{}\"; expected \"mesh_renderer\", "
                                      "\"camera\", \"light\", \"script\", \"environment\", \"particles\", \"animator\", "
-                                     "\"rigid_body\", \"collider\", \"character\", \"terrain\", \"ocean\", \"buoyancy\", "
+                                     "\"rigid_body\", \"collider\", \"character\", \"terrain\", \"ocean\", \"water\", \"buoyancy\", "
                                      "\"fluid\", \"light_probes\", \"reflection_probe\", \"lightmaps\", \"destructible\", "
                                      "\"audio_source\" or \"audio_listener\"",
                                      name));

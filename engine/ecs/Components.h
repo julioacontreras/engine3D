@@ -29,6 +29,7 @@
 #include "simulation/FluidDesc.h"
 #include "simulation/FractureDesc.h"
 #include "simulation/OceanDesc.h"
+#include "simulation/WaterDesc.h"
 #include "simulation/TerrainDesc.h"
 #include "simulation/VegetationDesc.h"
 #include "simulation/CloudsDesc.h"
@@ -386,18 +387,31 @@ struct Ocean {
     bool wind_from_scene = false;
 };
 
-// Makes a dynamic rigid body float on the ocean. The body's volume (its collider's, or
+// Makes a dynamic rigid body float on the scene's water: the terrain water (`water`, where it
+// is wet), else the particle fluid, else the ocean. The body's volume (its collider's, or
 // `volume`) is split into a grid of `samples` x `samples` x `samples` cells; each cell that is
 // under the surface pushes up with the weight of the water it displaces and drags against the
-// water's motion. A body lighter than the water it can displace floats, at the draft where
-// they balance (a box of half the water's density floats half under). Without an ocean in the
-// scene it does nothing.
+// water's motion, so a current (a river, a whirlpool) carries it. A body lighter than the water
+// it can displace floats, at the draft where they balance (a box of half the water's density
+// floats half under). Without any water in the scene it does nothing. Many small floaters
+// (a thousand paper boats): samples 1 costs one water query per body.
 struct Buoyancy {
     float water_density = 1025.0f;  // kg/m^3 (sea water)
     float volume = 0.0f;            // m^3; 0 = the collider's volume
     float drag = 1.0f;              // 1/s: linear drag against the water, per submerged share
     float angular_drag = 1.0f;      // 1/s: damping of spin while submerged
     std::uint32_t samples = 2;      // sample cells per axis (1..4)
+};
+
+// ---- Terrain water (docs/scene-format.md "water") -----------------------------------------
+
+// Lakes, reservoirs and rivers on the terrain (simulation/ShallowWater.h): water on a rectangle
+// centred on the entity's x / z that finds its own level, flows downhill, pours out of open
+// borders and drains, and is fed by sources and rain. One per scene. Floating bodies
+// (Buoyancy) ride it and are carried by its current. Scripts open drains, change sources and
+// rain, and read the water (Lua `water.*`).
+struct Water {
+    water::WaterDesc desc;
 };
 
 // ---- Wind and vegetation (Phase 9c; docs/scene-format.md "wind" and "vegetation") ---------

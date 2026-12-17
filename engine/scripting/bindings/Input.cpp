@@ -24,6 +24,7 @@
 #include <unordered_map>
 
 #include "platform/Input.h"
+#include "ui/UiContext.h"
 #include "scripting/bindings/Bindings.h"
 
 namespace engine::bindings {
@@ -110,6 +111,14 @@ void bind_input(ScriptHost::Impl& host) {
     input["mouse_position"] = [in] {
         const Vec2f p = in ? in->mouse_position() : Vec2f{};
         return std::make_tuple(p.x, p.y);
+    };
+    // The game view's size in the same points as mouse_position (the window, or the editor's
+    // game view), so a script can turn the cursor into a camera ray at any window size.
+    input["view_size"] = [&host] {
+        const ui::UiContext* ctx = host.context.ui;
+        if (ctx == nullptr) return std::make_tuple(static_cast<double>(ui::kReferenceWidth), static_cast<double>(ui::kReferenceHeight));
+        return std::make_tuple(static_cast<double>(ctx->width_units() * ctx->scale()),
+                               static_cast<double>(ctx->height_units() * ctx->scale()));
     };
     input["mouse_delta"] = [in] {
         const Vec2f p = in ? in->mouse_delta() : Vec2f{};

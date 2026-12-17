@@ -302,6 +302,7 @@ bool ScriptHost::init(Scene& scene, ScriptContext context) {
     bindings::bind_animation(h);
     bindings::bind_terrain(h);
     bindings::bind_ocean(h);
+    bindings::bind_water(h);  // after bind_ocean: it adds to the ocean table
     bindings::bind_wind(h);
     bindings::bind_weather(h);
     bindings::bind_fluid(h);

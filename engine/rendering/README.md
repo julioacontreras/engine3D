@@ -41,6 +41,7 @@ Build wiring is in
 | `RendererProbes.cpp` | The renderer's side of the light probes: the committed models as the ray tracing scene sees them, this frame's probe inputs. |
 | `Impostor.h/.cpp` | Octahedral impostor view mapping (pure math, unit tested; mirrored in `shaders/include/impostor_common.slang`). |
 | `OceanRenderer.h/.cpp` | Ocean (Phase 9b): GPU wave simulation (FFT or Gerstner, foam, mips), camera-centred CDLOD selection and culling, the refraction source copy, the surface draw and the underwater tint. See "Ocean". |
+| `WaterRenderer.h/.cpp` | Terrain water (2026-12-16): uploads the shallow-water grids (`RenderWorld::water`) when they change, the surface texture and its levels, carried foam, short-fetch FFT detail waves, wakes and caustics; camera-centred CDLOD over the grid, the refraction source, the surface draw, the underwater view and the terrain's wetness buffer. See "Terrain water". |
 | `Skinning.h` | GPU skinning helpers: a model's skinned vertex range and palette size, the per-frame "may this instance be skinned" check, buffer sizes (header-only, unit tested). The pass itself is in `RendererDraws.cpp`. |
 | `ShaderTypes.h` | C++ mirrors of the shader uniform structs. |
 | `RenderGraph.h/.cpp` | Render graph: passes with texture accesses, culling, transient lifetimes and aliasing, barriers (Phase 6). |
@@ -63,6 +64,7 @@ Build wiring is in
 | `shaders/include/pbr_lighting.slang` | The forward lighting shared by `pbr.slang` and `terrain.slang`: frame and lighting bindings (b0, t5..t12, s1..s3), SSAO upsample, cascaded sun shadows, BRDF of the sun and punctual lights, SSR inputs. Moved out of `pbr.slang` unchanged (the generated MSL is identical except `#line` directives). |
 | `shaders/terrain*.slang`, `shaders/include/terrain_*.slang` | Terrain: draws (`terrain`, `terrain_shadow`), node culling, height and normal generation, material layer generation; the GPU mirror of the CPU height function (`terrain_noise`) and the shared CDLOD vertex code (`terrain_common`). |
 | `shaders/ocean*.slang`, `shaders/include/ocean_*.slang` | Ocean: simulation (`ocean_simulate`: FFT rows, FFT columns + assembly + foam, Gerstner), surface and underwater draws (`ocean`), refraction source (`ocean_copy`), foam texture (`ocean_textures`); the GPU mirror of the CPU spectrum (`ocean_spectrum`) and the shared CDLOD vertex code (`ocean_common`). |
+| `shaders/water.slang`, `water_simulate.slang`, `include/water_lighting.slang` | Terrain water: surface and underwater draws (`water`), grid upload / surface / surface levels / carried foam kernels (`water_simulate`); the water lighting shared with the ocean (`water_lighting`: optics, reflection, refraction and absorption below the surface, subsurface, foam light, caustics focus, underwater terms). |
 | `shaders/vegetation*.slang`, `grass*.slang`, `impostor*.slang`, `include/vegetation_common.slang`, `include/impostor_*.slang`, `include/wind.slang`, `include/terrain_weights.slang` | Vegetation (Phase 9c): model layers (`vegetation`, `vegetation_shadow`), culling (`vegetation_cull`, `grass_cull`), grass (`grass`), impostors (`impostor`, `impostor_bake`); the wind field (mirror of `simulation/Wind.cpp`) and the terrain's layer weights shared by the terrain and the grass. |
 | `shaders/clouds_*.slang`, `include/clouds_common.slang`, `include/cloud_shadow.slang` | Clouds (Phase 9c): noise generation (`clouds_noise`), shadow map, march, temporal pass; the layer's data, geometry, density and lighting shared with the IBL capture; the cloud shadow lookup of the lit shaders. |
 | `shaders/fluid_*.slang`, `include/fluid_common.slang`, `include/fluid_draw.slang` | Fluid (Phase 9d): solver (`fluid_simulate`), sphere/capsule splats (`fluid_splat`), depth smoothing (`fluid_smooth`), scene copies (`fluid_copy`), surface and spray (`fluid_composite`); the shared layout, kernels and collision shapes. |
@@ -590,7 +592,7 @@ winding conventions of the two APIs do not matter. Vulkan mapping: `VK_KHR_accel
 build inputs) and a barrier `ACCELERATION_STRUCTURE_WRITE -> READ` after each build.
 `TextureType::TextureCubeArray` (reflection probes) maps to `MTLTextureTypeCubeArray` and
 `VK_IMAGE_VIEW_TYPE_CUBE_ARRAY`. `copy_buffer` also copies GPU to GPU (`BufferUsage::CopySrc`).
-`kMaxTimedPasses` is 40.
+`kMaxTimedPasses` is 46 (44 until the terrain water's two slots, 2026-12-16).
 
 **Coordinate conventions.** Right-handed world, +Y up. Clip space +Y up, depth 0..1
 (`GLM_FORCE_DEPTH_ZERO_TO_ONE`). The Vulkan backend flips Y with a negative viewport height
@@ -1171,7 +1173,7 @@ Vulkan backend: `ENGINE_BACKEND=metal|vulkan` (as `--backend`), `ENGINE_GPU_VALI
 implementations); see "Vulkan backend".
 2026-12-05: `ENGINE_FRAME_LOG=<file.csv>`: one row per rendered frame (up to 36000, in a list
 reserved at init) written at shutdown: frame, interval, main-thread time outside `render()`,
-`render()` time, recording time without waits, GPU time and the pass groups (26; 31 since 2026-12-15) of the most recent
+`render()` time, recording time without waits, GPU time and the pass groups (26; 31 since 2026-12-15; 33 with "water sim" and "water", 2026-12-16) of the most recent
 completed frame (about frames-in-flight earlier), instances, batches, models, upload in progress,
 commit this frame, and (2026-12-10) `present_hz` (the present rate chosen for the frame, 0 headless)
 and `onscreen_ms` (time between this frame and the previous one actually appearing on screen, from
@@ -1718,9 +1720,24 @@ particles and fog see the water):
 the waves in the simulation pass (timed into "ocean_sim", slot +32):
 
 - Wakes: a 256^2 grid at 0.25 m (64 m) centred on the camera, scrolled by whole texels; a damped
-  wave equation (speed 2.2 m/s, damping) plus foam, pushed by up to 32 sources
+  wave equation (speed 2.2 m/s, damping) plus foam, pushed by up to 64 sources
   (`RenderOcean::wakes`: buoyancy bodies and wading characters within 40 m, from the session)
-  by their speed. Height added to the displacement, foam to the crest foam.
+  by their speed through the water (terrain water: the session subtracts the current, so a body
+  drifting with the river makes no wake). Foam builds up, growing with the square of that speed,
+  in a lane aft of the body's centre (an ellipse along its velocity, narrower than the hull), a
+  thin crescent at the bow and on steep wake crests (channel b, decays over 4 s), and in a narrow,
+  hash-broken propeller lane (channel a, 1.5 s); the shading sums both. On terrain water the
+  current (the flow texture, t4, plus the whirlpools) carries the waves and the foam:
+  semi-Lagrangian, a bilinear sample of last frame's state traced back along the velocity (the
+  explicit spread is reduced by the blur that sampling already adds). The ocean has no current.
+  The wave equation steps with a fixed 1/60 s whatever the frame time (a frame time that
+  alternates, e.g. 24 / 33 ms on a shared GPU, pumped its checkerboard mode by parametric
+  resonance into a grid of spikes and crest foam); foam decay, emission and advection use the
+  real dt. The whole wake kernel costs about 0.03 ms on an M-series GPU (256^2). Height added to the
+  displacement, foam to the crest foam.
+  Ocean and terrain water turn foam coverage into opacity with `waterFoamCover`
+  (`water_lighting.slang`): wide transitions over the foam texture (thin foam shows its brightest
+  threads, half see-through and a little darker), never a narrow step that shatters the edge.
 - Shore waves: a 256^2 water-depth grid at 4 m (1 km) from the terrain heights, recomputed when it
   moves or the terrain / sea level changes. In the vertex shader the FFT waves are scaled down in
   shallow water and a breaking wave train (period 6 s, from 7 m depth) grows (capped at
@@ -1773,6 +1790,82 @@ about 1 MB; GPU allocation of the example 536 MB.
 Consecutive frames: still camera on the glitter path, mean 1.3 levels, 0.13% of pixels over 40
 levels (moving glints); camera gliding at 10 m/s, 3 m over the sea: 7.4 levels, 4.2% (the near
 water moves many pixels per frame); no swimming or popping seen in the frames.
+
+## Terrain water (2026-12-16)
+
+Files: `WaterRenderer.h/.cpp`; `shaders/water.slang`, `water_simulate.slang`,
+`include/water_lighting.slang` (shared with `ocean.slang`). The simulation is
+`engine/simulation/ShallowWater.*` (CPU, not rendering); the scene component and Lua side are in
+`docs/lake-showcase-plan.md` ("Contract"). Ocean and terrain water can be in the same scene.
+
+**Data flow.** The session fills `RenderWorld::water` every frame (`RenderWater`: description,
+grid corner and cell size, spans into the solver's depth / bed / velocity / wetness, a
+`revision` that changes when the solver steps, a `generation` per scene, the camera-under-water
+flag, up to 16 whirlpools, up to 64 wakes). `WaterRenderer::set` creates the grid textures when
+the generation or the grid size changes (outside the frame loop's steady state: a scene load);
+nothing else is created or allocated later. Grids wider than 2048 texels are averaged down
+(factor 2 or 4, beds over cells with ground only: the session's 30 km "no ground" bed is never
+averaged in). Cells outside every terrain are dry and never make geometry; the surface texture
+caps beds at the highest water + 2 m.
+
+**Upload** (CPU, `prepare`, only when `revision` changes). A window around the camera (low 256,
+medium 320, high 512 texels per side, on 16-texel block boundaries) and a band of rows sweeping
+the whole grid (16 / 32 / 128 rows a frame) are packed into the frame's upload ring as uint4 per
+texel (bed and depth float, velocity half2, wetness float). Small grids go whole. The packing
+also bounds each 16 x 16 block (wet or not, lowest and highest surface; never reading back the
+upload memory) and a min/max pyramid over the blocks, used for culling. Lake example (1000 x 280
+texels): 126 k texels a frame, 0.7-1.4 ms on the main thread under a load of 7.
+
+**GPU passes.** Graph pass "Terrain water simulation" (timing group "water sim", after the
+ocean's): `waterUpload` (unpacks into the raw RG32F bed/depth texture, the RGBA16F flow texture
+and the wetness buffer the terrain reads), `waterSurface` (over what changed + 1 texel: wet
+texels keep their level, dry texels beside wet ones take the neighbours' mean level so the
+surface runs on flat under the bank and the terrain cuts the shoreline; RGBA32F premultiplied by
+coverage), `waterSurfaceMip` x 7 (coverage-weighted levels: far vertices sample the level that
+matches their spacing and still reach the shore), `waterFoam` (foam carried by the flow:
+semi-Lagrangian advection, sources from fast, converging, steep and supercritical flow x
+`flow_foam`, none around whirlpool cores), then the ocean's FFT kernels with a short fetch
+(rows, columns, mips; same spectrum code), the ocean's wake kernel (256^2 at 0.25 m around the
+camera, the 64 nearest wakes) and caustics. Graph passes "Terrain water refraction source"
+(only when the ocean has not made one) and "Terrain water" (timing group "water"; after the
+ocean, before SSR; writes colour, motion, depth and the SSR inputs).
+
+**Mesh.** The ocean's CDLOD (32 x 32 cells per node, geomorphing) restricted to the grid's
+rectangle; nodes over dry blocks (the pyramid) or outside the frustum are skipped. The vertex
+shader reads the surface level for its spacing, adds the whirlpools' Rankine funnels (the
+solver's own formula, slope analytic), wind waves (vertical, faded out under 1.5 m of depth and
+in fast flow) and wakes. Dry vertices sink below the bed; fragments discard where coverage is
+below one half, and the colour fades in over the first 6 cm of water depth (soft shoreline).
+
+**Shading** (`water_lighting.slang`, the ocean's own code moved into an include, not copied:
+the ocean's images are unchanged, checked against screenshots of the main and underwater
+scenes). Fresnel reflection of the environment and the sun, refraction with absorption over the
+real path to the bed (`clarity`, `deep_color`, `shallow_color`), caustics, subsurface, sun shafts
+under water. Detail: the FFT cascades (1 / 2 / 3 by quality) plus a finer layer, advected with a
+two-phase flow map (period 1.6 s, speed capped at 5 m/s), rougher in rapids. Foam: whitecaps,
+carried flow foam, shore bands, wakes, and the whirlpools (thin streaks on logarithmic spirals
+that turn at the core's angular speed, a broken lip at the funnel's rim, a dark throat).
+
+**Terrain wetness.** `TerrainRenderer::set_water_wetness` binds the wetness buffer (storage slot
+10) and the grid's rectangle; `terrain.slang` darkens albedo (x0.45) and lowers roughness toward
+0.58 on gentle slopes, scaled by the wetness and `wetness`. A lower roughness (tried 0.06 and
+0.42) gives sun highlights metres across on drained mud.
+
+**Quality** = min(the water's `quality`, the renderer's): low 1 cascade, 1-cell vertex spacing,
+no flow map foam carrying (speed-based foam), no caustics; medium 2 cascades, half-cell spacing;
+high 3 cascades, quarter-cell spacing, wider upload window.
+
+**Measurements** (M3 Pro, headless, 2560x1440, TAA, load 4-11 from other work: rough).
+Lake example overview (1000 x 280 grid, 32-36 nodes drawn): water sim 0.48 ms, water 1.22 ms.
+Spillway close-up: about 1.6-2.5 ms total under heavier load. A close full-screen view (camera
+30 m over the water) costs the same as the ocean in the same view: surface 4.4 ms (ocean 4.1).
+The pass timestamp of the first compute encoder of the frame ("water sim" or "ocean sim", 11.8
+ms in that view for both) includes waiting for the previous frame's work; it is not the cost.
+
+**Not done.** Motion vectors ignore the surface's own change between frames (wave motion only).
+With both the ocean and terrain water in view, the refraction source is the ocean's (made before
+the terrain water is drawn). The Vulkan path compiles (SPIR-V) but was not run (no Vulkan driver
+on the test machine).
 
 ## Vegetation (Phase 9c)
 

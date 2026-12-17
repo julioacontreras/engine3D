@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <format>
 
@@ -23,6 +24,11 @@ namespace {
 constexpr std::string_view kWeatherRain = "builtin:rain";
 constexpr std::string_view kWeatherSnow = "builtin:snow";
 constexpr std::uint64_t kWeatherEffectId = 0xFFFF'FFFF'0000'0000ull;
+
+// The terrain water's bed where there is no terrain: far above any terrain, so no water stands
+// or flows there (an edge of the grid past the terrain behaves as a wall). Small enough for the
+// renderer's half floats (max 65504).
+constexpr float kDryBed = 30000.0f;
 
 }  // namespace
 
@@ -232,6 +238,8 @@ void GameSession::start_scripts() {
     ctx.wind = &wind_;
     ctx.wind_phase = &wind_phase_;
     ctx.ocean = has_ocean_ ? &ocean_ : nullptr;
+    ctx.ocean_look = has_ocean_ ? &ocean_desc_.look : nullptr;
+    ctx.water = &water_control_;
     ctx.fluid = fluid_.controller();
     ctx.destruction = &destruction_;
     ctx.audio = scene_audio_.engine() != nullptr ? &scene_audio_ : nullptr;
@@ -277,17 +285,114 @@ void GameSession::start_ocean() {
     }
 }
 
+float GameSession::water_bed(float x, float z) const {
+    bool found = false;
+    float best = kDryBed;
+    for (const WaterBedTerrain& t : water_beds_) {
+        if (!t.heights) continue;
+        const float lx = x - t.origin.x, lz = z - t.origin.z;
+        if (!t.heights->contains(lx, lz) || t.heights->hole_at(lx, lz)) continue;
+        const float h = t.origin.y + t.heights->height_at(lx, lz);
+        if (!found || h > best) {
+            best = h;
+            found = true;
+        }
+    }
+    return best;
+}
+
+void GameSession::start_water() {
+    has_water_ = false;
+    water_ = water::ShallowWater{};
+    water_control_ = water::WaterControl{};
+    water_beds_ = {};
+    std::uint64_t first = ~0ull;
+    entt::entity owner = entt::null;
+    for (auto [e, wc, id] : scene_->registry().view<const Water, const EntityId>().each()) {
+        if (id.order >= first) continue;
+        first = id.order;
+        owner = e;
+    }
+    if (owner == entt::null) return;
+    const water::WaterDesc& d = scene_->registry().get<const Water>(owner).desc;
+    // World x, z of the entity (parents included): the rectangle's centre. y, rotation and scale
+    // do not matter.
+    glm::mat4 world(1.0f);
+    for (entt::entity x = owner; x != entt::null; x = scene_->parent(x)) {
+        world = scene_->registry().get<Transform>(x).local_matrix() * world;
+    }
+    const glm::vec2 center(world[3].x, world[3].z);
+    // The bed: every terrain of the scene (the same heights as terrain.height and physics).
+    const SceneTerrain::BuildList builds = terrain_.active_all();
+    bool any_terrain = false;
+    for (std::size_t slot = 0; slot < builds.size(); ++slot) {
+        const SceneTerrain::Build* b = builds[slot];
+        if (b == nullptr || !b->heights) continue;
+        const entt::entity te = scene_->find(b->entity);
+        if (te == entt::null) continue;
+        water_beds_[slot] = {b->heights, SceneTerrain::origin_of(*scene_, te, b->heights->size)};
+        any_terrain = true;
+    }
+    water::ShallowWaterDesc sd;
+    sd.cell_size = d.cell_size;
+    sd.cells_x = std::max(2u, static_cast<std::uint32_t>(std::lround(d.size.x / d.cell_size)));
+    sd.cells_z = std::max(2u, static_cast<std::uint32_t>(std::lround(d.size.y / d.cell_size)));
+    sd.origin = center - 0.5f * glm::vec2(static_cast<float>(sd.cells_x), static_cast<float>(sd.cells_z)) * d.cell_size;
+    sd.damping = d.damping;
+    sd.bed_drag = d.bed_drag;
+    sd.max_speed = d.max_speed;
+    sd.wet_decay = d.wet_decay;
+    std::copy(std::begin(d.border), std::end(d.border), std::begin(sd.border));
+    sd.initial_fill = d.has_level;
+    sd.initial_level = d.level;
+    sd.has_fill_seed = d.has_fill_from;
+    sd.fill_seed = center + d.fill_from;
+    sd.sources = d.sources;
+    for (water::WaterSource& s : sd.sources) s.center += center;
+    sd.drains = d.drains;
+    for (water::WaterDrain& s : sd.drains) s.center += center;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!water_.init(sd, [this](float x, float z) { return water_bed(x, z); }, desc_.jobs)) {
+        ENGINE_LOG_ERROR("Water on entity \"{}\": {}; the scene runs without it", scene_->id_of(owner), water_.error());
+        water_beds_ = {};
+        return;
+    }
+    if (!any_terrain) {
+        ENGINE_LOG_WARN("Water on entity \"{}\": the scene has no terrain, so it has no ground to stand on and stays "
+                        "dry; give the scene a terrain under the water's rectangle",
+                        scene_->id_of(owner));
+    }
+    has_water_ = true;
+    water_desc_ = d;
+    ++water_generation_;
+    water_control_.sim = &water_;
+    water_control_.look = d.look;
+    water_control_.waves = d.waves;
+    water_control_.wind_from_scene = d.wind_from_scene;
+    ENGINE_LOG_INFO("Water: {} x {} cells of {} m at ({:.0f}, {:.0f}), {:.0f} m3 at the start, {} sources, {} drains "
+                    "({:.1f} ms to build)",
+                    sd.cells_x, sd.cells_z, sd.cell_size, center.x, center.y, water_.volume(), sd.sources.size(),
+                    sd.drains.size(),
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+}
+
 void GameSession::start_physics() {
     start_ocean();
+    start_water();
     physics_ = std::make_unique<ScenePhysics>();
     physics_->init(*scene_, &collision_meshes_, &assets_, desc_.jobs);
     fluid_.start(*scene_);
-    if (has_ocean_ || fluid_.active()) {
-        // Bodies float on the particle fluid where it is (its surface, a few frames old), else on
+    if (has_ocean_ || fluid_.active() || has_water_) {
+        // Bodies float on the terrain water where it is wet (lakes, rivers: its current carries
+        // them), else on the particle fluid where it is (its surface, a few frames old), else on
         // the ocean; light bodies float without a Buoyancy component next to a fluid.
         // With Buoyancy::Volume the fluid itself lifts every dynamic body it holds (SceneFluid).
         physics_->set_implicit_buoyancy(fluid_.active() && !fluid_.volume_buoyancy());
         physics_->set_water([this](float x, float z) {
+            if (has_water_) {
+                const water::WaterSample w = water_.sample(x, z);
+                if (w.wet) return WaterSample{w.height, glm::vec3(w.velocity.x, 0.0f, w.velocity.y)};
+            }
             if (fluid_.active()) {
                 const fluid::WaterSurface::Sample w = fluid_.water(x, z);
                 if (w.wet) return WaterSample{w.height, w.velocity};
@@ -399,6 +504,7 @@ void GameSession::read_scene_wind() {
             wind::set_from_velocity(wind_, scene_->registry().get<const EnvironmentSettings>(env.front()).wind);
         }
     }
+    scene_wind_found_ = found;
     ocean_follows_wind_ = false;
     if (has_ocean_ && found) {
         for (auto [e, oc] : scene_->registry().view<const Ocean>().each()) {
@@ -408,6 +514,7 @@ void GameSession::read_scene_wind() {
         }
     }
     apply_wind_to_ocean();
+    apply_wind_to_water();
 }
 
 void GameSession::read_scene_weather() {
@@ -618,6 +725,14 @@ void GameSession::apply_wind_to_ocean() {
     w.wind_speed = std::clamp(wind_.speed, 0.0f, 40.0f);
     w.wind_direction = wind_.direction;
     if (w != ocean_.waves()) ocean_.configure(w, ocean_.sea_level());
+}
+
+void GameSession::apply_wind_to_water() {
+    // Like the ocean: only a scene `wind` component is followed (environment.wind alone keeps the
+    // water's own detail-wave wind). water.set_wind stops following.
+    if (!has_water_ || !water_control_.wind_from_scene || !scene_wind_found_) return;
+    water_control_.waves.wind_speed = std::clamp(wind_.speed, 0.0f, 40.0f);
+    water_control_.waves.wind_direction = wind_.direction;
 }
 
 bool GameSession::prepare_vegetation() {
@@ -1202,6 +1317,71 @@ std::span<const RenderOceanWake> GameSession::ocean_wake_sources(const glm::vec3
     return {ocean_wakes_.data(), n};
 }
 
+std::span<const RenderOceanWake> GameSession::water_wake_sources(const glm::vec3& eye) const {
+    if (!has_water_) return {};
+    // Script ripples first (they are few and asked for), then floating bodies and wading
+    // characters within 40 m of the camera. With more than fit (a thousand paper boats) the
+    // nearest are kept: a new one replaces the farthest kept body.
+    constexpr float kReach = 40.0f;
+    std::size_t n = 0;
+    const double now = time_.elapsed;
+    for (const water::WaterRipple& r : water_control_.ripples) {
+        const double age = now - r.time;
+        if (age < 0.0 || age >= water::kRippleSeconds) continue;
+        const water::WaterSample s = water_.sample(r.position.x, r.position.y);
+        if (!s.wet) continue;
+        const float fade = static_cast<float>(1.0 - age / water::kRippleSeconds);
+        water_wakes_[n++] = RenderOceanWake{glm::vec3(r.position.x, s.height, r.position.y), r.radius, glm::vec3(0.0f),
+                                           r.strength * fade};
+    }
+    const std::size_t first_body = n;
+    std::array<float, std::tuple_size_v<decltype(water_wakes_)>> distance2{};
+    auto add = [&](const glm::vec3& p, float radius, const glm::vec3& v, bool character) {
+        const glm::vec2 d(p.x - eye.x, p.z - eye.z);
+        const float d2 = glm::dot(d, d);
+        if (d2 > kReach * kReach) return;
+        const water::WaterSample s = water_.sample(p.x, p.z);
+        if (!s.wet) return;
+        if (!character && std::abs(p.y - s.height) > radius + 0.3f) return;  // not touching the water
+        std::size_t slot = n;
+        if (n == water_wakes_.size()) {
+            slot = first_body;
+            for (std::size_t k = first_body + 1; k < n; ++k) {
+                if (distance2[k] > distance2[slot]) slot = k;
+            }
+            if (distance2[slot] <= d2) return;
+        } else {
+            ++n;
+        }
+        // Relative to the water: a body drifting with the current makes no wake (and no foam).
+        const glm::vec3 through = v - glm::vec3(s.velocity.x, 0.0f, s.velocity.y);
+        water_wakes_[slot] = RenderOceanWake{glm::vec3(p.x, s.height, p.z), radius, through, 1.0f};
+        distance2[slot] = d2;
+    };
+    const auto& reg = scene_->registry();
+    const ScenePhysics* physics = physics_.get();
+    for (auto [e, b, c, pb, t] : reg.view<const Buoyancy, const Collider, const PhysicsBody, const Transform>().each()) {
+        (void)e;
+        (void)b;
+        const glm::mat4 w = t.world();
+        const float scale = std::max({glm::length(glm::vec3(w[0])), glm::length(glm::vec3(w[1])), glm::length(glm::vec3(w[2]))});
+        const float radius = c.shape == ColliderShape::Box ? 0.5f * std::max(c.size.x, c.size.z) * scale : c.radius * scale;
+        glm::vec3 v(0.0f);
+        if (physics != nullptr && physics->world().valid(pb.body)) v = physics->world().linear_velocity(pb.body);
+        add(glm::vec3(w[3]), std::max(radius, 0.2f), v, false);
+    }
+    for (auto [e, cc, pb, t] : reg.view<const CharacterController, const PhysicsBody, const Transform>().each()) {
+        (void)e;
+        const glm::vec3 feet = t.world_position();
+        const water::WaterSample s = water_.sample(feet.x, feet.z);
+        if (!s.wet || feet.y > s.height || feet.y + cc.height < s.height) continue;  // wading: the waterline crosses the body
+        glm::vec3 v(0.0f);
+        if (physics != nullptr && pb.character.valid()) v = physics->world().character_velocity(pb.character);
+        add(glm::vec3(feet.x, s.height, feet.z), cc.radius * 1.3f, v, true);
+    }
+    return {water_wakes_.data(), n};
+}
+
 bool GameSession::effects_use_image(std::string_view rel) const {
     if (!rel.ends_with(".png") && !rel.ends_with(".ktx2")) return false;
     for (auto [e, pc] : scene_->registry().view<const Particles>().each()) {
@@ -1330,6 +1510,17 @@ void GameSession::fixed_update(double step_seconds) {
     // these (at most one step old), so the CPU evaluates the waves at most once per step.
     if (has_ocean_) ocean_.set_time(physics_time_);
     scripts_.fixed_update(step_seconds);
+    // The terrain water, after the scripts (a drain they open takes water in this step) and before
+    // physics (bodies float on the surface and current of this step).
+    if (has_water_) {
+        ENGINE_PROFILE_SCOPE("Water simulation");
+        float rain = water_desc_.rain_mm_h + water_control_.script_rain_mm_h;
+        if (water_desc_.rain_from_weather && has_weather_) {
+            rain += weather_.value(weather::Param::Rain) * water_desc_.weather_rain_mm_h;
+        }
+        water_.set_rain(rain * water::kMillimetresPerHour);
+        water_.step(static_cast<float>(step_seconds));
+    }
     // The fluid's emitters for this step, and the push the water gave light bodies (before they step).
     fluid_.fixed_step(static_cast<float>(step_seconds), physics_.get());
     if (physics_) {
@@ -1385,6 +1576,7 @@ void GameSession::update(double dt, double alpha) {
     update_weather(dt);  // after scripts: what they asked for this frame applies now
     wind::advance(wind_phase_, wind_, dt);  // after scripts: a new speed moves the gusts from now on
     apply_wind_to_ocean();
+    apply_wind_to_water();
     update_effects(dt);
     flush_destroyed_entities();
     destruction_.update(static_cast<float>(dt));  // shrinking debris, pooled pieces follow their entity
@@ -1464,6 +1656,14 @@ void GameSession::update_terrain_erosion() {
     if (physics_ && b.shape_ref) {
         physics_->world().set_heightfield_heights(b.shape_ref, origin, h.spacing, h.samples, p.rect.x0, p.rect.y0,
                                                   p.rect.size, p.rect.size, h.heights, h.holes);
+    }
+    // The terrain water: its bed under the edited square (the surface stays; the bed displaces it).
+    if (has_water_ && p.slot < water_beds_.size() && water_beds_[p.slot].heights) {
+        water_beds_[p.slot] = {b.heights, origin};
+        const float x0 = origin.x + static_cast<float>(p.rect.x0) * h.spacing;
+        const float z0 = origin.z + static_cast<float>(p.rect.y0) * h.spacing;
+        const float extent = static_cast<float>(p.rect.size) * h.spacing;
+        water_.refresh_bed(x0, z0, x0 + extent, z0 + extent);
     }
     const std::size_t index = terrain_index_[p.slot];
     if (index < terrain_live_.size()) {
@@ -1746,6 +1946,63 @@ void GameSession::build_render_world(RenderWorld& out) const {
             o.camera_underwater = eye.y < ocean_.height(eye.x, eye.z);
         }
         o.wakes = ocean_wake_sources(out.has_camera ? glm::vec3(out.camera.world[3]) : glm::vec3(0.0f));
+    }
+    // The terrain water: spans into the simulation's grids (no copy), the live look and wind.
+    out.water.enabled = has_water_;
+    out.water.camera_underwater = false;
+    out.water.vortex_count = 0;
+    out.water.wakes = {};
+    if (has_water_) {
+        RenderWater& w = out.water;
+        // Field by field: the description's source and drain lists would allocate every frame
+        // (the renderer gets the open drains as vortices).
+        water::WaterDesc& d = w.desc;
+        d.size = water_desc_.size;
+        d.cell_size = water_desc_.cell_size;
+        d.damping = water_desc_.damping;
+        d.bed_drag = water_desc_.bed_drag;
+        d.max_speed = water_desc_.max_speed;
+        d.wet_decay = water_desc_.wet_decay;
+        std::copy(std::begin(water_desc_.border), std::end(water_desc_.border), std::begin(d.border));
+        d.has_level = water_desc_.has_level;
+        d.level = water_desc_.level;
+        d.has_fill_from = water_desc_.has_fill_from;
+        d.fill_from = water_desc_.fill_from;
+        d.rain_mm_h = water_desc_.rain_mm_h + water_control_.script_rain_mm_h;
+        d.rain_from_weather = water_desc_.rain_from_weather;
+        d.weather_rain_mm_h = water_desc_.weather_rain_mm_h;
+        d.waves = water_control_.waves;  // the wind scripts or the scene's wind set
+        d.wind_from_scene = water_control_.wind_from_scene;
+        d.look = water_control_.look;    // water.set_look
+        d.quality = water_desc_.quality;
+        w.origin = water_.origin();
+        w.cell_size = water_.cell_size();
+        w.cells_x = water_.cells_x();
+        w.cells_z = water_.cells_z();
+        w.min_depth = water_.desc().min_depth;
+        w.depth = water_.depths();
+        w.bed = water_.beds();
+        w.velocity = water_.velocities();
+        w.wetness = water_.wetness();
+        w.revision = water_.revision();
+        w.time = time_.elapsed;
+        w.generation = water_generation_;
+        if (out.has_camera) {
+            const glm::vec3 eye(out.camera.world[3]);
+            const water::WaterSample s = water_.sample(eye.x, eye.z);
+            w.camera_underwater = s.wet && eye.y < s.height;
+        }
+        for (std::size_t i = 0; i < water_.drain_count() && w.vortex_count < w.vortices.size(); ++i) {
+            const water::WaterDrain& dr = water_.drain(i);
+            const float outflow = water_.drain_outflow(i);
+            if (outflow <= 0.0f || dr.swirl == 0.0f || dr.rate <= 0.0f) continue;
+            RenderWaterVortex& v = w.vortices[w.vortex_count++];
+            v.center = dr.center;
+            v.circulation = dr.swirl * std::min(outflow / dr.rate, 1.0f);
+            v.core_radius = dr.core_radius;
+            v.max_funnel = dr.max_funnel;
+        }
+        w.wakes = water_wake_sources(out.has_camera ? glm::vec3(out.camera.world[3]) : glm::vec3(0.0f));
     }
     // The particle fluid (Phase 9d): the controller's work, the bodies the water meets.
     fluid_.fill(out.fluid, *scene_, physics_.get(), alpha_);

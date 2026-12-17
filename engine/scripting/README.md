@@ -8,7 +8,7 @@ Gameplay scripting in Lua 5.4, with sol2 bindings. The Lua and sol2 types stay i
 | `ScriptHost.h/.cpp` | One sandboxed Lua state per scene: lifecycle, error policy, `require`, hot reload. |
 | `ScriptHostImpl.h` | Internal state that the binding files share (sol2 types). |
 | `bindings/Bindings.h` | Internal: the `bind_*` functions, `LuaEntity`, and the conversions between Lua values and `PropertyValue`. |
-| `bindings/<Area>.cpp` | One file for each API area: `Log`, `Math`, `Time`, `Input`, `Entity`, `Components` (components and tags), `Scene`, `Messages` (`entity:script()`, `scene.send`), `Timer`, `Random`, `Hud`, `Physics` (`physics.*`, entity physics methods), `Effects` (`effects.*`, entity effect methods, `scene.set_wind`), `Animation` (entity animation methods), `Terrain` (`terrain.*`), `Ocean` (`ocean.*`), `Wind` (`wind.*`). |
+| `bindings/<Area>.cpp` | One file for each API area: `Log`, `Math`, `Time`, `Input`, `Entity`, `Components` (components and tags), `Scene`, `Messages` (`entity:script()`, `scene.send`), `Timer`, `Random`, `Hud`, `Physics` (`physics.*`, entity physics methods), `Effects` (`effects.*`, entity effect methods, `scene.set_wind`), `Animation` (entity animation methods), `Terrain` (`terrain.*`), `Ocean` (`ocean.*`), `Water` (`water.*`, `ocean.set_sea_level`, `ocean.set_look`), `Wind` (`wind.*`). |
 
 The `GameSession` (`engine/runtime/`) owns the host. A new host is created for each scene.
 
@@ -94,7 +94,8 @@ pitch about X (positive looks up). Time is in seconds.
 | `physics` | `raycast`, `sphere_cast`, `gravity`, `set_gravity`, `layers`; entity methods for velocity, forces and characters |
 | `effects` | `spawn`; entity methods `play`, `stop`, `emit`, `set_effect_rate`, `set_effect_tint`, `set_effect_intensity`, `effect_playing`; `scene.set_wind` |
 | `terrain` | `exists`, `height`, `normal`, `contains`, `size`, `center` |
-| `ocean` | `exists`, `height`, `normal`, `velocity`, `sea_level`, `wind`, `set_wind`, `set_waves` |
+| `ocean` | `exists`, `height`, `normal`, `velocity`, `sea_level`, `set_sea_level`, `wind`, `set_wind`, `set_waves`, `set_look` |
+| `water` | `exists`, `height`, `depth`, `velocity`, `wet`, `wetness`, `bed`, `volume`, `stats`, `source`, `set_source`, `drain`, `set_drain`, `set_rain`, `rain`, `fill_to`, `filling`, `add`, `ripple`, `raycast`, `set_look`, `set_wind`, `wind` |
 | `fluid` | `exists`, `count`, `capacity`, `dropped`, `volume`, `fill_level`, `bounds`, `spawn_block`, `impulse`, `clear`, `emitter_count`, `emitter_rate`, `full_rate`, `set_emitter_rate`, `emitter_enabled`, `set_emitter_enabled`, `set_drain_enabled` |
 | `wind` | `speed`, `set_speed`, `direction`, `set_direction`, `gusts`, `set_gusts`, `turbulence`, `set_turbulence`, `set`, `velocity`, `at`, `gust` |
 | `light_probes` | `exists`, `enabled`, `set_enabled`, `intensity`, `set_intensity`, `update_rate`, `set_update_rate`, `update` |
@@ -378,6 +379,7 @@ The state of the current frame. Keys are physical positions on a US layout.
 | `input.key_down(k)`, `key_pressed(k)`, `key_released(k)` | Held, went down this frame, went up this frame. |
 | `input.mouse_down(b)`, `mouse_pressed(b)`, `mouse_released(b)` | `b`: `"left"`, `"middle"`, `"right"`, `"x1"`, `"x2"`. |
 | `input.mouse_position()` | `x, y` in window points. |
+| `input.view_size()` | `w, h`: the game view in the same points as `mouse_position` (for a camera ray from the cursor at any window size). |
 | `input.mouse_delta()`, `input.mouse_wheel()` | `dx, dy` moved this frame (+x right, +y down) and the wheel movement. |
 | `input.set_mouse_captured(on)` | Hides the cursor and keeps it in the window. Mouse motion then arrives only through `mouse_delta()` (mouse look). Returns true if it worked. `input.mouse_captured()` returns the current state. |
 | `input.gamepad_connected([slot])` | `slot` 0-3, default 0. |
@@ -734,6 +736,8 @@ physics step (at most 1/60 s old), and the first query after a step computes the
 | `ocean.wind()` | speed, direction | m/s and degrees (yaw of where it blows toward); nil, nil without an ocean. |
 | `ocean.set_wind(speed[, direction])` | | New wind, 0 to 40 m/s; the direction keeps its value when omitted. The waves change at once everywhere (rendering, floating bodies, these queries): change it gradually (a little every frame) for a rising storm. Error without an ocean. |
 | `ocean.set_waves{ wave_scale =, choppiness =, fetch =, spread = }` | | Other wave settings (any subset; ranges as in the scene file), applied at once. |
+| `ocean.set_sea_level(y)` | | A new calm level (a tide, a flood), at once for floating bodies, these queries and the renderer (which redraws the shore). The waves are kept. Error without an ocean. |
+| `ocean.set_look{ clarity =, deep_color =, shallow_color =, foam_color =, foam_amount =, shore_foam =, subsurface =, refraction =, wakes =, shore_waves =, caustics =, light_shafts = }` | | Live look change (any subset; colors are a `vec3` or `{r, g, b}`, linear; ranges as in the scene file); the next frame draws it. Error without an ocean, or for an unknown key. |
 
 ```lua
 -- A swimmer's head bobs on the waves.
@@ -746,6 +750,59 @@ function on_update(self, dt)
   self.t = math.min((self.t or 0) + dt / 60, 1)
   ocean.set_wind(math.lerp(6, 16, self.t))
 end
+```
+
+### Water: `water.*`
+
+The scene's terrain water (lakes, reservoirs, rivers: the `water` component). World x / z in
+metres. The water is a simulation on the CPU over a rectangle of the terrain: it finds its own
+level, runs downhill, pours out of open borders and drains, and is fed by sources and rain. The
+queries read the water of the last fixed step (the water floating bodies feel: they are carried
+by its current); what the setters change applies from the next fixed step. Without water in the
+scene the queries return nil (`water.wet` false, `water.add` 0) and the setters return false.
+Errors (a bad argument) are raised as Lua errors.
+
+| Function | Returns | Notes |
+|---|---|---|
+| `water.exists()` | boolean | The scene has terrain water. |
+| `water.height(x, z)` | number or nil | World height of the surface, whirlpool funnels included; nil where it is dry or outside the rectangle. |
+| `water.depth(x, z)` | number | Metres of water (0 where dry). |
+| `water.velocity(x, z)` | vec3 | (vx, 0, vz) in m/s, whirlpools included. |
+| `water.wet(x, z)` | boolean | There is water there now. |
+| `water.wetness(x, z)` | number | 0..1: 1 under water, fading (the component's `wet_decay`) after it leaves. |
+| `water.bed(x, z)` | number or nil | The ground under the water (the terrain); nil outside the rectangle. |
+| `water.volume()` | number | m³ of water in the rectangle. |
+| `water.stats()` | table | `{ max_depth, max_speed, wet_cells, substeps, step_ms }` of the last step. |
+| `water.source(id)` | table or nil | `{ rate, enabled, x, z, radius }` (m³/s, world x / z, m). |
+| `water.set_source(id, { rate =, enabled = })` | boolean | Any subset; false when there is no such source. |
+| `water.drain(id)` | table or nil | `{ rate, enabled, outflow, x, z, radius, reach, swirl }`: `outflow` is the m³/s it took in the last step (less than `rate` when the water runs out). |
+| `water.set_drain(id, { rate =, enabled = })` | boolean | Opens, closes or throttles a drain (a spillway, a plughole). `true` / `false` alone opens / closes it, a number sets the rate and opens it. An open drain with `swirl` makes a whirlpool. |
+| `water.set_rain(mm_h)`, `water.rain()` | boolean / number | Script rain in mm/h (0..1000), added to the component's `rain` and to the weather's rain (`rain_from_weather`). |
+| `water.fill_to(level, rate, x, z)` | boolean | Refills the basin that holds (x, z) up to world height `level` at `rate` m³/s: the missing volume is poured where the surface is lowest, so the water settles at the level. True while it pours; rate 0 stops it. |
+| `water.filling()` | boolean | A `fill_to` is still pouring. |
+| `water.add(x, z, radius, m3)` | number | Pours (positive) or removes (negative) water over a disc; returns the m³ really moved. |
+| `water.ripple(x, z, strength[, radius])` | boolean | A splash of `strength` metres (0..10) over `radius` metres (default 4, at least two cells): a ring that runs out in the simulation, and a push to the renderer's small waves for a second. False on dry ground. |
+| `water.raycast(origin, dir[, max])` | vec3 or nil | Where the ray first enters the water from above (default reach 2000 m): for click-to-ripple. |
+| `water.set_look{ clarity =, shallow_color =, deep_color =, foam_color =, foam_amount =, shore_foam =, flow_foam =, subsurface =, refraction =, wakes =, caustics =, wetness = }` | boolean | Live look change (any subset; colors a `vec3` or `{r, g, b}`, linear; ranges as in the scene file). |
+| `water.set_wind(speed[, direction])`, `water.wind()` | boolean / speed, direction | The small wind waves drawn on the water (0..40 m/s, degrees); they do not move the water or floating bodies. Once a script sets it, the water stops following the scene's `wind`. |
+
+Cost: the queries are a bilinear lookup in the grid (well under a microsecond); `water.raycast`
+marches in half cells (a few hundred lookups for a ray across a lake); `fill_to` and `ripple`
+visit the cells they change once.
+
+```lua
+-- Open the spillway; close it once the village is out of the water.
+water.set_drain("spillway", { enabled = true })
+function on_update(self, dt)
+  if water.height(village.x, village.z) == nil then water.set_drain("spillway", false) end
+end
+
+-- The storm refills the reservoir at 20,000 m3/s (2.4 million m3 in two minutes).
+water.fill_to(412, 20000, lake.x, lake.z)
+
+-- Click to ripple.
+local hit = water.raycast(camera_position, camera_forward)
+if hit then water.ripple(hit.x, hit.z, 0.3) end
 ```
 
 ### Wind: `wind.*`

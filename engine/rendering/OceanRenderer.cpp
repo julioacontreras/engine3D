@@ -16,12 +16,7 @@ constexpr std::uint32_t kCells = 32;  // grid cells per node side
 constexpr std::uint32_t kN = ocean::kGpuResolution;
 constexpr std::uint32_t kMaxLevel = 12;  // node sizes node0 * 2^0 .. node0 * 2^12 (8 m .. 32 km at medium)
 
-// OceanSimParams in include/ocean_spectrum.slang.
-struct SimParamsGpu {
-    glm::vec4 spectrum, wind, sizes, band_min, band_max, time, foam, foam_threshold, foam_gain;
-    glm::uvec4 counts;
-    glm::vec4 gerstner[ocean::kCascades * ocean::kGerstnerWaves * 2];
-};
+using SimParamsGpu = OceanRenderer::SimParamsGpu;
 // OceanUniforms in include/ocean_common.slang.
 struct UniformsGpu {
     glm::vec4 camera, prev_camera, grid, sizes;
@@ -300,6 +295,38 @@ void OceanRenderer::update_waves() {
     }
 }
 
+OceanRenderer::SimParamsGpu OceanRenderer::sim_params(const ocean::SpectrumParams& spectrum,
+                                                     const ocean::FoamThresholds& foam, const GerstnerTable& gerstner,
+                                                     double wrapped, double dt, bool reset, std::uint32_t current) {
+    SimParamsGpu s{};
+    s.spectrum = glm::vec4(spectrum.alpha, spectrum.peak_omega, spectrum.gamma, spectrum.scale);
+    s.wind = glm::vec4(spectrum.wind, spectrum.spread, spectrum.choppiness);
+    for (std::uint32_t c = 0; c < ocean::kCascades; ++c) {
+        const ocean::Band b = ocean::cascade_band(c);
+        s.sizes[static_cast<int>(c)] = b.size;
+        s.band_min[static_cast<int>(c)] = b.k_min;
+        s.band_max[static_cast<int>(c)] = b.k_max;
+    }
+    s.sizes.w = ocean::kOmegaStep;
+    s.time = glm::vec4(static_cast<float>(wrapped), static_cast<float>(wrapped / ocean::kRepeatSeconds),
+                       static_cast<float>(dt), reset ? 1.0f : 0.0f);
+    // Foam: the Jacobian below which crests fold (more foam_amount = more crests count), and
+    // how long foam lingers (about 2.5 s).
+    s.foam = glm::vec4(0.0f, 0.0f, 0.4f, spectrum.calm ? 1.0f : 0.0f);
+    s.foam_threshold = glm::vec4(foam.threshold[0], foam.threshold[1], foam.threshold[2], 0.0f);
+    s.foam_gain = glm::vec4(foam.gain[0], foam.gain[1], foam.gain[2], 0.0f);
+    s.counts = glm::uvec4(kN, 8u, spectrum.seed, current);
+    for (std::uint32_t c = 0; c < ocean::kCascades; ++c) {
+        for (std::uint32_t w = 0; w < ocean::kGerstnerWaves; ++w) {
+            const ocean::GerstnerWave& g = gerstner[c][w];
+            const std::size_t i = (std::size_t{c} * ocean::kGerstnerWaves + w) * 2;
+            s.gerstner[i] = glm::vec4(g.k, g.amplitude, static_cast<float>(g.quantum));
+            s.gerstner[i + 1] = glm::vec4(g.phase, 0.0f, 0.0f, 0.0f);
+        }
+    }
+    return s;
+}
+
 void OceanRenderer::set(const RenderOcean& o) {
     enabled_ = o.enabled && device_ != nullptr;
     if (!enabled_) return;
@@ -398,33 +425,7 @@ void OceanRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
     if (wrapped < 0.0) wrapped += ocean::kRepeatSeconds;
     const double dt = foam_reset_ ? 0.0 : std::clamp(ocean_.time - last_time_, 0.0, 0.1);
     last_time_ = ocean_.time;
-    SimParamsGpu s{};
-    s.spectrum = glm::vec4(spectrum_.alpha, spectrum_.peak_omega, spectrum_.gamma, spectrum_.scale);
-    s.wind = glm::vec4(spectrum_.wind, spectrum_.spread, spectrum_.choppiness);
-    for (std::uint32_t c = 0; c < ocean::kCascades; ++c) {
-        const ocean::Band b = ocean::cascade_band(c);
-        s.sizes[static_cast<int>(c)] = b.size;
-        s.band_min[static_cast<int>(c)] = b.k_min;
-        s.band_max[static_cast<int>(c)] = b.k_max;
-    }
-    s.sizes.w = ocean::kOmegaStep;
-    s.time = glm::vec4(static_cast<float>(wrapped), static_cast<float>(wrapped / ocean::kRepeatSeconds),
-                       static_cast<float>(dt), foam_reset_ ? 1.0f : 0.0f);
-    // Foam: the Jacobian below which crests fold (more foam_amount = more crests count), and
-    // how long foam lingers (about 2.5 s).
-    const float amount = std::clamp(ocean_.desc.look.foam_amount, 0.0f, 1.0f);
-    s.foam = glm::vec4(0.0f, 0.0f, 0.4f, spectrum_.calm ? 1.0f : 0.0f);
-    s.foam_threshold = glm::vec4(foam_.threshold[0], foam_.threshold[1], foam_.threshold[2], 0.0f);
-    s.foam_gain = glm::vec4(foam_.gain[0], foam_.gain[1], foam_.gain[2], 0.0f);
-    s.counts = glm::uvec4(kN, 8u, spectrum_.seed, current_);
-    for (std::uint32_t c = 0; c < ocean::kCascades; ++c) {
-        for (std::uint32_t w = 0; w < ocean::kGerstnerWaves; ++w) {
-            const ocean::GerstnerWave& g = gerstner_[c][w];
-            const std::size_t i = (std::size_t{c} * ocean::kGerstnerWaves + w) * 2;
-            s.gerstner[i] = glm::vec4(g.k, g.amplitude, static_cast<float>(g.quantum));
-            s.gerstner[i + 1] = glm::vec4(g.phase, 0.0f, 0.0f, 0.0f);
-        }
-    }
+    const SimParamsGpu s = sim_params(spectrum_, foam_, gerstner_, wrapped, dt, foam_reset_, current_);
     sim_alloc_ = uniforms.push(s);
 
     // Draw uniforms. The anchor (near the camera, in steps of 4 km) keeps texture coordinates
@@ -438,6 +439,7 @@ void OceanRenderer::prepare(UniformRing& uniforms, const FrameInputs& in) {
         return static_cast<float>(o);
     };
     const ocean::OceanLook& look = ocean_.desc.look;
+    const float amount = std::clamp(look.foam_amount, 0.0f, 1.0f);
     UniformsGpu u{};
     u.camera = camera;
     u.prev_camera = previous_camera_;

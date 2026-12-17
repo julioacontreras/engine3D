@@ -9,6 +9,8 @@ gitignored assets/ folders of the example games that exist:
     examples/collector/assets/sounds/    pickup.wav, win.wav, wind_loop.wav, music_loop.wav
     examples/destruction/assets/sounds/  impact.wav, debris.wav, wind_loop.wav
     examples/vegetation/assets/sounds/   thunder.wav
+    examples/lake/assets/sounds/         wind_loop.wav, thunder.wav, river_loop.wav, drain_roar.wav, splash.wav,
+                                         engine_loop.wav
 
     python3 -I tools/generate_sounds.py          (also run by tools/fetch_test_assets.py)
 
@@ -242,11 +244,87 @@ def thunder():
     return normalize(out, 0.9)
 
 
+def river_loop():
+    """Running water: band-limited noise with fast bubbling swells, stereo, loops (6 s)."""
+    seconds, fade = 6.0, 1.0
+    n = int((seconds + fade) * RATE)
+    channels = []
+    for seed in (31, 32):
+        rng = random.Random(seed)
+        noise = [rng.uniform(-1.0, 1.0) for _ in range(n)]
+        body = bandpass(noise, 900.0, 0.7)
+        hiss = one_pole_lowpass(noise, 6000.0)
+        rush = one_pole_lowpass(noise, 300.0)
+        ch = []
+        for i in range(n):
+            t = i / RATE
+            swell = 0.7 + 0.2 * math.sin(2 * math.pi * t * 2.3 + seed) + 0.1 * math.sin(2 * math.pi * t * 5.7)
+            ch.append(swell * (0.9 * body[i] + 0.35 * hiss[i] + 2.2 * rush[i]))
+        channels.append(ch)
+    inter = [channels[i % 2][i // 2] for i in range(2 * n)]
+    return normalize(crossfade_loop(inter, 2, int(fade * RATE)), 0.6)
+
+
+def drain_roar():
+    """A big drain: a deep rumble with a slow swirling gurgle, stereo, loops (8 s)."""
+    seconds, fade = 8.0, 1.0
+    n = int((seconds + fade) * RATE)
+    channels = []
+    for seed in (41, 42):
+        rng = random.Random(seed)
+        noise = [rng.uniform(-1.0, 1.0) for _ in range(n)]
+        deep = one_pole_lowpass(one_pole_lowpass(noise, 160.0), 240.0)
+        mid = bandpass(noise, 420.0, 1.1)
+        ch = []
+        for i in range(n):
+            t = i / RATE
+            swirl = 0.65 + 0.35 * math.sin(2 * math.pi * t / 2.0 + seed)
+            gurgle = 0.5 + 0.5 * math.sin(2 * math.pi * (3.0 + 1.5 * math.sin(2 * math.pi * t / 4.0)) * t)
+            ch.append(deep[i] * 14.0 * swirl + mid[i] * 0.9 * gurgle * swirl)
+        channels.append(ch)
+    inter = [channels[i % 2][i // 2] for i in range(2 * n)]
+    return normalize(crossfade_loop(inter, 2, int(fade * RATE)), 0.85)
+
+
+def splash():
+    """A short water splash (0.7 s): a bright burst that falls into a bubbly tail."""
+    rng = random.Random(51)
+    n = int(0.7 * RATE)
+    noise = [rng.uniform(-1.0, 1.0) for _ in range(n)]
+    bright = bandpass(noise, 2400.0, 0.8)
+    low = one_pole_lowpass(noise, 500.0)
+    out = []
+    for i in range(n):
+        u = i / RATE
+        env = min(1.0, u / 0.006) * math.exp(-u * 7.0)
+        bubble = math.sin(2 * math.pi * (500.0 + 900.0 * u) * u) * math.exp(-u * 11.0) * 0.4
+        out.append(env * (bright[i] * 1.2 + low[i] * 1.5) + bubble)
+    return normalize(out, 0.8)
+
+
+def engine_loop():
+    """An outboard motor idling: a 38 Hz pulse train with harmonics and noise, loops (2 s, 50 firings)."""
+    seconds = 2.0
+    n = int(seconds * RATE)
+    rng = random.Random(61)
+    noise = one_pole_lowpass([rng.uniform(-1.0, 1.0) for _ in range(n)], 900.0)
+    out = []
+    for i in range(n):
+        t = i / RATE
+        ph = (t * 25.0) % 1.0
+        pulse = math.exp(-ph * 9.0)
+        tone = sum(math.sin(2 * math.pi * 50.0 * k * t) / k for k in (1, 2, 3, 4))
+        out.append(0.5 * pulse * tone + 0.25 * noise[i] * (0.5 + pulse))
+    return normalize(out, 0.7)
+
+
 GAMES = {
     "collector": {"pickup.wav": (1, pickup), "win.wav": (1, win), "wind_loop.wav": (2, wind_loop),
                   "music_loop.wav": (2, music_loop)},
     "destruction": {"impact.wav": (1, impact), "debris.wav": (1, debris), "wind_loop.wav": (2, wind_loop)},
     "vegetation": {"thunder.wav": (1, thunder)},
+    "lake": {"wind_loop.wav": (2, wind_loop), "thunder.wav": (1, thunder), "river_loop.wav": (2, river_loop),
+             "drain_roar.wav": (2, drain_roar), "splash.wav": (1, splash), "engine_loop.wav": (1, engine_loop)},
 }
 
 
